@@ -42,18 +42,26 @@ priv fn accept_block(mut a: Assembly, frame: [u8]) fails { Invalid } {
 priv fn utp_handshake(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, outgoing: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
     let hello = greeting(t.hash, peer_id()?, false, false)?
     if outgoing { utp_write(fd, peer, mut poll, mut s, hello, false)? }
-    let .Some(other) = utp_read(fd, peer, mut poll, mut s, 68, std.sys.Clock.now() + UTP_DEADLINE)? else { fail Invalid {} }
+    let other = utp_read_hello(fd, peer, mut poll, mut s)?
     if !other.view_range(0, 20).eq(hello.view_range(0, 20)) || !other.view_range(28, 48).eq(t.hash) {
         fail Invalid {}
     }
     if !outgoing { utp_write(fd, peer, mut poll, mut s, hello, false)? }
 }
 
+priv fn utp_read_hello(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    let .Some(other) = utp_read(fd, peer, mut poll, mut s, 68, std.sys.Clock.now() + UTP_DEADLINE)? else { fail Invalid {} }
+    other
+}
+
 priv fn utp_frame(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent) -> Option<std.bytes.Bytes> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
-    let until = std.sys.Clock.now() + UTP_DEADLINE
+    utp_read_frame(fd, peer, mut poll, mut s, std.num.max(17408, peer_frame_limit(t.count)), std.sys.Clock.now() + UTP_DEADLINE)?
+}
+
+priv fn utp_read_frame(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, limit: u64, until: u64) -> Option<std.bytes.Bytes> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
     let .Some(header) = utp_read(fd, peer, mut poll, mut s, 4, until)? else { return .None }
     let length = std.bytes.load_u32_be(header, 0).to_u64()
-    if length > std.num.max(17408, 1 + (t.count + 7) / 8) { fail Invalid {} }
+    if length > limit { fail Invalid {} }
     let .Some(body) = utp_read(fd, peer, mut poll, mut s, length, until)? else { fail Invalid {} }
     .Some(move body)
 }
@@ -84,13 +92,21 @@ priv fn utp_finish(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Po
     }
 }
 
-priv fn utp_download(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, dest: std.os.Fd) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
-    utp_write(fd, peer, mut poll, mut s, packet(2, 1), false)?
-    let inventory = Availability {}
-    for _ in 0..128u64 {
-        let .Some(frame) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+priv fn utp_download_status(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, mut inventory: Availability, frame: [u8], v2: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    if !frame.is_empty() && frame[0] == 21 {
+        if !v2 { fail Invalid {} }
+        utp_write(fd, peer, mut poll, mut s, hash_reject(frame)?, false)?
+    } else {
         update_peer(mut inventory, t.count, frame)?
+    }
+}
+
+priv fn utp_download(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, dest: std.os.Fd, mut inventory: Availability, v2: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    utp_write(fd, peer, mut poll, mut s, packet(2, 1), false)?
+    for _ in 0..128u64 {
         if inventory.ready { break }
+        let .Some(frame) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+        utp_download_status(fd, peer, mut poll, mut s, t, mut inventory, frame, v2)?
     }
     if !inventory.ready { fail Invalid {} }
     for index in 0..t.count {
@@ -104,7 +120,7 @@ priv fn utp_download(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.
                 accept_block(mut piece, frame)?
                 if piece.complete == piece.received.len() { break }
             } else {
-                update_peer(mut inventory, t.count, frame)?
+                utp_download_status(fd, peer, mut poll, mut s, t, mut inventory, frame, v2)?
             }
         }
         if piece.complete != piece.received.len() { fail Invalid {} }
@@ -140,7 +156,8 @@ pub fn utp_get_filtered(peer: std.sys.SocketAddr, t: Torrent, dest: std.os.Fd, f
         let s = utp_connect(fd, peer, mut poll, utp_nonce()?)?
         errdefer utp_abort(fd, peer, s)
         utp_handshake(fd, peer, mut poll, mut s, t, true)?
-        utp_download(fd, peer, mut poll, mut s, t, dest)?
+        let inventory = Availability {}
+        utp_download(fd, peer, mut poll, mut s, t, dest, mut inventory, t.hashes.is_empty() && t.merkle.is_some())?
     }
 }
 
@@ -158,18 +175,27 @@ priv fn utp_inventory(mut inventory: Availability, count: u64, m: [u8]) -> u64 f
     pieces
 }
 
-priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, negotiated: Negotiated) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
     let bitmap = packet(5, 1 + (t.count + 7) / 8)
     for _ in 0..(t.count / 8) { bitmap.push_byte(255) }
     if t.count % 8 != 0 { bitmap.push_byte(255u8 << (8 - t.count % 8).to_u8()) }
     utp_write(fd, peer, mut poll, mut s, bitmap, false)?
+    let remote: u8 = 0
+    let metadata_budget = if negotiated.extended { 2 * ((t.info.len() + 16383) / 16384) } else { 0 }
+    if negotiated.extended {
+        let offer = extension_packet(0, "d1:md11:ut_metadatai1ee13:metadata_sizei${t.info.len()}ee", b"")
+        utp_write(fd, peer, mut poll, mut s, offer, false)?
+    }
+    let hash_budget = if negotiated.v2 { 32 + t.count } else { 0 }
+    let hash_cache = HashServing { read_budget: 33554432 + 2 * t.length }
     let interested = false
     let inventory = Availability {}
     let owned: u64 = 0
     let cached = t.count
     let piece = std.bytes.Bytes.new()
     let sent: u64 = 0
-    for _ in 0..(1024 + t.count * 4 + t.length / 4096) {
+    let frame_budget = 1024 + t.count * 4 + t.length / 4096 + metadata_budget + hash_budget
+    for _ in 0..frame_budget {
         let .Some(frame) = utp_frame(fd, peer, mut poll, mut s, t)? else {
             utp_finish(fd, peer, mut poll, mut s)?
             return sent
@@ -207,7 +233,16 @@ priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Po
             reply.push_bytes(piece.view_range(start, start + size))
             utp_write(fd, peer, mut poll, mut s, reply, false)?
             sent += size
-        } else if m[0] == 7 || m[0] == 16 {
+        } else if m[0] == 20 && negotiated.extended {
+            if metadata_reply(t, m, mut remote, mut metadata_budget)? is .Some(reply) {
+                utp_write(fd, peer, mut poll, mut s, reply, false)?
+            }
+        } else if m[0] == 21 {
+            if hash_budget == 0 { fail Invalid {} }
+            hash_budget -= 1
+            let reply = layer_reply(t, file, m, mut hash_cache)?
+            utp_write(fd, peer, mut poll, mut s, reply, false)?
+        } else if m[0] == 7 || m[0] == 16 || m[0] == 22 || m[0] == 23 {
             fail Invalid {}
         }
     }
@@ -226,7 +261,9 @@ pub fn utp_seed_filtered(fd: std.os.Fd, t: Torrent, file: std.os.Fd, filter: IpF
     let (peer, s) = utp_accept(fd, mut poll, utp_nonce()?, filter, std.sys.Clock.now() + 30 * UTP_SECOND)?
     errdefer utp_abort(fd, peer, s)
     provide { StandaloneUtpWait } {
-        utp_handshake(fd, peer, mut poll, mut s, t, false)?
-        utp_upload(fd, peer, mut poll, mut s, t, file)?
+        let other = utp_read_hello(fd, peer, mut poll, mut s)?
+        let (hello, negotiated) = seed_response(t, other, peer_id()?, false)?
+        utp_write(fd, peer, mut poll, mut s, hello, false)?
+        utp_upload(fd, peer, mut poll, mut s, t, file, negotiated)?
     }
 }

@@ -1,0 +1,135 @@
+namespace artery
+
+@derive(Copy)
+priv enum BadUtpMetadata { Size, Block, Private, Proof }
+
+priv fn bad_utp_metadata(fd: std.os.Fd, t: Torrent, file: std.os.Fd, info: [u8], mode: BadUtpMetadata) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let (peer, state) = utp_accept(fd, mut poll, 4418, IpFilter.disabled(), std.sys.Clock.now() + UTP_DEADLINE)?
+    let other = utp_read_hello(fd, peer, mut poll, mut state)?
+    let digest = std.crypto.sha256(info)
+    assert other.view_range(28, 48).eq(digest[0..20])
+    let hello = greeting(digest[0..20], peer_id()?, true, false)?
+    utp_write(fd, peer, mut poll, mut state, hello, false)?
+    let .Some(ext) = utp_frame(fd, peer, mut poll, mut state, t)? else { fail Invalid {} }
+    assert ext.view_range(0, 2).eq([20, 0])
+    let size = if mode is .Size { 8388609 } else { info.len() }
+    let offer = extension_packet(0, "d1:md11:ut_metadatai27ee13:metadata_sizei${size}ee", b"")
+    utp_write(fd, peer, mut poll, mut state, offer, false)?
+    if mode is .Size { return }
+    let .Some(req) = utp_frame(fd, peer, mut poll, mut state, t)? else { fail Invalid {} }
+    assert req.view_range(0, 2).eq([20, 27])
+    let index: u64 = if mode is .Block { 1 } else { 0 }
+    let reply = extension_packet(1, "d8:msg_typei1e5:piecei${index}e10:total_sizei${size}ee", info)
+    utp_write(fd, peer, mut poll, mut state, reply, false)?
+    if mode is .Block { return }
+    if mode is .Private {
+        let start = std.sys.Clock.now()
+        let next: Option<Option<std.bytes.Bytes>> = try utp_frame(fd, peer, mut poll, mut state, t)
+        // A private info dictionary ends the session before any hash request.
+        assert next.is_none() && std.sys.Clock.now() < start + UTP_DEADLINE
+        return
+    }
+    let .Some(request) = utp_frame(fd, peer, mut poll, mut state, t)? else { fail Invalid {} }
+    assert request.view_of()[0] == 21
+    let cache = HashServing { read_budget: 0 }
+    let hashes = layer_reply(t, file, request, mut cache)?
+    assert hashes.view_of()[4] == 22
+    let last = hashes.len() - 1
+    let corrupt = hashes.view_of()[last] ^ 1
+    hashes.set(last, corrupt)
+    utp_write(fd, peer, mut poll, mut state, hashes, false)?
+}
+
+test "uTP magnets refuse oversized and mismatched metadata, private info and corrupt hash proofs before output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("utp-metadata")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let metadata = dir.join("source.torrent")?
+        std.sys.Fs.write(source, Vec.zeroed_u8(524289))?
+        create_v2(source, metadata, false)?
+        let t = load(metadata)?
+        let file = std.sys.Fs.open(source, .Read)?
+        defer std.sys.close_quiet(move file)
+        for mode in [BadUtpMetadata.Size, BadUtpMetadata.Block, BadUtpMetadata.Private, BadUtpMetadata.Proof] {
+            let info = t.info.clone()
+            if mode is .Private {
+                info.resize(info.len() - 1, 0)
+                info.push_str("7:privatei1ee")
+            }
+            let uri = "magnet:?xt=urn:btmh:1220${std.enc.hex_str(std.crypto.sha256(info))}"
+            let image = dir.join("download")?
+            let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move listener)
+            let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+            scope {
+                let seed = fork {
+                    provide { StandaloneUtpWait } {
+                        try { bad_utp_metadata(listener, t, file, info, mode)?; true } catch { Invalid {} => false, std.sys.IoError { .. } => false }
+                    }
+                }
+                let denied = try { utp_magnet(address, uri, .Some(image.clone()), IpFilter.disabled())?; false } catch { Invalid {} => true, std.sys.IoError { .. } => false }
+                assert std.tasks.Task.join_ok(move seed)
+                assert denied && !std.sys.Fs.exists(image)?
+            }
+        }
+    }
+}
+
+priv fn utp_check_hash_service(fd: std.os.Fd, peer: std.sys.SocketAddr, t: Torrent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    let link = utp_magnet_link(fd, peer)?
+    defer { let _ = try std.sys.Poll.close(mut link.poll) }
+    let .Some(tree) = t.merkle else { fail Invalid {} }
+    let root = reduce_tree(tree.hashes, t.piece / 16384)?
+    let hello = greeting(t.hash, peer_id()?, false, false)?
+    utp_write(fd, peer, mut link.poll, mut link.state, hello, false)?
+    let other = utp_read_hello(fd, peer, mut link.poll, mut link.state)?
+    assert other.view_range(28, 48).eq(t.hash)
+    let .Some(bits) = utp_frame(fd, peer, mut link.poll, mut link.state, t)? else { fail Invalid {} }
+    assert bits.view_of()[0] == 5
+    let leaves = HashWindow { base: 0, index: 0, count: 2, proof: 5 }
+    let request = hash_request(root, leaves)
+    utp_write(fd, peer, mut link.poll, mut link.state, request, false)?
+    let .Some(hashes) = utp_frame(fd, peer, mut link.poll, mut link.state, t)? else { fail Invalid {} }
+    assert hash_response(hashes, request, leaves, t.length)?
+    let oversized = HashWindow { base: 0, index: 0, count: 1024, proof: 5 }
+    let rejected = hash_request(root, oversized)
+    utp_write(fd, peer, mut link.poll, mut link.state, rejected, false)?
+    let .Some(reply) = utp_frame(fd, peer, mut link.poll, mut link.state, t)? else { fail Invalid {} }
+    assert !hash_response(reply, rejected, oversized, t.length)?
+    utp_write(fd, peer, mut link.poll, mut link.state, packet(21, 1), false)?
+    let closed: Option<Option<std.bytes.Bytes>> = try utp_frame(fd, peer, mut link.poll, mut link.state, t)
+    assert closed.is_none()
+}
+
+test "uTP seed proves leaf hashes while choked, rejects oversized requests and closes on malformed frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("utp-leaf")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let metadata = dir.join("source.torrent")?
+        std.sys.Fs.write(source, Vec.zeroed_u8(524289))?
+        create_v2(source, metadata, false)?
+        let t = load(metadata)?
+        let file = std.sys.Fs.open(source, .Read)?
+        defer std.sys.close_quiet(move file)
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move client)
+        scope {
+            let seed = fork {
+                try { utp_seed(listener, t, file)?; false } catch { Invalid {} => true, std.sys.IoError { .. } => false }
+            }
+            let checked: Option<()> = try {
+                provide { StandaloneUtpWait } { utp_check_hash_service(client, peer, t)? }
+            }
+            assert std.tasks.Task.join_ok(move seed)
+            assert checked.is_some()
+        }
+    }
+}
