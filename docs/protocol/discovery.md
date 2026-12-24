@@ -18,18 +18,38 @@ Use `bt --ip-filter FILE pex-get …` to apply the same deny list to the initial
 ## Local service discovery
 
 ```text
-bt local-get TORRENT NEW_IMAGE INTERFACE_IPV4
+bt local-get TORRENT NEW_IMAGE IPV4|IPV6%INDEX
 bt local-seed TORRENT IMAGE BIND_ADDRESS
 ```
 
-`local-seed` verifies the image and binds TCP before sending the first announcement. It sends another announcement every five minutes while awaiting or serving one transfer. The IPv4 receiver listens for up to five minutes and 30 seconds and uses the UDP sender's address plus the announced TCP port. Senders must be on the selected IPv4 interface's `/24`, and the advertised port must be unprivileged. IPv4 announcements use `239.192.152.143:6771`. Blood binds the UDP sender to the selected source address and the operating system chooses the IPv4 multicast route.
+`local-seed` verifies the image and binds TCP before sending the first announcement. It sends another announcement every five minutes while awaiting or serving one transfer. The receiver listens for up to five minutes and 30 seconds and uses the UDP sender's address plus the announced TCP port. Senders must be on the selected IPv4 interface's `/24`, and the advertised port must be unprivileged. IPv4 announcements use `239.192.152.143:6771`. Blood binds the UDP sender to the selected source address and the operating system chooses the IPv4 multicast route.
 
-A scoped IPv6 bind address such as `[fe80::1%3]:51378` selects the interface index for an announcement to `[ff15::efc0:988f]:6771`. Blood 0.0.22's typed `Net` service has no IPv6 multicast join operation. `local-get` can therefore discover peers over IPv4. IPv6 announcement formatting, scope selection and refresh can be exercised through the simulated network effect.
+A scoped IPv6 bind such as `[fe80::1%3]:51378` selects the interface for `[ff15::efc0:988f]:6771`. Pass `fe80::2%3` to a receiver on interface 3 of a second host. Use a local numeric address with its numeric interface index. Loopback, link-local and unique-local senders must match the local `/64`. A link-local source must also match the selected scope. The [IPv6 membership adapter](../adr/0029-ipv6-local-discovery.md) is limited to Windows and Linux. One receiver can hold port 6771 per family. It processes at most 128 datagrams in the listening window.
 
-Run discovery verification against controlled loopback peers. For real multicast, first enter a Linux network namespace with `unshare --user --map-root-user --net`. Bring up `lo` and add the multicast route there. Run the listener and seeder inside that namespace.
+Build `bt` and `interop` in the current directory on Linux. Set `RUNNER_TEMP` to a writable temporary directory, then run the isolated fixture. It requires a disposable network namespace and refuses to start with any non-loopback interface. The local route on Linux delivers site-local IPv6 multicast to `lo`.
+
+```sh
+export bt="$PWD/bt" interop="$PWD/interop"
+trial=$(mktemp -d "$RUNNER_TEMP/multicast.XXXXXX")
+export trial
+timeout 90 unshare --user --map-root-user --net bash -s <<'ISOLATED'
+set -euo pipefail
+ip link set dev lo multicast on up
+ip -6 route add local ff15::efc0:988f/128 dev lo table local
+ip route add 239.192.152.143/32 dev lo
+test "$(ip -o link show | wc -l)" = 1
+ip -o link show
+ip -6 route
+ip route
+export HOME="$trial/home" XDG_CONFIG_HOME="$trial/config" XDG_CACHE_HOME="$trial/cache" XDG_DATA_HOME="$trial/data" XDG_RUNTIME_DIR="$trial/runtime"
+mkdir -m700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
+cd "$trial"
+"$interop" multicast "$bt" "$trial/test"
+ISOLATED
+```
 
 ## Verification
 
 On Ubuntu 26.04.1 WSL2 with Blood 0.0.22 (`#22a8a91f`), the independent `ARFIX1` Blood fixture introduced an IPv6 seeder over IPv4 and an IPv4 seeder over IPv6. Each `pex-get` output matched all 131,102 source bytes. An IPv6 `pex-seed` served the same payload to a separate CLI process. The fixture is available as `interop pex TORRENT LOOPBACK_BIND LOOPBACK_TARGET`.
 
-An IPv4 receiver started after the first multicast announcement and downloaded an identical 40-byte file immediately after the five-minute refresh. A scoped IPv6 seeder sent its announcement in the same kind of isolated namespace and served a 48-byte direct IPv6 TCP download. A simulated network test verifies the IPv6 multicast destination and refresh interval.
+An IPv4 receiver started after the first multicast announcement and downloaded an identical 40-byte file immediately after the five-minute refresh. The dual-stack fixture transferred 540,013 bytes of nonuniform data per family, compared the images byte for byte, rechecked the hybrid torrent and verified membership cleanup in `/proc/net/igmp` and `/proc/net/igmp6`. Windows group delivery and real LAN traffic remain unverified.

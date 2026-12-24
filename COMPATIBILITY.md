@@ -8,7 +8,7 @@
 | [Linux ARM64](docs/compatibility/linux-arm64.md) | 0.0.22 compiled on x86-64 and under QEMU | Emulated TCP CLI transfers and queued hybrid download | Cross-build blocked on a header | 14 focused native tests passed under QEMU. Full suite timed out after 900 seconds. No hardware or installer verification |
 | Windows ARM64 | Experimental cross target | Unverified | Unverified | Unverified |
 
-Scoped tasks, VM property tests, MemFs, temporary files, offset I/O, exclusive creation, sync and polling ran. A 4,294,967,301-byte boundary probe verified separate writes at zero and 4 GiB minus three bytes on both hosts. The Linux file used 12 KiB on disk. This does not measure sustained large-file throughput. The upstream C callback example passed on Windows. The CLI uses first-party directory handles and the UI uses Blood's native platform bindings.
+Scoped tasks, VM property tests, MemFs, temporary files, offset I/O, exclusive creation, sync and polling ran. A 4,294,967,301-byte boundary probe verified separate writes at zero and 4 GiB minus three bytes on both hosts. The Linux file used 12 KiB on disk. This does not measure sustained large-file throughput. The upstream C callback example passed on Windows. [Dual-stack multicast discovery](docs/protocol/discovery.md) passed in an isolated Linux namespace. The native Winsock membership adapter builds on Windows x64 and still needs live delivery tests. The CLI uses first-party directory handles and the UI uses Blood's native platform bindings.
 
 ## Linux desktop
 

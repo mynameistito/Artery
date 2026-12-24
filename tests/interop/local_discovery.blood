@@ -1,0 +1,59 @@
+namespace interop
+
+// This fixture must never join a group on a host with a non-loopback interface.
+priv fn check_isolation() needs { std.sys.Fs } fails { std.sys.IoError, artery.Invalid } {
+    if !(std.os.target() is .Linux) { fail artery.Invalid {} }
+    let devices = private_read_text("/proc/net/dev")?
+    let count: u64 = 0
+    for line in devices.split("\n") {
+        if !line.contains(":") { continue }
+        if !line.trim().starts_with("lo:") { fail artery.Invalid {} }
+        count += 1
+    }
+    if count != 1 { fail artery.Invalid {} }
+}
+
+priv fn group_ready(path: str, group: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, artery.Invalid } {
+    for _ in 0..400u64 {
+        let records = std.text.ascii_lower_str(private_read_text(path)?)
+        if records.contains(group) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, "discovery membership")
+}
+
+priv fn discovery_fixture(bt: str, dir: str) needs { std.sys.Host } fails { std.sys.IoError, artery.Invalid } {
+    check_isolation()?
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "payload.bin")
+    let meta = std.path.join(dir, "hybrid.torrent")
+    let data = std.buf.filled<u8>(540013, 0u8)
+    for i in 0..data.len() { data[i] = ((i * 97 + i / 65536) % 251).to_u8() }
+    std.sys.Fs.write_atomic(source, data.view_of())?
+    let _ = storage_command(bt, ["create-hybrid", source.clone(), meta.clone()])?
+    for family in ["4", "6"] {
+        let v6 = family == "6"
+        let interface = if v6 { "::1%1" } else { "127.0.0.1" }
+        let membership = if v6 { "/proc/net/igmp6" } else { "/proc/net/igmp" }
+        let group = if v6 { "ff1500000000000000000000efc0988f" } else { "8f98c0ef" }
+        if std.text.ascii_lower_str(private_read_text(membership)?).contains(group) { fail artery.Invalid {} }
+        let output = std.path.join(dir, "copy-$family")
+        let log = std.path.join(dir, "reader-$family.log")
+        let client = storage_child(bt, ["local-get", meta.clone(), output.clone(), interface.clone()], log)?
+        defer std.sys.IoChild.abort(move client)
+        group_ready(membership, group)?
+        let port = {
+            let address = if v6 { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.localhost(0) }
+            let probe = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move probe)
+            std.sys.Net.local_port(probe)?
+        }
+        let bind = if v6 { "[::1%1]:$port" } else { "127.0.0.1:$port" }
+        let _ = storage_command(bt, ["local-seed", meta.clone(), source.clone(), bind.clone()])?
+        if !(client.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+        if !data.view_of().eq(std.sys.Fs.read(output)?) { fail artery.Invalid {} }
+        let _ = storage_command(bt, ["recheck", meta.clone(), output.clone()])?
+        if std.text.ascii_lower_str(private_read_text(membership)?).contains(group) { fail artery.Invalid {} }
+        std.sys.Stdio.write_out("IPv$family multicast discovered one seed. Verified ${data.len()} bytes and released the membership.\n")?
+    }
+}
