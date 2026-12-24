@@ -2,6 +2,8 @@ namespace artery
 
 pub struct Torrent {
     pub hash: [u8; 20]
+    pub count: u64
+    pub merkle: Option<Merkle>
     pub length: u64
     pub piece: u64
     pub hashes: std.bytes.Bytes
@@ -14,33 +16,73 @@ pub fn parse(data: [u8]) -> Torrent fails { Invalid } {
     validate(data)?
     let raw = required(data, "info")?
     let info = data[raw.start..raw.end]
-    if field(info, "meta version")?.is_some() { fail Invalid {} }
-    let name = string_field(info, "name")?
+let name = string_field(info, "name")?
     if name.end == name.start || name.end - name.start > 1024 { fail Invalid {} }
-    let files: Vec<FileEntry> = []
-    let length = layout(info, mut files)?
     let piece = natural(info, "piece length")?
-    let pieces = string_field(info, "pieces")?
-    if length == 0 || piece == 0 || piece > 16777216 { fail Invalid {} }
-    if (length - 1) / piece + 1 > 400000 { fail Invalid {} }
-    if pieces.end - pieces.start != ((length - 1) / piece + 1) * 20 { fail Invalid {} }
+    if piece == 0 || piece > 16777216 { fail Invalid {} }
     let flag = if field(info, "private")?.is_some() { natural(info, "private")? } else { 0 }
     if flag > 1 { fail Invalid {} }
+    let files: Vec<FileEntry> = []
+    let length: u64 = 0
     let hashes = std.bytes.Bytes.new()
-    hashes.push_bytes(info[pieces.start..pieces.end])
+    let hash = std.crypto.sha1(info)
+    let merkle: Option<Merkle> = .None
+    let v1 = field(info, "pieces")?.is_some()
+    if v1 {
+        length = layout(info, mut files)?
+        let pieces = string_field(info, "pieces")?
+        if length == 0 || (length - 1) / piece + 1 > 400000 { fail Invalid {} }
+        if pieces.end - pieces.start != ((length - 1) / piece + 1) * 20 { fail Invalid {} }
+        hashes.push_bytes(info[pieces.start..pieces.end])
+    }
+    if field(info, "meta version")?.is_some() {
+        let tree = parse_tree(data, info, piece)?
+        if v1 {
+            check_hybrid(tree, files, info[name.start..name.end], length)?
+        } else {
+            if field(info, "files")?.is_some() || field(info, "length")?.is_some() { fail Invalid {} }
+            let digest = std.crypto.sha256(info)
+            for i in 0..20u64 { hash[i] = digest[i] }
+            length = tree.length
+            files = move tree.files
+        }
+        merkle = .Some(move tree.merkle)
+    }
+    if length == 0 { fail Invalid {} }
+    let count = (length - 1) / piece + 1
     let original = std.bytes.Bytes.new()
     original.push_bytes(info)
-    Torrent { hash: std.crypto.sha1(info), length, piece, hashes, info: move original, files: move files, restricted: flag == 1 }
+    Torrent { hash, count, merkle: move merkle, length, piece, hashes, info: move original, files: move files, restricted: flag == 1 }
+}
+
+pub fn metainfo(t: Torrent) -> std.bytes.Bytes {
+    let result = std.bytes.Bytes.new()
+    result.push_str("d4:info")
+    result.push_bytes(t.info)
+    if t.merkle is .Some(tree) {
+        result.push_str("12:piece layers")
+        result.push_bytes(tree.layers)
+    }
+    result.push_byte(101)
+    result
 }
 
 pub fn piece_size(t: Torrent, index: u64) -> u64 fails { Invalid } {
-    if index >= t.hashes.len() / 20 { fail Invalid {} }
+    if index >= t.count { fail Invalid {} }
+    if t.hashes.is_empty() && t.merkle is .Some(tree) { return tree.sizes[index] }
     std.num.min(t.piece, t.length - index * t.piece)
 }
 
 pub fn verify(t: Torrent, index: u64, data: [u8]) fails { Invalid } {
     if data.len() != piece_size(t, index)? { fail Invalid {} }
-    if !t.hashes.view_range(index * 20, index * 20 + 20).eq(std.crypto.sha1(data)) { fail Invalid {} }
+    if !t.hashes.is_empty() && !t.hashes.view_range(index * 20, index * 20 + 20).eq(std.crypto.sha1(data)) { fail Invalid {} }
+    if t.merkle is .Some(tree) {
+        let size = tree.sizes[index]
+        if size > data.len() { fail Invalid {} }
+        for i in size..data.len() { if data[i] != 0 { fail Invalid {} } }
+        let root = piece_root(data[0..size], tree.widths[index])?
+        if !root.view_of().eq(tree.hashes.view_range(index * 32, index * 32 + 32)) { fail Invalid {} }
+    }
 }
 
 pub fn read_range(fd: std.os.Fd, at: u64, count: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -91,7 +133,7 @@ pub fn create(source: str, target: str) needs { std.sys.Fs } fails { Invalid, st
 
 pub fn recheck(t: Torrent, fd: std.os.Fd) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     if std.sys.Fs.size(fd)? != t.length { fail Invalid {} }
-    for i in 0..(t.hashes.len() / 20) {
+    for i in 0..(t.count) {
         let data = read_range(fd, i * t.piece, piece_size(t, i)?)?
         verify(t, i, data)?
     }

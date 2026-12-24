@@ -1,0 +1,113 @@
+namespace artery
+
+pub struct Merkle {
+    pub hashes: std.bytes.Bytes
+    pub sizes: Vec<u64> = []
+    pub widths: Vec<u64> = []
+    pub layers: std.bytes.Bytes
+    pub digest: str = ""
+}
+
+priv struct TreeIndex {
+    layer: std.BTreeMap<str, Span>
+    used: std.BTreeSet<str>
+    merkle: Merkle
+    files: Vec<FileEntry> = []
+    length: u64 = 0
+    piece: u64
+}
+
+priv fn add_leaf(mut tree: TreeIndex, path: Vec<str>, props: [u8]) fails { Invalid } {
+    if path.is_empty() || tree.files.len() >= 10000 || padding_file(props)? { fail Invalid {} }
+    let size = natural(props, "length")?
+    if size > tree.piece * 400000 { fail Invalid {} }
+    let offset = tree.merkle.sizes.len() * tree.piece
+    tree.files.push(FileEntry { path: path.clone(), offset, length: size, padding: false })
+    if size == 0 {
+        if field(props, "pieces root")?.is_some() { fail Invalid {} }
+        return
+    }
+    let root = string_field(props, "pieces root")?
+    if root.end - root.start != 32 { fail Invalid {} }
+    let digest = props[root.start..root.end]
+    if digest.eq(std.bytes.Bytes.zeroed(32)) { fail Invalid {} }
+    let count = (size - 1) / tree.piece + 1
+    if tree.merkle.sizes.len() + count > 400000 { fail Invalid {} }
+    if count == 1 {
+        tree.merkle.hashes.push_bytes(digest)
+    } else {
+        let key = std.enc.hex_str(digest)
+        let .Some(span) = tree.layer.get_cloned(key) else { fail Invalid {} }
+        if span.end - span.start != 32 * count { fail Invalid {} }
+        let layer = tree.merkle.layers.view_range(span.start, span.end)
+        if !reduce_tree(layer, tree.piece / 16384)?.view_of().eq(digest) { fail Invalid {} }
+        let _ = tree.used.insert(move key)
+        tree.merkle.hashes.push_bytes(layer)
+    }
+    for i in 0..count {
+        tree.merkle.sizes.push(std.num.min(size - i * tree.piece, tree.piece))
+        tree.merkle.widths.push(std.num.min(size, tree.piece))
+    }
+    tree.length = offset + size
+}
+
+priv fn walk_tree(mut tree: TreeIndex, path: Vec<str>, node: [u8], path_bytes: u64) fails { Invalid } {
+    if path.len() > 32 || path_bytes > 4096 || node.len() < 3 || node[0] != 100 { fail Invalid {} }
+    let pos: u64 = 1
+    let remaining: u64 = 100000
+    while pos < node.len() - 1 {
+        let key = blob(node, mut pos)?
+        let start = pos
+        scan(node, mut pos, 0, mut remaining)?
+        if key.start == key.end {
+            if key.start != 3 || pos != node.len() - 1 { fail Invalid {} }
+            add_leaf(mut tree, path, node[start..pos])?
+        } else {
+            let part = std.text.from_utf8_slice(node[key.start..key.end]) catch { std.Malformed { .. } => fail Invalid {} }
+            if !safe_component(part) { fail Invalid {} }
+            let child = path.clone()
+            child.push(move part)
+            walk_tree(mut tree, child, node[start..pos], path_bytes + key.end - key.start)?
+        }
+    }
+}
+
+priv fn parse_tree(data: [u8], info: [u8], piece: u64) -> TreeIndex fails { Invalid } {
+    if natural(info, "meta version")? != 2 || piece < 16384 || piece > 16777216 || (piece & (piece - 1)) != 0 { fail Invalid {} }
+    let raw = required(data, "piece layers")?
+    let layers = data[raw.start..raw.end]
+    if layers[0] != 100 { fail Invalid {} }
+    let merkle = Merkle { hashes: std.bytes.Bytes.new(), layers: std.bytes.Bytes.new(), digest: std.enc.hex_str(std.crypto.sha256(info)) }
+    merkle.layers.push_bytes(layers)
+    let tree = TreeIndex { layer: std.BTreeMap.new(), used: std.BTreeSet.new(), merkle: move merkle, piece }
+    let pos: u64 = 1
+    while pos < layers.len() - 1 {
+        let key = blob(layers, mut pos)?
+        if key.end - key.start != 32 { fail Invalid {} }
+        let span = blob(layers, mut pos)?
+        tree.layer.insert(std.enc.hex_str(layers[key.start..key.end]), span)
+    }
+    let raw_tree = required(info, "file tree")?
+    walk_tree(mut tree, [], info[raw_tree.start..raw_tree.end], 0)?
+    if tree.length == 0 || tree.layer.len() != tree.used.len() { fail Invalid {} }
+    tree
+}
+
+priv fn check_hybrid(tree: TreeIndex, files: Vec<FileEntry>, name: [u8], length: u64) fails { Invalid } {
+    if files.is_empty() {
+        if tree.files.len() != 1 || tree.files[0].path.len() != 1 || !name.eq(tree.files[0].path[0]) || length != tree.length { fail Invalid {} }
+        return
+    }
+    let i: u64 = 0
+    for f in files {
+        if f.padding {
+            if f.length == 0 || f.length >= tree.piece || (f.offset + f.length) % tree.piece != 0 { fail Invalid {} }
+            continue
+        }
+        if i >= tree.files.len() { fail Invalid {} }
+        let other = tree.files[i]
+        if f.length != other.length || (f.length != 0 && f.offset != other.offset) || f.path != other.path { fail Invalid {} }
+        i += 1
+    }
+    if i != tree.files.len() || length < tree.length || length - tree.length >= tree.piece { fail Invalid {} }
+}
