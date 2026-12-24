@@ -28,6 +28,7 @@ Paths below start with `/api/v2/`. The wire family is 2.0, with `X-Artery-Compat
 | GET torrents/info | Optional hashes separated by pipes, category, tag, nonnegative offset, limit and filter. Filters include all, downloading, completed, stopped, paused, checking, errored and stalled_downloading |
 | GET torrents/files, torrents/properties | One hash. File results skip padding indices |
 | GET sync/maindata | Poll with rid=0, then the last rid. Returns a full queue and limit snapshot when changed, otherwise just the ID. The content-derived 30-bit ID can collide. Refresh with zero periodically |
+| GET sync/torrentPeers | hash and optional rid. Returns observed download peers, with progress only for known, full-selection inventories |
 | POST transfer/setDownloadLimit | limit in bytes per second |
 | POST torrents/add | urls must be a magnet matching the single pre-approved identifier. Tracker and peer hints are ignored |
 | POST torrents/start, resume, stop, pause, recheck | hashes must name exactly one job |
@@ -54,6 +55,7 @@ Use a returned lowercase id for per-job calls.
 | stats | none | `jobs`, `verifiedBytes`, `totalBytes`, and `uploadedBytes` across listed jobs. Totals exceeding the unsigned 64-bit range return an error |
 | health | none | Whether the queue daemon lock is held |
 | status, files, peers | id | Saved row, file layout or configured endpoints |
+| live | id | Current participating download peers, advertised selected pieces, verified bytes per second and up to 16 bands in physical piece order, or null |
 | uploaded | id | Persisted upload bytes as an integer. Defaults to zero for jobs without a saved counter |
 | labels, priorities | id | Category and tags or rank string |
 | limit | none | Queue download payload limit in bytes per second |
@@ -72,3 +74,5 @@ Use a returned lowercase id for per-job calls.
 Launch with `--control` to enable mutations. Only `--control TORRENT PEERS` permits add, and only for that exact ID. Mutations record a request under QUEUE/audit before acting. A log entry does not establish success. The MCP catalogue excludes server, remove and shutdown. No transport offers payload deletion.
 
 For MCP use `management mcp QUEUE` with the same optional arguments. Send initialize, notifications/initialized, tools/list and tools/call using [MCP stdio 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports). Tool names omit v1. Results are JSON in text content. The launching process and directory ACLs establish trust. Never forward the pipe to a network socket.
+
+Use `live` to inspect a sampled inventory. Each band reports its first zero-based piece number, total count, selected count and how many of the selected pieces are available, receiving or verified. A peer with no inventory has `known=false`. The advertised count includes only selected pieces. A current sample may have zero peers. Samples expire after 3.5 seconds, when the job revision or daemon identity changes, or when the job leaves downloading. Brief transfers can finish between samples. This view excludes seeding connections.

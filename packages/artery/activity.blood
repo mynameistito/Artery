@@ -1,0 +1,149 @@
+namespace artery
+
+@derive(std.Json)
+pub struct LivePeer {
+    pub address: str
+    pub known: bool
+    pub advertised: u64
+}
+
+@derive(Copy, std.Json)
+pub struct PieceBand {
+    pub first: u64
+    pub count: u64
+    pub selected: u64 = 0
+    pub available: u64 = 0
+    pub receiving: u64 = 0
+    pub verified: u64 = 0
+}
+
+@derive(std.Json)
+pub struct DownloadActivity {
+    pub run: str
+    pub revision: u64
+    pub sampled_ms: u64
+    pub verified_per_second: u64
+    pub peers: Vec<LivePeer> = []
+    pub bands: Vec<PieceBand> = []
+}
+
+priv struct SampleCursor {
+    run: str
+    last: u64
+    bytes: u64
+    order: Vec<u64>
+    addresses: Vec<std.sys.SocketAddr>
+}
+
+priv struct InventorySample {
+    active: u8
+    known: u8
+    masks: Vec<u8>
+    pieces: Vec<u8>
+    bytes: u64
+}
+
+priv fn capture_inventory(state: Progress) -> InventorySample {
+    InventorySample {
+        active: state.rarity.active, known: state.rarity.active & ~state.rarity.unknown,
+        masks: state.rarity.advertised.clone(), pieces: state.pieces.clone(), bytes: state.bytes
+    }
+}
+
+// Aggregate after releasing the picker lock. The advertised mask is indexed by
+// selection order, while the desktop bands always run in file order.
+priv fn summarize_inventory(sample: InventorySample, cursor: SampleCursor, revision: u64, now: u64) -> DownloadActivity fails { Invalid } {
+    if cursor.addresses.len() > 8 || sample.pieces.is_empty() || sample.pieces.len() > 400000 { fail Invalid {} }
+    let selected = if cursor.order.is_empty() { sample.pieces.len() } else { cursor.order.len() }
+    if !sample.masks.is_empty() && sample.masks.len() != selected { fail Invalid {} }
+    let rate: u64 = 0
+    if now > cursor.last && sample.bytes >= cursor.bytes && sample.bytes - cursor.bytes <= 6710886400000 {
+        rate = (sample.bytes - cursor.bytes) * 1000 / (now - cursor.last)
+    }
+    let result = DownloadActivity { run: cursor.run.clone(), revision, sampled_ms: now, verified_per_second: rate }
+    let span = (sample.pieces.len() + 15) / 16
+    for i in 0..((sample.pieces.len() + span - 1) / span) {
+        let first = i * span
+        result.bands.push(PieceBand { first, count: std.num.min(span, sample.pieces.len() - first) })
+    }
+    let advertised: [u64; 8] = [0; 8]
+    for position in 0..selected {
+        let index = if cursor.order.is_empty() { position } else { cursor.order[position] }
+        if index >= sample.pieces.len() { fail Invalid {} }
+        let band = index / span
+        result.bands[band].selected += 1
+        if sample.pieces[index] == 2 { result.bands[band].verified += 1 }
+        if sample.pieces[index] == 1 { result.bands[band].receiving += 1 }
+        if sample.masks.is_empty() { continue }
+        let mask = sample.masks[position] & sample.known
+        if mask == 0 { continue }
+        result.bands[band].available += 1
+        for lane in 0..cursor.addresses.len() {
+            if mask & lane_bit(lane) != 0 { advertised[lane] += 1 }
+        }
+    }
+    for lane in 0..cursor.addresses.len() {
+        let bit = lane_bit(lane)
+        if sample.active & bit == 0 { continue }
+        result.peers.push(LivePeer {
+            address: cursor.addresses[lane].text(), known: sample.known & bit != 0, advertised: advertised[lane]
+        })
+    }
+    result
+}
+
+priv fn start_activity(root: str) needs { std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let random = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => fail Invalid {} }
+    std.sys.Fs.write_atomic(std.path.join(root, "run-id"), std.enc.hex_str(random))?
+}
+
+priv fn sample_cursor(root: str, path: str, state: std.sync.Mutex<Progress>) -> SampleCursor needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let run = read_record(std.path.join(root, "run-id"))?
+    let peers = endpoints(job_at(path)?.peers)?
+    let (order, bytes) = state.with { mut p => (p.order.clone(), p.bytes) }
+    SampleCursor { run: move run, last: std.sys.Clock.now() / 1000000, bytes, order: move order, addresses: move peers }
+}
+
+priv fn sample_download(path: str, revision: u64, state: std.sync.Mutex<Progress>, mut cursor: SampleCursor) needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let now = std.sys.Clock.now() / 1000000
+    if now < cursor.last || now - cursor.last < 1000 { return }
+    let sample = state.with { mut p => capture_inventory(p) }
+    let view = summarize_inventory(sample, cursor, revision, now)?
+    cursor.last = now
+    cursor.bytes = sample.bytes
+    let text = std.json.encode(view)
+    if text.len() > 4096 { fail Invalid {} }
+    std.sys.Fs.write_atomic(std.path.join(path, "live.json"), text)?
+}
+
+priv fn valid_activity(data: DownloadActivity, row: Status, run: str, now: u64) -> bool {
+    if data.run != run || run.len() != 24 || !std.enc.is_lower_hex(run) || data.revision != row.revision { return false }
+    if data.sampled_ms > now || now - data.sampled_ms > 3500 || data.bands.len() > 16 || data.peers.len() > 8 { return false }
+    let first: u64 = 0
+    let selected: u64 = 0
+    for band in data.bands {
+        if band.first != first || band.count == 0 || band.count > 400000 || band.selected > band.count { return false }
+        if band.available > band.selected || band.verified > band.selected || band.receiving > band.selected - band.verified { return false }
+        first += band.count
+        selected += band.selected
+    }
+    if first != row.pieces || selected == 0 || first > 400000 { return false }
+    for peer in data.peers {
+        if peer.advertised > selected || (!peer.known && peer.advertised != 0) || (try endpoint(peer.address)).is_err() { return false }
+    }
+    true
+}
+
+pub fn download_activity(root: str, id: str) -> Option<DownloadActivity> needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let row = status(root, id)?
+    if row.phase != "downloading" || !running(root)? { return .None }
+    let path = folder(root, id)?
+    if job_at(path)?.revision != row.revision { return .None }
+    let run = read_record(std.path.join(root, "run-id"))?
+    let file = std.path.join(path, "live.json")
+    if !std.sys.Fs.exists(file)? { return .None }
+    let text = read_record(file)?
+    let data = std.json.decode<DownloadActivity>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if !valid_activity(data, row, run, std.sys.Clock.now() / 1000000) { return .None }
+    .Some(move data)
+}
