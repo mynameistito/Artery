@@ -1,0 +1,70 @@
+namespace interop
+
+priv fn fixture_udp_receive(fd: std.os.Fd, mut request: std.bytes.Bytes) -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(fd)?
+    request.clear()
+    let source = std.sys.Net.recv_from(fd, mut request, 256)?.addr
+    if source != std.sys.SocketAddr.localhost(source.port()) { fail artery.Invalid {} }
+    source
+}
+
+priv fn tracker_fixture_udp(fd: std.os.Fd, hash: [u8], seed: u16, regular: std.sync.Atomic<u64>, retry: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let first: Option<FixtureIdentity> = .None
+    let request = std.bytes.Bytes.new()
+    let reply = std.bytes.Bytes.new()
+    for step in 0..4u64 {
+        let source = fixture_udp_receive(fd, mut request)?
+        if request.len() != 16 || std.bytes.load_u64_be(request, 0) != 0x41727101980 || std.bytes.load_u32_be(request, 8) != 0 { fail artery.Invalid {} }
+        if step == 0 && retry {
+            let initial = std.bytes.Bytes.new()
+            initial.push_bytes(request)
+            if fixture_udp_receive(fd, mut request)? != source || !request.view_of().eq(initial) { fail artery.Invalid {} }
+            std.sys.Stdio.write_out("UDP connect retransmitted with the same transaction\n")?
+        }
+        let cookie = 24680 + step
+        reply.clear()
+        reply.push_bytes(request.view_range(8, 16))
+        reply.push_u64_be(cookie)
+        let _ = std.sys.Net.send_to(fd, source, reply)?
+        if fixture_udp_receive(fd, mut request)? != source || request.len() != 98 || std.bytes.load_u64_be(request, 0) != cookie
+            || std.bytes.load_u32_be(request, 8) != 1 || !request.view_range(16, 36).eq(hash) || std.bytes.load_u32_be(request, 84) != 0 { fail artery.Invalid {} }
+        let peer = std.bytes.Bytes.new()
+        peer.push_bytes(request.view_range(36, 56))
+        let event = FixtureAnnounce {
+            peer: move peer,
+            downloaded: std.bytes.load_u64_be(request, 56), left: std.bytes.load_u64_be(request, 64), uploaded: std.bytes.load_u64_be(request, 72),
+            event: std.bytes.load_u32_be(request, 80), key: std.bytes.load_u32_be(request, 88), want: std.bytes.load_u32_be(request, 92),
+            port: std.bytes.load_u16_be(request, 96),
+        }
+        if first.is_none() { first = .Some(announce_identity(event)) }
+        let .Some(start) = first else { fail artery.Invalid {} }
+        check_announce(event, start, step, false)?
+        if step == 0 {
+            let stray = std.bytes.Bytes.new()
+            stray.push_u32_be(1)
+            stray.push_u32_be(std.bytes.load_u32_be(request, 12) ^ 1)
+            stray.push_u64_be(0)
+            stray.push_u32_be(0)
+            let _ = std.sys.Net.send_to(fd, source, stray)?
+            let other = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move other)
+            stray.clear()
+            stray.push_bytes(request.view_range(8, 16))
+            stray.push_u32_be(1)
+            stray.push_u64_be(0)
+            let _ = std.sys.Net.send_to(other, source, stray)?
+        }
+        reply.clear()
+        reply.push_bytes(request.view_range(8, 16))
+        reply.push_u32_be(1)
+        reply.push_u32_be(0)
+        reply.push_u32_be(1)
+        if step == 0 {
+            reply.push_u32_be(0x7f000001)
+            reply.push_u16_be(seed)
+        }
+        if step == 1 { regular.store(1, .Release) }
+        let _ = std.sys.Net.send_to(fd, source, reply)?
+        std.sys.Stdio.write_out("UDP event ${event.event}: downloaded=${event.downloaded}, left=${event.left}\n")?
+    }
+}

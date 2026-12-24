@@ -7,18 +7,32 @@ pub struct Announce {
     pub local_ports: Vec<u16>
 }
 
-priv fn exchange(fd: std.os.Fd, tracker: std.sys.SocketAddr, request: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+priv fn exchange(fd: std.os.Fd, tracker: std.sys.SocketAddr, request: std.bytes.Bytes, retry: bool) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let p = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut p) }
     std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
-    if std.sys.Net.send_to(fd, tracker, request)? != request.len() { fail Invalid {} }
-    if std.sys.Poll.wait(mut p, mut events, .Some(15000000000))? == 0 { fail Invalid {} }
-    let result = std.bytes.Bytes.new()
-    let peer = std.sys.Net.recv_from(fd, mut result, 4097)?
-    if peer.addr != tracker || result.len() < 8 || result.len() > 4096 { fail Invalid {} }
-    if !result.view_range(0, 8).eq(request.view_range(8, 16)) { fail Invalid {} }
-    result
+    let attempts: u64 = if retry { 2 } else { 1 }
+    for attempt in 0..attempts {
+        if std.sys.Net.send_to(fd, tracker, request)? != request.len() { fail Invalid {} }
+        let start = std.sys.Clock.now()
+        let timeout = if retry { 15000000000u64 << attempt.to_u8() } else { 3000000000u64 }
+        for packet in 0..64u64 {
+            let now = std.sys.Clock.now()
+            if now < start || now - start >= timeout { break }
+            events.clear()
+            if std.sys.Poll.wait(mut p, mut events, .Some(timeout - (now - start)))? == 0 { break }
+            let result = std.bytes.Bytes.new()
+            let received = std.sys.Net.recv_from(fd, mut result, 4097)?
+            if received.addr != tracker || result.len() < 8 || !result.view_range(4, 8).eq(request.view_range(12, 16)) {
+                if packet == 63 { fail Invalid {} }
+                continue
+            }
+            if result.len() > 4096 || !result.view_range(0, 4).eq(request.view_range(8, 12)) { fail Invalid {} }
+            return result
+        }
+    }
+    fail Invalid {}
 }
 
 pub fn compact(data: [u8]) -> Announce fails { Invalid } {
@@ -39,14 +53,19 @@ pub fn compact(data: [u8]) -> Announce fails { Invalid } {
     }
 }
 
-pub fn announce_seed(t: Torrent, port: u16, tracker_port: u16) -> Announce needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+pub fn announce_seed(t: Torrent, port: u16, tracker_port: u16) -> Announce needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let tracker = std.sys.SocketAddr.localhost(tracker_port)
     compact(announce_udp(t, tracker, port, peer_id()?, 0)?)?
 }
 
-pub fn announce_udp(t: Torrent, tracker: std.sys.SocketAddr, port: u16, id: [u8], left: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
-    if t.restricted || port < 1024 || tracker.port() < 1024 || id.len() != 20 || left > payload_size(t) { fail Invalid {} }
-    if !udp_tracker_allowed(tracker) { fail Invalid {} }
+pub fn announce_udp(t: Torrent, tracker: std.sys.SocketAddr, port: u16, id: [u8], left: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    if t.restricted || left > payload_size(t) { fail Invalid {} }
+    let nonce = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => fail Invalid {} }
+    udp_tracker_request(tracker, t.hash, TrackerIdentity { port, key: std.bytes.load_u32_be(nonce, 0) }, id, .Started, TrackerStats { left })?
+}
+
+priv fn udp_tracker_request(tracker: std.sys.SocketAddr, hash: [u8], identity: TrackerIdentity, id: [u8], event: TrackerEvent, stats: TrackerStats) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    if identity.port < 1024 || id.len() != 20 || hash.len() != 20 || !udp_tracker_allowed(tracker) { fail Invalid {} }
     let local = udp_tracker_loopback(tracker)
     let bind = if tracker.is_v6() {
         if local { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
@@ -55,26 +74,29 @@ pub fn announce_udp(t: Torrent, tracker: std.sys.SocketAddr, port: u16, id: [u8]
     }
     let fd = std.sys.bind_udp(bind)?
     defer std.sys.Net.close_quiet(move fd)
-    let nonce = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail Invalid {} }
+    let nonce = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail Invalid {} }
     let request = std.bytes.Bytes.new()
     request.push_u64_be(0x41727101980)
     request.push_u32_be(0)
     request.push_bytes(nonce.view_range(0, 4))
-    let reply = exchange(fd, tracker, request)?
+    let retry = event == .Started || event == .Regular
+    let reply = exchange(fd, tracker, request, retry)?
     if reply.len() < 16 { fail Invalid {} }
     request.clear()
     request.push_bytes(reply.view_range(8, 16))
     request.push_u32_be(1)
     request.push_bytes(nonce.view_range(4, 8))
-    request.push_bytes(t.hash)
+    request.push_bytes(hash)
     request.push_bytes(id)
-    request.push_u64_be(0)
-    request.push_u64_be(left)
-    request.push_u64_be(0)
-    request.push_u32_be(2)
+    request.push_u64_be(stats.downloaded)
+    request.push_u64_be(stats.left)
+    request.push_u64_be(stats.uploaded)
+    request.push_u32_be(match event { .Regular => 0u32, .Completed => 1u32, .Started => 2u32, .Stopped => 3u32 })
     request.push_u32_be(0)
-    request.push_bytes(nonce.view_range(28, 32))
-    request.push_u32_be(50)
-    request.push_u16_be(port)
-    exchange(fd, tracker, request)?
+    request.push_u32_be(identity.key)
+    request.push_u32_be(if retry { 8 } else { 0 })
+    request.push_u16_be(identity.port)
+    let response = exchange(fd, tracker, request, retry)?
+    if response.len() < 20 || std.bytes.load_u32_be(response, 8) == 0 { fail Invalid {} }
+    response
 }

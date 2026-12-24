@@ -1,0 +1,5 @@
+# 5. Explicit tracker transfer lifecycle
+
+The tracker download commands acquire tracker endpoints from explicit arguments. Tiered downloads intersect the embedded tiers with that allowlist. A private download requires one exact effective embedded URL and uses its replies as the sole source of outbound peers. The private path never accepts inbound peer connections or enables peer discovery extensions. Direct transfers, seeding and queue operations continue to enforce their existing private-torrent boundary.
+
+The tracker client sends each HTTP request to a single destination and applies the existing loopback and public address filters. Public tiers retain their order and promote successful URLs within their tier. UDP has bounded retransmission and validates the response source, action and transaction. A peer batch owns at most eight connections. Announce accounting distinguishes received payload from verified progress, and final reporting follows a full image recheck. Announce attempts, responses and peer retries have finite limits.
