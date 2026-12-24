@@ -1,0 +1,98 @@
+namespace artery
+
+test "torrent author keeps trackers outside the identity and binds private consent to it" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("src", "a small synthetic file")?
+        let first = "https://tracker.example/announce?pass=sample"
+        let second = "udp://127.0.0.1:19191/announce"
+        for format in [TorrentFormat.V1, TorrentFormat.V2, TorrentFormat.Hybrid] {
+            let mode = match format { .V1 => "v1", .V2 => "v2", .Hybrid => "hybrid" }
+            let options = AuthorOptions { name: "海岸.txt", format }
+            create_file("src", "$mode-public", options)?
+            let original = load("$mode-public")?
+            assert !original.restricted
+            let id = identifier(original)
+            options.trackers = [first.clone(), second.clone()]
+            create_file("src", "$mode-tiers", options)?
+            let (published, tiers) = load_with_trackers("$mode-tiers")?
+            assert identifier(published) == id && published.info.view_of().eq(original.info)
+            assert tiers == [[first.clone()], [second.clone()]]
+            let data = std.sys.Fs.read("$mode-tiers")?
+            let span = string_field(data, "announce")?
+            assert data.to_str_range(span.start, span.end)? == first
+            options.restricted = true
+            let missing = try { create_file("src", "$mode-invalid", options)?; false } catch { Invalid {} => true, _ => ? }
+            assert missing
+            assert !std.sys.Fs.exists("$mode-invalid")?
+            options.trackers = [first.clone()]
+            create_file("src", "$mode-private", options)?
+            let (private_t, private_tiers) = load_with_trackers("$mode-private")?
+            assert private_t.restricted && private_tiers == [[first.clone()]]
+            assert identifier(private_t) != id
+            assert natural(private_t.info, "private")? == 1
+            assert field(private_t.info, "announce")?.is_none()
+            verify(private_t, 0, "a small synthetic file")?
+            let files = logical_files(move private_t)?
+            assert files.len() == 1 && files[0].path == ["海岸.txt"]
+        }
+    }
+}
+
+test "torrent author rejects invalid paths, duplicate announcements, unsupported tracker inputs and clobber" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("source", "abc")?
+        std.sys.write_text("target", "keep me")?
+        let occupied = try { create("source", "target")?; false } catch { std.sys.IoError { kind: .Exists, .. } => true, _ => ? }
+        assert occupied
+        assert std.sys.Fs.read_text("target")? == "keep me"
+        for name in ["..", "NUL.txt", "", "a/b", "C:\\x", "a\nb"] {
+            let unsafe_name = try { create_file("source", "meta", AuthorOptions { name: name.clone() })?; false } catch { Invalid {} => true, _ => ? }
+            assert unsafe_name
+        }
+        let no_tracker = try { create_file("source", "meta", AuthorOptions { restricted: true })?; false } catch { Invalid {} => true, _ => ? }
+        assert no_tracker
+        let url = "https://tracker.example/a"
+        assert (try check_author(AuthorOptions { trackers: [url.clone(), url.clone()] })).is_err()
+        for invalid in ["file:///tmp/a", "http://a:u@example.com", "udp://", "https://", "http://a\\b", "https://a/?info_hash=evil", "http://a/\nb", "http://a:70000/"] {
+            let invalid_url = try { create_file("source", "meta", AuthorOptions { trackers: [invalid.clone()] })?; false } catch { Invalid {} => true, _ => ? }
+            assert invalid_url
+        }
+        assert !std.sys.Fs.exists("meta")?
+        std.sys.write_text("list", "$url\r\n\nhttp://127.0.0.1:18081/announce\n")?
+        assert author_trackers("list")? == [url.clone(), "http://127.0.0.1:18081/announce"]
+        for bad in ["", "\n", "$url\n$url\n", " $url", "$url\nhttp://z#frag"] {
+            std.sys.write_text("list", bad)?
+            let invalid_list = try { let _ = author_trackers("list")?; false } catch { Invalid {} => true, _ => ? }
+            assert invalid_list
+        }
+        std.sys.Fs.write("list", Vec.zeroed_u8(16401))?
+        let oversized = try { let _ = author_trackers("list")?; false } catch { Invalid {} => true, _ => ? }
+        assert oversized
+        std.sys.Fs.write("list", [255u8])?
+        let non_utf8 = try { let _ = author_trackers("list")?; false } catch { Invalid {} => true, _ => ? }
+        assert non_utf8
+    }
+}
+
+test "torrent author reads each hybrid range once including alignment and rejects short reads" {
+    let files: Vec<FileEntry> = [
+        FileEntry { path: ["first"], offset: 0, length: 13, padding: false },
+        FileEntry { path: ["last"], offset: 0, length: TREE_V2_PIECE + 39, padding: false },
+    ]
+    let length = align_tree_hybrid(mut files)?
+    let options = AuthorOptions { format: .Hybrid, name: "bundle", restricted: true, trackers: ["http://127.0.0.1:18880/a"] }
+    let cursor = std.sync.Atomic.new<u64>(0)
+    let data = encode_source(files, length, false, options) { at, size =>
+        if cursor.load(.Relaxed) != at { fail Invalid {} }
+        cursor.store(at + size, .Relaxed)
+        let out = std.bytes.Bytes.new()
+        out.resize(size, 0)
+        out
+    }?
+    assert cursor.load(.Relaxed) == length
+    let t = parse(data)?
+    assert t.restricted && t.count == 3 && t.merkle.is_some()
+    for i in 0..3u64 { verify(t, i, Vec.zeroed_u8(TREE_V2_PIECE))? }
+    let short = try encode_source(files, length, false, options) { _, _ => std.bytes.Bytes.new() }
+    assert short.is_err()
+}

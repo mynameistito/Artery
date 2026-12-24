@@ -1,17 +1,88 @@
 namespace artery
 
-// The reader supplies consecutive source bytes in the same order as the file list.
-pub fn encode_v1_source(files: Vec<FileEntry>, name: str, length: u64, single: bool, read: |u64, u64| -> std.bytes.Bytes fails E) -> std.bytes.Bytes fails { Invalid, E } {
+@derive(Copy, Eq)
+pub enum TorrentFormat { V1, V2, Hybrid }
+
+pub struct AuthorOptions {
+    pub name: str = "payload.bin"
+    pub format: TorrentFormat = .V1
+    pub trackers: Vec<str> = []
+    pub restricted: bool = false
+}
+
+pub fn check_author(options: AuthorOptions) fails { Invalid } {
+    if !safe_component(options.name) || options.trackers.len() > 8 { fail Invalid {} }
+    if options.restricted && options.trackers.len() != 1 { fail Invalid {} }
+    let seen: Vec<str> = []
+    for url in options.trackers {
+        if seen.contains(url) { fail Invalid {} }
+        validate_announce_url(url)?
+        seen.push(url.clone())
+    }
+}
+
+// This file supplies metadata only. Nothing here grants permission to announce.
+pub fn author_trackers(path: str) -> Vec<str> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.len == 0 || stat.len > 16400 { fail Invalid {} }
+    let data = read_range(fd, 0, stat.len)?
+    if std.sys.Fs.size(fd)? != stat.len { fail Invalid {} }
+    let text = data.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+    let trackers: Vec<str> = []
+    for line in text.split("\n") {
+        let url = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        if url.is_empty() { continue }
+        if trackers.len() >= 8 || trackers.contains(url) { fail Invalid {} }
+        validate_announce_url(url)?
+        trackers.push(move url)
+    }
+    if trackers.is_empty() { fail Invalid {} }
+    trackers
+}
+
+priv fn author_header(mut out: std.bytes.Bytes, options: AuthorOptions) {
+    out.push_byte(100)
+    if !options.trackers.is_empty() {
+        let first = options.trackers[0]
+        out.push_str("8:announce${first.len()}:$first")
+        if options.trackers.len() > 1 {
+            out.push_str("13:announce-listl")
+            for url in options.trackers { out.push_str("l${url.len()}:${url}e") }
+            out.push_byte(101)
+        }
+    }
+    out.push_str("4:infod")
+}
+
+priv fn end_info(mut out: std.bytes.Bytes, options: AuthorOptions) {
+    if options.restricted { out.push_str("7:privatei1e") }
+    out.push_byte(101)
+}
+
+// The reader supplies consecutive image bytes, including hybrid padding.
+pub fn encode_source(files: Vec<FileEntry>, length: u64, single: bool, options: AuthorOptions, read: |u64, u64| -> std.bytes.Bytes fails E) -> std.bytes.Bytes fails { Invalid, E } {
+    check_author(options)?
     let piece = TREE_V2_PIECE
-    if !safe_component(name) || length == 0 || length > piece * 400000 || files.is_empty() || files.len() > 10000 { fail Invalid {} }
-    if single && (files.len() != 1 || files[0].length != length) { fail Invalid {} }
+    if length == 0 || length > piece * 400000 || files.is_empty() || files.len() > 10000 { fail Invalid {} }
+    if single && (files.len() != 1 || files[0].length != length || files[0].path.len() != 1 || files[0].path[0] != options.name) { fail Invalid {} }
+    if options.format != .V1 { return encode_v2_source(files, length, single, options, read)? }
+    let cursor: u64 = 0
+    for file in files {
+        if file.padding || file.offset != cursor || file.length > length - cursor || file.path.is_empty() || file.path.len() > 32 { fail Invalid {} }
+        for part in file.path { if !safe_component(part) { fail Invalid {} } }
+        cursor += file.length
+    }
+    if cursor != length { fail Invalid {} }
+    let name = options.name
     let out = std.bytes.Bytes.new()
-    out.push_str("d4:infod")
+    author_header(mut out, options)
     if single { out.push_str("6:lengthi${length}e") }
     else { append_v1_files(mut out, files, false)? }
     let count = (length - 1) / piece + 1
     out.push_str("4:name${name.len()}:${name}12:piece lengthi${piece}e6:pieces${count * 20}:")
-    if out.len() + count * 20 + 2 > 8388608 { fail Invalid {} }
+    if out.len() + count * 20 + 2 + (if options.restricted { 12u64 } else { 0u64 }) > 8388608 { fail Invalid {} }
     for i in 0..count {
         let offset = i * piece
         let size = std.num.min(piece, length - offset)
@@ -19,6 +90,42 @@ pub fn encode_v1_source(files: Vec<FileEntry>, name: str, length: u64, single: b
         if bytes.len() != size { fail Invalid {} }
         out.push_bytes(std.crypto.sha1(bytes))
     }
-    out.push_str("ee")
+    end_info(mut out, options)
+    out.push_byte(101)
+    let _ = parse(out)?
     out
+}
+
+pub fn stage_metainfo(output: str, data: [u8]) -> std.path.OsPath needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let stage = std.sys.AtomicFile.create(output, 384)?
+    let (path, fd) = std.sys.AtomicFile.into_parts(move stage)
+    errdefer { let _ = try std.sys.Fs.remove_os(path) }
+    defer std.sys.Fs.close(move fd)?
+    store(fd, 0, data)?
+    path.clone()
+}
+
+pub fn publish_metainfo(target: str, data: [u8]) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let staged = stage_metainfo(target, data)?
+    defer { let _ = try std.sys.Fs.remove_os(staged) }
+    std.sys.Fs.link_os(staged, std.path.OsPath.from_str(target))?
+}
+
+pub fn create_file(source: str, target: str, options: AuthorOptions) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) { fail Invalid {} }
+    let files: Vec<FileEntry> = [FileEntry { path: [options.name.clone()], offset: 0, length: stat.len, padding: false }]
+    let data = encode_source(files, stat.len, true, options) { at, size => read_range(fd, at, size)? }?
+    if std.sys.Fs.size(fd)? != stat.len { fail Invalid {} }
+    publish_metainfo(target, data)?
+}
+
+pub fn create(source: str, target: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    create_file(source, target, AuthorOptions {})?
+}
+
+pub fn create_v2(source: str, target: str, hybrid: bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    create_file(source, target, AuthorOptions { format: if hybrid { .Hybrid } else { .V2 } })?
 }

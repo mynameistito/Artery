@@ -73,15 +73,11 @@ priv fn read_tree_source(dir: std.os.DirFd, files: Vec<artery.FileEntry>, at: u6
     out
 }
 
-priv fn build_metainfo(form: CreateForm, name: str, files: Vec<artery.FileEntry>, length: u64, single: bool, progress: std.sync.Atomic<u64>, read: |u64, u64| -> std.bytes.Bytes fails E) -> (std.bytes.Bytes, str) fails { artery.Invalid, Superseded, E } {
+priv fn build_metainfo(options: artery.AuthorOptions, verify: bool, files: Vec<artery.FileEntry>, length: u64, single: bool, progress: std.sync.Atomic<u64>, read: |u64, u64| -> std.bytes.Bytes fails E) -> (std.bytes.Bytes, str) fails { artery.Invalid, Superseded, E } {
     workflow_stage(progress, HASHING)?
-    let data = if form.format == .V1 {
-        artery.encode_v1_source(files, name, length, single, read)?
-    } else {
-        artery.encode_v2_source(files, name, length, artery.V2SourceOptions { single, hybrid: form.format == .Hybrid }, read)?
-    }
+    let data = artery.encode_source(files, length, single, options, read)?
     let torrent = artery.parse(data)?
-    if form.verify {
+    if verify {
         workflow_stage(progress, VERIFYING)?
         for i in 0..torrent.count {
             let bytes = read(i * torrent.piece, artery.piece_size(torrent, i)?)?
@@ -91,14 +87,25 @@ priv fn build_metainfo(form: CreateForm, name: str, files: Vec<artery.FileEntry>
     (move data, artery.identifier(torrent))
 }
 
-priv fn author_source(form: CreateForm, path: str, progress: std.sync.Atomic<u64>) -> (std.bytes.Bytes, str) needs { std.sys.Fs, std.os.Libc } fails { artery.Invalid, std.sys.IoError, std.os.Errno, Superseded } {
+priv fn author_source(form: CreateForm, path: str, progress: std.sync.Atomic<u64>) -> (std.bytes.Bytes, str) needs { std.sys.Fs, std.os.Libc } fails { artery.Invalid, std.sys.IoError, std.os.Errno, Superseded, WorkflowError } {
     let flavor = std.path.host_flavor()
     let end = path.len()
     // A trailing separator can make the OS follow the final directory symlink.
     while end > 0 && std.path.is_sep_in(flavor, path.byte(end - 1)) { end -= 1 }
     let source = path[0..end].clone()
-    let name = std.path.file_name_in(flavor, source) ?? ""
-    if !artery.safe_component(name) { fail artery.Invalid {} }
+    let original = std.path.file_name_in(flavor, source) ?? ""
+    if !artery.safe_component(original) { fail artery.Invalid {} }
+    let name = if form.name.is_empty() { original.clone() } else { form.name.clone() }
+    let options = artery.AuthorOptions { name: name.clone(), format: form.format, restricted: form.restricted }
+    let list = form.tracker_path.trim()
+    if !list.is_empty() {
+        options.trackers = artery.author_trackers(list) catch {
+            artery.Invalid {} => fail WorkflowError { message: "Use a text file with one to eight distinct, supported tracker URLs." }
+            std.sys.IoError { .. } => fail WorkflowError { message: "Could not read the tracker list file." }
+        }
+    }
+    if form.restricted && options.trackers.len() != 1 { fail WorkflowError { message: "A private torrent requires exactly one tracker." } }
+    artery.check_author(options)?
     let stat = std.sys.Fs.lstat(source)?
     if stat.kind is .Dir {
         let dir = std.os.DirFd.open_dir_nofollow(source)?
@@ -111,7 +118,7 @@ priv fn author_source(form: CreateForm, path: str, progress: std.sync.Atomic<u64
             .V2 => artery.align_tree_v2(mut files)?
             .Hybrid => artery.align_tree_hybrid(mut files)?
         }
-        return build_metainfo(form, name, files, length, false, progress) { at, size =>
+        return build_metainfo(options, form.verify, files, length, false, progress) { at, size =>
             read_tree_source(dir, files, at, size, progress)?
         }?
     }
@@ -121,20 +128,11 @@ priv fn author_source(form: CreateForm, path: str, progress: std.sync.Atomic<u64
     let opened = std.sys.Fs.stat_fd(fd)?
     if !(opened.kind is .File) || opened.len != stat.len { fail artery.Invalid {} }
     let files: Vec<artery.FileEntry> = [artery.FileEntry { path: [name.clone()], offset: 0, length: opened.len, padding: false }]
-    build_metainfo(form, name, files, opened.len, true, progress) { at, size =>
+    build_metainfo(options, form.verify, files, opened.len, true, progress) { at, size =>
         workflow_checkpoint(progress)?
         if std.sys.Fs.size(fd)? != opened.len { fail artery.Invalid {} }
         artery.read_range(fd, at, size)?
     }?
-}
-
-priv fn stage_metainfo(output: str, data: [u8]) -> std.path.OsPath needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
-    let stage = std.sys.AtomicFile.create(output, 384)?
-    let (path, fd) = std.sys.AtomicFile.into_parts(move stage)
-    errdefer { let _ = try std.sys.Fs.remove_os(path) }
-    defer std.sys.Fs.close(move fd)?
-    artery.store(fd, 0, data)?
-    path.clone()
 }
 
 priv fn output_taken() -> WorkflowError { WorkflowError { message: "That output already exists. Choose a new path." } }
@@ -151,7 +149,7 @@ priv fn author_torrent(form: CreateForm, progress: std.sync.Atomic<u64>) -> str 
     if existing.is_some() { fail output_taken() }
     let (data, id) = author_source(form, source, progress)?
     workflow_stage(progress, STAGING)?
-    let staged = stage_metainfo(output, data)?
+    let staged = artery.stage_metainfo(output, data)?
     defer { let _ = try std.sys.Fs.remove_os(staged) }
     workflow_stage(progress, PUBLISHING)?
     std.sys.Fs.link_os(staged, std.path.OsPath.from_str(output)) catch {

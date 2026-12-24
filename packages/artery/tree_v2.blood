@@ -34,7 +34,12 @@ priv struct V2Layer {
     hashes: std.bytes.Bytes
 }
 
-priv fn append_v2_leaf(mut out: std.bytes.Bytes, mut layers: Vec<V2Layer>, mut seen: std.BTreeSet<str>, mut layer_bytes: u64, file: FileEntry, read: |u64, u64| -> std.bytes.Bytes fails E) fails { Invalid, E } {
+priv struct HybridPieces {
+    length: u64
+    hashes: std.bytes.Bytes
+}
+
+priv fn append_v2_leaf(mut out: std.bytes.Bytes, mut v1: HybridPieces, mut layers: Vec<V2Layer>, mut seen: std.BTreeSet<str>, mut layer_bytes: u64, file: FileEntry, read: |u64, u64| -> std.bytes.Bytes fails E) fails { Invalid, E } {
     out.push_str("0:d6:lengthi${file.length}e")
     if file.length != 0 {
         let hashes = std.bytes.Bytes.new()
@@ -43,9 +48,15 @@ priv fn append_v2_leaf(mut out: std.bytes.Bytes, mut layers: Vec<V2Layer>, mut s
         for i in 0..count {
             let offset = i * TREE_V2_PIECE
             let size = std.num.min(file.length - offset, TREE_V2_PIECE)
-            let data = read(file.offset + offset, size)?
-            if data.len() != size { fail Invalid {} }
-            hashes.push_bytes(piece_root(data, std.num.min(file.length, TREE_V2_PIECE))?)
+            let start = file.offset + offset
+            let width = if v1.length == 0 { size } else { std.num.min(TREE_V2_PIECE, v1.length - start) }
+            let data = read(start, width)?
+            if data.len() != width || width < size { fail Invalid {} }
+            if v1.length != 0 {
+                for j in size..width { if data.view_of()[j] != 0 { fail Invalid {} } }
+                v1.hashes.push_bytes(std.crypto.sha1(data))
+            }
+            hashes.push_bytes(piece_root(data.view_range(0, size), std.num.min(file.length, TREE_V2_PIECE))?)
         }
         let root = reduce_tree(hashes, TREE_V2_PIECE / 16384)?
         out.push_str("11:pieces root32:")
@@ -86,40 +97,14 @@ priv fn append_v1_files(mut out: std.bytes.Bytes, files: Vec<FileEntry>, hybrid:
     out.push_byte(101)
 }
 
-priv fn append_hybrid_pieces(mut out: std.bytes.Bytes, files: Vec<FileEntry>, length: u64, read: |u64, u64| -> std.bytes.Bytes fails E) fails { Invalid, E } {
-    let count = (length - 1) / TREE_V2_PIECE + 1
-    out.push_str("6:pieces${count * 20}:")
-    for file in files {
-        let offset: u64 = 0
-        while offset < file.length {
-            let start = file.offset + offset
-            let actual = std.num.min(TREE_V2_PIECE, file.length - offset)
-            let size = std.num.min(TREE_V2_PIECE, length - start)
-            let data = read(start, size)?
-            if data.len() != size { fail Invalid {} }
-            for i in actual..data.len() { if data.view_of()[i] != 0 { fail Invalid {} } }
-            out.push_bytes(std.crypto.sha1(data))
-            offset += actual
-        }
-    }
-}
-
 priv fn encode_aligned_tree(image: std.os.Fd, files: Vec<FileEntry>, hybrid: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    encode_v2_source(files, "payload", std.sys.Fs.size(image)?, V2SourceOptions { hybrid }) { at, size => read_range(image, at, size)? }?
+    let options = AuthorOptions { name: "payload", format: if hybrid { .Hybrid } else { .V2 } }
+    encode_source(files, std.sys.Fs.size(image)?, false, options) { at, size => read_range(image, at, size)? }?
 }
 
-@derive(Copy)
-pub struct V2SourceOptions {
-    pub single: bool = false
-    pub hybrid: bool = false
-}
-
-// The reader supplies the logical image, including zeroes in alignment gaps.
-pub fn encode_v2_source(files: Vec<FileEntry>, name: str, size: u64, options: V2SourceOptions, read: |u64, u64| -> std.bytes.Bytes fails E) -> std.bytes.Bytes fails { Invalid, E } {
-    let single = options.single
-    let hybrid = options.hybrid
-    if !safe_component(name) { fail Invalid {} }
-    if single && (files.len() != 1 || files[0].path.len() != 1 || files[0].path[0] != name) { fail Invalid {} }
+priv fn encode_v2_source(files: Vec<FileEntry>, size: u64, single: bool, options: AuthorOptions, read: |u64, u64| -> std.bytes.Bytes fails E) -> std.bytes.Bytes fails { Invalid, E } {
+    let name = options.name
+    let hybrid = options.format == .Hybrid
     let aligned = files.clone()
     let length = if hybrid { align_tree_hybrid(mut aligned)? } else { align_tree_v2(mut aligned)? }
     if size != length { fail Invalid {} }
@@ -128,7 +113,11 @@ pub fn encode_v2_source(files: Vec<FileEntry>, name: str, size: u64, options: V2
     let seen = std.BTreeSet.new<str>()
     let layer_bytes: u64 = 0
     let previous: Vec<str> = []
-    out.push_str("d4:infod9:file treed")
+    let v1_bytes = if hybrid { ((length - 1) / TREE_V2_PIECE + 1) * 20 } else { 0 }
+    if v1_bytes > 8388608 { fail Invalid {} }
+    let v1 = HybridPieces { length: if hybrid { length } else { 0 }, hashes: std.bytes.Bytes.with_capacity(v1_bytes) }
+    author_header(mut out, options)
+    out.push_str("9:file treed")
     for i in 0..files.len() {
         let file = files[i]
         if file.offset != aligned[i].offset || file.path.is_empty() || file.path.len() > 32 { fail Invalid {} }
@@ -147,8 +136,8 @@ pub fn encode_v2_source(files: Vec<FileEntry>, name: str, size: u64, options: V2
             let part = file.path[j]
             out.push_str("${part.len()}:${part}d")
         }
-        append_v2_leaf(mut out, mut layers, mut seen, mut layer_bytes, file, read)?
-        if out.len() + layer_bytes > 8388608 { fail Invalid {} }
+        append_v2_leaf(mut out, mut v1, mut layers, mut seen, mut layer_bytes, file, read)?
+        if out.len() + layer_bytes + v1_bytes > 8388608 { fail Invalid {} }
         previous = file.path.clone()
     }
     for _ in 0..previous.len() { out.push_byte(101) }
@@ -158,10 +147,14 @@ pub fn encode_v2_source(files: Vec<FileEntry>, name: str, size: u64, options: V2
         else { append_v1_files(mut out, files, true)? }
     }
     out.push_str("12:meta versioni2e4:name${name.len()}:${name}12:piece lengthi${TREE_V2_PIECE}e")
-    let v1_bytes = if hybrid { ((length - 1) / TREE_V2_PIECE + 1) * 20 } else { 0 }
     if out.len() + layer_bytes + layers.len() * 48 + v1_bytes + 128 > 8388608 { fail Invalid {} }
-    if hybrid { append_hybrid_pieces(mut out, files, length, read)? }
-    out.push_str("e12:piece layersd")
+    if hybrid {
+        if v1.hashes.len() != v1_bytes { fail Invalid {} }
+        out.push_str("6:pieces${v1_bytes}:")
+        out.push_bytes(v1.hashes)
+    }
+    end_info(mut out, options)
+    out.push_str("12:piece layersd")
     layers.sort_by { a, b => std.enc.hex_str(a.root).cmp(std.enc.hex_str(b.root)) }
     for layer in layers {
         out.push_str("32:")
