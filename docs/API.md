@@ -11,6 +11,7 @@ Use a returned lowercase id for per-job calls.
 | Method after v1. | Parameters | Result |
 | --- | --- | --- |
 | list, stats | none | Saved rows or totals in bytes |
+| health | none | Whether the queue daemon lock is held |
 | status, files, peers | id | Saved row, file layout or configured endpoints |
 | labels, priorities | id | Category and tags or rank string |
 | limit | none | Queue download payload limit in bytes per second |

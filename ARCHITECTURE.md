@@ -11,7 +11,7 @@ Artery is one Blood workspace. packages/artery owns wire formats, integrity, sto
 
 ## Durable state
 
-A private root contains artery.queue, daemon.lock, optional audit records and hash directories. Each job has meta.torrent, payload, job.json and status.json. Commands atomically replace a revisioned job. Only the daemon processes it. It publishes status snapshots, polls for interruption and resumes checking or downloading after a crash. Pause and stop are cooperative. A removed job retains data and can be reactivated with identical info bytes. Labels and priorities live in separate atomic files. Concurrent controllers can overwrite one another's last command.
+A private root contains artery.queue, daemon.lock, optional audit records and hash directories. Each job has meta.torrent, payload, job.json and status.json. Commands atomically replace a revisioned job. Only the daemon processes it. It publishes status snapshots, polls for interruption and resumes checking or downloading after a crash. Pause and stop are cooperative. A removed job retains data and can be reactivated with identical info bytes. Labels and priorities live in separate atomic files. A nonblocking command lock serializes job submissions and control changes. Concurrent writers may receive a busy error. Missing status snapshots trigger a recheck on resume. The health query tests whether a daemon holds the execution lock. It cannot detect a stalled process.
 
 Desktop state is a snapshot. Clicking Open starts polling every 1.5 seconds. A generation number rejects stale refreshes when switching queues. Rendering is paged, but snapshot collection reads every job synchronously. A desktop crash does not terminate an independently launched daemon.
 

@@ -47,6 +47,10 @@ Run `bt trackers TORRENT` to inspect tiers as JSON. This may print sensitive tra
 
 Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a directory URL ending in a slash. Multi-file torrents require a directory URL. The client appends encoded torrent paths, requests matching byte ranges and verifies shared pieces. Only HTTP has been exercised. Never supply URLs from untrusted sources without inspection.
 
+## Read-only DHT
+
+Use `bt dht TORRENT NEW_IMAGE BOOTSTRAP_PORT` with a controlled local node. A numeric external bootstrap requires an additional explicit public IPv4 address for BEP 42 identity generation. External discovery is unverified. No node publication or persistent routing table is enabled.
+
 ## Queue a download
 
 Start a fresh seed in another console. In a private workspace run
@@ -58,7 +62,7 @@ $id = ./bt.exe queue jobs add sample.torrent 51378
 ./arteryd.exe queue jobs
 ```
 
-In another console open `./Artery.exe queue jobs` and click Open to enable polling. Or use `./bt.exe queue jobs list`, `stats`, `status $id`, `pause $id`, `resume $id`, `recheck $id`, `labels $id` or `remove $id`. The daemon processes one job at a time. Failed jobs need an explicit resume. Removal retains the image in `jobs/ID/payload` and adding the same torrent again rechecks that image. Use `./bt.exe queue jobs stop` for graceful shutdown. Start the daemon again to continue interrupted jobs. Closing the desktop does not stop the daemon.
+In another console open `./Artery.exe queue jobs` and click Open to enable polling. Or use `./bt.exe queue jobs list`, `stats`, `health`, `status $id`, `pause $id`, `resume $id`, `recheck $id`, `labels $id` or `remove $id`. The daemon processes one job at a time. Failed jobs need an explicit resume. Removal retains the image in `jobs/ID/payload` and adding the same torrent again rechecks that image. Use `./bt.exe queue jobs stop` for graceful shutdown. Start the daemon again to continue interrupted jobs. Closing the desktop does not stop the daemon.
 
 Choose **Bandwidth** in the desktop or run `bt queue jobs limit 262144` to cap aggregate requested payload bytes per second across the next download's workers. Omit the value to read the setting. Use 0 for unlimited or a value from 32,768 to 1,099,511,627,776. The setting applies on start or resume. `arteryd session.json 262144` caps uploads in a seed service. Limits exclude protocol overhead and standalone get or seed commands.
 

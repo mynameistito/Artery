@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added read-only IPv4 DHT, Fast availability, approved tracker tiers, explicit web seeds and payload speed limits.
+- Added queue health, damaged snapshot recovery, file priority editing and model checks for piece ownership.
+
 - Added independent Blood v1, v2 and hybrid transfers, magnet resolution, pipelining, peer availability and multi-peer scheduling.
 - Added explicit HTTP and UDP tracker discovery, IPv6 peer endpoints and a controlled local tracker fixture.
 - Added directory packing, extraction, verified partial-file export, prioritization, queue restart and rechecking.

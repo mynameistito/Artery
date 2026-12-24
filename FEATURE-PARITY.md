@@ -9,9 +9,10 @@
 | BEP 19 | Explicit HTTP ranges, cross-file assembly and padding | Automatic source selection, concurrent peer and web-seed scheduling |
 | BEP 27 | Refuse private networking after metadata is known | Authorized private tracker sessions |
 | BEP 47, 52 | Padding layouts, v2 and hybrid single-file creation, multi-file reading, Merkle roots and piece layers, v2 magnet resolution | Full hash proofs, leaf requests, v2 tree creation, broader hybrid interoperability |
-| BEP 5, 11, 14, 29, 42 | Pending | DHT, PEX, LSD, uTP and secure node IDs |
+| BEP 5, 42, 43 | Read-only IPv4 get_peers, XOR-ordered referrals, CRC32C node checks and two-node loopback fixture | Persistent K-buckets, refresh, announce_peer, IPv6, public interoperability |
+| BEP 11, 14, 29 | Pending | PEX, LSD, uTP |
 | Storage | Exclusive outputs, directory-relative tree operations, offset I/O over 4 GiB, verified noncontiguous recovery, atomic JSON, crash restart | Fast resume, allocation and cache settings, automatic moves, free-space and power-loss handling |
 | Desktop | Windows native queue, search, paging, filters, controls, file ranks, configured peers, labels, inspector and light/dark themes | Live peers, tracker details, graphs, system theme, tray, keyboard and accessibility testing, background inspection and virtualization |
-| Headless | Persistent serial downloads, separate seed service, cooperative stop, shared local control | Concurrent jobs, automatic seeding, authenticated IPC, service setup, health, logs and events |
+| Headless | Persistent serial downloads, separate seed service, cooperative stop, shared local control, lock health | Concurrent jobs, automatic seeding, authenticated IPC, service setup, logs and events |
 | Integrations | JSON-RPC v1 and MCP over stdio, CLI, labels, file ranks, audit requests | Remote management, qBittorrent Web API, RSS, migration, watch folders, automation, proxy, VPN and IP filters, backup, completion |
 | Delivery | Windows binaries, Linux headless, CI definitions | Hosted runs, security scans, comparative benchmarks, SBOM, provenance, installers, licensing and signing |
