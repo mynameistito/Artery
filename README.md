@@ -114,7 +114,7 @@ Adoption is optional. It copies only verified pieces from an explicit single-fil
 
 ## Persistent seeding
 
-To share completed queue jobs on loopback while downloading, run `arteryd queue jobs 2 51381 1000 524288`. This configures two download slots, one upload connection on port 51381, a per-job ratio of 1.000 and an upload cap of 512 KiB/s. Omit the port and later arguments to disable sharing. Ratio units are thousandths (0 means unlimited, maximum 1000000). The optional upload limit defaults to unlimited. Requests must fit the remaining quota.
+To share completed queue jobs on loopback while downloading, run `arteryd queue jobs 2 51381 1000 524288`. This configures two download slots, up to four upload connections on port 51381, a per-job ratio of 1.000 and a shared upload cap of 512 KiB/s. Omit the port and later arguments to disable sharing. Ratio units are thousandths (0 means unlimited, maximum 1000000). The optional upload limit defaults to unlimited. Requests must fit the remaining quota.
 
 Read saved totals with `bt queue jobs uploaded ID` or `bt queue jobs stats`. The desktop displays the ratio to currently verified bytes. Statistics update after disconnect. After a crash the cap can include reserved bytes absent from the displayed total.
 

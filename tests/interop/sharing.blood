@@ -1,0 +1,77 @@
+namespace interop
+
+priv fn stalled_peer_socket(port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..100u64 {
+        let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 })) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+        }
+        return move peer
+    }
+    fail std.sys.io(.TimedOut, "share listener")
+}
+
+priv fn share_get(bt: str, meta: str, dir: str, port: u16, name: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    storage_child(bt, ["get", meta.clone(), std.path.join(dir, name), "$port"], std.path.join(dir, "$name.log"))?
+}
+
+priv fn share_group_fixture(bt: str, meta: str, dir: str, port: u16, expected: [u8]) needs { std.sys.Host } fails { std.sys.IoError, artery.Invalid } {
+    let stalled = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move stalled)
+    let start = std.sys.Clock.now()
+    let one = share_get(bt, meta, dir, port, "one")?
+    defer std.sys.IoChild.abort(move one)
+    let two = share_get(bt, meta, dir, port, "two")?
+    defer std.sys.IoChild.abort(move two)
+    let three = share_get(bt, meta, dir, port, "three")?
+    defer std.sys.IoChild.abort(move three)
+    if !(one.wait_within(9000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    if !(two.wait_within(9000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    if !(three.wait_within(9000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let elapsed = (std.sys.Clock.now() - start) / 1000000
+    // The silent connection has a ten-second handshake deadline.
+    if elapsed < 1900 || elapsed >= 9500 { fail artery.Invalid {} }
+    for name in ["one", "two", "three"] {
+        let image = std.sys.Fs.read(std.path.join(dir, name))?
+        if !image.view_of().eq(expected) { fail artery.Invalid {} }
+    }
+    std.sys.Stdio.write_out("Verified three concurrent downloads of ${expected.len()} bytes in ${elapsed}ms with one stalled peer.\n")?
+}
+
+priv fn share_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { std.sys.IoError, artery.Invalid } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "queue")
+    let source = std.path.join(dir, "source")
+    let meta = std.path.join(dir, "source.torrent")
+    let data = Vec.zeroed_u8(710019)
+    for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create_v2(source, meta, true)?
+    artery.queue_init(root)?
+    let id = artery.enqueue(root, artery.load(meta)?, "51420")?
+    artery.control(root, id, "pause")?
+    let _ = storage_command(bt, ["queue", root.clone(), "adopt", id.clone(), source.clone()])?
+    artery.control(root, id, "resume")?
+    for pass in 0..2u64 {
+        let port = storage_port()?
+        let service = storage_child(daemon, ["queue", root.clone(), "2", "$port", "3000", "1048576"], std.path.join(dir, "service-$pass.log"))?
+        defer std.sys.IoChild.abort(move service)
+        storage_phase(root, id, "complete")?
+        if pass == 0 {
+            share_group_fixture(bt, meta, dir, port, data)?
+        } else {
+            let socket = stalled_peer_socket(port)?
+            std.sys.Net.close_quiet(move socket)
+            let blocked = share_get(bt, meta, dir, port, "blocked")?
+            defer std.sys.IoChild.abort(move blocked)
+            if !(blocked.wait_within(5000000000)? is .Some(.Code { code: 3 })) { fail artery.Invalid {} }
+            if std.sys.Fs.lstat(std.path.join(dir, "blocked"))?.len != 0 { fail artery.Invalid {} }
+        }
+        std.sys.write_text(std.path.join(root, "stop"), "")?
+        if !(service.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+        if artery.uploaded(root, id)? != data.len() * 3 { fail artery.Invalid {} }
+    }
+    std.sys.Stdio.write_out("Verified ratio after daemon restart.\n")?
+}
