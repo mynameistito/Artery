@@ -1,0 +1,143 @@
+namespace desktop
+
+priv const MAGNET_TIMEOUT: u64 = 30000000000
+priv const CANCEL_POLL: u64 = 100000000
+
+priv fn remaining_lookup(progress: std.sync.Atomic<u64>, started: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    workflow_checkpoint(progress)?
+    let now = std.sys.Clock.now()
+    if now < started || now - started >= MAGNET_TIMEOUT { fail std.sys.io(.TimedOut, "") }
+    MAGNET_TIMEOUT - (now - started)
+}
+
+priv layer LookupPoll(progress: std.sync.Atomic<u64>, started: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
+    fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let start = std.sys.Clock.now()
+        let limit = timeout ?? MAGNET_TIMEOUT
+        let elapsed: u64 = 0
+        loop {
+            let left = remaining_lookup(progress, started)?
+            let slice = std.num.min(CANCEL_POLL, std.num.min(left, limit - elapsed))
+            let n = std.sys.Poll.wait(mut poller, mut events, .Some(slice))?
+            let _ = remaining_lookup(progress, started)?
+            if n != 0 { return n }
+            elapsed = std.sys.Clock.now() - start
+            if elapsed >= limit { return 0 }
+        }
+    }
+    ..
+}
+
+priv fn await_connection(move fd: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(5000000000))? == 0 { fail std.sys.io(.TimedOut, "") }
+    std.sys.Net.connect_finish(fd)?
+    move fd
+}
+
+priv layer LookupNet(progress: std.sync.Atomic<u64>, started: u64): std.sys.Net needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn connect(address: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = remaining_lookup(progress, started)?
+        match move std.sys.Net.connect_start(address)? {
+            .Connected { fd } => move fd
+            .InProgress { fd } => await_connection(move fd)?
+        }
+    }
+    fn send_to(fd: std.os.Fd, address: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let _ = remaining_lookup(progress, started)?
+        std.sys.Net.send_to(fd, address, bytes)?
+    }
+    fn send_from(fd: std.os.Fd, bytes: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let _ = remaining_lookup(progress, started)?
+        std.sys.Net.send_from(fd, bytes, from)?
+    }
+    ..
+}
+
+priv fn numeric_peer(value: str) -> std.sys.SocketAddr fails { artery.Invalid } {
+    if !value.contains(":") { fail artery.Invalid {} }
+    let address = artery.endpoint(value)?
+    if address == std.sys.SocketAddr.unspecified(address.port()) { fail artery.Invalid {} }
+    if address is .V6 { ip, .. } && ip.hi == 0 && (ip.lo == 0 || ip.lo == 0xffff00000000) { fail artery.Invalid {} }
+    address
+}
+
+priv fn magnet_endpoints(value: str) -> Vec<std.sys.SocketAddr> fails { artery.Invalid } {
+    if value.len() > 1024 { fail artery.Invalid {} }
+    let peers: Vec<std.sys.SocketAddr> = []
+    for part in value.split(",") {
+        let address = numeric_peer(part.trim())?
+        if peers.len() == 8 || peers.contains(address) { fail artery.Invalid {} }
+        peers.push(address)
+    }
+    if peers.is_empty() { fail artery.Invalid {} }
+    peers
+}
+
+priv fn resolve_intake(form: IntakeForm, filter: artery.IpFilter, progress: std.sync.Atomic<u64>) -> (artery.Torrent, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Superseded, WorkflowError } {
+    let uri = form.magnet.trim()
+    let _ = artery.magnet(uri) catch {
+        artery.Invalid {} => fail WorkflowError { message: "Enter a valid magnet URI with a v1 or v2 info hash." }
+    }
+    let started = std.sys.Clock.now()
+    provide { LookupPoll(progress, started), LookupNet(progress, started) } {
+        let peers = if form.source == .LoopbackDht {
+            let bootstrap = numeric_peer(form.bootstrap.trim()) catch {
+                artery.Invalid {} => fail WorkflowError { message: "Enter a numeric loopback DHT address with a port." }
+            }
+            let port = bootstrap.port()
+            if bootstrap != std.sys.SocketAddr.localhost(port) && bootstrap != std.sys.SocketAddr.localhost_v6(port) {
+                fail WorkflowError { message: "Use 127.0.0.1 or [::1] for the trusted DHT node." }
+            }
+            if artery.allowed_peers(filter, [bootstrap]).is_empty() {
+                fail WorkflowError { message: "The queue IP filter blocks this DHT node." }
+            }
+            workflow_stage(progress, DISCOVERING)?
+            artery.magnet_dht_peers(uri, bootstrap, filter) catch {
+                artery.Invalid {} => {
+                    let _ = remaining_lookup(progress, started)?
+                    fail WorkflowError { message: "The DHT node returned no usable peers." }
+                }
+                _ => ?
+            }
+        } else {
+            let explicit = magnet_endpoints(form.peers) catch {
+                artery.Invalid {} => fail WorkflowError { message: "Enter one to eight unique numeric IP:port peers, separated by commas." }
+            }
+            let allowed = artery.allowed_peers(filter, explicit)
+            if allowed.is_empty() { fail WorkflowError { message: "The queue IP filter blocks all entered peers." } }
+            allowed
+        }
+        workflow_stage(progress, RESOLVING)?
+        let torrent = artery.resolve_magnet(uri, peers) catch {
+            artery.Invalid {} | std.sys.IoError { .. } => {
+                let _ = remaining_lookup(progress, started)?
+                fail WorkflowError { message: "Peers did not provide usable public metadata. Check the addresses and magnet." }
+            }
+        }
+        let _ = remaining_lookup(progress, started)?
+        let endpoints = peers.map { address => address.text() }
+        (move torrent, std.text.join(endpoints, ","))
+    }
+}
+
+priv fn intake(root: str, form: IntakeForm, progress: std.sync.Atomic<u64>) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { artery.Invalid, std.sys.IoError, Superseded, WorkflowError } {
+    workflow_checkpoint(progress)?
+    artery.check_root(root)?
+    let (torrent, peers) = if form.kind == .Magnet {
+        resolve_intake(form, artery.queue_filter(root)?, progress)?
+    } else {
+        let peers = form.peers.trim()
+        let _ = artery.endpoints(peers) catch {
+            artery.Invalid {} => fail WorkflowError { message: "Enter one to eight unique peers or local ports, separated by commas." }
+        }
+        (artery.load(form.path.trim())?, move peers)
+    }
+    workflow_stage(progress, PUBLISHING)?
+    let _ = artery.enqueue(root, torrent, peers)?
+    "Transfer added to the queue."
+}

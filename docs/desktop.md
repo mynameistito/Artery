@@ -12,6 +12,12 @@ blood build desktop.main -o Artery.exe
 
 **Transfers** opens a private queue directory and refreshes it while the view is active. Start the daemon separately to run transfers. Select a row for file priorities, labels, pause or resume, recheck, and remove. **Select transfers** turns row activation into a toggle. **Select matches** selects every matching transfer, including rows beyond the viewport. Pause, resume and recheck apply to that selection. Changing the filter or search clears it. Removal takes an explicit confirmation and keeps the payload on disk.
 
+With a queue open, choose **Add transfer** and select **Torrent file** or **Magnet link**. A torrent file accepts a local path and a comma-separated peer list. For a magnet, paste the URI and enter one to eight unique numeric IP:port peers, or select **Trusted loopback DHT** and enter an explicit bootstrap at `127.0.0.1:port` or `[::1]:port`. Use brackets for IPv6 and ports 1024–65535. The queue IP filter applies to magnet peers and DHT contacts. The URI supplies the info hashes. Tracker URLs, web seeds and embedded peers grant no network access.
+
+Use public torrent identifiers. The metadata request discloses the info hash before Artery can learn whether the torrent is private. Verified private metadata stops resolution. The worker has a 30-second network budget and checks for cancellation during socket waits. **Cancel** is available until the queue write begins. The daemon receives the resolved metainfo and approved peers through the regular queue.
+
+Choose **Create torrent** in Transfers or Inspector. Enter a local file or folder and a new output path, then select **v1**, **v2** or **Hybrid**. Creation reads files in place. Directory torrents retain their relative paths and use the source folder name. Use a stable local source tree with regular files. Artery refuses symbolic links within the tree and omits empty directories. **Verify source after hashing** reads the pieces again before publishing. The form shows hashing, verification and publishing status. Publication requires hard-link support in the destination directory and fails if the output already exists. Select **Inspect torrent** to open the resulting metainfo.
+
 Click a column heading to sort and click again to reverse the order. The name column is always visible. The transfer and file lists mount only the rows intersecting the viewport. Use the wheel or scrollbar to browse. With a row focused, use Up and Down, Page Up and Page Down, or Home and End. Enter or Space activates a transfer row or changes the priority of a focused file. Padding files have no priority control.
 
 Open **Files** and select **Peers and pieces** for current download inventories and availability across up to 16 ranges. While seeding, this tab shows the incoming TCP connections, their IP addresses where available, protocol versions, connection ages, sent bytes and rates. **Seeding** in Transfers selects completed jobs with recent incoming connections. They remain visible under **Complete**. The graph uses the sharing daemon’s session counter when available so that closing a socket cannot add the same data twice. The tab keeps pending priority edits. Configured endpoints are shown separately. Changing views or closing the desktop leaves the daemon running.
@@ -30,9 +36,12 @@ Enter or paste paths into the queue and inspector fields. The pinned Blood compi
 | --- | --- |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+, | Transfers / Inspector / Activity / Preferences |
 | Ctrl+F | Focus transfer search |
+| Ctrl+O / Ctrl+N | Add a transfer to the open queue / Create a torrent |
+| Ctrl+Enter | Submit the add-transfer or creation form |
 | Ctrl+R | Refresh the queue or activity history |
 | Ctrl+A with a transfer row focused | Select all matching transfers |
 | Escape in Preferences, Activity or transfer details | Return to the previous view |
+| Escape in an add-transfer or creation form | Cancel pending work or return to the previous view |
 
 On macOS, use Command in place of Ctrl.
 
@@ -44,6 +53,8 @@ Build `blood build frames.main --dev -o frames.exe` separately from the applicat
 
 The checker uses Blood's native offscreen window, host text and GPU readback. It checks pixel variation, activates the peer and tracker tabs, and compares the resulting frames. It opens Activity with the keyboard, checks its loaded frame and exercises refresh and keyboard jumps using an isolated journal. It exercises Tab, Enter and Escape in Preferences, clicks the bandwidth graph toggle, reloads preferences from an isolated file and checks that a file priority control fits at 760 × 580. It exits nonzero if the graphics host is unavailable. An earlier run on Windows 11 during an authenticated daemon transfer showed one peer advertising all 17 pieces. The 4,194,317-byte payload matched its source after completion.
 
+The isolated run also opens the add-transfer and creation forms at 760 × 580. It enters a magnet and bootstrap, checks cancellation and return focus, creates a verified v2 torrent, and opens it in Inspector. To exercise an independent loopback fixture, run `./frames.exe --magnet QUEUE URI PEER` or `./frames.exe --dht-magnet QUEUE URI BOOTSTRAP` with an isolated queue. Each command submits the magnet through the offscreen controls and writes the resulting transfer to that queue.
+
 ## Verification
 
 The Windows 11 x64 desktop and frame checker build with Blood 0.0.22. The isolated frame run exercised the Preferences focus order, theme change, mouse toggle, preference reload and file layout at 760 × 580. Desktop tests also covered failed saves, malformed files, cross-queue sort order and pending file edits.
@@ -51,5 +62,7 @@ The Windows 11 x64 desktop and frame checker build with Blood 0.0.22. The isolat
 Windows 11 x64 with Blood 0.0.22. Windows UI Automation and keyboard input exercised a 32-transfer local queue made by the CLI. The window mounted seven transfer rows at its default size. Sorting, selection, compact rows, the Category column, the light theme and Home/End worked. The CLI confirmed the download limit saved in Preferences. A 36-file torrent also passed a keyboard jump to the last file and a saved priority change, which the CLI read back.
 
 Independent Windows CLI processes transferred a 700,013-byte fixture over IPv4 loopback. The SHA-256 of the received bytes matched the source, and a separate native desktop process verified that image against the torrent. Blood scene tests route a wheel event through the rendered list and verify that keyboard focus follows rows mounted after a jump.
+
+On Windows 11 x64 build 26300 with Blood 0.0.22, the offscreen add form resolved a v1 magnet through a direct peer and a hybrid magnet through a separate Artery DHT fixture. The seeder and queue runner were separate Artery CLI processes from the same checkout. Both loopback transfers matched all 700,013 source bytes and passed recheck using the queued metainfo. Desktop tests created and verified v1, v2 and hybrid torrents from both file and directory sources, preserved existing output, and cancelled a stalled metadata handshake before it could try the next peer.
 
 macOS and Linux native hosts, trackpad momentum and screen-reader narration remain unverified. A window close joins its worker and may wait for an outstanding filesystem call.
