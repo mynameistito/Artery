@@ -2,6 +2,8 @@
 
 Experimental native Blood BitTorrent client for controlled transfers. Artery handles v1, v2 and hybrid torrents, magnet metadata, multi-peer transfers and persistent download queues. The [Windows](docs/desktop.md) and [Linux X11](docs/compatibility/linux-ui.md) desktops, CLI, stdio management server and headless daemon share the same on-disk queue. Use synthetic data in a private directory. Read [SECURITY.md](SECURITY.md) and [current limitations](FEATURE-PARITY.md) first.
 
+Artery’s independently written code is available under the [MIT License](LICENSE). See the [source inventory](docs/UPSTREAM.md) and [controlled-test packaging guide](docs/release.md) for dependencies, notices and current release limits.
+
 ## Build
 
 Install the [Blood 0.0.22 release](https://github.com/anomalyco/blood/releases/tag/v0.0.22) with its matching standard store. Check the archive against [the reference manifest](docs/UPSTREAM.md). Windows x64 needs PowerShell 7, Clang 16+, lld-link, MSVC Build Tools and the Windows SDK. Run in an x64 developer shell. The lockfile pins the first-party UI packages.

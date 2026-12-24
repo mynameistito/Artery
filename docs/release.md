@@ -11,8 +11,7 @@ glibc ABI. The CI baseline is Ubuntu 24.04.
 
 Blood 0.0.22 cryptography and TLS remain unaudited. Keep public networking
 disabled and follow [SECURITY.md](../SECURITY.md). Production distribution
-requires independent security and platform review, a project distribution
-license, and separate authorization.
+requires independent security, platform and redistribution review, and separate authorization.
 
 ## Build on the target operating system
 
@@ -120,7 +119,7 @@ An unsigned package has no authenticated publisher.
   The checked-in lockfile is also included for per-package revisions and
   content hashes. A lockfile change requires rechecking the component inventory
   and updating its expected digest in the packager.
-- The archive includes the verified Blood MIT license, third-party notices and
+- The archive includes the [Artery MIT license](../LICENSE) from beside the lockfile, the verified Blood MIT license, third-party notices and
   Unicode license. The Blood notices describe the applicable terms for embedded
   or derived upstream material. OS-provided libraries are prerequisites.
   The Windows DLL comes unmodified from Visual Studio 2022 Redist. The package
@@ -128,7 +127,7 @@ An unsigned package has no authenticated publisher.
   applicable Microsoft Software License Terms. [Visual Studio 2022 REDIST list](https://learn.microsoft.com/visualstudio/releases/2022/redistribution).
   qBittorrent, libtorrent, Transmission, wgpu-native and the test tools are
   outside the payload. See [the upstream inventory](UPSTREAM.md) for their
-  provenance and use. Artery has no selected distribution license.
+  provenance and use.
 
 The dedicated CI workflow runs on relevant pull requests and on explicitly
 acknowledged manual requests. It uses read-only repository access and ephemeral

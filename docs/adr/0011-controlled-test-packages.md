@@ -13,5 +13,5 @@ ordering, ownership, modes and timestamps.
 Require an explicit controlled-test acknowledgement when staging. Verification
 checks the complete directory and archive against a fixed inventory and the
 expected source revision and builder identity. The metadata and SHA-256 checksums
-are unsigned integrity evidence. Distribution requires a project license,
+are unsigned integrity evidence. Include the Artery MIT license. Distribution requires
 independent cryptography and platform review, and separate release authorization.
