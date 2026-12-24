@@ -1,0 +1,112 @@
+namespace artery
+
+// Linux LP64 statvfs. Only the fragment size and user-available blocks are read.
+@repr(C)
+priv struct VolumeSpace {
+    block_size: u64 = 0
+    fragment_size: u64 = 0
+    blocks: u64 = 0
+    free: u64 = 0
+    available: u64 = 0
+    trailing: [u64; 12] = [0; 12]
+}
+
+pub shareable extern service CompletionFs {
+    @target(os = "linux") fn rename_new(from_dir: i32, from: std.ffi.CStr, to_dir: i32, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    @target(os = "linux") fn volume(fd: i32, mut space: VolumeSpace) -> i32 fails { std.os.Errno } = "fstatvfs";
+}
+
+pub shareable service CompletionPlatform {
+    fn supported() -> bool
+    fn publish(dir: std.os.DirFd, stage: str, id: str) fails { std.os.Errno }
+    fn free(dir: std.os.DirFd) -> u64 fails { std.os.Errno }
+}
+
+pub layer CompletionPlatform.Native: CompletionPlatform needs { CompletionFs } {
+    fn supported() -> bool { std.os.linux() && std.os.host_arch_raw().is_some() }
+    fn publish(dir: std.os.DirFd, stage: str, id: str) fails { std.os.Errno } { publish_export(dir, stage, id)? }
+    fn free(dir: std.os.DirFd) -> u64 fails { std.os.Errno } { volume_free(dir)? }
+}
+
+pub layer CompletionPlatform.Unavailable: CompletionPlatform {
+    fn supported() -> bool { false }
+    fn publish(_dir: std.os.DirFd, _stage: str, _id: str) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ENOTSUP } }
+    fn free(_dir: std.os.DirFd) -> u64 fails { std.os.Errno } { fail std.os.Errno { code: std.os.ENOTSUP } }
+}
+
+priv fn completion_supported() -> bool needs { std.sys.Fs, CompletionPlatform } {
+    CompletionPlatform.supported() && std.sys.allows_native_watch()
+}
+
+priv fn publish_export(dir: std.os.DirFd, stage: str, id: str) needs { CompletionFs } fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOTSUP } }
+    let fd = dir.raw_fd()
+    loop {
+        try {
+            provide { std.mem.Arena } {
+                let from = std.ffi.CStr.from_str(stage) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+                let to = std.ffi.CStr.from_str(id) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+                let _ = CompletionFs.rename_new(fd, from, fd, to, std.os.RENAME_NOREPLACE)?
+            }
+            return
+        } catch {
+            std.os.Errno { code } => if code != std.os.EINTR { fail std.os.Errno { code } }
+        }
+    }
+}
+
+priv fn volume_free(dir: std.os.DirFd) -> u64 needs { CompletionFs } fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOTSUP } }
+    let space = VolumeSpace {}
+    let _ = CompletionFs.volume(dir.raw_fd(), mut space)?
+    if space.fragment_size == 0 { fail std.os.Errno { code: std.os.EIO } }
+    if space.available > std.u64.MAX / space.fragment_size { return std.u64.MAX }
+    space.available * space.fragment_size
+}
+
+priv fn descend_export_dir(dir: std.os.DirFd, parts: Vec<str>, index: u64, exclude: Option<std.sys.CStat>) -> std.os.DirFd needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+    if exclude is .Some(queue) {
+        let here = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+        if std.sys.stat_dev(here) == std.sys.stat_dev(queue) && std.sys.stat_ino(here) == std.sys.stat_ino(queue) { fail Invalid {} }
+    }
+    if index == parts.len() { return dir.open_dir_at_nofollow(".")? }
+    let part = parts[index]
+    if part == "" || part == "." { return descend_export_dir(dir, parts, index + 1, exclude)? }
+    if part == ".." || part.len() > 255 || part.contains("\0") { fail Invalid {} }
+    let child = dir.open_dir_at_nofollow(part)?
+    defer std.os.DirFd.close_quiet(move child)
+    descend_export_dir(child, parts, index + 1, exclude)?
+}
+
+priv fn export_dir(path: str, exclude: Option<std.sys.CStat> = .None) -> std.os.DirFd needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+    if path.is_empty() || path.len() > 1024 { fail Invalid {} }
+    let parts = path.split("/")
+    if parts.len() > 65 { fail Invalid {} }
+    let start = std.os.DirFd.open_dir_nofollow(if path.starts_with("/") { "/" } else { "." })?
+    defer std.os.DirFd.close_quiet(move start)
+    descend_export_dir(start, parts, 0, exclude)?
+}
+
+priv fn private_export_dir(dir: std.os.DirFd) -> std.sys.CStat needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+    let stat = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.os.current_euid() != .Some(std.sys.stat_uid(stat)) || std.sys.stat_mode(stat) & 511 != 448 { fail Invalid {} }
+    stat
+}
+
+priv fn open_export_leaf(dir: std.os.DirFd, parts: Vec<str>, index: u64) -> std.os.Fd needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+    let part = parts[index]
+    if !safe_component(part) { fail Invalid {} }
+    if index + 1 == parts.len() {
+        return dir.open_at_bytes(part, std.sys.open_flags(.CreateNew) | std.os.o_nofollow(), 384)?
+    }
+    dir.mkdir_at_bytes(part, 448) catch {
+        std.os.Errno { code } => if code != std.os.EEXIST { fail std.os.Errno { code } }
+    }
+    dir.sync()?
+    let child = dir.open_dir_at_nofollow(part)?
+    defer std.os.DirFd.close_quiet(move child)
+    let leaf = open_export_leaf(child, parts, index + 1)?
+    errdefer std.os.close_quiet(move leaf)
+    child.sync()?
+    move leaf
+}

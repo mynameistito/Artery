@@ -1,0 +1,272 @@
+namespace artery
+
+@derive(std.Json)
+pub struct CompletionPolicy {
+    pub directory: str = ""
+    priv device: u64 = 0
+    priv inode: u64 = 0
+}
+
+@derive(std.Json)
+pub struct CompletionReport {
+    pub phase: str
+    pub revision: u64
+    pub destination: str = ""
+    pub detail: str = ""
+    priv device: u64 = 0
+    priv inode: u64 = 0
+    priv stamp: u64 = 0
+    priv ticket: str = ""
+    priv staging_name: str = ""
+}
+
+pub fn queue_completion(root: str) -> CompletionPolicy needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, "completion.json")
+    if !std.sys.Fs.exists(path)? { return CompletionPolicy {} }
+    let text = read_record(path)?
+    std.json.decode<CompletionPolicy>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+}
+
+pub fn set_queue_completion(root: str, directory: str) needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    let lease = acquire_queue(root)?
+    defer release_queue(move lease)
+    let policy = if directory == "" { CompletionPolicy {} } else {
+        if !completion_supported() { fail std.sys.io_of(std.os.ENOTSUP, directory) }
+        if !directory.starts_with("/") || directory.len() > 512 { fail Invalid {} }
+        try {
+            let queue = export_dir(root)?
+            defer std.os.DirFd.close_quiet(move queue)
+            let output = export_dir(directory, .Some(queue.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?))?
+            defer std.os.DirFd.close_quiet(move output)
+            let stat = private_export_dir(output)?
+            CompletionPolicy { directory: directory.clone(), device: std.sys.stat_dev(stat), inode: std.sys.stat_ino(stat) }
+        } catch { std.os.Errno { code } => fail std.sys.io_of(code, directory), _ => ? }
+    }
+    std.sys.Fs.write_durable(std.path.join(root, "completion.json"), std.json.encode(policy), .Stable)?
+}
+
+priv fn saved_completion(path: str) -> CompletionReport needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let text = read_record(std.path.join(path, "completion.json"))?
+    std.json.decode<CompletionReport>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+}
+
+priv fn same_destination(report: CompletionReport, policy: CompletionPolicy, destination: str) -> bool {
+    report.destination == destination && report.device == policy.device && report.inode == policy.inode
+}
+
+pub fn completion_status(root: str, id: str) -> CompletionReport needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = folder(root, id)?
+    let policy = queue_completion(root)?
+    let job = job_at(path)?
+    if policy.directory == "" { return CompletionReport { phase: "disabled", revision: job.revision } }
+    let dest = std.path.join(policy.directory, id)
+    let previous: Option<CompletionReport> = try saved_completion(path)
+    if previous is .Some(report) && same_destination(report, policy, dest) && report.revision == job.revision { return report }
+    CompletionReport { phase: "pending", revision: job.revision, destination: move dest }
+}
+
+priv fn completion_pending(root: str, record: Status, job: Job, policy: CompletionPolicy) -> bool needs { std.sys.Fs } {
+    if policy.directory == "" || record.phase != "complete" || record.revision != job.revision ||
+        (job.action != "resume" && job.action != "recheck") { return false }
+    let previous: Option<CompletionReport> = try saved_completion(std.path.join(root, job.id))
+    if previous is .Some(report) {
+        return !same_destination(report, policy, std.path.join(policy.directory, job.id)) || report.revision != job.revision ||
+            report.phase == "staging" || report.phase == "publishing" || report.phase == "interrupted"
+    }
+    true
+}
+
+priv fn export_stat(dir: std.os.DirFd, name: str) -> Option<std.sys.CStat> needs { std.os.Libc } fails { std.os.Errno } {
+    try { .Some(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { .None } else { fail std.os.Errno { code } }
+    }
+}
+
+priv fn open_export_source(dir: std.os.DirFd, leaf: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    dir.open_at_bytes(leaf, std.sys.open_flags(.ReadNonBlockNoFollow), 0)?
+}
+
+priv fn export_torrent(dir: std.os.DirFd, id: str) -> Torrent needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError, std.os.Errno } {
+    let source = open_export_source(dir, "meta.torrent")?
+    defer std.os.close_quiet(move source)
+    let stat = std.sys.Fs.stat_fd(source)?
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > 8388608 { fail Invalid {} }
+    let t = parse(read_range(source, 0, stat.len)?)?
+    if t.restricted || identifier(t) != id { fail Invalid {} }
+    move t
+}
+
+priv struct ExportPiece {
+    next: u64 = 0
+    bytes: std.bytes.Bytes
+}
+
+// Read and verify each piece once, including pieces used by more than one file.
+// Writes use the checked buffer even if the source changes afterward.
+priv fn advance_export(root: str, path: str, revision: u64, t: Torrent, source: std.os.Fd, index: u64, mut piece: ExportPiece) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    while piece.next <= index {
+        if piece.next % 16 == 0 && interrupted(root, path, revision)? { fail std.sys.io_of(std.os.EINTR, path) }
+        let data = read_range(source, piece.next * t.piece, piece_size(t, piece.next)?)?
+        verify(t, piece.next, data)?
+        piece.bytes = move data
+        piece.next += 1
+    }
+}
+
+priv fn copy_export(root: str, path: str, revision: u64, t: Torrent, files: Vec<FileEntry>, source: std.os.Fd, dest: std.os.DirFd) needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError, std.os.Errno } {
+    let piece = ExportPiece { bytes: std.bytes.Bytes.new() }
+    for file in files {
+        if file.padding { continue }
+        if file.path.is_empty() || file.offset > t.length || file.length > t.length - file.offset { fail Invalid {} }
+        let leaf = open_export_leaf(dest, file.path, 0)?
+        defer std.os.close_quiet(move leaf)
+        let offset = file.offset
+        let end = offset + file.length
+        while offset < end {
+            let index = offset / t.piece
+            advance_export(root, path, revision, t, source, index, mut piece)?
+            if piece.next != index + 1 { fail Invalid {} }
+            let start = index * t.piece
+            let next = std.num.min(start + piece.bytes.len(), end)
+            if next <= offset { fail Invalid {} }
+            std.sys.Fs.write_all(leaf, piece.bytes.view_range(offset - start, next - start))?
+            offset = next
+        }
+        std.sys.Fs.sync(leaf, .Stable)?
+    }
+    advance_export(root, path, revision, t, source, t.count - 1, mut piece)?
+    dest.sync()?
+}
+
+priv fn make_export_stage(dir: std.os.DirFd, id: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    for n in 0..32u64 {
+        let stage = ".artery-$id-$n"
+        try {
+            dir.mkdir_at_bytes(stage, 448)?
+            return stage
+        } catch { std.os.Errno { code } => if code != std.os.EEXIST { fail std.os.Errno { code } } }
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn export_matches(output: std.os.DirFd, id: str, stat: std.sys.CStat, receipt: CompletionReport) -> bool needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, Invalid, std.sys.IoError } {
+    if receipt.ticket.len() != 32 || std.sys.stat_mode(stat) & 61440 != 16384 ||
+        std.sys.stat_dev(stat) != receipt.device || std.sys.stat_ino(stat) != receipt.stamp { return false }
+    let directory = output.open_dir_at_nofollow(id)?
+    defer std.os.DirFd.close_quiet(move directory)
+    let file = open_export_source(directory, "receipt")?
+    defer std.os.close_quiet(move file)
+    let saved = std.sys.Fs.stat_fd(file)?
+    (saved.kind is .File) && saved.len == 32 && saved.nlink == 1 && read_range(file, 0, 32)?.view_of().eq(receipt.ticket)
+}
+
+priv fn discard_abandoned_export(output: std.os.DirFd, id: str, receipt: CompletionReport) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    let name = receipt.staging_name
+    if !name.starts_with(".artery-$id-") || !safe_component(name) { return }
+    let .Some(stat) = export_stat(output, name)? else { return }
+    let matches: Option<bool> = try export_matches(output, name, stat, receipt)
+    if matches ?? false { output.remove_tree_at_bytes(name)? }
+}
+
+priv fn run_completion(root: str, path: str, job: Job, policy: CompletionPolicy, mut report: CompletionReport) needs { std.sys.Fs, std.os.Libc, std.sys.Random, CompletionPlatform } fails { Invalid, std.sys.IoError, std.os.Errno } {
+    if !completion_supported() { fail std.os.Errno { code: std.os.ENOTSUP } }
+    let queue = export_dir(root)?
+    defer std.os.DirFd.close_quiet(move queue)
+    let queue_stat = queue.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    let output = export_dir(policy.directory, .Some(queue_stat))?
+    defer std.os.DirFd.close_quiet(move output)
+    let output_stat = private_export_dir(output)?
+    if std.sys.stat_dev(output_stat) != policy.device || std.sys.stat_ino(output_stat) != policy.inode { fail Invalid {} }
+    let saved: Option<CompletionReport> = try saved_completion(path)
+    if export_stat(output, job.id)? is .Some(existing) {
+        let .Some(receipt) = saved else { fail std.os.Errno { code: std.os.EEXIST } }
+        let matches: Option<bool> = try export_matches(output, job.id, existing, receipt)
+        if !same_destination(receipt, policy, report.destination) || !(matches ?? false) { fail std.os.Errno { code: std.os.EEXIST } }
+        report.stamp = receipt.stamp
+        report.ticket = receipt.ticket.clone()
+        output.sync()?
+        report.phase = "exported"
+        return
+    }
+    if saved is .Some(receipt) && same_destination(receipt, policy, report.destination) {
+        discard_abandoned_export(output, job.id, receipt)?
+    }
+    let source_dir = queue.open_dir_at_nofollow(job.id)?
+    defer std.os.DirFd.close_quiet(move source_dir)
+    let t = export_torrent(source_dir, job.id)?
+    let source = open_export_source(source_dir, "payload")?
+    defer std.os.close_quiet(move source)
+    let source_stat = std.sys.Fs.stat_fd(source)?
+    if !(source_stat.kind is .File) || source_stat.nlink != 1 || source_stat.len != t.length { fail Invalid {} }
+    let space = CompletionPlatform.free(output)?
+    let files = logical_files(t.clone())?
+    let bytes: u64 = 0
+    for file in files { if !file.padding { bytes += file.length } }
+    if bytes > space { fail std.os.Errno { code: std.os.ENOSPC } }
+    let stage = make_export_stage(output, job.id)?
+    let published = false
+    defer { if !published { let _ = try output.remove_tree_at_bytes(stage) } }
+    let staging = output.open_dir_at_nofollow(stage)?
+    defer std.os.DirFd.close_quiet(move staging)
+    report.stamp = std.sys.stat_ino(private_export_dir(staging)?)
+    report.staging_name = stage.clone()
+    let ticket = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let receipt = staging.open_at_bytes("receipt", std.sys.open_flags(.CreateNew) | std.os.o_nofollow(), 384)?
+    defer std.os.close_quiet(move receipt)
+    std.sys.Fs.write_all(receipt, ticket)?
+    std.sys.Fs.sync(receipt, .Stable)?
+    staging.sync()?
+    output.sync()?
+    report.ticket = move ticket
+    report.phase = "staging"
+    let record_path = std.path.join(path, "completion.json")
+    std.sys.Fs.write_durable(record_path, std.json.encode(report), .Stable)?
+    staging.mkdir_at_bytes("files", 448)?
+    let tree = staging.open_dir_at_nofollow("files")?
+    defer std.os.DirFd.close_quiet(move tree)
+    copy_export(root, path, job.revision, t, files, source, tree)?
+    staging.sync()?
+    if std.sys.Fs.stat_fd(source)? != source_stat { fail Invalid {} }
+    let still = source_dir.fstatat("payload", std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.sys.stat_dev(still) != source_stat.dev || std.sys.stat_ino(still) != source_stat.inode { fail Invalid {} }
+    let commands = command_lock(root)?
+    defer std.sys.close_quiet(move commands)
+    if interrupted(root, path, job.revision)? { fail std.os.Errno { code: std.os.EINTR } }
+    let current = export_dir(policy.directory, .Some(queue_stat))?
+    defer std.os.DirFd.close_quiet(move current)
+    let current_stat = private_export_dir(current)?
+    if std.sys.stat_dev(current_stat) != policy.device || std.sys.stat_ino(current_stat) != policy.inode { fail Invalid {} }
+    let stage_now = output.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.sys.stat_ino(stage_now) != report.stamp || std.sys.stat_dev(stage_now) != policy.device || std.sys.stat_mode(stage_now) & 61440 != 16384 { fail Invalid {} }
+    report.phase = "publishing"
+    std.sys.Fs.write_durable(record_path, std.json.encode(report), .Stable)?
+    CompletionPlatform.publish(output, stage, job.id)?
+    published = true
+    output.sync()?
+    report.phase = "exported"
+    report.staging_name = ""
+}
+
+priv fn finish_completion(root: str, path: str, job: Job, policy: CompletionPolicy, schedule: std.sync.Mutex<Scheduler>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Random, CompletionPlatform } {
+    let report = CompletionReport { phase: "pending", revision: job.revision, destination: std.path.join(policy.directory, job.id), device: policy.device, inode: policy.inode }
+    run_completion(root, path, job, policy, mut report) catch {
+        Invalid {} => { report.phase = "invalid"; report.detail = "invalid payload, metainfo or output directory" }
+        std.sys.IoError { kind, .. } => {
+            report.phase = if storage_full(kind) { "storage-full" }
+                else if kind == .WouldBlock || (kind == std.sys.IoKind.Other { code: std.os.EINTR }) { "interrupted" }
+                else { "io-error" }
+            report.detail = kind.message()
+        }
+        std.os.Errno { code } => {
+            report.phase = if code == std.os.EEXIST { "collision" }
+                else if code == std.os.ENOSPC { "storage-full" }
+                else if code == std.os.EINTR { "interrupted" }
+                else if code == std.os.ENOSYS || code == std.os.ENOTSUP { "unsupported" }
+                else { "io-error" }
+            report.detail = "errno $code"
+        }
+    }
+    std.sys.Fs.write_durable(std.path.join(path, "completion.json"), std.json.encode(report), .Stable) catch {
+        std.sys.IoError { .. } => note_event(root, schedule, QueueEvent { phase: "export-status-error", id: job.id.clone(), revision: job.revision })
+    }
+}
