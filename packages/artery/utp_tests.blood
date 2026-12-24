@@ -111,6 +111,182 @@ test "uTP reclaims consumed receive bytes without losing the unread tail" {
     assert s.input.view_range(0, 4).eq(b"tail")
 }
 
+test "uTP backs off zero-window probes and rejects out-of-order reopening across timestamp wrap" {
+    let sender = utp_test_state()
+    let closed = UtpHeader { kind: UTP_STATE, id: 0, seq: 65535, ack: 65534, timestamp: 0xfffffff8, window: 0 }
+    utp_ack(mut sender, closed, 0)
+    assert utp_flow_blocked(sender, 9) && utp_write_size(sender, 9) == 0
+    let timer = UtpPersist {}
+    assert !utp_probe_due(mut timer, 0, UTP_SECOND) && timer.next == UTP_SECOND
+    assert !utp_probe_due(mut timer, UTP_SECOND - 1, UTP_SECOND)
+    assert utp_probe_due(mut timer, UTP_SECOND, UTP_SECOND) && timer.next == 3 * UTP_SECOND
+    assert !utp_probe_due(mut timer, 2 * UTP_SECOND, UTP_SECOND)
+    assert utp_probe_due(mut timer, 3 * UTP_SECOND, UTP_SECOND) && timer.next == 7 * UTP_SECOND
+    assert utp_probe_due(mut timer, 7 * UTP_SECOND, UTP_SECOND) && timer.next > UTP_DEADLINE
+
+    let open = closed
+    open.timestamp = 0xfffffff7
+    open.window = 1200
+    utp_ack(mut sender, open, UTP_SECOND)
+    assert sender.remote_window == 0
+    open.timestamp = 1
+    open.ack = 65535
+    utp_ack(mut sender, open, UTP_SECOND)
+    assert sender.remote_window == 0
+    open.ack = closed.ack
+    let malformed = utp_encode(open, b"unexpected body")
+    assert (try utp_decode(malformed)).is_err()
+    utp_ack(mut sender, open, UTP_SECOND)
+    assert !utp_flow_blocked(sender, 9) && utp_write_size(sender, 9) == 9
+    utp_ack(mut sender, closed, UTP_SECOND)
+    assert sender.remote_window == 1200
+}
+
+test "uTP retries one stream byte across sequence wrap and a full receiver advertises freed space" {
+    provide { std.sys.Host, StandaloneUtpWait } {
+        let from = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move from)
+        let to = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move to)
+        let source = std.sys.SocketAddr.localhost(std.sys.Net.local_port(from)?)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(to)?)
+        let tx = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut tx) }
+        let rx = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut rx) }
+        utp_setup(from, mut tx)?
+        utp_setup(to, mut rx)?
+
+        let sender = utp_test_state()
+        sender.remote_window = 0
+        let receiver = utp_test_state()
+        receiver.send_id = sender.recv_id
+        receiver.recv_id = sender.send_id
+        receiver.input = std.bytes.Bytes.zeroed(UTP_BUFFER)
+        let now = std.sys.Clock.now()
+        assert utp_probe(from, peer, mut sender, b"abc", now)? == 1
+        assert sender.send.len() == 1 && sender.flight == 1 && sender.next == 0
+        utp_pump(to, source, mut rx, mut receiver, now + UTP_SECOND)?
+        utp_pump(from, peer, mut tx, mut sender, now + UTP_SECOND)?
+        assert sender.remote_window == 0 && sender.remote_ack == 65534
+        assert receiver.ack == 65534 && utp_unread(receiver) == UTP_BUFFER
+
+        // The reopening notice is lost. A retry must still carry the original byte.
+        assert utp_read(to, source, mut rx, mut receiver, UTP_BUFFER, now + UTP_SECOND)?.is_some()
+        let opening = std.bytes.Bytes.new()
+        assert utp_recv(from, mut tx, mut opening, now + UTP_SECOND)? == .Some(peer)
+        assert utp_decode(opening)?.window == UTP_BUFFER.to_u32()
+        assert utp_probe(from, peer, mut sender, b"bc", now + UTP_SECOND)? == 0
+        utp_pump(to, source, mut rx, mut receiver, now + UTP_SECOND)?
+        utp_pump(from, peer, mut tx, mut sender, now + UTP_SECOND)?
+        assert receiver.ack == 65535 && receiver.input.view_of().eq(b"a")
+        assert sender.remote_ack == 65535 && sender.flight == 0 && sender.rtt == 0
+        assert utp_write_size(sender, 2) == 2
+        assert utp_send_data(from, peer, mut sender, b"bc", now)? == 2
+        utp_pump(to, source, mut rx, mut receiver, now + UTP_SECOND)?
+        assert receiver.ack == 0 && receiver.input.view_of().eq(b"abc")
+    }
+}
+
+priv layer LimitedUtpDatagram(max_wire: u64): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() > max_wire { fail std.sys.io_of(std.os.EMSGSIZE, "") }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+test "uTP reduces a rejected UDP datagram before committing its sequence or flight bytes" {
+    provide { std.sys.Host, LimitedUtpDatagram(626) } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let receiver = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move receiver)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(receiver)?)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        utp_setup(receiver, mut poll)?
+        let sender = utp_test_state()
+        utp_stream_packet(mut sender, UtpHeader { kind: UTP_DATA, id: 0, seq: 0 }, b"reordered")
+        let payload = std.bytes.Bytes.zeroed(UTP_PAYLOAD)
+        let now = std.sys.Clock.now()
+        assert utp_send_data(fd, peer, mut sender, payload, now)? == 0
+        assert sender.next == 65535 && sender.flight == 0 && sender.send.is_empty()
+        assert sender.payload_limit == 600 && utp_write_size(sender, UTP_PAYLOAD) == 600
+        assert utp_send_data(fd, peer, mut sender, payload.view_range(0, 600), now)? == 600
+        assert sender.next == 0 && sender.flight == 600 && sender.send.len() == 1
+        let data = std.bytes.Bytes.new()
+        assert utp_recv(receiver, mut poll, mut data, now + UTP_SECOND)?.is_some()
+        let packet = utp_decode(data)?
+        assert packet.seq == 65535 && packet.sack == 1 && data.len() == 626
+        sender.remote_window = 601
+        assert utp_write_size(sender, UTP_PAYLOAD) == 1
+        sender.remote_window = 599
+        assert utp_flow_blocked(sender, UTP_PAYLOAD) && utp_write_size(sender, UTP_PAYLOAD) == 0
+    }
+}
+
+priv layer TimedUtpWait(cancel_at: u64): UtpWait needs { std.sys.Clock.TestControl } {
+    fn until(now: u64, _deadline: u64) -> u64 fails { Invalid } {
+        if now >= cancel_at { fail Invalid {} }
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        now
+    }
+}
+
+test "uTP observes cancellation before emitting a scheduled zero-window probe" {
+    provide { std.sys.Host, LimitedUtpDatagram(0) } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        let sender = utp_test_state()
+        sender.remote_window = 0
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        provide { std.sys.Clock.Test, TimedUtpWait(UTP_SECOND) } {
+            let cancelled = try { utp_write(fd, peer, mut poll, mut sender, b"pending", false)?; false } catch {
+                Invalid {} => true
+                std.sys.IoError { .. } => false
+            }
+            assert cancelled && std.sys.Clock.Test.reading() == UTP_SECOND
+        }
+        assert sender.send.is_empty() && sender.flight == 0 && sender.next == 65535
+    }
+}
+
+test "uTP stops a silent zero-window peer at the write deadline with one sequence outstanding" {
+    provide { std.sys.Host } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let receiver = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move receiver)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(receiver)?)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        let sender = utp_test_state()
+        sender.remote_window = 0
+        provide { std.sys.Clock.Test, TimedUtpWait(std.u64.MAX) } {
+            let timed_out = try { utp_write(fd, peer, mut poll, mut sender, b"pending", false)?; false } catch {
+                Invalid {} => true
+                std.sys.IoError { .. } => false
+            }
+            assert timed_out && std.sys.Clock.Test.reading() == UTP_DEADLINE
+        }
+        assert sender.send.len() == 1 && sender.flight == 1 && sender.next == 0
+        utp_setup(receiver, mut poll)?
+        let data = std.bytes.Bytes.new()
+        for sent in [1u64, 3, 7] {
+            data.clear()
+            assert utp_recv(receiver, mut poll, mut data, std.sys.Clock.now() + UTP_SECOND)?.is_some()
+            let h = utp_decode(data)?
+            assert h.seq == 65535 && h.timestamp == utp_stamp(sent * UTP_SECOND)
+            assert data.view_range(h.body, data.len()).eq(b"p")
+        }
+        data.clear()
+        assert utp_recv(receiver, mut poll, mut data, std.sys.Clock.now() + 10000000)?.is_none()
+    }
+}
+
 priv fn utp_seed_test(listener: std.os.Fd, t: Torrent, source: str) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
     let file = std.sys.Fs.open(source, .Read)?
     defer std.sys.close_quiet(move file)

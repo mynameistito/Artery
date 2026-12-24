@@ -10,6 +10,7 @@ priv const UTP_PAYLOAD: u64 = 1200
 priv const UTP_BUFFER: u64 = 65536
 priv const UTP_WINDOW: u64 = 32
 priv const UTP_HEADER: u64 = 20
+priv const UTP_MIN_PAYLOAD: u64 = 150 - UTP_HEADER - 6
 priv const UTP_SECOND: u64 = 1000000000
 priv const UTP_DEADLINE: u64 = 10 * UTP_SECOND
 
@@ -108,6 +109,7 @@ priv struct UtpOutbound {
     data: std.bytes.Bytes
     sent: u64
     retries: u64 = 0
+    probed: bool = false
     acked: bool = false
 }
 
@@ -124,6 +126,8 @@ priv struct UtpState {
     ack: u16
     remote_ack: u16
     remote_window: u64
+    window_stamp: Option<u32> = .None
+    payload_limit: u64 = UTP_PAYLOAD
     reply_delay: u32 = 0
     syn: Option<u16> = .None
     send: Vec<UtpOutbound> = []
@@ -255,11 +259,18 @@ priv fn utp_congestion(mut s: UtpState, sample: u32, now: u64, bytes: u64) {
 priv fn utp_ack(mut s: UtpState, h: UtpHeader, now: u64) {
     let advance = utp_distance(h.ack, s.remote_ack).to_u64()
     if advance > s.send.len() { return }
-    s.remote_window = h.window.to_u64()
+    let window = h.window.to_u64()
+    let previous_window = s.remote_window
+    let age = utp_delay(h.timestamp, s.window_stamp ?? h.timestamp)
+    // Retain newer credit when data and window updates arrive out of order.
+    if s.window_stamp.is_none() || (age > 0 && age < 0x80000000) || (age == 0 && (advance != 0 || window <= s.remote_window)) {
+        s.remote_window = window
+        s.window_stamp = .Some(h.timestamp)
+    }
     if advance != 0 {
         s.remote_ack = h.ack
         s.duplicates = 0
-    } else if h.kind == UTP_STATE && !s.send.is_empty() {
+    } else if h.kind == UTP_STATE && !s.send.is_empty() && window == previous_window && s.send[0].data.len() <= window {
         s.duplicates = std.num.min(s.duplicates + 1, 3)
     }
     let bytes: u64 = 0
@@ -269,7 +280,7 @@ priv fn utp_ack(mut s: UtpState, h: UtpHeader, now: u64) {
         if !s.send[i].acked && (i < advance || selective) {
             s.send[i].acked = true
             bytes += s.send[i].data.len()
-            if s.send[i].retries == 0 && now > s.send[i].sent {
+            if !s.send[i].probed && s.send[i].retries == 0 && now > s.send[i].sent {
                 let sample = (now - s.send[i].sent).to_i64()
                 utp_update_rtt(mut s, sample)
             }
@@ -281,7 +292,7 @@ priv fn utp_ack(mut s: UtpState, h: UtpHeader, now: u64) {
 }
 
 priv fn utp_fast_loss(s: UtpState) -> bool {
-    if s.send.is_empty() || s.send[0].retries != 0 { return false }
+    if s.send.is_empty() || s.send[0].probed || s.send[0].retries != 0 { return false }
     if s.duplicates == 3 { return true }
     let acked: u64 = 0
     for packet in s.send { if packet.acked { acked += 1 } }
@@ -306,6 +317,7 @@ priv fn utp_recv(fd: std.os.Fd, mut poll: std.sys.Poller, mut data: std.bytes.By
 }
 
 priv fn utp_emit(fd: std.os.Fd, peer: std.sys.SocketAddr, h: UtpHeader, payload: [u8]) needs { std.sys.Net } fails { Invalid, std.sys.IoError } {
+    if payload.len() > UTP_PAYLOAD { fail Invalid {} }
     let data = utp_encode(h, payload)
     let sent = std.sys.Net.send_to(fd, peer, data) catch {
         // Treat local queue pressure as a lost datagram. Reliable packets keep their sequence.
@@ -364,6 +376,7 @@ priv fn utp_connect(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.P
         return UtpState {
             send_id: utp_next(id), recv_id: id, next: 2, ack: utp_previous(h.seq), remote_ack: 1
             remote_window: h.window.to_u64()
+            window_stamp: .Some(h.timestamp)
             reply_delay: utp_delay(utp_stamp(std.sys.Clock.now()), h.timestamp)
         }
     }
@@ -382,6 +395,7 @@ priv fn utp_accept(fd: std.os.Fd, mut poll: std.sys.Poller, seq: u16, filter: Ip
         let s = UtpState {
             send_id: h.id, recv_id: utp_next(h.id), next: seq, ack: h.seq, remote_ack: utp_previous(seq)
             remote_window: h.window.to_u64()
+            window_stamp: .Some(h.timestamp)
             reply_delay: utp_delay(utp_stamp(now), h.timestamp)
             syn: .Some(h.seq)
         }
@@ -442,8 +456,63 @@ priv fn utp_enqueue(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, ki
     s.next = utp_next(seq)
 }
 
+@derive(Copy)
+priv struct UtpPersist {
+    next: u64 = 0
+    interval: u64 = 0
+}
+
+priv fn utp_probe_due(mut p: UtpPersist, now: u64, rto: u64) -> bool {
+    if p.next == 0 {
+        p.next = now + rto
+        p.interval = rto
+    }
+    if now < p.next { return false }
+    p.interval = std.num.min(p.interval * 2, 4 * UTP_SECOND)
+    p.next = now + p.interval
+    true
+}
+
+priv fn utp_flow_blocked(s: UtpState, remaining: u64) -> bool {
+    if !s.send.is_empty() { return s.send[0].data.len() > s.remote_window }
+    remaining != 0 && s.remote_window == 0
+}
+
+priv fn utp_write_size(s: UtpState, remaining: u64) -> u64 {
+    let limit = std.num.min(s.congestion, s.remote_window)
+    if s.flight >= limit || s.send.len() >= UTP_WINDOW { return 0 }
+    std.num.min(s.payload_limit, std.num.min(limit - s.flight, remaining))
+}
+
+priv fn utp_send_data(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, payload: [u8], now: u64) -> u64 needs { std.sys.Net } fails { Invalid, std.sys.IoError } {
+    utp_enqueue(fd, peer, mut s, UTP_DATA, payload, now) catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EMSGSIZE && payload.len() > UTP_MIN_PAYLOAD => {
+            // The OS rejected the whole datagram. Its sequence is still unused.
+            s.payload_limit = std.num.max(payload.len() / 2, UTP_MIN_PAYLOAD)
+            return 0
+        }
+        _ => ?
+    }
+    payload.len()
+}
+
+priv fn utp_probe(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, remaining: [u8], now: u64) -> u64 needs { std.sys.Net } fails { Invalid, std.sys.IoError } {
+    if s.send.is_empty() {
+        // This byte belongs to the stream and is retained for retransmission.
+        utp_enqueue(fd, peer, mut s, UTP_DATA, remaining[0..1], now)?
+        return 1
+    }
+    let h = utp_header(s, s.send[0].kind, s.send[0].seq, now)
+    utp_emit(fd, peer, h, s.send[0].data)?
+    s.send[0].sent = now
+    s.send[0].probed = true
+    s.duplicates = 0
+    0
+}
+
 priv fn utp_write(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, payload: [u8], fin: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
     let offset: u64 = 0
+    let persist = UtpPersist {}
     let until = std.sys.Clock.now() + UTP_DEADLINE
     if fin {
         let _ = UtpWait.until(std.sys.Clock.now(), until)?
@@ -453,11 +522,18 @@ priv fn utp_write(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Pol
         let now = std.sys.Clock.now()
         if now >= until || (s.eof && !fin) { fail Invalid {} }
         let poll_by = UtpWait.until(now, until)?
-        let limit = std.num.min(s.congestion, s.remote_window)
-        let size = std.num.min(UTP_PAYLOAD, std.num.min(limit, payload.len() - offset))
-        if size != 0 && s.send.len() < UTP_WINDOW && s.flight + size <= limit {
-            utp_enqueue(fd, peer, mut s, UTP_DATA, payload[offset..offset + size], now)?
-            offset += size
+        let remaining = payload.len() - offset
+        if utp_flow_blocked(s, remaining) {
+            if utp_probe_due(mut persist, now, s.rto) {
+                offset += utp_probe(fd, peer, mut s, payload[offset..payload.len()], now)?
+            }
+            utp_pump(fd, peer, mut poll, mut s, std.num.min(persist.next, poll_by))?
+            continue
+        }
+        persist = UtpPersist {}
+        let size = utp_write_size(s, remaining)
+        if size != 0 {
+            offset += utp_send_data(fd, peer, mut s, payload[offset..offset + size], now)?
             continue
         }
         let wake = utp_retransmit(fd, peer, mut s, now, until)?

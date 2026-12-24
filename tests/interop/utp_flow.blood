@@ -1,0 +1,97 @@
+namespace interop
+
+// Hold the seed's send window closed until it retransmits a dropped probe.
+priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let packet = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 15000000000
+    let client: Option<std.sys.SocketAddr> = .None
+    let probe_seq: Option<u16> = .None
+    let probe_byte: u8 = 0
+    let retried = false
+    let opened = false
+    let resumed = false
+    let seed_fin: Option<u16> = .None
+    let client_fin: Option<u16> = .None
+    let seed_closed = false
+    let client_closed = false
+    while !seed_closed || !client_closed {
+        let now = std.sys.Clock.now()
+        if now >= until { fail artery.Invalid {} }
+        events.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(until - now))? == 0 { fail artery.Invalid {} }
+        packet.clear()
+        let from = std.sys.Net.recv_from(socket, mut packet, 1500)?.addr
+        if packet.len() < 20 || packet.view_of()[0] & 15 != 1 { continue }
+        let kind = packet.view_of()[0] >> 4
+        let seq = std.bytes.load_u16_be(packet, 16)
+        let ack = std.bytes.load_u16_be(packet, 18)
+        if client.is_none() && from != seed && kind == 4 { client = .Some(from) }
+        let .Some(peer) = client else { continue }
+        if from == seed {
+            if kind == 0 && !opened {
+                if packet.len() != 21 || packet.view_of()[1] != 0 { fail artery.Invalid {} }
+                if probe_seq.is_none() {
+                    probe_seq = .Some(seq)
+                    probe_byte = packet.view_of()[20]
+                    continue
+                }
+                if probe_seq != .Some(seq) || probe_byte != packet.view_of()[20] { fail artery.Invalid {} }
+                retried = true
+            }
+            if kind == 0 && opened && !resumed {
+                if probe_seq == .Some(seq) || packet.len() != 51 || packet.view_of()[1] != 0 { fail artery.Invalid {} }
+                resumed = true
+            }
+            if kind == 1 { seed_fin = .Some(seq) }
+            if client_fin == .Some(ack) { client_closed = true }
+            let _ = std.sys.Net.send_to(socket, peer, packet)?
+        } else if from == peer {
+            if retried && kind == 2 && probe_seq == .Some(ack) { opened = true }
+            if !resumed {
+                let window = packet.slice_mut(12, 16)
+                std.bytes.store_u32_be_slice(mut window, 0, if opened { 31 } else { 0 })
+            }
+            if kind == 1 { client_fin = .Some(seq) }
+            if seed_fin == .Some(ack) { seed_closed = true }
+            let _ = std.sys.Net.send_to(socket, seed, packet)?
+        }
+    }
+    if !resumed { fail artery.Invalid {} }
+}
+
+priv fn utp_flow_transfer(bt: str, root: str, meta: str, source: str, kind: str, size: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let (seed, seed_port) = utp_metadata_seed(bt, meta, source, std.path.join(root, "seed.log"))?
+    defer std.sys.IoChild.abort(move seed)
+    let relay = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move relay)
+    let port = std.sys.Net.local_port(relay)?
+    let image = std.path.join(root, "copy")
+    let client = storage_child(bt, ["utp-get", meta.clone(), image.clone(), "$port"], std.path.join(root, "client.log"))?
+    defer std.sys.IoChild.abort(move client)
+    utp_flow_relay(relay, std.sys.SocketAddr.localhost(seed_port))?
+    if !(client.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    source_matches(image, source)?
+    let _ = storage_command(bt, ["recheck", meta.clone(), move image])?
+    std.sys.Stdio.write_out("Verified $kind $size payload bytes after a zero window, a lost probe and a 31-byte reopening.\n")?
+}
+
+priv fn utp_flow_fixture(bt: str, directory: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(directory, 448)?
+    let source = std.path.join(directory, "source")
+    let data = Vec.zeroed_u8(700013)
+    let size = data.len()
+    for i in 0..size { data[i] = ((i + i / 16384) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    for kind in ["v1", "v2", "hybrid"] {
+        let root = std.path.join(directory, kind)
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let meta = std.path.join(root, "source.torrent")
+        if kind == "v1" { artery.create(source, meta)? } else { artery.create_v2(source, meta, kind == "hybrid")? }
+        utp_flow_transfer(bt, root, meta, source, kind, size)?
+    }
+}
