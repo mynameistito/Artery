@@ -1,5 +1,7 @@
 # Artery management API
 
+The optional [HTTPS test listener](API-HTTPS.md) serves v1 RPC with an exact DNS authority. It requires server authentication by the client. The streaming and compatibility routes are specific to the loopback HTTP listener.
+
 ## Loopback HTTP
 
 Generate a key in an access-controlled directory. On Windows restrict the directory ACL to the daemon and client account. On Unix the key must have no group or other permissions. Use a new file each time and keep it outside the queue. The daemon loads the key once.
@@ -12,7 +14,7 @@ arteryd queue jobs 2 --api 51922 local.artery-key
 
 From another terminal run `bt rpc 51922 local.artery-key list`. Pass an optional JSON object as one final argument. For example, under PowerShell use `bt rpc 51922 local.artery-key set_limit '{"bytesPerSecond":1048576}'` after enabling control.
 
-Append `--control` to the **daemon** arguments for mutations. Append the torrent file and peer list after that flag to permit adding one approved torrent by ID. With no `--api` the daemon starts no HTTP service. Ordinary queue commands continue to work. To shut down a read-only listener use `bt queue jobs stop`.
+Append `--control` to the **daemon** arguments for mutations. Append the torrent file and peer list after that flag to permit adding one approved torrent by ID. Without `--api` or `--api-https-test` the daemon starts no management listener. Ordinary queue commands continue to work. To shut down a read-only listener use `bt queue jobs stop`.
 
 The HTTP endpoint accepts one JSON-RPC request with an ID per POST to `http://127.0.0.1:51922/api/v1/rpc`. Supply `Authorization: Bearer <key file contents>` and `Content-Type: application/json`. The Host must match the numeric address and port. Content is limited to 64 KiB. No chunked requests, browser credentials, origins, query tokens or redirects. HTTP 401 indicates a missing or invalid key. HTTP 200 can carry a JSON-RPC error. Treat the listener as experimental on trusted machines only. A hostile process that binds the chosen port before the daemon can impersonate the listener and steal the key. Never forward this port or enable it on shared untrusted hosts.
 
