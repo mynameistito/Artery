@@ -18,4 +18,6 @@ On Windows, `blood check`, `blood lint` and all 21 desktop tests passed. The wor
 
 A subsequent clean Windows checkout at bb86edc passed all 254 workspace tests with Blood 0.0.22. No tests were skipped or refused. The cause of the earlier launch refusals remains unknown.
 
+The [private desktop probe](../adr/0028-windows-picker-probe.md) built with the production adapter on Windows 11 x64. A malformed request to `GetOpenFileNameW` returned `CDERR_STRUCTSIZE` (1). Controlled cancel and selection responses both restored the process working directory. The Unicode file path matched exactly. The probe restored its thread's desktop and closed the disposable desktop. The [Windows CI commands](../../.github/workflows/verify.yml) show how to build and run the probe in a fresh temporary directory.
+
 Actual OS dialog interaction, changing the Windows theme during a running window, and screen-reader narration still require interactive verification.
