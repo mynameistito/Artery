@@ -22,6 +22,8 @@ The queue's `complete` phase and completion export status are independent. Expor
 
 With Blood 0.0.22 and Artery peers built from the same source on WSL2 Linux 6.18.58.1 and ext4, independent loopback transfers produced a byte-identical 2,097,159-byte v1 file and a 1,572,864-byte hybrid packed image. The unpacked hybrid tree matched all 1,048,588 bytes, including its empty file. After restart the daemon served the original hybrid image again, and both export directories were retained.
 
+Run `interop queue-completion BT DAEMON NEW_DIRECTORY` with absolute paths to repeat the independent-process fixture. On Windows 11 x64 with Blood 0.0.22 the daemon published a 530,009-byte v1 file and a hybrid tree with 530,012 content bytes, a Unicode filename and an empty leaf. The fixture rewrites the journal to the pre-publication state after stopping the daemon. After restart it checks the unchanged receipt, compares each file with the original and confirms that the packed image remains intact.
+
 ## Queue payload budget
 
 ```text

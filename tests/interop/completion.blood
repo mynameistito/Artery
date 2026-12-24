@@ -1,0 +1,96 @@
+namespace interop
+
+priv struct ExportTrial {
+    bt: str
+    daemon: str
+    dir: str
+    tree: bool
+}
+
+priv fn export_until_ready(trial: ExportTrial, root: str, id: str, log: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let child = storage_child(trial.daemon, ["queue", root.clone()], std.path.join(trial.dir, log))?
+    defer std.sys.IoChild.abort(move child)
+    for _ in 0..1500u64 {
+        let record = artery.completion_status(root, id)?
+        if record.phase == "exported" {
+            let _ = storage_command(trial.bt, ["queue", root.clone(), "stop"])?
+            if !(child.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+            return
+        }
+        if record.phase != "pending" && record.phase != "publishing" && record.phase != "staging" {
+            std.sys.Stdio.eprintln("Export failed in ${record.phase} ${record.detail}")
+            fail artery.Invalid {}
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, log)
+}
+
+priv fn export_trial(trial: ExportTrial) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let dir = trial.dir
+    let bt = trial.bt
+    let root = std.path.join(dir, "queue")
+    let output = std.path.join(dir, "finished")
+    let image = std.path.join(dir, "image")
+    let meta = std.path.join(dir, "sample.torrent")
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    std.sys.Fs.create_dir_mode(output, 448)?
+    let source = std.path.join(dir, "source")
+    let bytes = Vec.zeroed_u8(530009)
+    for i in 0..bytes.len() { bytes[i] = ((i + i / 8192) % 251).to_u8() }
+    if trial.tree {
+        std.sys.Fs.create_dir_mode(source, 448)?
+        std.sys.Fs.create_dir_mode(std.path.join(source, "nested"), 448)?
+        std.sys.write_text(std.path.join(source, "a"), "abc")?
+        std.sys.write_text(std.path.join(source, "nested/empty"), "")?
+        std.sys.Fs.write(std.path.join(source, "nested/été.bin"), bytes)?
+        let _ = storage_command(bt, ["create-tree-hybrid", source.clone(), meta.clone(), image.clone()])?
+    } else {
+        std.sys.Fs.write(image, bytes)?
+        let _ = storage_command(bt, ["create", image.clone(), meta.clone()])?
+    }
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let _ = storage_command(bt, ["queue", root.clone(), "completion", output.clone()])?
+    let port = storage_port()?
+    let id = artery.enqueue(root, artery.load(meta)?, "$port")?
+    let seed = storage_seed(bt, image, meta, port, std.path.join(dir, "seed.log"))?
+    defer std.sys.IoChild.abort(move seed)
+    export_until_ready(trial, root, id, "first.log")?
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let job = std.path.join(root, id)
+    let payload = std.path.join(job, "payload")
+    source_matches(payload, image)?
+    let _ = storage_command(bt, ["recheck", meta.clone(), payload.clone()])?
+    let published = std.path.join(output, id)
+    let files = std.path.join(published, "files")
+    let receipt = std.path.join(published, "receipt")
+    let before = std.sys.Fs.lstat(receipt)?
+    let ticket = std.sys.Fs.read(receipt)?
+    if ticket.len() != 32 { fail artery.Invalid {} }
+    // Reproduce interruption between the no-replace rename and final journal write.
+    let record = artery.completion_status(root, id)?
+    record.phase = "publishing"
+    std.sys.Fs.write_durable(std.path.join(job, "completion.json"), std.json.encode(record), .Stable)?
+    export_until_ready(trial, root, id, "recovered.log")?
+    if std.sys.Fs.lstat(receipt)? != before || !ticket.view_of().eq(std.sys.Fs.read(receipt)?) || std.sys.Fs.list(output)?.len() != 1 {
+        fail artery.Invalid {}
+    }
+    if trial.tree {
+        for leaf in ["a", "nested/empty", "nested/été.bin"] {
+            source_matches(std.path.join(files, leaf), std.path.join(source, leaf))?
+        }
+        if std.sys.Fs.list(files)?.len() != 2 || std.sys.Fs.list(std.path.join(files, "nested"))?.len() != 2 { fail artery.Invalid {} }
+    } else {
+        source_matches(std.path.join(files, "payload.bin"), image)?
+    }
+    source_matches(payload, image)?
+}
+
+priv fn export_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    for tree in [false, true] {
+        let kind = if tree { "hybrid" } else { "v1" }
+        export_trial(ExportTrial { bt: bt.clone(), daemon: daemon.clone(), dir: std.path.join(dir, kind), tree })?
+        std.sys.Stdio.write_out("Verified $kind file contents and unchanged receipt after restarting the daemon.\n")?
+    }
+}
