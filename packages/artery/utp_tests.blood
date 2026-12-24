@@ -1,0 +1,249 @@
+namespace artery
+
+priv fn utp_test_state() -> UtpState {
+    UtpState { send_id: 65535, recv_id: 0, next: 65535, ack: 65534, remote_ack: 65534, remote_window: 65536 }
+}
+
+test "uTP decodes network order and bounded extension chains" {
+    let h = UtpHeader { kind: UTP_DATA, id: 0x1234, timestamp: 0x89abcdef, delay: 0x10203040, window: 65536, seq: 65535, ack: 17, sack: 257 }
+    let encoded = utp_encode(h, b"data")
+    assert encoded.view_range(0, 4).eq([1, 1, 18, 52])
+    assert encoded.view_range(20, 26).eq([0, 4, 1, 1, 0, 0])
+    let decoded = utp_decode(encoded)?
+    assert decoded.kind == h.kind && decoded.id == h.id && decoded.timestamp == h.timestamp
+    assert decoded.delay == h.delay && decoded.window == h.window && decoded.seq == h.seq
+    assert decoded.ack == h.ack && decoded.sack == h.sack
+    assert encoded.view_range(decoded.body, encoded.len()).eq(b"data")
+    let unknown = std.bytes.Bytes.new()
+    unknown.push_bytes(encoded.view_range(0, 1))
+    unknown.push_byte(99)
+    unknown.push_bytes(encoded.view_range(2, 20))
+    unknown.push_bytes([1, 1, 42])
+    unknown.push_bytes(encoded.view_range(20, encoded.len()))
+    assert utp_decode(unknown)?.body == 29
+    for n in 0..27u64 {
+        let refused: Option<UtpHeader> = try utp_decode(encoded.view_range(0, n))
+        assert refused.is_none()
+    }
+    for bad in [
+        utp_encode(UtpHeader { kind: 5, id: 0, seq: 0 }, b"")
+        utp_encode(UtpHeader { kind: UTP_STATE, id: 0, seq: 0 }, b"x")
+        utp_encode(h, std.bytes.Bytes.zeroed(1500))
+    ] {
+        let refused: Option<UtpHeader> = try utp_decode(bad)
+        assert refused.is_none()
+    }
+    let malformed = std.bytes.Bytes.new()
+    malformed.push_bytes(encoded.view_range(0, 20))
+    malformed.push_bytes([0, 3, 1, 1, 0, 42])
+    let refused: Option<UtpHeader> = try utp_decode(malformed)
+    assert refused.is_none()
+}
+
+test "uTP delivers reordered packets once across sequence wrap and stops at FIN" {
+    let s = utp_test_state()
+    utp_stream_packet(mut s, UtpHeader { kind: UTP_DATA, id: 0, seq: 2 }, b"beyond")
+    utp_stream_packet(mut s, UtpHeader { kind: UTP_FIN, id: 0, seq: 1 }, b"")
+    utp_stream_packet(mut s, UtpHeader { kind: UTP_DATA, id: 0, seq: 0 }, b"second")
+    utp_stream_packet(mut s, UtpHeader { kind: UTP_DATA, id: 0, seq: 0 }, b"duplicate")
+    utp_stream_packet(mut s, UtpHeader { kind: UTP_DATA, id: 0, seq: 100 }, b"outside")
+    assert s.input.is_empty() && !s.eof && s.receive.len() == 2 && s.buffered == 6
+    assert utp_sack(s) == 3 && s.ack == 65534
+    utp_stream_packet(mut s, UtpHeader { kind: UTP_DATA, id: 0, seq: 65535 }, b"first ")
+    assert s.input.view_of().eq(b"first second")
+    assert s.ack == 1 && s.eof && utp_sack(s) == 0 && utp_window(s) == 65524
+    utp_stream_packet(mut s, UtpHeader { kind: UTP_DATA, id: 0, seq: 2 }, b"after FIN")
+    assert s.input.view_of().eq(b"first second")
+}
+
+test "uTP ignores future and stale ACKs and counts selective ACK bytes only once" {
+    let s = utp_test_state()
+    for seq in [65535u16, 0, 1, 2] {
+        s.send.push(UtpOutbound { seq, kind: UTP_DATA, data: std.bytes.Bytes.zeroed(1200), sent: 1 })
+        s.flight += 1200
+    }
+    let future = UtpHeader { kind: UTP_STATE, id: 0, seq: 65535, ack: 3, window: 0xffffffff }
+    utp_ack(mut s, future, 10000001)
+    let stale = UtpHeader { kind: UTP_STATE, id: 0, seq: 65535, ack: 65533, window: 0 }
+    utp_ack(mut s, stale, 10000001)
+    assert s.flight == 4800 && s.remote_window == 65536 && s.duplicates == 0
+    let selective = UtpHeader { kind: UTP_STATE, id: 0, seq: 65535, ack: 65534, sack: 7, window: 0 }
+    utp_ack(mut s, selective, 10000001)
+    utp_ack(mut s, selective, 20000001)
+    assert s.flight == 1200 && s.remote_window == 0 && s.rtt == 10000000 && utp_fast_loss(s)
+    s.send[0].retries = 1
+    assert !utp_fast_loss(s)
+    let cumulative = UtpHeader { kind: UTP_STATE, id: 0, seq: 65535, ack: 2, window: 65536 }
+    utp_ack(mut s, cumulative, 30000001)
+    assert s.send.is_empty() && s.flight == 0 && s.rtt == 10000000 && s.duplicates == 0
+}
+
+test "uTP reserves receive space for gap repair and reduces the window on queue delay" {
+    let s = utp_test_state()
+    s.input = std.bytes.Bytes.zeroed(64000)
+    utp_stream_packet(mut s, UtpHeader { kind: UTP_DATA, id: 0, seq: 0 }, b"out of order packet that cannot fit while reserving room")
+    assert s.receive.len() == 1
+    let large = std.bytes.Bytes.zeroed(1200)
+    utp_stream_packet(mut s, UtpHeader { kind: UTP_DATA, id: 0, seq: 1 }, large)
+    assert s.receive.len() == 1
+    utp_stream_packet(mut s, UtpHeader { kind: UTP_DATA, id: 0, seq: 65535 }, large)
+    assert s.ack == 0 && s.receive.is_empty()
+    let before = s.congestion
+    utp_congestion(mut s, 0xfffffff0, UTP_SECOND, UTP_PAYLOAD)
+    let grew = s.congestion
+    assert grew > before
+    utp_congestion(mut s, 200000, 2 * UTP_SECOND, UTP_PAYLOAD)
+    assert s.congestion < grew
+    let reduced = s.congestion
+    utp_congestion(mut s, 200000, 121 * UTP_SECOND, UTP_PAYLOAD)
+    assert s.congestion > reduced
+}
+
+test "uTP reclaims consumed receive bytes without losing the unread tail" {
+    let s = utp_test_state()
+    s.input = std.bytes.Bytes.zeroed(65000)
+    s.input.push_bytes(b"tail")
+    s.input_at = 65000
+    assert utp_window(s) == UTP_BUFFER - 4
+    utp_append(mut s, std.bytes.Bytes.zeroed(1200))
+    assert s.input_at == 0
+    assert utp_unread(s) == 1204 && utp_window(s) == UTP_BUFFER - 1204
+    assert s.input.view_range(0, 4).eq(b"tail")
+}
+
+priv fn utp_seed_test(listener: std.os.Fd, t: Torrent, source: str) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let file = std.sys.Fs.open(source, .Read)?
+    defer std.sys.close_quiet(move file)
+    utp_seed(listener, t, file)?
+}
+
+// A separate UDP endpoint deterministically drops and duplicates selected datagrams.
+priv fn utp_relay(fd: std.os.Fd, seed: std.sys.SocketAddr) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let other = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move other)
+    let until = std.sys.Clock.now() + 20 * UTP_SECOND
+    let client: Option<std.sys.SocketAddr> = .None
+    let first_state = true
+    let lost: Option<u16> = .None
+    let recovered = false
+    let final_seq: Option<u16> = .None
+    let dropped_fin_ack = false
+    let data = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < until {
+        data.clear()
+        let .Some(from) = utp_recv(fd, mut poll, mut data, until)? else { continue }
+        let h = utp_decode(data)?
+        if client.is_none() && from != seed && h.kind == UTP_SYN { client = .Some(from) }
+        let .Some(peer) = client else { continue }
+        if from == seed {
+            if h.kind == UTP_STATE && first_state {
+                first_state = false
+                let forged = UtpHeader { kind: UTP_STATE, id: h.id, seq: utp_previous(h.seq), ack: h.ack, window: h.window }
+                utp_emit(other, peer, forged, b"")?
+                forged.id = utp_next(h.id)
+                utp_emit(fd, peer, forged, b"")?
+                let _ = std.sys.Net.send_to(fd, peer, std.bytes.Bytes.zeroed(UTP_DATAGRAM + 1))?
+                continue
+            }
+            if h.kind == UTP_DATA && data.len() >= UTP_PAYLOAD && lost.is_none() {
+                lost = .Some(h.seq)
+                continue
+            }
+            if h.kind == UTP_DATA && lost == .Some(h.seq) && !recovered {
+                recovered = true
+                let _ = std.sys.Net.send_to(fd, peer, data)?
+            }
+            if h.kind == UTP_FIN { final_seq = .Some(h.seq) }
+            let _ = std.sys.Net.send_to(fd, peer, data)?
+        } else if from == peer {
+            if h.kind == UTP_STATE && final_seq == .Some(h.ack) {
+                if dropped_fin_ack {
+                    let _ = std.sys.Net.send_to(fd, seed, data)?
+                    return recovered
+                }
+                dropped_fin_ack = true
+            } else {
+                let _ = std.sys.Net.send_to(fd, seed, data)?
+            }
+        }
+    }
+    false
+}
+
+priv fn utp_bad_seed(fd: std.os.Fd, t: Torrent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let (peer, s) = utp_accept(fd, mut poll, 65535)?
+    utp_handshake(fd, peer, mut poll, mut s, t, false)?
+    let .Some(interested) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+    assert interested.view_of().eq([2])
+    utp_write(fd, peer, mut poll, mut s, packet(1, 1), false)?
+    let .Some(request) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+    assert request.len() == 13 && request.view_of()[0] == 6 && std.bytes.load_u32_be(request, 9) == 3
+    let reply = packet(7, 12)
+    reply.push_bytes(request.view_range(1, 9))
+    reply.push_bytes(b"bad")
+    utp_write(fd, peer, mut poll, mut s, reply, false)?
+}
+
+test "uTP refuses a corrupt piece on IPv6 loopback before writing payload bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("utp-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let metadata = dir.join("source.torrent")?
+        let image = dir.join("download")?
+        std.sys.Fs.write(source, std.bytes.of_str("abc"))?
+        create(source, metadata)?
+        let t = load(metadata)?
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost_v6(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost_v6(std.sys.Net.local_port(listener)?)
+        let dest = std.sys.Fs.open(image, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move dest)
+        scope {
+            let seeder = fork { try { utp_bad_seed(listener, t)?; true } catch { Invalid {} => false, std.sys.IoError { .. } => false } }
+            let refused = try { utp_get(address, t, dest)?; false } catch { Invalid {} => true, std.sys.IoError { .. } => false }
+            assert std.tasks.Task.join_ok(move seeder)
+            assert refused
+        }
+        assert std.sys.Fs.size(dest)? == 0
+    }
+}
+
+test "uTP transfers three verified pieces after handshake and data loss on IPv4 loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("utp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let metadata = dir.join("source.torrent")?
+        let image = dir.join("download")?
+        let bytes: Vec<u8> = []
+        for i in 0..540013u64 { bytes.push((i % 251).to_u8()) }
+        std.sys.Fs.write(source, bytes)?
+        create(source, metadata)?
+        let t = load(metadata)?
+        assert t.count == 3
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let relay = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move relay)
+        let server = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(relay)?)
+        let dest = std.sys.Fs.open(image, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move dest)
+        scope {
+            let seeder = fork { utp_seed_test(listener, t, source) ?? 0 }
+            let proxy = fork { utp_relay(relay, server) ?? false }
+            let result: Option<()> = try utp_get(address, t, dest)
+            assert std.tasks.Task.join_ok(move seeder) == t.length
+            assert std.tasks.Task.join_ok(move proxy)
+            assert result.is_some()
+        }
+        assert read_range(dest, 0, t.length)?.view_of().eq(bytes)
+    }
+}
