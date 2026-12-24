@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added explicit IPv4 and IPv6 listener selection for daemon uploads. Ports without an address retain the IPv4 loopback default.
+
 - Added public and private v2 tracker jobs to the daemon. Queued magnet resolution checks truncated v2 and hybrid aliases of known private jobs.
 
 - Added public and explicitly approved private tracker seeding with periodic upload reports, graceful shutdown and optional rate limits. Private downloads now accept approval files.
