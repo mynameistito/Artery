@@ -1,0 +1,50 @@
+# Queue CLI
+
+The short commands use the same persistent queue as `arteryd`, the desktop and `bt queue`. Set `ARTERY_QUEUE` or pass `--queue ABSOLUTE_PATH` before or after the command. The option takes precedence over the environment. Use an absolute local path without dot components or a trailing separator. Windows requires a local drive path. The short commands require a queue selection even when run from inside a queue directory.
+
+Create a queue under an existing account-private parent. Queue initialization requires a new directory. On Unix, the short commands require a queue directory with no group or other access. On Windows, provision an inherited ACL for your account. Keep all parent directories under your control and avoid symlinks, junctions and shared filesystems. See [Security](../SECURITY.md).
+
+```text
+bt --queue /home/operator/private/jobs config init
+bt --queue /home/operator/private/jobs add sample.torrent 51378
+bt --queue /home/operator/private/jobs list
+bt --queue /home/operator/private/jobs status FULL_JOB_ID --json
+```
+
+| Command | Behavior |
+| --- | --- |
+| `list` | List active and saved jobs with their IDs, phases and verified bytes. |
+| `status ID` | Show the saved state and piece counts for one full lowercase ID. |
+| `add TORRENT_OR_MAGNET PEERS` | Queue public metadata. Supply one to eight comma-separated numeric peer addresses. A bare port uses IPv4 loopback. For a public magnet, `add MAGNET --dht BOOTSTRAP` authorizes [loopback discovery](protocol/magnet-discovery.md). The command returns the job ID. |
+| `pause ID`, `resume ID`, `recheck ID` | Publish a request for the next runner pass. |
+| `remove ID` | Request removal from the queue. The job directory and payload are retained. |
+| `stats` | Show job count, verified bytes, total bytes and persisted upload bytes. |
+| `config [show]` | Show the selected queue and its persisted download limit and storage policy. |
+| `config limit [BYTES_PER_SECOND]` | Read or set the download limit. Use `0` for unlimited or `32768` through `1099511627776`. The value applies on start or resume. |
+| `config storage [sparse\|reserve MAX_IMAGE_BYTES]` | Read or set the storage policy. Stop the runner before setting it. A zero image limit means unlimited. Platform support for allocation varies. |
+
+Use `--json` for one JSON value on stdout. Errors go to stderr. A successful mutation records a request and the saved phase may lag until a runner applies it. List, status and stats omit configured peers and credentials. Keep credentials in private files. Supply public magnet links without credentials or private tracker tokens. Put `--` before a positional filename beginning with a dash, after all options.
+
+## Foreground daemon
+
+```text
+bt --queue /home/operator/private/jobs daemon start --slots 2
+bt --queue /home/operator/private/jobs daemon health --json
+bt --queue /home/operator/private/jobs daemon stop --wait
+```
+
+Start stays in the foreground and runs the queue without an administrative HTTP listener or an upload listener. Run health and stop from another terminal. The queue has one runner and supports one to four download slots. Health reports whether the queue lock is held, which can briefly include offline maintenance. Stop requests cooperative shutdown. `--wait` waits up to 30 seconds for the lock to be released. Stop on an offline queue succeeds without creating a marker. The runner consumes its stop marker during normal shutdown. After a crash during shutdown, starting once may consume the pending marker and exit. Start again after it exits to run the queue.
+
+For an account-level Linux systemd service, `bt --queue /home/operator/private/jobs daemon service systemd /opt/artery/bt` prints a user unit for review. Use absolute Linux paths consisting of ASCII letters, digits, spaces, underscores, periods, hyphens and slashes. Review the saved unit with `systemd-analyze --user verify`. The command itself writes only to stdout. Use `bt daemon stop --wait` with the same queue for a cooperative shutdown. A systemd stop signals the service's own process directly. On Windows and macOS, use the foreground command with an operator-managed supervisor.
+
+## Compatibility and scripting
+
+`bt queue ROOT OP ...` keeps the positional queue path and existing output formats, including bare IDs from `add` and JSON from `list`, `status` and `stats`. `bt rpc PORT KEYFILE METHOD [PARAMS_JSON]` and `bt rpc PORT KEYFILE follow [CURSOR]` retain loopback HTTP and the daemon's permission checks. Use the key file path as the argument. See [Management API](API.md) for listener setup, key handling and mutation grants. `bt daemon start|stop SESSION.json` keeps its standalone seed-session behavior, and the standalone `recheck TORRENT FILE` and `resume TORRENT NEW_IMAGE PEERS OLD_IMAGE` forms still work.
+
+Run `bt --help` or `bt help config` for built-in usage. `bt complete [bt|help|config|daemon|queue [PREFIX]]` prints static candidates one per line. `bt complete daemon st --json` returns the corresponding JSON array. Completion reads no queue state and emits no job values or shell code.
+
+The short commands exit `0` for success, `2` for invalid options or usage, `3` for invalid input or a refused queue operation, `4` for I/O failure, and `5` for offline health, a busy runner lock on start or a shutdown wait that expired.
+
+## Local verification
+
+On Windows x64 build 26300 with Blood 0.0.22, a separate Artery `bt seed` process supplied a 540,013-byte loopback fixture to the foreground queue runner built from the same checkout. The completed image matched byte for byte after recheck and remained intact after removal. A separate `arteryd` process exercised legacy RPC with both read-only and control permissions.
