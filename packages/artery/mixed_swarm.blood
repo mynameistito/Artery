@@ -1,0 +1,76 @@
+namespace artery
+
+@derive(Copy)
+pub struct MixedTransfer {
+    pub web_pieces: u64 = 0
+    pub peer_pieces: u64 = 0
+}
+
+priv fn web_inventory(count: u64) -> Availability {
+    let bits = Vec.zeroed_u8((count + 7) / 8)
+    for byte in mut bits { byte = 255 }
+    Availability { ready: true, known: true, bits: move bits }
+}
+
+priv fn store_web_piece(seed: WebSeed, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, index: u64) -> bool needs { WebRange, std.sys.Fs } fails { std.sys.IoError } {
+    let stored = false
+    defer {
+        if !stored { progress.with { mut state => release_rarest(mut state, index) } }
+    }
+    let bytes = web_piece(seed, t, index) catch { Invalid {} => return false }
+    errdefer { progress.with { mut state => state.stopping = true } }
+    store(file, index * t.piece, bytes) catch {
+        Invalid {} => {
+            progress.with { mut state => state.stopping = true }
+            return false
+        }
+        _ => ?
+    }
+    progress.with { mut state => complete_rarest(mut state, index, bytes.len()) }
+    stored = true
+    true
+}
+
+priv fn web_worker(seed: WebSeed, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, web: Availability, lane: u64) -> u64 needs { WebRange, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    defer { progress.with { mut state => record_inventory(mut state, lane, web, false) } }
+    let count: u64 = 0
+    while true {
+        let (piece, done) = progress.with { mut state =>
+            (claim_rarest(mut state, web, lane), state.stopping || state.rarity.remaining == 0)
+        }
+        if done { break }
+        if piece is .Some(index) {
+            if !store_web_piece(seed, t, file, progress, index)? { break }
+            count += 1
+        } else {
+            // A TCP owner may release the last outstanding piece after a failure.
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+    }
+    count
+}
+
+pub fn mixed_swarm(peers: Vec<std.sys.SocketAddr>, seed: WebSeed, t: Torrent, file: std.os.Fd, move state: Progress) -> MixedTransfer needs { WebRange, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if t.restricted || peers.is_empty() || peers.len() > 7 || state.pieces.len() != t.count || !state.order.is_empty() { fail Invalid {} }
+    let reused = state.verified
+    let counts = MixedTransfer {}
+    if reused < t.count {
+        let lane = peers.len()
+        let web = web_inventory(t.count)
+        init_rarity(mut state, lane + 1)
+        record_inventory(mut state, lane, web, true)
+        let progress = std.sync.Mutex.new(move state)
+        let result: Result<u64, std.sys.IoError> = scope {
+            let tcp = fork { workers(peers, 0, t, file, progress) }
+            let web_result = try web_worker(seed, t, file, progress, web, lane)
+            let _ = std.tasks.Task.join_ok(move tcp)
+            web_result
+        }
+        let final_state = std.sync.Mutex.into_inner(move progress)
+        let fetched = result?
+        if final_state.stopping || final_state.verified != t.count { fail Invalid {} }
+        counts = MixedTransfer { web_pieces: fetched, peer_pieces: t.count - reused - fetched }
+    }
+    recheck(t, file)?
+    counts
+}

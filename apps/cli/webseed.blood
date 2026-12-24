@@ -9,19 +9,10 @@ priv fn local_seed(url: str) -> bool {
     port >= 1024 && port <= 65535 && url == "http://127.0.0.1:$port/${parts[1]}"
 }
 
-priv fn seed_base(t: artery.Torrent, url: str) -> str fails { artery.Invalid } {
-    if t.restricted || url.len() > 2048 || url.contains("@") || url.contains("?") || url.contains("#") || url.contains("\\") { fail artery.Invalid {} }
-    if !url.starts_with("http://") && !url.starts_with("https://") { fail artery.Invalid {} }
-    if !url.ends_with("/") {
-        if t.files.len() > 1 || artery.field(t.info, "files")?.is_some() { fail artery.Invalid {} }
-        return url.clone()
-    }
-    let span = artery.string_field(t.info, "name")?
-    let name = t.info.to_str_range(span.start, span.end) catch { std.Malformed { .. } => fail artery.Invalid {} }
-    if !artery.safe_component(name) { fail artery.Invalid {} }
-    let base = url.clone()
-    std.enc.push_percent_bytes(mut base, name, .Component)
-    base
+priv fn approved_web_seed(t: artery.Torrent, url: str) -> artery.WebSeed fails { artery.Invalid } {
+    let seed = artery.web_seed(t, url)?
+    let _ = http.parse_url(url) catch { http.BadUrl { .. } => fail artery.Invalid {} }
+    seed
 }
 
 priv fn read_http(url: str, start: u64, size: u64, total: u64) -> Vec<u8> needs { http.Client } fails { artery.Invalid } {
@@ -40,42 +31,22 @@ priv fn read_http(url: str, start: u64, size: u64, total: u64) -> Vec<u8> needs 
     move reply.body
 }
 
+priv layer WebRangeHttp: artery.WebRange needs { http.Client } {
+    fn read(url: str, start: u64, size: u64, total: u64) -> Vec<u8> fails { artery.Invalid } {
+        read_http(url, start, size, total)?
+    }
+}
+
 priv fn webseed(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { artery.Invalid, std.sys.IoError } {
     let t = artery.load(args[1])?
-    let base = seed_base(t, args[3])?
-    let multi = t.files.len() > 1 || artery.field(t.info, "files")?.is_some()
+    let source = approved_web_seed(t, args[3])?
     let dest = std.sys.Fs.open(args[2], .ReadWriteCreateNew)?
     defer std.sys.close_quiet(move dest)
-    let cursor: u64 = 0
-    for i in 0..t.count {
-        let offset = i * t.piece
-        let size = artery.piece_size(t, i)?
-        let bytes = std.bytes.Bytes.zeroed(size)
-        if !multi {
-            let data = read_http(base, offset, size, t.length)?
-            bytes.copy_from_slice(0, data, 0, size)
-        } else {
-            while cursor < t.files.len() {
-                let file = t.files[cursor]
-                if file.offset >= offset + size { break }
-                let end = file.offset + file.length
-                if !file.padding && file.length > 0 && end > offset {
-                    let url = base.clone()
-                    for part in file.path {
-                        url.push("/")
-                        std.enc.push_percent_bytes(mut url, part, .Component)
-                    }
-                    let start = std.num.max(offset, file.offset)
-                    let n = std.num.min(end, offset + size) - start
-                    let data = read_http(url, start - file.offset, n, file.length)?
-                    bytes.copy_from_slice(start - offset, data, 0, n)
-                }
-                if end > offset + size { break }
-                cursor += 1
-            }
+    provide { WebRangeHttp } {
+        for i in 0..t.count {
+            let bytes = artery.web_piece(source, t, i)?
+            artery.store(dest, i * t.piece, bytes)?
         }
-        artery.verify(t, i, bytes)?
-        artery.store(dest, offset, bytes)?
     }
     artery.recheck(t, dest)?
     std.sys.Stdio.write_out("Verified ${artery.payload_size(t)} bytes\n")?
