@@ -5,7 +5,7 @@ priv enum Screen { Transfers, Inspector, Preferences, Activity, AddTransfer, Cre
 
 priv enum Msg {
     Start, Pump, Tick(u64), Navigate(Screen), Theme(bool), SystemTheme, Density(bool), ShowColumn(Column, bool), Graph(bool),
-    BackFromPreferences, ResetPreferences, RetryPreferences, Notify(bool),
+    BackFromPreferences, ResetPreferences, RetryPreferences, Notify(bool), Tray(bool), NativeNotify(bool),
     Path(str), BrowseTorrent, TorrentPicked(PickerResult), File(str), Inspect, CancelInspect, Root(str), Search(str), Filter(str), Limit(str),
     Open, Create, Action(str), SaveLimit, DetailsTab(DetailTab), CloseFiles, SaveFiles, CycleRank(u64), Sort(Column), Select(str),
     IntakeMode(IntakeKind), IntakePath(str), MagnetUri(str), PeerMode(PeerSource), PeerList(str), Bootstrap(str),
@@ -27,6 +27,10 @@ priv struct State {
     pref_write: PreferenceWrite = PreferenceWrite {}
     prefs_back: Screen = .Transfers
     announcement: str = ""
+    native_notice: Option<CompletionNotice> = .None
+    native_notice_armed: bool = false
+    clear_native_notice: bool = false
+    tray_unavailable: bool = false
     display_face: u8 = ui.FACE_SEMIBOLD
     screen: Screen = .Transfers
     intake: IntakeForm = IntakeForm {}
@@ -100,13 +104,17 @@ priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) 
     }
     match move result.outcome {
         .Queue(snapshot, note) => {
-            if s.prefs.notify && result.kind == .Refresh {
-                let finished = completion_count(s.queue, snapshot)
-                if finished > 0 {
-                    let message = if finished == 1 { "A transfer finished." } else { "$finished transfers finished." }
-                    s.announcement = message.clone()
-                    s.queue.note = move message
+            let finished = observe_completions(mut s.queue, snapshot, result.kind == .Refresh)
+            if finished > 0 && s.prefs.notify {
+                let message = if finished == 1 { "A transfer finished." } else { "$finished transfers finished." }
+                s.announcement = message.clone()
+                s.queue.note = move message
+            }
+            if native_notices_enabled(s) {
+                if s.native_notice_armed && finished > 0 {
+                    s.native_notice = .Some(if finished == 1 { .One } else { .Several })
                 }
+                s.native_notice_armed = true
             }
             apply_snapshot(mut s.queue, move snapshot)
             s.queue.watching = true
@@ -287,6 +295,18 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .RetryPreferences => s.pref_write.retry = true
         .Notify(enabled) => s.prefs.notify = enabled
+        .Tray(enabled) => {
+            if s.native_options && s.prefs.tray != enabled {
+                s.prefs.tray = enabled
+                reset_native_notices(mut s)
+            }
+        }
+        .NativeNotify(enabled) => {
+            if s.native_options && s.prefs.tray && s.prefs.native_notify != enabled {
+                s.prefs.native_notify = enabled
+                reset_native_notices(mut s)
+            }
+        }
         .Theme(light) => {
             s.prefs.follow_system = false
             s.prefs.light = light
@@ -341,6 +361,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Root(path) => {
             if s.queue.root == path { return }
             cancel(mut s)
+            reset_native_notices(mut s)
             s.queue = QueueView { root: move path, show_graph: s.prefs.show_graph, sort: s.prefs.sort, descending: s.prefs.descending }
             s.intake = IntakeForm {}
             s.history = History {}
@@ -527,7 +548,7 @@ priv fn drive(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, inbox: std.s
     move cmds
 }
 
-priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Completion>, epoch: std.sync.Atomic<u64>, progress: std.sync.Atomic<u64>) -> bool needs { ui.WindowHost, TorrentPicker, WindowsAppearance, std.Unsafe, std.sys.Clock } {
+priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Completion>, epoch: std.sync.Atomic<u64>, progress: std.sync.Atomic<u64>) -> bool needs { ui.WindowHost, TorrentPicker, DesktopTray, WindowsAppearance, std.Unsafe, std.sys.Clock } {
     let scene = ui.Scene.new<Msg>(1120.0, 780.0)
     ui.dispatch_with(mut scene, mut s, .Start, draw) { mut s, move msg, move cmds =>
         drive(mut s, move msg, move cmds, inbox, outbox, epoch, progress)
@@ -535,6 +556,8 @@ priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Req
     let empty = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
     let events = std.buf.filled<ui.engine.HostEvent>(32, empty)
     let last_theme_read = std.sys.Clock.now()
+    let tray = TraySession {}
+    defer tray_close(mut tray)
     loop {
         let frame = scene.step_host_with(s, mut sh, draw)
         let active = scene.wants_frame()
@@ -548,6 +571,7 @@ priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Req
             drive(mut s, move msg, move cmds, inbox, outbox, epoch, progress)
         }
         if !open { return true }
+        if tray_step(mut tray, mut s, std.sys.Clock.now()) { scene.invalidate() }
         if resolve_picker(mut s) is .Some(result) {
             if result is .DirectoryLost { return false }
             ui.dispatch_with(mut scene, mut s, .TorrentPicked(move result), draw) { mut s, move msg, move cmds =>
@@ -573,7 +597,7 @@ priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Req
     }
 }
 
-priv fn run_desktop(mut s: State, prefs_dir: str) -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, TorrentPicker, WindowsAppearance, std.Unsafe } {
+priv fn run_desktop(mut s: State, prefs_dir: str) -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, TorrentPicker, DesktopTray, WindowsAppearance, std.Unsafe } {
     restore_preferences(mut s, prefs_dir)
     if s.native_options && s.prefs.follow_system { s.system_light = system_light() }
     let sh = ui.Window.open(1120.0, 780.0, "Artery", if desktop_light(s) { .Light } else { .Dark }, ui.SurfaceMode.Standard {})
@@ -607,6 +631,14 @@ priv layer TorrentPicker.Live: TorrentPicker needs { WindowsPicker, std.Unsafe }
     fn select() -> PickerResult { select_windows_torrent() }
 }
 
+priv layer DesktopTray.Live: DesktopTray needs { WindowsTray, std.Unsafe } {
+    fn open() -> Option<TrayWindow> { open_windows_tray() }
+    fn sync(window: TrayWindow, status: TrayStatus, registered: bool) -> bool { sync_windows_tray(window, status, registered) }
+    fn notify(window: TrayWindow, notice: CompletionNotice) { update_windows_notice(window, .Some(notice)) }
+    fn clear(window: TrayWindow) { update_windows_notice(window, .None) }
+    fn close(window: TrayWindow) { close_windows_tray(window) }
+}
+
 pub fn main() -> u8 needs { std.sys.Env } {
     let native_options = native_desktop_options()
     let defaults = Preferences { follow_system: native_options }
@@ -619,7 +651,7 @@ pub fn main() -> u8 needs { std.sys.Env } {
         if args.len() > 1 { s.file = args[1].clone() }
     }
     let prefs_dir = preferences_directory()
-    provide { ui.WindowHost, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, WindowsAppearance, WindowsPicker, std.Unsafe } {
-        provide { TorrentPicker.Live } { run_desktop(mut s, prefs_dir) }
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, WindowsAppearance, WindowsPicker, WindowsTray, std.Unsafe } {
+        provide { TorrentPicker.Live, DesktopTray.Live } { run_desktop(mut s, prefs_dir) }
     }
 }

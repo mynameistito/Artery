@@ -1,0 +1,172 @@
+namespace desktop
+
+@derive(Copy, Eq)
+priv enum TrayCall { Open, Sync(TrayStatus, bool), Notify(CompletionNotice), Clear, Close }
+
+priv struct TrayTrace {
+    calls: Vec<TrayCall> = []
+    shell_ready: bool = true
+}
+
+priv layer DesktopTray.Fake(trace: std.sync.Mutex<TrayTrace>): DesktopTray {
+    fn open() -> Option<TrayWindow> {
+        trace.with { mut t => t.calls.push(.Open) }
+        .Some(TrayWindow { raw: 1 })
+    }
+    fn sync(_window: TrayWindow, status: TrayStatus, registered: bool) -> bool {
+        trace.with { mut t =>
+            t.calls.push(.Sync(status, registered))
+            t.shell_ready
+        }
+    }
+    fn notify(_window: TrayWindow, notice: CompletionNotice) { trace.with { mut t => t.calls.push(.Notify(notice)) } }
+    fn clear(_window: TrayWindow) { trace.with { mut t => t.calls.push(.Clear) } }
+    fn close(_window: TrayWindow) { trace.with { mut t => t.calls.push(.Close) } }
+}
+
+priv fn tray_job(id: str, phase: str, revision: u64) -> artery.Status {
+    let progress: u64 = if phase == "complete" { 1 } else { 0 }
+    artery.Status { id: id.clone(), name: "A private transfer", phase: phase.clone(), revision, bytes: progress, total: 1, verified: progress, pieces: 1 }
+}
+
+priv fn tray_snapshot(mut s: State, kind: WorkKind, move jobs: Vec<artery.Status>, online: bool) {
+    let labels: Vec<artery.Labels> = []
+    let uploads: Vec<Option<u64>> = []
+    for _ in jobs { labels.push(artery.Labels {}); uploads.push(.None) }
+    let snapshot = Snapshot { jobs: move jobs, labels: move labels, uploads: move uploads, online, limit: .None, at: 0 }
+    let cmds = ui.Cmds.new<Msg>()
+    let epoch = s.epoch
+    complete(mut s, Completion { epoch, kind, outcome: .Queue(move snapshot, "") }, mut cmds)
+}
+
+test "desktop tray registers only when enabled, recovers the icon without replay, and releases it" {
+    let trace = std.sync.Mutex.new(TrayTrace {})
+    defer { let _ = std.sync.Mutex.into_inner(move trace) }
+    exercise_tray(trace)
+}
+
+priv fn exercise_tray(trace: std.sync.Mutex<TrayTrace>) {
+    let s = State { native_options: true }
+    let tray = TraySession {}
+    let cmds = ui.Cmds.new<Msg>()
+    provide { DesktopTray.Fake(trace) } {
+        let _ = tray_step(mut tray, mut s, 0)
+        assert trace.with { mut t => t.calls.is_empty() }
+        update(mut s, .Tray(true), mut cmds)
+        let _ = tray_step(mut tray, mut s, 1)
+        assert !s.tray_unavailable
+        update(mut s, .NativeNotify(true), mut cmds)
+        tray_snapshot(mut s, .Open, [tray_job("one", "downloading", 1)], true)
+        let _ = tray_step(mut tray, mut s, 2)
+        tray_snapshot(mut s, .Refresh, [tray_job("one", "complete", 1)], true)
+        let _ = tray_step(mut tray, mut s, 3)
+
+        trace.with { mut t => t.shell_ready = false }
+        assert tray_step(mut tray, mut s, 2 + TRAY_CHECK_PERIOD)
+        assert s.tray_unavailable
+        s.native_notice = .Some(.Several)
+        let _ = tray_step(mut tray, mut s, 3 + TRAY_CHECK_PERIOD)
+        trace.with { mut t => t.shell_ready = true }
+        assert tray_step(mut tray, mut s, 2 + TRAY_CHECK_PERIOD * 2)
+        assert !s.tray_unavailable && s.native_notice.is_none()
+
+        update(mut s, .NativeNotify(false), mut cmds)
+        s.native_notice = .Some(.Several)
+        let _ = tray_step(mut tray, mut s, 3 + TRAY_CHECK_PERIOD * 2)
+        update(mut s, .Tray(false), mut cmds)
+        let _ = tray_step(mut tray, mut s, 4 + TRAY_CHECK_PERIOD * 2)
+        tray_close(mut tray)
+    }
+    let calls = trace.with { mut t => std.mem.take(mut t.calls) }
+    assert calls == [TrayCall.Open, .Sync(.NoQueue, false), .Clear, .Sync(.QueueOpen, true), .Clear, .Notify(.One), .Sync(.QueueOpen, true), .Sync(.QueueOpen, false), .Clear, .Close]
+}
+
+test "desktop tray observes new verified completions once and suppresses baselines, rechecks and root changes" {
+    let s = State { native_options: true, prefs: Preferences { tray: true, native_notify: true } }
+    let cmds = ui.Cmds.new<Msg>()
+    tray_snapshot(mut s, .Open, [tray_job("old", "complete", 1), tray_job("recheck", "checking", 2)], true)
+    assert s.native_notice.is_none()
+    tray_snapshot(mut s, .Refresh, [tray_job("old", "downloading", 2), tray_job("recheck", "complete", 2)], true)
+    assert s.native_notice.is_none()
+    tray_snapshot(mut s, .Refresh, [tray_job("a", "downloading", 1), tray_job("b", "retrying", 1), tray_job("c", "downloading", 1), tray_job("old", "complete", 2)], true)
+    assert s.native_notice.is_none()
+    let invalid = tray_job("c", "complete", 1)
+    invalid.verified = 0
+    tray_snapshot(mut s, .Refresh, [tray_job("a", "complete", 1), tray_job("b", "complete", 1), move invalid], true)
+    assert std.mem.take(mut s.native_notice) == .Some(CompletionNotice.Several)
+    tray_snapshot(mut s, .Refresh, [tray_job("a", "complete", 1), tray_job("b", "complete", 1)], true)
+    assert s.native_notice.is_none()
+
+    tray_snapshot(mut s, .Refresh, [tray_job("a", "downloading", 2), tray_job("new", "downloading", 1)], true)
+    tray_snapshot(mut s, .Refresh, [tray_job("a", "complete", 2), tray_job("new", "complete", 1)], true)
+    assert s.native_notice == .Some(CompletionNotice.One)
+    update(mut s, .Root("other"), mut cmds)
+    assert s.native_notice.is_none() && s.clear_native_notice
+    tray_snapshot(mut s, .Open, [tray_job("new", "complete", 1)], true)
+    assert s.native_notice.is_none()
+}
+
+test "desktop tray uses a new baseline after enabling notices and suppresses stale workers and queue errors" {
+    let s = State { native_options: true, prefs: Preferences { tray: true } }
+    let cmds = ui.Cmds.new<Msg>()
+    tray_snapshot(mut s, .Open, [tray_job("one", "downloading", 1)], true)
+    update(mut s, .NativeNotify(true), mut cmds)
+    tray_snapshot(mut s, .Refresh, [tray_job("one", "complete", 1), tray_job("two", "downloading", 1)], true)
+    assert s.native_notice.is_none()
+    s.queue.read_error = "Could not read queue."
+    tray_snapshot(mut s, .Refresh, [tray_job("two", "complete", 1), tray_job("three", "downloading", 1)], true)
+    assert s.native_notice.is_none()
+    update(mut s, .Root("other"), mut cmds)
+    complete(mut s, Completion { epoch: 0, kind: .Refresh, outcome: .Error("A stale failure") }, mut cmds)
+    assert s.queue.read_error.is_empty() && !s.native_notice_armed
+    update(mut s, .ResetPreferences, mut cmds)
+    assert !s.prefs.tray && !s.prefs.native_notify && !s.prefs.notify
+    let older = decode_preferences("${PREFERENCES_VERSION}{\"notify\":true}")?
+    assert older.notify && !older.tray && !older.native_notify
+}
+
+test "desktop tray prepares terminated private Windows messages with the x64 SDK layout" {
+    assert std.mem.size_of<NotifyIconData>() == 976 && std.mem.align_of<NotifyIconData>() == 8
+    let window = TrayWindow { raw: 7 }
+    let data = completion_balloon(window, .Some(.One))
+    assert data.header.size == 976 && data.header.owner == 7 && data.header.id == 1 && data.header.callback_message == 0
+    assert data.info_flags == NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME
+    assert data.header.flags == NIF_INFO | NIF_REALTIME
+    assert data.title[0..7].eq([65u16, 114, 116, 101, 114, 121, 0])
+    assert data.info[0..21].eq(std.utf16.utf8_to_utf16("A transfer finished.\0"))
+    let several = completion_balloon(window, .Some(.Several))
+    assert several.info[0..20].eq(std.utf16.utf8_to_utf16("Transfers finished.\0"))
+    let clear = completion_balloon(window, .None)
+    assert clear.header.flags == NIF_INFO && clear.info[0] == 0
+}
+
+test "desktop tray x64 field offsets match the Windows SDK" {
+    assert std.mem.size_of<NotifyIconData>() == 976 && std.mem.align_of<NotifyIconData>() == 8
+    let tip = std.mem.size_of<NotifyIconHeader>()
+    let info = tip + std.mem.size_of<[u16; 128]>() + 2 * std.mem.size_of<u32>()
+    let version = info + std.mem.size_of<[u16; 256]>()
+    let title = version + std.mem.size_of<u32>()
+    let flags = title + std.mem.size_of<[u16; 64]>()
+    let icon = flags + std.mem.size_of<u32>() + std.mem.size_of<[u32; 4]>()
+    assert tip == 40 && info == 304 && version == 816 && title == 820 && flags == 948 && icon == 968
+    if std.os.target() is .Windows {
+        provide { WindowsPicker, std.Unsafe } {
+            let .Some(memory) = WindowsPicker.allocate(0x0040, std.ffi.CSize.from_u64(tip)) else { assert false; return }
+            defer { let _ = WindowsPicker.free(memory) }
+            let data = completion_balloon(TrayWindow { raw: 7 }, .Some(.One))
+            tray_tip(mut data, .QueueOpen)
+            data.header.icon = 9
+            data.version = 4
+            data.balloon_icon = 11
+            let raw = memory.raw()
+            std.ffi.MutPtr.from_raw<NotifyIconHeader>(raw).write(data.header)
+            assert std.ffi.Ptr.from_raw<u32>(raw).read() == 976
+            assert std.ffi.Ptr.from_raw<u64>(raw + 8).read() == 7
+            assert std.ffi.Ptr.from_raw<u32>(raw + 16).read() == 1
+            assert std.ffi.Ptr.from_raw<u32>(raw + 20).read() == NIF_SHOWTIP | NIF_TIP
+            assert std.ffi.Ptr.from_raw<u64>(raw + 32).read() == 9
+            assert data.tip[0] == 65 && data.info[0] == 65 && data.title[0] == 65
+            assert data.version == 4 && data.info_flags == 145 && data.balloon_icon == 11
+        }
+    }
+}
