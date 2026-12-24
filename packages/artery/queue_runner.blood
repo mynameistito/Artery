@@ -17,7 +17,7 @@ priv fn monitor(root: str, path: str, mut record: Status, progress: std.sync.Mut
     }
 }
 
-priv fn run_job(root: str, path: str, job: Job, mut record: Status) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
     if job.id != record.id { fail Invalid {} }
     record.revision = job.revision
     if job.action == "pause" || job.action == "remove" {
@@ -34,7 +34,7 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status) needs { std.
     if !(stat.kind is .File) || stat.nlink != 1 || stat.len > t.length { fail Invalid {} }
     let state = empty_progress(t)
     state.order = pick_order(t, priorities(root, job.id)?)?
-    state.limit = download_limit(root)?
+    state.limit = download_limit(root)? / slots
     record.phase = "checking"
     record.total = t.length
     record.pieces = state.pieces.len()
@@ -76,44 +76,31 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status) needs { std.
     record.verified = result.verified
     record.bytes = result.bytes
     if record.phase == "error" || interrupted(root, path, job.revision)? { return }
-    if !selected_ready(result) { fail Invalid {} }
+    if !selected_ready(result) { record.phase = "unavailable"; return }
     if record.verified != record.pieces { record.phase = "selected"; return }
     recheck(t, file)?
     record.phase = "complete"
 }
 
 pub fn queue_tick(root: str) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
-    let jobs = queue_list(root)?
-    for record in mut jobs {
-        if record.phase == "damaged" { continue }
-        if std.sys.Fs.exists(std.path.join(root, "stop"))? { return }
-        let path = folder(root, record.id)?
-        let pending: Option<Job> = try job_at(path)
-        let .Some(job) = pending else {
-            if record.phase != "error" {
-                record.phase = "error"
-                publish(path, record)?
-            }
-            continue
-        }
-        if job.revision == record.revision && record.phase != "checking" && record.phase != "downloading" { continue }
-        run_job(root, path, job, mut record) catch {
-            Invalid {} => record.phase = "error"
-            std.sys.IoError { .. } => record.phase = "error"
-        }
-        publish(path, record)?
-    }
+let schedule = std.sync.Mutex.new(scheduler(1))
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    scan_jobs(root, schedule)?
 }
 
 pub fn run_queue(root: str) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    run_parallel(root, 1)?
+}
+
+pub fn run_parallel(root: str, slots: u64) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    if slots == 0 || slots > 4 { fail Invalid {} }
     check_root(root)?
     let lock = std.sys.Fs.open(std.path.join(root, "daemon.lock"), .ReadWriteCreateNoFollow)?
     defer std.sys.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
-    while !std.sys.Fs.exists(std.path.join(root, "stop"))? {
-        queue_tick(root)?
-        std.tasks.sleep(std.time.millis(400)) catch { std.tasks.Cancelled {} => return }
-    }
+    let schedule = std.sync.Mutex.new(scheduler(slots))
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    if !run_lanes(root, schedule, slots) { fail Invalid {} }
     let marker = std.path.join(root, "stop")
     if read_record(marker)? != "" { fail Invalid {} }
     std.sys.Fs.remove(marker)?

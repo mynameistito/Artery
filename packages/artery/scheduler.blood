@@ -1,0 +1,117 @@
+namespace artery
+
+priv struct Retry {
+    revision: u64
+    attempt: u64
+    due: u64
+}
+
+priv struct Scheduler {
+    active: std.BTreeSet<str>
+    retries: std.BTreeMap<str, Retry>
+    stopping: bool = false
+    slots: u64
+}
+
+priv fn scheduler(slots: u64) -> Scheduler {
+    Scheduler { active: std.BTreeSet.new(), retries: std.BTreeMap.new(), slots }
+}
+
+priv fn claim_job(mut schedule: Scheduler, id: str) -> bool {
+    if schedule.stopping || schedule.active.len() >= schedule.slots || schedule.active.contains(id) { return false }
+    let _ = schedule.active.insert(id.clone())
+    true
+}
+
+priv fn ready_job(mut schedule: Scheduler, job: Job, record: Status, now: u64) -> bool {
+    if job.revision != record.revision {
+        let _ = schedule.retries.remove(job.id)
+        return true
+    }
+    if record.phase == "retrying" {
+        if schedule.retries.get_cloned(job.id) is .Some(retry) {
+            return retry.revision != job.revision || now >= retry.due
+        }
+        return true
+    }
+    record.phase == "checking" || record.phase == "downloading"
+}
+
+priv fn failed_attempt(mut schedule: Scheduler, job: Job, now: u64) -> str {
+    let attempt: u64 = 1
+    if schedule.retries.get_cloned(job.id) is .Some(last) {
+        if last.revision == job.revision { attempt = last.attempt + 1 }
+    }
+    if attempt > 3 {
+        let _ = schedule.retries.remove(job.id)
+        return "error"
+    }
+    let delay = 2000000000u64 << ((attempt - 1) * 2).to_u8()
+    schedule.retries.insert(job.id.clone(), Retry { revision: job.revision, attempt, due: now + delay })
+    "retrying"
+}
+
+priv fn process_job(root: str, id: str, schedule: std.sync.Mutex<Scheduler>) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let path = folder(root, id)?
+    // Another worker may have finished since the directory snapshot.
+    let record = status(root, id)?
+    let pending: Option<Job> = try job_at(path)
+    let .Some(job) = pending else {
+        if record.phase != "error" {
+            record.phase = "error"
+            publish(path, record)?
+        }
+        return
+    }
+    if job.id != id { fail Invalid {} }
+    let now = std.sys.Clock.now()
+    if !schedule.with({ mut s => ready_job(mut s, job, record, now) }) { return }
+    let slots = schedule.with { mut s => s.slots }
+    run_job(root, path, job, mut record, slots) catch {
+        Invalid {} => record.phase = "error"
+        std.sys.IoError { .. } => record.phase = "error"
+    }
+    if record.phase == "unavailable" {
+        let finished = std.sys.Clock.now()
+        record.phase = schedule.with { mut s => failed_attempt(mut s, job, finished) }
+    } else {
+        schedule.with { mut s => let _ = s.retries.remove(id) }
+    }
+    publish(path, record)?
+}
+
+priv fn scan_jobs(root: str, schedule: std.sync.Mutex<Scheduler>) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let jobs = queue_list(root)?
+    for record in jobs {
+        if record.phase == "damaged" { continue }
+        if std.sys.Fs.exists(std.path.join(root, "stop"))? { return }
+        if !schedule.with({ mut s => claim_job(mut s, record.id) }) { continue }
+        defer { schedule.with { mut s => let _ = s.active.remove(record.id) } }
+        process_job(root, record.id, schedule)?
+    }
+}
+
+priv fn run_lane(root: str, schedule: std.sync.Mutex<Scheduler>) -> bool needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    while !schedule.with({ mut s => s.stopping }) {
+        let result: Option<bool> = try {
+            if std.sys.Fs.exists(std.path.join(root, "stop"))? { true }
+            else { scan_jobs(root, schedule)?; false }
+        }
+        let .Some(stop) = result else {
+            schedule.with { mut s => s.stopping = true }
+            return false
+        }
+        if stop { break }
+        std.tasks.sleep(std.time.millis(400)) catch { std.tasks.Cancelled {} => return false }
+    }
+    true
+}
+
+priv fn run_lanes(root: str, schedule: std.sync.Mutex<Scheduler>, count: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    if count == 1 { return run_lane(root, schedule) }
+    scope {
+        let task = fork { run_lane(root, schedule) }
+        let others = run_lanes(root, schedule, count - 1)
+        std.tasks.Task.join_ok(move task) && others
+    }
+}
