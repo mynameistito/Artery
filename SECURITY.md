@@ -5,9 +5,9 @@
 ## Inputs and resources
 
 - Bencode is capped at 8 MiB, 100,000 values and depth 48. Magnets are limited to 8 KiB. Piece size is capped at 16 MiB and count at 400,000. Files are limited to 10,000. Malformed layers, duplicate dictionary keys and invalid path components are rejected.
-- Peer frames are checked before allocation. Requests are at most 16 KiB. Up to eight peers may own one piece each. Verified bytes are synced before reporting progress. Idle waits do not protect against slow trickle input or blocked sends. There is no absolute session deadline, or guaranteed prompt cancellation.
+- Peer frames are checked before allocation. Requests are at most 16 KiB. Up to eight peers may own one piece each. Verified bytes are synced before reporting progress. Peer reads share a ten-second frame deadline. Nonblocking writes bound writable waits. There is no absolute session deadline, or guaranteed prompt cancellation.
 - Private torrents are refused for network sessions. Do not supply private identifiers in magnets. A metadata request reveals its identifier before the private flag can be learned.
-- Plain peer traffic and tracker requests disclose identifiers. Bare ports use IPv4 loopback. A numeric bind address can expose the seeder externally. Anyone who reaches it and knows the hash can request data. No analytics or mandatory telemetry.
+- Plain peer traffic and tracker requests disclose identifiers. Bare ports use IPv4 loopback. A numeric bind address can expose the seeder externally. Anyone who reaches it and knows the hash can request data. Local discovery broadcasts the hash via IPv4 multicast. Peer exchange can lead to additional connections within the permitted address scope. Enable these only on trusted networks. No analytics or mandatory telemetry.
 
 ## Trust decisions
 

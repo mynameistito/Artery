@@ -62,9 +62,9 @@ $id = ./bt.exe queue jobs add sample.torrent 51378
 ./arteryd.exe queue jobs
 ```
 
-In another console open `./Artery.exe queue jobs` and click Open to enable polling. Or use `./bt.exe queue jobs list`, `stats`, `health`, `status $id`, `pause $id`, `resume $id`, `recheck $id`, `labels $id` or `remove $id`. The daemon processes one job at a time. Failed jobs need an explicit resume. Removal retains the image in `jobs/ID/payload` and adding the same torrent again rechecks that image. Use `./bt.exe queue jobs stop` for graceful shutdown. Start the daemon again to continue interrupted jobs. Closing the desktop does not stop the daemon.
+In another console open `./Artery.exe queue jobs` and click Open to enable polling. Or use `./bt.exe queue jobs list`, `stats`, `health`, `status $id`, `pause $id`, `resume $id`, `recheck $id`, `labels $id` or `remove $id`. Use `arteryd queue jobs 2` for two concurrent downloads (default 1, maximum 4). Incomplete peer transfers retry after 2, 8 and 32 seconds. Restarting resets the retry timer. Resume jobs in the error state explicitly. Removal retains the image in `jobs/ID/payload` and adding the same torrent again rechecks that image. Use `./bt.exe queue jobs stop` for graceful shutdown. Start the daemon again to continue interrupted jobs. Closing the desktop does not stop the daemon.
 
-Choose **Bandwidth** in the desktop or run `bt queue jobs limit 262144` to cap aggregate requested payload bytes per second across the next download's workers. Omit the value to read the setting. Use 0 for unlimited or a value from 32,768 to 1,099,511,627,776. The setting applies on start or resume. `arteryd session.json 262144` caps uploads in a seed service. Limits exclude protocol overhead and standalone get or seed commands.
+Choose **Bandwidth** in the desktop or run `bt queue jobs limit 262144` to cap aggregate requested payload bytes per second across configured slots. Each slot gets an equal share, even when another is idle. Omit the value to read the setting. Use 0 for unlimited or a value from 32,768 to 1,099,511,627,776. The setting applies on start or resume. `arteryd session.json 262144` caps uploads in a seed service. Limits exclude protocol overhead and standalone get or seed commands.
 
 ## File trees and priorities
 
@@ -76,7 +76,16 @@ In the desktop, open **Files** and click each rank to cycle through Normal, High
 
 See [local JSON-RPC and MCP](docs/API.md) for management permissions. CLI exit codes are 0 for success, 2 for usage or refused mode, 3 for invalid input or protocol failure and 4 for I/O errors.
 
+## Optional peer discovery
+
+- Start `bt local-get sample.torrent copy.bin 127.0.0.1` before running `bt local-seed sample.torrent payload.bin 127.0.0.1:51378` in another terminal. The seed announces once. The receiver listens for up to 30 seconds.
+- `bt pex-get sample.torrent copy.bin 51378` requests an initial peer list from a peer supporting the exchange extension. Use a controlled peer. Both modes reject private torrents.
+
 ## Persistent seeding
+
+To share completed queue jobs on loopback while downloading, run `arteryd queue jobs 2 51381 1000 524288`. This configures two download slots, one upload connection on port 51381, a per-job ratio of 1.000 and an upload cap of 512 KiB/s. Omit the port and later arguments to disable sharing. Ratio units are thousandths (0 means unlimited, maximum 1000000). The optional upload limit defaults to unlimited. Requests must fit the remaining quota.
+
+Read saved totals with `bt queue jobs uploaded ID` or `bt queue jobs stats`. The desktop displays the ratio to currently verified bytes. Statistics update after disconnect. After a crash the cap can include reserved bytes absent from the displayed total.
 
 Save the following as session.json in a directory writable only by the operator. Relative paths resolve against the process working directory.
 

@@ -1,5 +1,13 @@
 # Local interoperability
 
+## Queue recovery and sharing
+
+On Windows, three synthetic jobs of 800,007 to 800,009 bytes shared two download slots with a 524,288 B/s aggregate cap. One peer started late. Its job switched to retrying, the other two made progress and all three outputs matched their sources.
+
+The Linux workflow starts a two-slot queue before its peer comes online, waits for retrying, brings up the seed and retrieves a 700,013-byte hybrid image from the queue's loopback listener. It compares bytes, checks the persisted upload count and requires exit 3 with no output data on a second download at ratio 1.0. The commands passed locally under WSL2. Windows also passed a separate live upload, pause and forced restart exercise. These runs used independent Artery processes. Cross-client PEX and local discovery remain unverified.
+
+## External clients
+
 Tested on Windows 11 Pro x64. The deterministic 700,013-byte fixture was filled by PowerShell 7.6.11 using System.Random with seed 42 and NextBytes on a byte array. It has SHA-256 `b90b26ff2e03502747cd829037250f934dbc23a154c1fc5a6ee5156c459ba440`. The generated torrent has BTIH `04fae74002612ec2660025844e49f7821565829a` and three pieces.
 
 1. Generate the fixture as payload.bin in a new test directory and run the README create command.

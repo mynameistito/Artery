@@ -8,7 +8,7 @@ Shallow clones were inspected outside the application repository. Reproduce each
 | [Blood v0.0.22](https://github.com/anomalyco/blood/tree/0d07ddcf89721ce27cff19f8a346029fc0f28937) | 0d07ddcf89721ce27cff19f8a346029fc0f28937 | Build and UI package source, examples and ABI test |
 | [qBittorrent](https://github.com/qbittorrent/qBittorrent/tree/a423f85fc6eac2907716615091979cdde6aa3d3e) | a423f85fc6eac2907716615091979cdde6aa3d3e | Session settings, privacy, resume and profile behavior |
 | [libtorrent](https://github.com/arvidn/libtorrent/tree/f842b09db3a9720120d9bb7f3c053cdc3bf31939) | f842b09db3a9720120d9bb7f3c053cdc3bf31939 | torrent_info.cpp info-section hashing and v1/v2 distinctions |
-| [BEP sources](https://github.com/bittorrent/bittorrent.org/tree/7b7b41f46d57ff1d1cb1e24ed6e9bacfbf958c06) | 7b7b41f46d57ff1d1cb1e24ed6e9bacfbf958c06 | Normative protocol source, particularly 3, 5, 6, 7, 9, 10, 12, 15, 19, 23, 27, 42, 43, 47 and 52 |
+| [BEP sources](https://github.com/bittorrent/bittorrent.org/tree/7b7b41f46d57ff1d1cb1e24ed6e9bacfbf958c06) | 7b7b41f46d57ff1d1cb1e24ed6e9bacfbf958c06 | Normative protocol source, particularly 3, 5, 6, 7, 9, 10, 11, 12, 14, 15, 19, 23, 27, 42, 43, 47 and 52 |
 
 [Release checksums](https://github.com/anomalyco/blood/releases/download/v0.0.22/SHA256SUMS.txt) for Blood 0.0.22
 

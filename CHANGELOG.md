@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added parallel queue downloads with bounded retries and optional loopback seeding with persistent ratio caps. The CLI, desktop and stdio tools now read upload totals.
+- Added initial peer exchange and opt-in IPv4 local discovery. Bounded peer frame reads and socket write waits.
+
 - Added read-only IPv4 DHT, Fast availability, approved tracker tiers, explicit web seeds and payload speed limits.
 - Added queue health, damaged snapshot recovery, file priority editing and model checks for piece ownership.
 

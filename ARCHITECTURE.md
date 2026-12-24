@@ -7,7 +7,7 @@ Artery is one Blood workspace. packages/artery owns wire formats, integrity, sto
 1. Validate canonical bencode with bounded depth, values and length. Hash the original info bytes. Verify v2 layer roots and hybrid consistency. Magnet resolution verifies the requested identity before using metadata.
 2. Connect to explicitly chosen endpoints or peers returned by a single opt-in announce. Scoped tasks claim disjoint stripes under a mutex and then search for missed pieces. File ranks promote whole shared pieces. One peer can have eight 16 KiB requests outstanding. The owner checks block offsets and digests before writing at the piece offset and syncing.
 3. A standalone resume scans all available pieces in a read-only image and copies verified pieces into a new file. The queue instead rechecks its own payload in place. Full downloads receive a final recheck. Selection completion uses verified piece state. Extracted bytes come from verified data.
-4. Seeding first verifies the entire source and verifies pieces again when filling the upload cache. The persistent service accepts one peer at a time. It is separate from the download scheduler.
+4. Seeding first verifies the entire source and verifies pieces again when filling the upload cache. The persistent service accepts one peer at a time. The queue can run a loopback listener alongside one to four download workers. Workers claim distinct jobs under a shared mutex and release them during retry backoff. A seed handshake must resolve to one complete, current job. Each disconnect settles completed blocks in `uploaded` and attempted payload in `upload-charge`. The latter reserves up to 256 KiB ahead of transmission to enforce ratio limits across process crashes.
 
 ## Durable state
 
