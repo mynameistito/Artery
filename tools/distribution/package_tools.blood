@@ -1,0 +1,312 @@
+namespace distribution
+
+pub struct Invalid { subject: str }
+
+priv const MAX_BINARY: u64 = 16 * 1024 * 1024
+priv const MAX_METADATA: u64 = 128 * 1024
+priv const DATA_MODE: u32 = 420
+priv const EXEC_MODE: u32 = 493
+priv const CHECKSUMS: str = "SHA256SUMS.txt"
+priv const LOCK_NAME: str = "package.lock"
+
+pub struct Build {
+    target: Target
+    revision: str
+    builder: str
+}
+
+pub fn Build.parse(target: str, revision: str, builder: str) -> Build fails { Invalid } {
+    if revision.len() != 40 || !std.enc.is_lower_hex(revision) {
+        fail Invalid { subject: "source revision (expected a 40-character lowercase Git commit)" }
+    }
+    if builder.is_empty() || builder.len() > 256 {
+        fail Invalid { subject: "builder (expected 1 to 256 printable ASCII bytes)" }
+    }
+    for i in 0..builder.len() {
+        if builder.byte(i) < 32 || builder.byte(i) > 126 {
+            fail Invalid { subject: "builder (expected printable ASCII)" }
+        }
+    }
+    Build { target: Target.parse(target)?, revision: revision.clone(), builder: builder.clone() }
+}
+
+@derive(std.Json)
+priv struct FileRecord {
+    path: str
+    bytes: u64
+    sha256: str
+    mode: str
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    schema: u64
+    project: str
+    target: str
+    revision: str
+    usage: str
+    files: Vec<FileRecord>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Provenance {
+    schema: u64
+    usage: str
+    target: str
+    source_revision: str
+    build_mode: str
+    target_cpu: str
+    builder: str
+    blood_version: str
+    blood_source_revision: str
+    blood_archive_url: str
+    blood_archive_sha256: str
+    lockfile_sha256: str
+    @std.Json(omit_empty) windows_runtime: Option<FileRecord>
+    subjects: Vec<FileRecord>
+}
+
+pub struct File {
+    name: str
+    data: std.bytes.Bytes
+    sha256: str
+    mode: u32
+}
+
+priv fn digest(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+priv fn File.new(name: str, move data: std.bytes.Bytes, mode: u32) -> File {
+    let sha256 = digest(data)
+    File { name: name.clone(), data: move data, sha256: move sha256, mode }
+}
+
+priv fn File.text(name: str, text: str) -> File {
+    let data = std.bytes.Bytes.with_capacity(text.len())
+    data.push_str(text)
+    File.new(name, move data, DATA_MODE)
+}
+
+priv fn File.record(file: File) -> FileRecord {
+    FileRecord {
+        path: file.name.clone(),
+        bytes: file.data.len(),
+        sha256: file.sha256.clone(),
+        mode: if file.mode == EXEC_MODE { "0755" } else { "0644" },
+    }
+}
+
+priv fn require_directory(path: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail Invalid { subject: path.clone() } }
+}
+
+priv fn read_file(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > limit {
+        fail Invalid { subject: path.clone() }
+    }
+    std.sys.Fs.read_regular_bounded_fd(fd, limit) catch { error => fail error.with_path(path) }
+}
+
+priv fn write_file(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+    if std.os.target() is .Linux { std.sys.set_file_mode(fd, mode)? }
+}
+
+priv fn read_u32(data: [u8], offset: u64) -> u64 {
+    data[offset].to_u64() | (data[offset + 1].to_u64() << 8) |
+        (data[offset + 2].to_u64() << 16) | (data[offset + 3].to_u64() << 24)
+}
+
+pub fn executable_header(target: Target, data: [u8]) -> bool {
+    if data.len() < 64 { return false }
+    if target is .Linux {
+        return std.bytes.eq(data[0..7], b"\x7fELF\x02\x01\x01") &&
+            (data[16] == 2 || data[16] == 3) && data[17] == 0 &&
+            data[18] == 62 && data[19] == 0 &&
+            (read_u32(data, 24) != 0 || read_u32(data, 28) != 0)
+    }
+    if !std.bytes.eq(data[0..2], b"MZ") { return false }
+    let pe = read_u32(data, 60)
+    pe >= 64 && pe <= data.len() - 44 &&
+        std.bytes.eq(data[pe..pe + 6], b"PE\x00\x00\x64\x86") &&
+        data[pe + 22] & 2 == 2 && data[pe + 23] & 32 == 0 &&
+        data[pe + 24] == 11 && data[pe + 25] == 2 && read_u32(data, pe + 40) != 0
+}
+
+priv fn read_binary(build: Build, root: str, name: str) -> File needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, name)
+    let data = read_file(path, MAX_BINARY)?
+    if !executable_header(build.target, data) { fail Invalid { subject: path } }
+    File.new(name, move data, EXEC_MODE)
+}
+
+priv fn read_pinned(path: str, name: str, sha256: str) -> File needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let file = File.new(name, read_file(path, MAX_METADATA)?, DATA_MODE)
+    if file.sha256 != sha256 { fail Invalid { subject: path.clone() } }
+    file
+}
+
+priv fn read_lock(path: str) -> File needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let raw = read_file(path, MAX_METADATA)?
+    let text = raw.to_str() catch { std.Malformed { .. } => fail Invalid { subject: path.clone() } }
+    let file = File.text(LOCK_NAME, text.replace("\r\n", "\n"))
+    if file.sha256 != LOCK_SHA256 { fail Invalid { subject: path.clone() } }
+    file
+}
+
+priv fn read_executables(build: Build, root: str) -> Vec<File>
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let files: Vec<File> = []
+    for name in build.target.executables() { files.push(read_binary(build, root, name)?) }
+    if build.target is .Windows {
+        files.push(read_pinned(std.path.join(root, WINDOWS_RUNTIME), WINDOWS_RUNTIME, WINDOWS_RUNTIME_SHA256)?)
+    }
+    files
+}
+
+pub fn load_payload(build: Build, bins: str, notices: str, lock: str) -> Vec<File>
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    require_directory(bins)?
+    require_directory(notices)?
+    let files = read_executables(build, bins)?
+    for notice in blood_notices() {
+        files.push(read_pinned(std.path.join(notices, notice.name), "Blood-${notice.name}", notice.sha256)?)
+    }
+    files.push(read_lock(lock)?)
+    files
+}
+
+priv fn checksum_line(name: str, sha256: str) -> str { "$sha256  $name\n" }
+
+pub fn complete_payload(build: Build, mut files: Vec<File>) {
+    let subjects: Vec<FileRecord> = []
+    let runtime: Option<FileRecord> = .None
+    for file in files {
+        if file.mode == EXEC_MODE { subjects.push(file.record()) }
+        if file.name == WINDOWS_RUNTIME { runtime = .Some(file.record()) }
+    }
+    let archive = build.target.toolchain_archive()
+    let provenance = Provenance {
+        schema: 1,
+        usage: CONTROLLED_TEST,
+        target: build.target.name(),
+        source_revision: build.revision.clone(),
+        build_mode: "release",
+        target_cpu: "generic",
+        builder: build.builder.clone(),
+        blood_version: "0.0.22",
+        blood_source_revision: BLOOD_REVISION,
+        blood_archive_url: "$BLOOD_SOURCE/releases/download/v0.0.22/$archive",
+        blood_archive_sha256: build.target.toolchain_digest(),
+        lockfile_sha256: LOCK_SHA256,
+        windows_runtime: move runtime,
+        subjects: move subjects,
+    }
+    files.push(File.text("CONTROLLED-TEST.txt", NOTICE))
+    if build.target is .Windows {
+        files.push(File.text("Microsoft-VC-Runtime.txt", WINDOWS_NOTICE))
+    }
+    files.push(File.text("provenance.json", "${std.json.encode(provenance)}\n"))
+    files.push(File.text("sbom.cdx.json", "${std.json.encode(sbom(build.target, build.revision))}\n"))
+    let records: Vec<FileRecord> = []
+    for file in files { records.push(file.record()) }
+    let manifest = Manifest {
+        schema: 1,
+        project: "Artery",
+        target: build.target.name(),
+        revision: build.revision.clone(),
+        usage: CONTROLLED_TEST,
+        files: move records,
+    }
+    files.push(File.text("manifest.json", "${std.json.encode(manifest)}\n"))
+    let sums = ""
+    for file in files { sums.push(checksum_line(file.name, file.sha256)) }
+    files.push(File.text(CHECKSUMS, sums))
+}
+
+pub fn archive_bytes(files: Vec<File>) -> Vec<u8> fails { tar.Error } {
+    let writer = tar.Writer.for_format(.Ustar, tar.Options.standard())
+    let out: Vec<u8> = []
+    for file in files {
+        let header = tar.Header { path: file.name.clone(), size: file.data.len(), mode: file.mode }
+        writer.write_entry(header, file.data, mut out)?
+    }
+    writer.finish(mut out)?
+    out
+}
+
+priv fn archive_name(build: Build) -> str { "artery-${build.target.name()}-$CONTROLLED_TEST.tar" }
+
+pub fn write_package(build: Build, out: str, files: Vec<File>)
+    needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let archive = archive_bytes(files)?
+    std.sys.Fs.create_dir_mode(out, 448)?
+    let stage_dir = std.path.join(out, "stage")
+    std.sys.Fs.create_dir_mode(stage_dir, 448)?
+    for file in files { write_file(std.path.join(stage_dir, file.name), file.data, file.mode)? }
+    let name = archive_name(build)
+    write_file(std.path.join(out, name), archive, DATA_MODE)?
+    write_file(std.path.join(out, "$name.sha256"), checksum_line(name, digest(archive)), DATA_MODE)?
+}
+
+pub fn check_entries(root: str, expected: Vec<str>)
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    require_directory(root)?
+    let listing = std.sys.Fs.list_lossless(root)?
+    if !listing.invalid.is_empty() || listing.entries.len() != expected.len() {
+        fail Invalid { subject: root.clone() }
+    }
+    for entry in listing.entries {
+        if !expected.contains(entry.name) { fail Invalid { subject: std.path.join(root, entry.name) } }
+    }
+}
+
+pub fn match_file(path: str, expected: [u8]) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if !std.bytes.eq(read_file(path, expected.len())?, expected) {
+        fail Invalid { subject: path.clone() }
+    }
+}
+
+pub fn verify_stage(build: Build, root: str) -> Vec<File>
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    require_directory(root)?
+    let files = read_executables(build, root)?
+    for notice in blood_notices() {
+        let name = "Blood-${notice.name}"
+        files.push(read_pinned(std.path.join(root, name), name, notice.sha256)?)
+    }
+    files.push(read_pinned(std.path.join(root, LOCK_NAME), LOCK_NAME, LOCK_SHA256)?)
+    let first_generated = files.len()
+    complete_payload(build, mut files)
+    let names: Vec<str> = []
+    for file in files { names.push(file.name.clone()) }
+    check_entries(root, names)?
+    for index in first_generated..files.len() {
+        let file = files[index]
+        match_file(std.path.join(root, file.name), file.data)?
+    }
+    if std.os.target() is .Linux {
+        for file in files {
+            let path = std.path.join(root, file.name)
+            if std.sys.Fs.lstat(path)?.mode.to_u32() & 4095 != file.mode {
+                fail Invalid { subject: path }
+            }
+        }
+    }
+    files
+}
+
+pub fn verify_package(build: Build, root: str)
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError, tar.Error } {
+    let name = archive_name(build)
+    check_entries(root, ["stage", name.clone(), "$name.sha256"])?
+    let files = verify_stage(build, std.path.join(root, "stage"))?
+    let expected = archive_bytes(files)?
+    match_file(std.path.join(root, name), expected)?
+    match_file(std.path.join(root, "$name.sha256"), checksum_line(name, digest(expected)))?
+}
