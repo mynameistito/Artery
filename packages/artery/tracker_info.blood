@@ -1,0 +1,119 @@
+namespace artery
+
+priv const TRACKER_INFO_LIMIT: u64 = 36864
+
+@derive(std.Json)
+pub struct TrackerInfo {
+    pub metadata: str = "unavailable"
+    pub restricted: bool = false
+    pub tiers: Vec<Vec<str>> = []
+}
+
+priv fn valid_tracker_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    let name = if host.ends_with(".") { host[0..host.len() - 1].clone() } else { host.clone() }
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for c in label.chars() {
+            if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' { return false }
+        }
+    }
+    !name.is_empty()
+}
+
+// A display origin is deliberately narrower than a general URI parser.
+priv fn tracker_origin(url: str) -> str {
+    let full = url.split_once("://") catch { std.NotFound { .. } => return "" }
+    let scheme = std.text.ascii_lower_str(full.before)
+    if scheme != "http" && scheme != "https" && scheme != "udp" { return "" }
+    let end = full.after.len()
+    for i in 0..end {
+        let b = full.after.byte(i)
+        if b == 47 || b == 63 || b == 35 { end = i; break }
+    }
+    let authority = full.after[0..end]
+    if authority.contains("\\") { return "" }
+    if (try authority.split_once("@")) is .Ok(parts) { return tracker_host_port(scheme, parts.after) }
+    tracker_host_port(scheme, authority)
+}
+
+priv fn tracker_host_port(scheme: str, authority: str) -> str {
+    let host = std.text.ascii_lower_str(authority)
+    let name = host.clone()
+    let suffix = ""
+    if host.starts_with("[") {
+        let end = host.find("]") ?? 0
+        if end < 2 { return "" }
+        if (try std.sys.Ipv6Addr.parse(host[1..end])).is_err() { return "" }
+        name = host[0..end + 1].clone()
+        suffix = host[end + 1..host.len()].clone()
+    } else {
+        if (try host.split_once(":")) is .Ok(parts) {
+            name = parts.before.clone()
+            suffix = ":${parts.after}"
+        }
+        if !valid_tracker_host(name) { return "" }
+    }
+    if suffix.is_empty() { return "$scheme://$name" }
+    if !suffix.starts_with(":") || suffix.len() < 2 || suffix.len() > 6 { return "" }
+    for c in suffix[1..suffix.len()].chars() { if c < '0' || c > '9' { return "" } }
+    let port = std.num.parse_u64(suffix[1..suffix.len()]) ?? 0
+    if port == 0 || port > 65535 { return "" }
+    "$scheme://$name:$port"
+}
+
+priv fn inspect_tracker_tiers(data: [u8], restricted: bool) -> TrackerInfo {
+    let raw: Option<Vec<Vec<str>>> = try validated_tracker_tiers(data)
+    let .Some(tiers) = raw else { return TrackerInfo { metadata: "invalid", restricted } }
+    let result = TrackerInfo { metadata: "available", restricted }
+    for tier in tiers {
+        let origins: Vec<str> = []
+        for url in tier { origins.push(tracker_origin(url)) }
+        result.tiers.push(move origins)
+    }
+    result
+}
+
+pub fn tracker_info(t: Torrent) -> TrackerInfo {
+    t.tracker_inventory.clone()
+}
+
+priv fn valid_tracker_info(info: TrackerInfo) -> bool {
+    if info.restricted || info.tiers.len() > 32 { return false }
+    if info.metadata == "invalid" { return info.tiers.is_empty() }
+    if info.metadata != "available" { return false }
+    let count: u64 = 0
+    for tier in info.tiers {
+        if tier.is_empty() || tier.len() > 128 - count { return false }
+        for origin in tier {
+            if !origin.is_empty() && tracker_origin(origin) != origin { return false }
+        }
+        count += tier.len()
+    }
+    true
+}
+
+pub fn queue_trackers(root: str, id: str) -> TrackerInfo needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let path = folder(root, id)?
+    let job = job_at(path)?
+    if job.id != id || job.revision == 0 || status(root, id)?.phase == "removed" { fail Invalid {} }
+    let t = load(std.path.join(path, "meta.torrent"))?
+    if t.restricted || identifier(t) != id { fail Invalid {} }
+    let record = std.path.join(path, "trackers.json")
+    let fd = std.sys.Fs.open(record, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if !t.tracker_inventory.tiers.is_empty() || t.tracker_inventory.metadata == "invalid" { return tracker_info(t) }
+            return TrackerInfo {}
+        }
+        _ => ?
+    }
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > TRACKER_INFO_LIMIT { fail Invalid {} }
+    let data = read_range(fd, 0, stat.len)?
+    let text = data.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+    let info = std.json.decode<TrackerInfo>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if !valid_tracker_info(info) || std.json.encode(info) != text { fail Invalid {} }
+    info
+}
