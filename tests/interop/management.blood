@@ -18,11 +18,9 @@ priv fn compat_exchange(port: u16, key: str, route: str, form: str, status: u64)
     parts.after.clone()
 }
 
-priv fn mcp_limits(program: str, root: str, id: str, dir: str, control: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
-    let log = std.path.join(dir, "mcp-$control.log")
+priv fn mcp_limits(program: str, move args: Vec<str>, id: str, log: str, control: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let cmd = std.sys.command(program)
-    cmd.args = ["mcp", root.clone()]
-    if control { cmd.args.push("--control") }
+    cmd.args = move args
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .File { path: log.clone() }, stderr: .Inherit,
         own_group: true, reset_sigpipe: true
@@ -31,13 +29,15 @@ priv fn mcp_limits(program: str, root: str, id: str, dir: str, control: bool) ne
     child.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")?
     child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?
     child.write_all("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_job_limits\",\"arguments\":{\"id\":\"$id\",\"upload\":131072}}}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"resume\",\"arguments\":{\"id\":\"$id\"}}}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"job_limits\",\"arguments\":{\"id\":\"$id\"}}}\n")?
     child.close_stdin()
     if !(child.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     let reply = private_read_text(log)?
-    if !reply.contains("\"protocolVersion\"") || !reply.contains("\"id\":2") { fail artery.Invalid {} }
+    if !reply.contains("\"protocolVersion\"") || !reply.contains("\"id\":3,\"error\":{\"code\":-32602") || !reply.contains("\"id\":4,\"result\"") { fail artery.Invalid {} }
     if control {
-        if reply.contains("\"error\"") || !reply.contains("131072") || !reply.contains("65536") { fail artery.Invalid {} }
-    } else if !reply.contains("-32602") { fail artery.Invalid {} }
+        if !reply.contains("\"id\":2,\"result\"") || !reply.contains("131072") || !reply.contains("65536") { fail artery.Invalid {} }
+    } else if !reply.contains("\"id\":2,\"error\":{\"code\":-32602") { fail artery.Invalid {} }
 }
 
 priv fn management_fixture(bt: str, daemon: str, program: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
@@ -46,6 +46,8 @@ priv fn management_fixture(bt: str, daemon: str, program: str, dir: str) needs {
     let key_path = std.path.join(dir, "test.artery-key")
     let _ = storage_command(bt, ["keygen", key_path.clone()])?
     let key = private_read_text(key_path)?
+    let bad_path = std.path.join(dir, "wrong.artery-key")
+    let _ = storage_command(bt, ["keygen", bad_path.clone()])?
     let _ = storage_command(bt, ["queue", root.clone(), "init"])?
     let t = artery.parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
     let id = artery.enqueue(root, t, "51416")?
@@ -61,15 +63,23 @@ priv fn management_fixture(bt: str, daemon: str, program: str, dir: str) needs {
         private_wait_listener(port)?
         storage_phase(root, id, "paused")?
         let _ = compat_exchange(port, wrong, "setDownloadLimit", "hashes=$id&limit=65536", 401)?
+        let remote: Vec<str> = ["mcp", "--connect", "$port", key_path.clone()]
+        let scope = remote.clone()
+        scope.push("--allow")
+        scope.push("set_job_limits")
         if control {
+            private_rejected(program, ["mcp", "--connect", "$port", bad_path.clone()], key, id)?
             let _ = compat_exchange(port, key, "setDownloadLimit", "hashes=$id&limit=65536", 200)?
             let _ = compat_exchange(port, key, "setDownloadLimit", "hashes=$id&limit=100", 400)?
-            mcp_limits(program, root, id, dir, false)?
+            mcp_limits(program, ["mcp", root.clone()], id, std.path.join(dir, "local.log"), false)?
+            mcp_limits(program, move remote, id, std.path.join(dir, "remote-default.log"), false)?
             if artery.job_rates(root, id)?.upload != 0 { fail artery.Invalid {} }
-            mcp_limits(program, root, id, dir, true)?
+            mcp_limits(program, move scope, id, std.path.join(dir, "remote-allowed.log"), true)?
             let change = "{\"id\":\"$id\",\"transport\":\"utp\"}"
             let _ = storage_command(bt, ["rpc", "$port", key_path.clone(), "set_transport", change.clone()])?
         } else {
+            private_rejected(program, move scope, key, id)?
+            mcp_limits(program, move remote, id, std.path.join(dir, "remote-readonly.log"), false)?
             let _ = compat_exchange(port, key, "setDownloadLimit", "hashes=$id&limit=0", 403)?
             private_rejected(bt, ["rpc", "$port", key_path.clone(), "set_job_limits", "{\"id\":\"$id\",\"upload\":0}"], key, id)?
         }
@@ -77,7 +87,7 @@ priv fn management_fixture(bt: str, daemon: str, program: str, dir: str) needs {
         let transport = storage_command(bt, ["rpc", "$port", key_path.clone(), "transport", params.clone()])?
         let upload = compat_exchange(port, key, "uploadLimit?hashes=$id", "", 200)?
         if !limits.contains("\"result\":{\"download\":65536,\"upload\":131072}") || !transport.contains("\"result\":\"utp\"") || upload != "{\"$id\":131072}" { fail artery.Invalid {} }
-        if std.sys.Fs.list(std.path.join(root, "audit"))?.len() != 3 { fail artery.Invalid {} }
+        if std.sys.Fs.list(std.path.join(root, "audit"))?.len() != 3 || artery.status(root, id)?.phase != "paused" { fail artery.Invalid {} }
         private_stop(mut worker, root)?
     }
     std.sys.Stdio.write_out("CLI, Web API and MCP shared one paused job across restart. Three authorized requests logged, invalid key and read-only writes rejected.\n")?

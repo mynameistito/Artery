@@ -97,11 +97,26 @@ Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.
 | remove | id | HTTP control only, removes the job while retaining its image |
 | shutdown | none | HTTP control only, requests a cooperative stop |
 
-Launch with `--control` to enable mutations. Only `--control TORRENT PEERS` permits add, and only for that exact ID. Mutations record a request under QUEUE/audit before acting. A log entry does not establish success. The MCP catalogue excludes server, remove and shutdown. No transport offers payload deletion.
+Launch with `--control` to enable mutations. Adding a torrent always requires metadata and peers approved at startup, and only the exact approved ID can be added. Mutations record a request under QUEUE/audit before acting. A log entry does not establish success. The MCP catalogue excludes server, remove and shutdown. No transport offers payload deletion.
 
 An exclusive `audit.lock` serializes request logging across processes. Each record contains the timestamp, operation and job ID or queue scope. The server synchronizes the file before applying the request. Lock contention, a failed write or 4,096 directory entries block mutations, including RPC shutdown. Reads and local queue commands remain available. Stop the daemon with `bt queue QUEUE stop`, close stdio clients and archive the records outside the queue before restarting. Artery never rotates or deletes them.
 
-For MCP use `management mcp QUEUE` with the same optional arguments. Send initialize, notifications/initialized, tools/list and tools/call using [MCP stdio 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports). Tool names omit v1. Results are JSON in text content. The launching process and directory ACLs establish trust. Never forward the pipe to a network socket.
+## MCP tools over stdio
+
+Use [MCP stdio 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) on a private pipe. Send `initialize`, `notifications/initialized`, `tools/list` and `tools/call`. Tool names omit `v1.`. Results are JSON in text content. Never forward the pipe to a network socket.
+
+```text
+management mcp --connect 51922 local.artery-key
+management mcp --connect 51922 local.artery-key --allow pause,resume,set_job_limits
+management mcp jobs --allow label,priority
+management mcp jobs --allow add,pause sample.torrent 51413
+```
+
+The first two commands connect to the numeric loopback listener through [the shared RPC client](adr/0028-authenticated-mcp.md). Connected mode authenticates at startup and on every tool call. It has no queue path. The daemon needs `--control` for writes and its own startup approval for `add`. A missing grant, a rejected key or an unavailable daemon never triggers direct queue access. Restart the MCP process when changing the daemon policy or rotating keys.
+
+The last two commands open a trusted local queue. This mode inherits the launching account's filesystem access. Omit write options for read-only tools. Local `--control` retains broad access to supported writes. Prefer `--allow` followed by distinct comma-separated names from `pause`, `resume`, `recheck`, `add`, `label`, `priority`, `set_selection`, `set_limit`, `set_job_limits` and `set_transport`. Tool discovery and dispatch apply the same checks. The allowance restricts this process. Anyone with the full daemon key can still call the daemon directly.
+
+## Activity samples
 
 Use `live` to inspect a sampled inventory. Each band reports its first zero-based piece number, total count, selected count and how many of the selected pieces are available, receiving or verified. A peer with no inventory has `known=false`. The advertised count includes only selected pieces. A current sample may have zero peers. Samples expire after 3.5 seconds, when the job revision or daemon identity changes, or when the job leaves downloading. Brief transfers can finish between samples. Use `uploads` for incoming seeding connections.
 

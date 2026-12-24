@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added authenticated MCP access to a running daemon, per-tool write permissions and bounded audit storage.
+
 - Added per-torrent bandwidth and transport controls and redacted announce status to API v1 and MCP. Added compatible per-torrent speed queries and updates. Removal now hides jobs from management as soon as the command commits.
 
 - Added explicit CLI and daemon interface selection on Windows and Linux, bounded uTP zero-window recovery, Windows NTFS completion export, and opt-in Windows tray and completion notifications.

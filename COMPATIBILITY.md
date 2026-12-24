@@ -16,4 +16,6 @@ Follow the [native X11 build and verification guide](docs/compatibility/linux-ui
 
 ## Tooling
 
+Blood 0.0.22 rejects a local slice passed directly into a returning service call on both x86-64 hosts. The [minimal example and workaround](docs/compatibility/service-view.md) use an owned operation name.
+
 The parser owns its query string before splitting a borrowed slice. Tape properties take a leading seed. No compiler defect was established for those diagnostics. Check, lint, build, test, VM fuzz, bench and package fetch ran. The Windows CLI profiler reported wall time. First-party verify proved ownership and completion checks over 16 states and 128 transitions for two workers and two pieces. This bounded model uses the real claim and selection predicates and abstracts disk writes and failure handling. No standalone formatting command was established. UI accessibility, high DPI, long-run stability and large-queue response time are unmeasured.

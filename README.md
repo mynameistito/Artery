@@ -92,7 +92,7 @@ In the desktop, open **Files** and click each rank to cycle through Normal, High
 - `files TORRENT` prints file order. Before the daemon starts or while paused, run `queue jobs priority ID 201` for three entries. Each digit means skipped (0), normal (1) or high (2). Use 0 for padding. At least one nonempty file must be selected. An empty string restores full download. Changes take effect on resume.
 - `queue jobs priorities ID` shows the saved ranks. A selected file shares boundary pieces with adjacent files. The queue counts all verified bytes. Phase `selected` means the selection is verified and the full image is incomplete. Use `export-file TORRENT IMAGE INDEX NEW_FILE` with a zero-based index. Each contributing piece is verified before its bytes are exported.
 
-See [loopback HTTP, stdio JSON-RPC and MCP](docs/API.md) for `bt keygen`, `arteryd queue … --api`, `bt rpc` and management permissions. CLI exit codes are 0 for success, 2 for usage or refused mode, 3 for invalid input or protocol failure and 4 for I/O errors. The [controlled HTTPS listener](docs/API-HTTPS.md) requires explicit setup. Use a private test network.
+See [loopback HTTP, stdio JSON-RPC and scoped MCP access](docs/API.md) for `bt keygen`, `arteryd queue … --api`, `bt rpc` and management permissions. CLI exit codes are 0 for success, 2 for usage or refused mode, 3 for invalid input or protocol failure and 4 for I/O errors. The [controlled HTTPS listener](docs/API-HTTPS.md) requires explicit setup. Use a private test network.
 
 ## Migrate a local qBittorrent backup
 

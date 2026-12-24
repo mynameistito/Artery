@@ -2,7 +2,7 @@
 
 Artery is one Blood workspace. packages/artery owns wire formats, integrity, storage, session policy and queue transitions. `packages/tracker-client` implements the HTTP tracker service shared by the CLI and daemon. `apps/cli` handles paths, file trees, explicit source approvals and process arguments. apps/daemon runs either the persistent download scheduler or a seed service. apps/desktop uses Blood UI and apps/mcp supplies two stdio protocols. `tests/interop` runs controlled tracker and peer fixtures. The offline importer in `tools/migrate` has no network grant. Its separate `verify` package drives a disposable qBittorrent instance in a loopback-only Linux namespace.
 
-The admin package handles RPC authorization, MCP tools, key files and audit records. The daemon owns the optional loopback HTTP or [explicit test HTTPS listener](docs/API-HTTPS.md) under the same lease as the scheduler. See [the listener decision](docs/adr/0004-management-listener.md) and [management API](docs/API.md).
+The admin package handles RPC authorization, MCP tools, key files and audit records. An explicit Blood service selects local queue operations or [authenticated daemon calls](docs/adr/0028-authenticated-mcp.md) for MCP. The CLI and connected MCP share `packages/admin-client`. The daemon owns the optional loopback HTTP or [explicit test HTTPS listener](docs/API-HTTPS.md) under the same lease as the scheduler. See [the listener decision](docs/adr/0004-management-listener.md) and [management API](docs/API.md).
 
 ## Transfer path
 
