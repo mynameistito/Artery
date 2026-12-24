@@ -1,0 +1,99 @@
+namespace artery
+
+priv fn sender_fixture() -> UploadBudget {
+    let pool = UploadBudget {}
+    let id = "ffffffffffffffffffffffffffffffffffffffff"
+    for slot in 0..UPLOAD_SLOTS {
+        let policy = SharePolicy { revision: 2, ipv4: .Some(0x7f000001u32), lane: slot }
+        let flags = Negotiated { fast: slot == 0, extended: true, v2: slot == 1 }
+        pool.sending.push(sending(id, policy, flags, 1000))
+    }
+    pool
+}
+
+test "upload activity separates four slots and accounts for payload once" {
+    let pool = sender_fixture()
+    let run = "aaaaaaaaaaaaaaaaaaaaaaaa"
+    sent_block(mut pool, 0, 16384)
+    sent_block(mut pool, 1, 7)
+    let first = measure_senders(mut pool, run, 1500)
+    assert first.peers.len() == 4 && first.sent == 16391
+    assert first.peers[0].fast && !first.peers[0].v2 && first.peers[1].v2
+    assert first.peers[0].slot == 1 && first.peers[3].slot == 4
+    assert first.peers[0].ip == .Some("127.0.0.1")
+    assert first.peers[0].bytes_per_second == 32768 && first.peers[1].bytes_per_second == 14
+    assert first.peers[2].bytes_per_second == 0 && first.peers[2].sent == 0
+    assert valid_uploads(first, run, 1501)
+    pool.sending[0] = Sending {}
+    sent_block(mut pool, 1, 1000)
+    let second = measure_senders(mut pool, run, 2500)
+    assert second.peers.len() == 3 && second.sent == 17391
+    assert second.peers[0].slot == 2 && second.peers[0].bytes_per_second == 1000
+    assert second.peers[0].connected_ms == 1500 && second.peers[0].sent == 1007
+    assert valid_uploads(second, run, 2500)
+    for i in 0..UPLOAD_SLOTS { pool.sending[i] = Sending {} }
+    let idle = measure_senders(mut pool, run, 3000)
+    assert idle.peers.is_empty() && idle.sent == 17391
+    assert valid_uploads(idle, run, 9000)
+}
+
+test "upload activity rejects duplicate slots, stale sessions and impossible samples" {
+    let pool = sender_fixture()
+    let run = "bbbbbbbbbbbbbbbbbbbbbbbb"
+    sent_block(mut pool, 2, 800)
+    let sample = measure_senders(mut pool, run, 2000)
+    assert std.json.encode(sample).len() <= 4096
+    assert !valid_uploads(sample, run, 1999)
+    assert !valid_uploads(sample, run, 5501)
+    assert !valid_uploads(sample, "cccccccccccccccccccccccc", 2000)
+    sample.peers[1].slot = 1
+    assert !valid_uploads(sample, run, 2000)
+    sample.peers[1].slot = 2
+    sample.peers[2].sent = std.u64.MAX
+    assert !valid_uploads(sample, run, 2000)
+    sample.peers[2].sent = 800
+    sample.peers[3].ip = .Some("peer\tname")
+    assert !valid_uploads(sample, run, 2000)
+    sample.peers[3].ip = .None
+    assert valid_uploads(sample, run, 5500)
+    sample.sent = 799
+    assert !valid_uploads(sample, run, 2000)
+}
+
+test "upload activity disappears on a control revision and a new daemon identity" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("upload-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        queue_init(root)?
+        let id = enqueue(root, load(meta)?, "51378")?
+        let path = folder(root, id)?
+        let revision = job_at(path)?.revision
+        let lock = acquire_queue(root)?
+        defer release_queue(move lock)
+        start_activity(root)?
+        let row = status(root, id)?
+        row.phase = "complete"
+        row.revision = revision
+        row.bytes = row.total
+        row.verified = row.pieces
+        publish(path, row)?
+        let run = read_record(std.path.join(root, "run-id"))?
+        let pool = sender_fixture()
+        pool.sending[0].id = id.clone()
+        pool.sending[0].revision = revision
+        for i in 1..UPLOAD_SLOTS { pool.sending[i] = Sending {} }
+        sent_block(mut pool, 0, 3)
+        let sample = measure_senders(mut pool, run, std.sys.Clock.now() / 1000000)
+        std.sys.Fs.write_atomic(std.path.join(root, "uploads.json"), std.json.encode(sample))?
+        assert upload_peers(root, id)?.len() == 1
+        control(root, id, "pause")?
+        assert upload_peers(root, id)?.is_empty()
+        start_activity(root)?
+        assert queue_uploads(root)?.is_none()
+    }
+}
