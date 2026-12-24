@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added public and private v2 tracker jobs to the daemon. Queued magnet resolution checks truncated v2 and hybrid aliases of known private jobs.
+
 - Added public and explicitly approved private tracker seeding with periodic upload reports, graceful shutdown and optional rate limits. Private downloads now accept approval files.
 
 - Unified file and folder creation across the CLI and desktop. Added custom names, tracker lists, private torrents, exclusive metadata publication and single-pass hybrid hashing.

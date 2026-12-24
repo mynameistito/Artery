@@ -1,6 +1,6 @@
 # Private queue downloads
 
-Use `bt queue ROOT add-private TORRENT APPROVED_URL` to enqueue a private v1 or hybrid torrent. Supply exactly one supported HTTP, HTTPS or numeric UDP URL that matches an entry in the effective embedded tracker list. `announce-list` takes precedence over `announce`. The `private=1` flag must be in the torrent's `info` dictionary. Use an account-private queue and controlled endpoints. The approval URL may be visible in shell history and process listings.
+Use `bt queue ROOT add-private TORRENT APPROVED_URL` to enqueue a private v1, v2 or hybrid torrent. Supply exactly one supported HTTP, HTTPS or numeric UDP URL that matches an entry in the effective embedded tracker list. `announce-list` takes precedence over `announce`. The `private=1` flag must be in the torrent's `info` dictionary. Use an account-private queue and controlled endpoints. Use `bt queue ROOT add-private-file TORRENT APPROVAL_FILE` with one URL on one line to keep it out of shell history and process listings.
 
 ```powershell
 bt queue ROOT add-private sample.torrent http://127.0.0.1:53128/announce
@@ -11,6 +11,8 @@ bt queue ROOT resume ID
 ```
 
 The queue saves the approval and the metainfo with its approved announce URL. Each attempt verifies both records against the job identifier and confirms the private TCP-only mode before contacting the tracker. Pauses, rechecks, retries and daemon restarts preserve the job's approval and reuse verified payload. A different tracker requires a new explicit intake into another queue. The public tracker replacement and clearing commands are unavailable for private jobs.
+
+Before queued magnet resolution, the client checks the 20-byte wire identifiers of known private jobs, including the truncated v2 hash and the alternative v2 identity of a hybrid torrent. This cannot protect an unknown magnet. Do not supply private identifiers to discovery commands.
 
 The approved tracker is the sole discovery source for a private job. The queue declines tracker redirects and ignores other embedded URLs. Peer connections use the existing address and queue IP filters. The private job opens no inbound peer session, advertises no extension protocol or DHT support, and exchanges no metadata or peer lists. A separate loopback port is reserved for the announce identity while the attempt lives. The queue sharing listener serves public jobs only, even after private payload verification or a restart.
 
@@ -27,3 +29,5 @@ Build `bt.main`, `daemon.main` and `interop.main` with Blood 0.0.22 and `--dev`,
 ```
 
 The fixture uses ephemeral loopback ports, an in-tree peer, a controlled HTTP tracker and synthetic data. On Windows 11 x64 and Ubuntu x64 under WSL2 at `bb86edc`, Blood 0.0.22 compared all six payload bytes after a pause, daemon restart and automatic retry. The fixture confirmed that an altered approval failed before any tracker connection, the unapproved tracker received no connection, the sharing listener refused the private handshake before and after restart, and management omitted the job and rejected direct operations. Settings backups omitted the private job on both platforms. A configured Linux export directory remained empty. The fixture exercises HTTP with a v1 torrent. UDP, HTTPS, hybrid metainfo and third-party private trackers have no independent-process evidence from this fixture.
+
+The [tracked queue fixture](tracked-seeding.md) also completed v1, v2 and hybrid private jobs from independently seeded images on Windows and Linux using a controlled HTTP tracker.
