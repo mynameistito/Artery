@@ -5,6 +5,7 @@ priv enum Screen { Transfers, Inspector, Preferences }
 
 priv enum Msg {
     Start, Pump, Tick(u64), Navigate(Screen), Theme(bool), Density(bool), ShowColumn(Column, bool), Graph(bool),
+    BackFromPreferences, ResetPreferences, RetryPreferences, Notify(bool),
     Path(str), File(str), Inspect, CancelInspect, Root(str), Peers(str), Search(str), Filter(str), Limit(str),
     Open, Create, Add, Action(str), SaveLimit, NetworkTab, CloseFiles, SaveFiles, CycleRank(u64), Sort(Column), Select(str),
     SelectMode, SelectAll, ClearSelection, Move(MoveRow, f32, str), MoveFile(MoveRow, f32, u64),
@@ -15,6 +16,10 @@ priv enum Msg {
 priv struct State {
     queue: QueueView = QueueView {}
     prefs: Preferences = Preferences {}
+    pref_dir: str = ""
+    pref_write: PreferenceWrite = PreferenceWrite {}
+    prefs_back: Screen = .Transfers
+    announcement: str = ""
     display_face: u8 = ui.FACE_SEMIBOLD
     screen: Screen = .Transfers
     add_path: str = ""
@@ -51,7 +56,7 @@ priv fn queue_request(mut s: State, kind: WorkKind) {
 }
 
 priv fn request_inspection(mut s: State) {
-    if s.path.trim().is_empty() { return }
+    if busy(s) || s.path.trim().is_empty() { return }
     s.inspection = Inspection { status: if s.file.is_empty() { "Reading metadata…" } else { "Verifying pieces…" } }
     submit(mut s, Request { epoch: 0, kind: .Inspect, path: s.path.clone(), value: s.file.clone() })
 }
@@ -63,10 +68,20 @@ priv fn schedule_refresh(s: State, mut cmds: ui.Cmds<Msg>) {
 }
 
 priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) {
-    if result.epoch != s.epoch { return }
-    s.active_work = .None
+    if result.kind != .Preferences {
+        if result.epoch != s.epoch { return }
+        s.active_work = .None
+    }
     match move result.outcome {
         .Queue(snapshot, note) => {
+            if s.prefs.notify && result.kind == .Refresh {
+                let finished = completion_count(s.queue, snapshot)
+                if finished > 0 {
+                    let message = if finished == 1 { "A transfer finished." } else { "$finished transfers finished." }
+                    s.announcement = message.clone()
+                    s.queue.note = move message
+                }
+            }
             apply_snapshot(mut s.queue, move snapshot)
             s.queue.watching = true
             if !note.is_empty() { s.queue.note = move note }
@@ -88,17 +103,32 @@ priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) 
             else { s.queue.note = move note }
         }
         .Cancelled => ()
+        .PreferenceSaved(saved) => {
+            s.pref_write.status = if saved { .Saved } else { .Failed }
+            return
+        }
     }
     schedule_refresh(s, mut cmds)
 }
 
-priv fn navigate(mut s: State, screen: Screen) {
+priv fn navigate(mut s: State, screen: Screen, mut cmds: ui.Cmds<Msg>) {
     if s.screen == screen { return }
+    let previous = s.screen
     if s.active_work is .Some(kind) && kind == .Inspect {
         s.inspection = Inspection { status: "Verification cancelled." }
+        cancel(mut s)
+    } else if s.active_work is .Some(kind) && kind == .Refresh {
+        cancel(mut s)
     }
-    cancel(mut s)
     s.screen = screen
+    if screen == .Preferences {
+        s.prefs_back = previous
+        cmds.focus(ui.key("app").child("preferences").child("appearance").child("theme").child(if s.prefs.light { "light" } else { "dark" }))
+    } else if previous == .Preferences {
+        if screen == .Transfers && !s.queue.details.id.is_empty() {
+            cmds.focus(ui.key("app").child("details").child("heading").child("tab"))
+        } else { cmds.focus(ui.key("app").child("nav").child(if screen == .Transfers { "transfers" } else { "inspector" })) }
+    }
     if screen == .Transfers && s.queue.watching { queue_request(mut s, .Refresh) }
 }
 
@@ -163,7 +193,17 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Tick(epoch) => {
             if epoch == s.epoch && s.queue.watching && s.screen == .Transfers { queue_request(mut s, .Refresh) }
         }
-        .Navigate(screen) => navigate(mut s, screen)
+        .Navigate(screen) => navigate(mut s, screen, mut cmds)
+        .BackFromPreferences => {
+            let screen = s.prefs_back
+            navigate(mut s, screen, mut cmds)
+        }
+        .ResetPreferences => {
+            apply_preferences(mut s, Preferences {})
+            s.pref_write.retry = true
+        }
+        .RetryPreferences => s.pref_write.retry = true
+        .Notify(enabled) => s.prefs.notify = enabled
         .Theme(light) => s.prefs.light = light
         .Density(compact) => {
             s.prefs.compact = compact
@@ -177,9 +217,16 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 .Size => s.prefs.size = show
                 .Category => s.prefs.category = show
             }
-            if !show && s.queue.sort == column { display_order(mut s.queue, .Name) }
+            if !show && column != .Name && s.queue.sort == column {
+                display_order(mut s.queue, .Name)
+                s.prefs.sort = .Name
+                s.prefs.descending = false
+            }
         }
-        .Graph(show) => s.queue.show_graph = show
+        .Graph(show) => {
+            s.queue.show_graph = show
+            s.prefs.show_graph = show
+        }
         .Path(path) => {
             if s.screen == .Inspector {
                 cancel(mut s)
@@ -198,9 +245,9 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.inspection = Inspection { status: "Verification cancelled." }
         }
         .Root(path) => {
+            if s.queue.root == path { return }
             cancel(mut s)
-            let show_graph = s.queue.show_graph
-            s.queue = QueueView { root: move path, show_graph }
+            s.queue = QueueView { root: move path, show_graph: s.prefs.show_graph, sort: s.prefs.sort, descending: s.prefs.descending }
         }
         .Peers(value) => s.queue.peers = move value
         .Search(value) => { s.queue.search = move value; filter_changed(mut s.queue) }
@@ -249,7 +296,13 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.queue.details.note = "Unsaved changes."
             }
         }
-        .Sort(column) => display_order(mut s.queue, column)
+        .Sort(column) => {
+            if shows(s.prefs, column) {
+                display_order(mut s.queue, column)
+                s.prefs.sort = s.queue.sort
+                s.prefs.descending = s.queue.descending
+            }
+        }
         .Select(id) => select_row(mut s.queue, id)
         .SelectMode => {
             s.queue.selecting = !s.queue.selecting
@@ -306,19 +359,17 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
-priv fn drive(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Completion>, epoch: std.sync.Atomic<u64>, host: u64) -> ui.Cmds<Msg> needs { ui.WindowHost } {
-    let light = s.prefs.light
+priv fn drive(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Completion>, epoch: std.sync.Atomic<u64>) -> ui.Cmds<Msg> {
     update(mut s, move msg, mut cmds)
-    if light != s.prefs.light {
-        let _ = ui.WindowHost.set_theme(host, if s.prefs.light { 1 } else { 0 })
-    }
     epoch.store(s.epoch, .Release)
     if outbox.try_recv() is .Ok(result) {
         s.running = false
         complete(mut s, move result, mut cmds)
     }
-    if !s.running && std.mem.take(mut s.pending) is .Some(request) {
-        if inbox.try_send(move request).is_ok() { s.running = true }
+    if !s.running {
+        if std.mem.take(mut s.pending) is .Some(request) {
+            if inbox.try_send(move request).is_ok() { s.running = true }
+        } else { submit_preferences(mut s, inbox) }
     }
     if s.running && !s.pumping {
         s.pumping = true
@@ -327,32 +378,58 @@ priv fn drive(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, inbox: std.s
     move cmds
 }
 
-priv fn run_desktop(mut s: State) -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
-    let sh = ui.Window.open(1120.0, 780.0, "Artery", .Dark, ui.SurfaceMode.Standard {})
+priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Completion>, epoch: std.sync.Atomic<u64>) needs { ui.WindowHost } {
+    let scene = ui.Scene.new<Msg>(1120.0, 780.0)
+    ui.dispatch_with(mut scene, mut s, .Start, draw) { mut s, move msg, move cmds =>
+        drive(mut s, move msg, move cmds, inbox, outbox, epoch)
+    }
+    let empty = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let events = std.buf.filled<ui.engine.HostEvent>(32, empty)
+    loop {
+        let frame = scene.step_host_with(s, mut sh, draw)
+        let active = scene.wants_frame()
+        if !(frame is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+            let _ = sh.present(mut scene, frame, active)
+        }
+        let buffer: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
+        let light = s.prefs.light
+        let open = sh.poll_inputs_with(16, mut buffer, mut scene, mut s, ui.OutlineText {}, draw) { mut s, move msg, move cmds =>
+            drive(mut s, move msg, move cmds, inbox, outbox, epoch)
+        }
+        if !open { break }
+        if light != s.prefs.light {
+            let _ = sh.set_theme(if s.prefs.light { .Light } else { .Dark })
+            scene.invalidate()
+        }
+        if !s.announcement.is_empty() {
+            let message = std.mem.take(mut s.announcement)
+            let _ = sh.a11y_announce(message, true)
+        }
+    }
+}
+
+priv fn run_desktop(mut s: State, prefs_dir: str) -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    restore_preferences(mut s, prefs_dir)
+    let sh = ui.Window.open(1120.0, 780.0, "Artery", if s.prefs.light { .Light } else { .Dark }, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2 }
     defer sh.close()
-    let _ = sh.set_min_size(820.0, 640.0)
+    let _ = sh.set_min_size(760.0, 580.0)
     if sh.font(ui.FACE_USER, "Bahnschrift", ui.FACE_SEMIBOLD) { s.display_face = ui.FACE_USER }
-    let host = sh.host_handle()
     let inbox = std.sync.Channel.new<Request>(1)
     defer std.sync.Channel.release(move inbox)
     let outbox = std.sync.Channel.new<Completion>(1)
     defer std.sync.Channel.release(move outbox)
     let epoch = std.sync.Atomic.new<u64>(0)
-    let scene = ui.Scene.new<Msg>(1120.0, 780.0)
     scope {
         let task = fork { worker(inbox, outbox, epoch) }
-        ui.dispatch_with(mut scene, mut s, .Start, draw) { mut s, move msg, move cmds =>
-            drive(mut s, move msg, move cmds, inbox, outbox, epoch, host)
-        }
-        sh.run_with(mut scene, mut s, 16, draw) { mut s, move msg, move cmds =>
-            drive(mut s, move msg, move cmds, inbox, outbox, epoch, host)
-        }
+        window_loop(mut sh, mut s, inbox, outbox, epoch)
         epoch.store(std.u64.MAX, .Release)
         std.sync.Channel.close(inbox)
-        std.sync.Channel.close(outbox)
+        // There is at most one in-flight result, so the worker can finish its last write.
         std.tasks.Task.join_ok(move task)
     }
+    if preference_pending(s) { return if finish_preference_changes(s) { 0 } else { 3 } }
+    if outbox.try_recv() is .Ok(last) && last.outcome is .PreferenceSaved(false) { return 3 }
     0
 }
 
@@ -365,7 +442,8 @@ pub fn main() -> u8 needs { std.sys.Env } {
         s.path = args[0].clone()
         if args.len() > 1 { s.file = args[1].clone() }
     }
+    let prefs_dir = preferences_directory()
     provide { ui.WindowHost, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        run_desktop(mut s)
+        run_desktop(mut s, prefs_dir)
     }
 }

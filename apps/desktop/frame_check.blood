@@ -1,5 +1,7 @@
 namespace desktop
 
+priv struct FrameFailure { stage: str }
+
 // Separate build entry for native host verification. The interactive desktop
 // does not capture frames. Never exercise this against a personal queue.
 priv fn save_frame(path: str, w: u32, h: u32, pixels: [u8]) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
@@ -22,19 +24,19 @@ priv fn save_frame(path: str, w: u32, h: u32, pixels: [u8]) needs { std.sys.Fs }
     artery.store(output, 54, pixels)?
 }
 
-priv fn native_frame(mut sh: ui.Window, mut scene: ui.Scene<Msg>, s: State, path: str) -> str needs { ui.WindowHost, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+priv fn native_frame(mut sh: ui.Window, mut scene: ui.Scene<Msg>, s: State, path: str, width: u32, height: u32) -> str needs { ui.WindowHost, std.sys.Fs } fails { artery.Invalid, std.sys.IoError, FrameFailure } {
     let frame = scene.step_host_text_with(s, mut sh, sh.host_text(), draw)
     let _ = sh.present_offscreen(mut scene, frame, false)
     let size = sh.pixel_size()
-    if size.w != 1120 || size.h != 780 { fail artery.Invalid {} }
+    if size.w != width || size.h != height { fail FrameFailure { stage: "offscreen surface size" } }
     let bytes = size.w.to_u64() * size.h.to_u64() * 4
     let pixels = std.buf.filled<u8>(bytes, 0u8)
     let raw: [u8] = std.buf.slice_u8_mut(mut pixels, 0, bytes)
-    if sh.read_pixels(mut raw) != bytes { fail artery.Invalid {} }
+    if sh.read_pixels(mut raw) != bytes { fail FrameFailure { stage: "offscreen readback" } }
     let varied = for i in 1..(bytes / 4) {
         if raw[i * 4] != raw[0] { break true }
     } else { false }
-    if !varied { fail artery.Invalid {} }
+    if !varied { fail FrameFailure { stage: "uniform offscreen frame" } }
     if !path.is_empty() { save_frame(path, size.w, size.h, raw)? }
     std.enc.hex_str(std.crypto.sha256(raw))
 }
@@ -44,9 +46,53 @@ priv fn frame_event(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.
     move cmds
 }
 
-priv fn check_views(args: Vec<str>) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError, Superseded } {
+priv fn check_preferences_frame(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut s: State, settings: str) needs { ui.WindowHost, std.sys.Fs } fails { artery.Invalid, std.sys.IoError, FrameFailure } {
+    let previous = s.queue.details.id.clone()
+    scene.input_with(mut s, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw, frame_event)
+    let prefs = ui.key("app").child("preferences")
+    let theme = prefs.child("appearance").child("theme")
+    if s.screen != .Preferences { fail FrameFailure { stage: "preferences shortcut" } }
+    let dark = native_frame(mut sh, mut scene, s, "", 1120, 780)?
+    if scene.focused() != theme.child("dark") { fail FrameFailure { stage: "preferences initial focus" } }
+    scene.input_with(mut s, .Key { key: .Tab }, draw, frame_event)
+    if scene.focused() != theme.child("light") { fail FrameFailure { stage: "theme tab order" } }
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    if !s.prefs.light { fail FrameFailure { stage: "theme keyboard activation" } }
+    let .Some(graph) = scene.rect_of(prefs.child("transfer-columns").child("graph")) else { fail FrameFailure { stage: "graph control layout" } }
+    scene.input_with(mut s, .Down { x: graph.x + 8.0, y: graph.y + 8.0 }, draw, frame_event)
+    scene.input_with(mut s, .Up { x: graph.x + 8.0, y: graph.y + 8.0 }, draw, frame_event)
+    if s.prefs.show_graph { fail FrameFailure { stage: "graph pointer activation" } }
+    let light = native_frame(mut sh, mut scene, s, "", 1120, 780)?
+    if light == dark { fail FrameFailure { stage: "theme rendered no change" } }
+    save_preferences(settings, s.prefs)?
+    let reopened = State {}
+    restore_preferences(mut reopened, settings)
+    if reopened.prefs != s.prefs { fail FrameFailure { stage: "saved preferences reload" } }
+    scene.input_with(mut s, .Key { key: .Escape }, draw, frame_event)
+    if s.screen != .Transfers || s.queue.details.id != previous || !s.queue.details.network { fail FrameFailure { stage: "return to the peer view" } }
+    let _ = native_frame(mut sh, mut scene, s, "", 1120, 780)?
+    if scene.focused() != ui.key("app").child("details").child("heading").child("tab") { fail FrameFailure { stage: "restore explorer focus" } }
+}
+
+priv fn check_small_frame(mut s: State) needs { ui.WindowHost, std.sys.Fs } fails { artery.Invalid, std.sys.IoError, FrameFailure } {
+    let sh = ui.Window.open(760.0, 580.0, "Artery small frame", .Light, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { fail FrameFailure { stage: "open compact offscreen window" } }
+    defer sh.close()
+    let scene = ui.Scene.new<Msg>(760.0, 580.0)
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    if s.queue.details.files.len() > 0 && !s.queue.details.files[0].padding {
+        let .Some(rank) = scene.rect_of(rank_key(0)) else { fail FrameFailure { stage: "compact file priority control missing" } }
+        if rank.x < 0.0 || rank.y < 0.0 || rank.x + rank.w > 760.0 || rank.y + rank.h > 580.0 { fail FrameFailure { stage: "compact file priority control clipped" } }
+    }
+    let id = s.queue.jobs[s.queue.visible[0]].id.clone()
+    scene.input_with(mut s, .Key { key: .Escape }, draw, frame_event)
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    if !s.queue.details.id.is_empty() || scene.rect_of(row_key(id)).is_none() { fail FrameFailure { stage: "compact transfer row or file shortcut" } }
+}
+
+priv fn check_views(args: Vec<str>, settings: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError, Superseded, FrameFailure } {
     let sh = ui.Window.open(1120.0, 780.0, "Artery frame check", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
-    if !sh.is_open() { fail artery.Invalid {} }
+    if !sh.is_open() { fail FrameFailure { stage: "open offscreen window" } }
     defer sh.close()
     let scene = ui.Scene.new<Msg>(1120.0, 780.0)
     let epoch = std.sync.Atomic.new<u64>(1)
@@ -56,27 +102,47 @@ priv fn check_views(args: Vec<str>) needs { ui.WindowHost, std.sys.Fs, std.sys.C
     let id = args[1]
     if find_job(s.queue, id).is_none() { fail artery.Invalid {} }
     let capture = args.len() == 3
-    let overview = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "overview.bmp") } else { "" })?
+    let overview = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "overview.bmp") } else { "" }, 1120, 780)?
     scene.input_with(mut s, .Focus { id: row_key(id) }, draw, frame_event)
     scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
-    if s.queue.active != id { fail artery.Invalid {} }
+    if s.queue.active != id { fail FrameFailure { stage: "transfer keyboard activation" } }
     s.queue.details = open_details(s.queue.root, id)?
     scene.invalidate()
-    let files = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "files.bmp") } else { "" })?
+    let files = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "files.bmp") } else { "" }, 1120, 780)?
     let tab = ui.key("app").child("details").child("heading").child("tab")
-    if scene.rect_of(tab).is_none() { fail artery.Invalid {} }
+    if scene.rect_of(tab).is_none() { fail FrameFailure { stage: "peer tab missing" } }
     scene.input_with(mut s, .Focus { id: tab }, draw, frame_event)
     scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
-    if !s.queue.details.network { fail artery.Invalid {} }
-    let network = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "peers.bmp") } else { "" })?
-    if overview == files || overview == network || files == network { fail artery.Invalid {} }
+    if !s.queue.details.network { fail FrameFailure { stage: "peer tab keyboard activation" } }
+    let network = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "peers.bmp") } else { "" }, 1120, 780)?
+    if overview == files || overview == network || files == network { fail FrameFailure { stage: "transfer frames are identical" } }
     let count = if s.queue.details.live is .Some(live) { live.peers.len() } else { 0 }
+    check_preferences_frame(mut sh, mut scene, mut s, settings)?
+    s.queue.details.network = false
+    check_small_frame(mut s)?
     std.sys.Stdio.write_out("Rendered three distinct 1120x780 frames. Participating peers $count\n")?
+    std.sys.Stdio.write_out("Checked keyboard and mouse settings, preference reload and compact-window file layout.\n")?
 }
 
-pub fn check_frames(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if args.len() < 2 || args.len() > 3 { return 2 }
-    try { check_views(args)?; 0 } catch {
+priv fn run_frame_checks(args: Vec<str>) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { artery.Invalid, std.sys.IoError, Superseded, FrameFailure } {
+    let dir = std.r#test.TempDir.with_prefix("artery-native-frames")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let settings = dir.join("settings")?
+    if !args.is_empty() { check_views(args, settings)?; return }
+    let root = dir.join("queue")?
+    let data = dir.join("example.bin")?
+    let meta = dir.join("example.torrent")?
+    std.sys.write_text(data, "Native frame fixture")?
+    artery.create(data, meta)?
+    artery.queue_init(root)?
+    let id = artery.enqueue(root, artery.load(meta)?, "51401")?
+    check_views([move root, move id], settings)?
+}
+
+pub fn check_frames(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    if args.len() == 1 || args.len() > 3 { return 2 }
+    try { run_frame_checks(args)?; 0 } catch {
+        FrameFailure { stage } => { std.sys.Stdio.eprintln("Native frame check failed at $stage"); 3 }
         artery.Invalid {} => { std.sys.Stdio.eprintln("Native frame or interaction check failed"); 3 }
         std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln(kind.message()); 4 }
         Superseded {} => 5

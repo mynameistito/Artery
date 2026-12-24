@@ -1,0 +1,122 @@
+namespace desktop
+
+test "desktop preferences survive a new window and queue changes without storing queue data" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-preferences")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = dir.join("settings")?
+        assert load_preferences(config)?.is_none()
+
+        let s = State { queue: QueueView { root: "private-queue-name", peers: "127.0.0.1:52001", search: "private-search" } }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Theme(true), mut cmds)
+        update(mut s, .Density(true), mut cmds)
+        update(mut s, .ShowColumn(.Category, true), mut cmds)
+        update(mut s, .Graph(false), mut cmds)
+        update(mut s, .Sort(.Category), mut cmds)
+        update(mut s, .Sort(.Category), mut cmds)
+        save_preferences(config, s.prefs)?
+
+        let reopened = State {}
+        restore_preferences(mut reopened, config)
+        assert reopened.prefs == s.prefs
+        assert reopened.queue.sort == .Category && reopened.queue.descending && !reopened.queue.show_graph
+        assert reopened.queue.root.is_empty() && reopened.queue.peers.is_empty() && reopened.queue.search.is_empty()
+        let saved = std.sys.Fs.read_text(std.path.join(config, "desktop-preferences"))?
+        assert !saved.contains("private-") && !saved.contains("127.0.0.1")
+
+        update(mut reopened, .Root("another-queue"), mut cmds)
+        assert reopened.queue.sort == .Category && reopened.queue.descending && !reopened.queue.show_graph
+        update(mut reopened, .ShowColumn(.Category, false), mut cmds)
+        assert reopened.prefs.sort == .Name && !reopened.prefs.descending
+        update(mut reopened, .Root("third-queue"), mut cmds)
+        assert reopened.queue.sort == .Name && !reopened.queue.descending
+    }
+}
+
+test "desktop preferences bound malformed input and preserve the file until an explicit change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-preferences-invalid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = dir.path()
+        let path = dir.join("desktop-preferences")?
+        let future = "Artery desktop 2\n{}\n"
+        std.sys.write_text(path, future)?
+        let s = State {}
+        restore_preferences(mut s, config)
+        assert s.pref_write.status == .Unreadable && s.prefs == Preferences {}
+        assert std.sys.Fs.read_text(path)? == future
+        assert (try decode_preferences("${PREFERENCES_VERSION}{invalid}")).is_err()
+        let hidden = std.json.encode(Preferences { sort: .Category, descending: true })
+        assert decode_preferences("$PREFERENCES_VERSION$hidden")?.sort == .Name
+
+        let oversized = std.buf.filled<u8>(PREFERENCES_LIMIT + 1, 0u8)
+        std.sys.Fs.write_atomic(path, oversized.view_of())?
+        let rejected = load_preferences(config) catch {
+            artery.Invalid {} => .None
+            std.sys.IoError { .. } => .None
+        }
+        assert rejected.is_none()
+        save_preferences(config, Preferences { light: true })?
+        assert load_preferences(config)? == .Some(Preferences { light: true })
+    }
+}
+
+test "desktop preferences navigation keeps pending priorities and only reports new completions" {
+    let s = State { queue: QueueView { details: Details { id: "fixture", ranks: [50], network: true } } }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Navigate(.Preferences), mut cmds)
+    update(mut s, .BackFromPreferences, mut cmds)
+    assert s.screen == .Transfers && s.queue.details.network && s.queue.details.ranks == [50u8]
+
+    s.queue.jobs = [
+        artery.Status { id: "a", name: "A", phase: "complete", revision: 0, bytes: 0, total: 1, verified: 0, pieces: 1 },
+        artery.Status { id: "b", name: "B", phase: "downloading", revision: 0, bytes: 0, total: 1, verified: 0, pieces: 1 }
+    ]
+    let now = Snapshot {
+        jobs: s.queue.jobs.clone(), labels: [artery.Labels {}, artery.Labels {}], uploads: [.None, .None], online: true, limit: .None, at: 0
+    }
+    now.jobs[1].phase = "complete"
+    update(mut s, .Notify(true), mut cmds)
+    let repeated = now.clone()
+    let epoch = s.epoch
+    complete(mut s, Completion { epoch, kind: .Refresh, outcome: .Queue(move now, "") }, mut cmds)
+    assert s.queue.note == "A transfer finished." && s.announcement == s.queue.note
+    s.announcement = ""
+    complete(mut s, Completion { epoch, kind: .Refresh, outcome: .Queue(move repeated, "") }, mut cmds)
+    assert s.announcement.is_empty()
+}
+
+test "desktop saves preference snapshots across queue epochs and retries a failed write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-preferences-work")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = dir.join("settings")?
+        std.sys.write_text(config, "A regular file obstructs the settings directory.")?
+        let s = State { pref_dir: config.clone() }
+        let cmds = ui.Cmds.new<Msg>()
+        let inbox = std.sync.Channel.new<Request>(1)
+        defer std.sync.Channel.release(move inbox)
+        let epoch = std.sync.Atomic.new<u64>(18)
+
+        update(mut s, .Theme(true), mut cmds)
+        submit_preferences(mut s, inbox)
+        assert s.pref_write.status == .Saving
+        let first = inbox.recv()?
+        complete(mut s, process(first, epoch), mut cmds)
+        assert s.pref_write.status == .Failed && !preference_pending(s)
+        std.sys.Fs.remove(config)?
+
+        update(mut s, .RetryPreferences, mut cmds)
+        submit_preferences(mut s, inbox)
+        let retry = inbox.recv()?
+        update(mut s, .Root("another-queue"), mut cmds)
+        update(mut s, .Density(true), mut cmds)
+        complete(mut s, process(retry, epoch), mut cmds)
+        assert s.pref_write.status == .Saved && preference_pending(s)
+        assert load_preferences(config)? == .Some(Preferences { light: true })
+
+        assert finish_preference_changes(s)
+        assert load_preferences(config)? == .Some(Preferences { light: true, compact: true })
+    }
+}

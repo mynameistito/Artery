@@ -16,7 +16,11 @@ Click a column heading to sort and click again to reverse the order. The name co
 
 Open **Files** and select **Peers and pieces** for current download inventories and availability across up to 16 ranges. The tab keeps pending priority edits. Configured endpoints are shown separately. Changing views or closing the desktop leaves the daemon running.
 
-**Preferences** controls light or dark appearance, row density, transfer columns and the bandwidth graph for the current session. The queue bandwidth limit is saved with the queue and applies on the next start or resume. When the host supports setting native window chrome, it follows the selected appearance. Blood 0.0.22 does not expose the OS appearance preference or change notifications, so Artery opens in dark mode and offers an explicit light option.
+**Preferences** saves the theme, row density, visible columns, sort order and bandwidth graph setting for the current user. Changes apply immediately across queues. **Restore defaults** returns to dark mode, comfortable rows, name order and the default columns. Short windows give the transfer list priority over the graph. The queue bandwidth limit stays with the queue and applies on the next start or resume. **Show transfer completion notices** reports new completions in the Transfers status line and sends an accessibility announcement where supported.
+
+Preferences live in `Artery/desktop-preferences` under `%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS, and `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file contains display choices and the notification toggle. Queue paths, torrent paths, peer addresses, transfer labels, search text and credentials are never saved in it. A missing file uses defaults. An unreadable file also uses defaults and reports the issue in Preferences. Saving replaces the file atomically, with the last save taking precedence when multiple windows use the same profile.
+
+Enter or paste paths into the queue and inspector fields. The pinned Blood compiler rejects the optional Windows dialog package at link time, and the Linux picker host reports it as unsupported. macOS dialogs and OS notifications are outside the current desktop build. Native window chrome follows the selected theme when the host supports it. Blood 0.0.22 has no public system appearance or tray API.
 
 | Shortcut on Windows | Action |
 | --- | --- |
@@ -24,17 +28,21 @@ Open **Files** and select **Peers and pieces** for current download inventories 
 | Ctrl+F | Focus transfer search |
 | Ctrl+R | Refresh the queue |
 | Ctrl+A with a transfer row focused | Select all matching transfers |
-| Escape in the file view | Back to transfers |
+| Escape in Preferences or the file view | Return to the previous view |
 
-**Inspector** reads local metadata and can verify a local regular data file. Queue I/O and inspector verification run in a scoped Blood task. Changing paths or sections discards obsolete results. Inspector cancellation is checked between pieces, and queue cancellation is checked after the directory scan and between records. An in-progress filesystem call may still finish. A command already written to the queue can still take effect.
+On macOS, use Command in place of Ctrl.
+
+**Inspector** reads local metadata and can verify a local regular data file. Queue I/O, inspector verification and preference saves run in a scoped Blood task. Switching paths or leaving the inspector discards obsolete results. Inspector cancellation is checked between pieces, and queue cancellation is checked after the directory scan and between records. An in-progress filesystem call may still finish. A command already written to the queue can still take effect.
 
 ## Native frame verification
 
-Build `blood build frames.main -o frames.exe` separately from the application. Run `./frames.exe QUEUE ID` against a synthetic queue with that ID in the initial viewport. Pass a new, empty directory as a third argument to retain the three BMP frames. These capture file names, paths and peer information. Keep captures private.
+Build `blood build frames.main --dev -o frames.exe` separately from the application. Run `./frames.exe` for an isolated temporary queue, or run `./frames.exe QUEUE ID` against a synthetic queue with that ID in the initial viewport. Pass a new, empty directory as a third argument to retain the three queue BMP frames. These capture file names, paths and peer information. Keep captures private.
 
-The checker uses Blood's native offscreen window, host text and GPU readback. It checks pixel variation, activates the selected row and peer tab with keyboard events, and requires different frames for the overview, files and peer views. It exits nonzero if the graphics host is unavailable. A run on Windows 11 during an authenticated daemon transfer showed one peer advertising all 17 pieces. The 4,194,317-byte payload matched its source after completion.
+The checker uses Blood's native offscreen window, host text and GPU readback. It checks pixel variation, activates a row and peer tab with keyboard events, and requires different frames for the overview, files and peer views. It exercises Tab, Enter and Escape in Preferences, clicks the bandwidth graph toggle, reloads preferences from an isolated file and checks that a file priority control fits at 760 × 580. It exits nonzero if the graphics host is unavailable. An earlier run on Windows 11 during an authenticated daemon transfer showed one peer advertising all 17 pieces. The 4,194,317-byte payload matched its source after completion.
 
 ## Verification
+
+The Windows 11 x64 desktop and frame checker build with Blood 0.0.22. The isolated frame run exercised the Preferences focus order, theme change, mouse toggle, preference reload and file layout at 760 × 580. Desktop tests also covered failed saves, malformed files, cross-queue sort order and pending file edits.
 
 Windows 11 x64 with Blood 0.0.22. Windows UI Automation and keyboard input exercised a 32-transfer local queue made by the CLI. The window mounted seven transfer rows at its default size. Sorting, selection, compact rows, the Category column, the light theme and Home/End worked. The CLI confirmed the download limit saved in Preferences. A 36-file torrent also passed a keyboard jump to the last file and a saved priority change, which the CLI read back.
 
