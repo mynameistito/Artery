@@ -38,6 +38,16 @@ Paths below start with `/api/v2/`. The wire family is 2.0, with `X-Artery-Compat
 
 POST requires control permission and `application/x-www-form-urlencoded` with up to 16 fields and 16 KiB of body. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
 
+## Live events
+
+`bt rpc 51922 local.artery-key follow` prints each validated event on a new line until the stream ends. Supply the last sequence number as a final argument to resume. For an offline snapshot use `bt queue jobs events [CURSOR]`. The directory-based `bt queue jobs follow [CURSOR]` prints pages instead of single events and exits when the daemon releases the queue.
+
+The authenticated `GET /api/v1/events` endpoint streams Server-Sent Events over HTTP/1.1. Supply the same Host and bearer headers as RPC. Omit query parameters and the request body. The optional `Last-Event-ID` header is a decimal integer from 0 to 9007199254740991 without leading zeroes. Omit it or use zero to replay available history.
+
+The daemon retains up to 128 events. Each `queue` frame has an ID matching its JSON `sequence`, a wall-clock `time_ms`, a `phase`, and the transfer's `id`, `revision`, verified `bytes` and `total`. Daemon start and stop have an empty ID. The wall clock can move backward. Order by sequence. On a `reset` frame, refresh the queue and use its supplied cursor for subsequent events. Reconnect with the last processed ID after a disconnection. Up to four subscribers share the eight-connection listener. Each has a 64 KiB outbound queue, a five-second write deadline and a 15-second idle heartbeat. A fifth subscriber receives HTTP 503.
+
+The journal records phase transitions. A crash or filesystem failure can lose updates. The job records and verified payload remain authoritative. Protect the journal like other files under the queue root. It contains torrent identifiers, but omits names, URLs, addresses and credentials.
+
 ## Stdio and methods
 
 Run `management api QUEUE` in a trusted local child process with a private pipe. Each line contains one UTF-8 JSON-RPC 2.0 request, at most 64 KiB. Both transports default to read-only and accept individual requests.
@@ -56,6 +66,7 @@ Use a returned lowercase id for per-job calls.
 | health | none | Whether the queue daemon lock is held |
 | status, files, peers | id | Saved row, file layout or configured endpoints |
 | live | id | Current participating download peers, advertised selected pieces, verified bytes per second and up to 16 bands in physical piece order, or null |
+| events | Optional after integer | Up to 128 newer phase changes, cursor and reset flag. Refresh the queue when reset is true |
 | uploaded | id | Persisted upload bytes as an integer. Defaults to zero for jobs without a saved counter |
 | labels, priorities | id | Category and tags or rank string |
 | limit | none | Queue download payload limit in bytes per second |

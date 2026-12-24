@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added queue phase history and authenticated event streaming, including restart replay through the CLI, API and MCP.
+- Added TCP endgame cancellation, IPv4 Allowed Fast offers, per-image storage limits, file reservation where available, and opt-in authenticated Linux fast resume.
+
 - Verified Linux X11 desktop operation with software Vulkan. Added the HTTP and UDP tracker lifecycle, explicit private downloads, approved RSS and Atom subscription rules and a loopback feed fixture.
 
 - Exposed participating download peers, file-order piece coverage and a sampled verified byte rate through the desktop, CLI, API and MCP. Added a separate native offscreen rendering check.
