@@ -33,32 +33,52 @@ priv fn allowance(length: u64, ratio_milli: u64, previous: u64) -> u64 {
     if maximum <= previous { 0 } else { maximum - previous }
 }
 
-priv fn find_share(root: str, hash: str) -> Status needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    let entries = std.sys.Fs.list(root)?
-    if entries.len() > 10032 || hash.len() != 40 { fail Invalid {} }
-    let found = ""
-    for entry in entries {
-        if entry.kind is .Dir && valid_id(entry.name) && entry.name.starts_with(hash) {
-            if !found.is_empty() { fail Invalid {} }
-            found = entry.name.clone()
-        }
+// A wire key can be a full v1 digest or a truncated v2 digest.
+// Mark both entries unusable on a collision. Never pick by directory order.
+priv fn share_alias(mut index: std.BTreeMap<str, str>, hash: str, id: str) {
+    if index.get_cloned(hash) is .Some(previous) {
+        if previous != id { index.insert(hash.clone(), "") }
+    } else if index.len() < 20000 { index.insert(hash.clone(), id.clone()) }
+}
+
+priv fn index_share(mut index: std.BTreeMap<str, str>, t: Torrent, id: str) {
+    if t.restricted || identifier(t) != id { return }
+    share_alias(mut index, id[0..40].clone(), id)
+    if t.merkle is .Some(tree) && id.len() == 40 { share_alias(mut index, tree.digest[0..40].clone(), id) }
+}
+
+priv fn restore_shares(root: str, mut schedule: Scheduler) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    schedule.sharing = true
+    for record in queue_list(root)? {
+        if record.phase != "complete" { continue }
+        if std.sys.Fs.exists(std.path.join(root, "stop"))? { return }
+        let path = std.path.join(root, record.id)
+        let meta: Option<Torrent> = try load(std.path.join(path, "meta.torrent"))
+        if meta is .Some(t) { index_share(mut schedule.shares, t, record.id) }
     }
-    if found.is_empty() { fail Invalid {} }
-    let record = status(root, found)?
+}
+
+// The index selects a candidate. The current job, metainfo, image and each
+// requested piece are checked again before sending payload.
+priv fn find_share(root: str, id: str) -> Status needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let record = status(root, id)?
     if record.phase != "complete" || record.bytes != record.total || record.verified != record.pieces { fail Invalid {} }
     record
 }
 
-priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, budget: std.sync.Mutex<UploadBudget>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SeedAddress } fails { Invalid, std.sys.IoError } {
+priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SeedAddress } fails { Invalid, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let other = receive_by(fd, 68, std.sys.Clock.now())?
     if other.view_of()[0] != 19 || !other.view_range(1, 20).eq("BitTorrent protocol") { fail Invalid {} }
-    let record = find_share(root, std.enc.hex_str(other.view_range(28, 48)))?
+    let wire_key = std.enc.hex_str(other.view_range(28, 48))
+    let .Some(id) = schedule.with({ mut s => s.shares.get_cloned(wire_key) }) else { fail Invalid {} }
+    if id.is_empty() { fail Invalid {} }
+    let record = find_share(root, id)?
     let path = folder(root, record.id)?
     let job = job_at(path)?
     if job.id != record.id || job.revision != record.revision || (job.action != "resume" && job.action != "recheck") { fail Invalid {} }
     let t = load(std.path.join(path, "meta.torrent"))?
-    if t.restricted || identifier(t) != record.id || !other.view_range(28, 48).eq(t.hash) { fail Invalid {} }
+    if t.restricted || identifier(t) != record.id { fail Invalid {} }
     let maximum = allowance(payload_size(t), settings.ratio_milli, 0)
     let (_, charged) = upload_counters(path)?
     if charged >= maximum { fail Invalid {} }
@@ -91,7 +111,7 @@ priv fn share_lane(root: str, listener: std.os.Fd, settings: Sharing, schedule: 
         }
         defer std.sys.Net.close_quiet(move fd)
         if !allowed_upload(filter, fd) { continue }
-        let _peer: Option<()> = try share_connection(root, fd, settings, budget)
+        let _peer: Option<()> = try share_connection(root, fd, settings, schedule, budget)
         if budget.with({ mut pool => pool.failed }) { fail std.sys.io(.Invalid, root) }
     }
 }
