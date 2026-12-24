@@ -117,6 +117,63 @@ priv fn utp_seed_test(listener: std.os.Fd, t: Torrent, source: str) -> u64 needs
     utp_seed(listener, t, file)?
 }
 
+priv fn utp_receive_then_stop(peer: std.sys.SocketAddr, t: Torrent, last: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let s = utp_connect(fd, peer, mut poll, 65535)?
+    utp_handshake(fd, peer, mut poll, mut s, t, true)?
+    let .Some(bitmap) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+    assert bitmap.view_of().eq([5, 128])
+    utp_write(fd, peer, mut poll, mut s, packet(2, 1), false)?
+    let .Some(unchoke) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+    assert unchoke.view_of().eq([1])
+    let piece = assembly(0, 3)
+    utp_write(fd, peer, mut poll, mut s, requests(mut piece, 1), false)?
+    let .Some(reply) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+    accept_block(mut piece, reply)?
+    assert piece.data.view_of().eq(b"abc")
+    utp_write(fd, peer, mut poll, mut s, last, false)?
+    assert utp_frame(fd, peer, mut poll, mut s, t)?.is_none()
+    utp_finish(fd, peer, mut poll, mut s)?
+}
+
+test "uTP seed closes after the final HAVE or withdrawal of interest" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("utp-finish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let metadata = dir.join("source.torrent")?
+        std.sys.Fs.write(source, std.bytes.of_str("abc"))?
+        create(source, metadata)?
+        let t = load(metadata)?
+        let have = packet(4, 5)
+        have.push_u32_be(0)
+        for last in [packet(3, 1), move have] {
+            let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move listener)
+            let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+            scope {
+                let seeder = fork { utp_seed_test(listener, t, source) ?? 0 }
+                let result: Option<()> = try utp_receive_then_stop(address, t, last)
+                assert std.tasks.Task.join_ok(move seeder) == 3
+                assert result.is_some()
+            }
+        }
+    }
+}
+
+test "uTP counts a peer's HAVE once even when it duplicates a bitfield entry" {
+    let inventory = Availability {}
+    assert utp_inventory(mut inventory, 3, [5, 128])? == 1
+    assert utp_inventory(mut inventory, 3, [4, 0, 0, 0, 0])? == 0
+    assert utp_inventory(mut inventory, 3, [4, 0, 0, 0, 1])? == 1
+    assert utp_inventory(mut inventory, 3, [4, 0, 0, 0, 1])? == 0
+    assert utp_inventory(mut inventory, 3, [4, 0, 0, 0, 2])? == 1
+}
+
 // A separate UDP endpoint deterministically drops and duplicates selected datagrams.
 priv fn utp_relay(fd: std.os.Fd, seed: std.sys.SocketAddr) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
     let poll = std.sys.Poll.open()?
