@@ -8,6 +8,7 @@ priv struct QueueTrackerSession {
     tiers: Vec<Vec<TrackerChoice>>
     uploaded_before: u64
     due: u64 = 0
+    retry: bool = false
     peers: Vec<std.sys.SocketAddr> = []
     report: QueueAnnounceStatus
 }
@@ -28,6 +29,7 @@ priv fn queue_tracker_choices(policy: TrackerApprovals) -> Vec<Vec<TrackerChoice
 
 priv fn queue_tracker_stats(session: QueueTrackerSession, t: Torrent, progress: std.sync.Mutex<Progress>) -> TrackerStats needs { std.sys.Fs } {
     let stats = tracker_snapshot(progress, payload_size(t))
+    if t.restricted { return stats }
     let uploaded: Option<u64> = try counter(std.path.join(session.path, "uploaded"))
     let total = uploaded ?? 0
     if total >= session.uploaded_before { stats.uploaded = total - session.uploaded_before }
@@ -50,6 +52,12 @@ priv fn queue_tracker_refresh(mut session: QueueTrackerSession, t: Torrent, prog
             let result: Option<TrackerReply> = try tracker_request(tier[index].url, t.hash, id, identity, event, stats)
             let .Some(reply) = result else {
                 session.report.failures += 1
+                if t.restricted {
+                    session.peers.clear()
+                    session.retry = true
+                    save_announce_status(path, session.report)
+                    return
+                }
                 tier[index].next_regular = tracker_due(15)
                 continue
             }
@@ -66,7 +74,8 @@ priv fn queue_tracker_refresh(mut session: QueueTrackerSession, t: Torrent, prog
             let peers: Vec<std.sys.SocketAddr> = []
             for peer in reply.peers {
                 if peer.port() == identity.port && udp_tracker_loopback(peer) { continue }
-                if allowed_dial(filter, peer) { peers.push(peer) }
+                if peers.len() == 8 { break }
+                if allowed_dial(filter, peer) && !peers.contains(peer) { peers.push(peer) }
             }
             session.report.returned_peers += reply.peers.len()
             session.report.allowed_peers += peers.len()
@@ -95,10 +104,10 @@ priv fn queue_tracker_terminal(mut session: QueueTrackerSession, t: Torrent, pro
 priv fn queue_tracker_batch(mut session: QueueTrackerSession, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, filter: IpFilter, mut record: Status) needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid } {
     let peers = std.mem.take(mut session.peers)
     let done = std.sync.Atomic.new(false)
-    let cursor: Option<SampleCursor> = try sample_cursor(session.root, peers, progress)
+    let cursor: Option<SampleCursor> = if t.restricted { .None } else { try sample_cursor(session.root, peers, progress) }
     scope {
         let task = fork {
-            let clean = workers(peers, 0, t, file, progress)
+            let clean = swarm_workers(peers, 0, t, file, progress)
             done.store(true, .Release)
             clean
         }
@@ -115,7 +124,7 @@ priv fn queue_tracker_batch(mut session: QueueTrackerSession, t: Torrent, file: 
                     record.bytes = bytes
                     publish(session.path, record)?
                 }
-                if !ready && std.sys.Clock.now() >= session.due { queue_tracker_refresh(mut session, t, progress, filter)? }
+                if !ready && !session.retry && std.sys.Clock.now() >= session.due { queue_tracker_refresh(mut session, t, progress, filter)? }
             }
         }
         if !done.load(.Acquire) { progress.with { mut p => p.stopping = true } }
@@ -165,11 +174,12 @@ priv fn run_announced(root: str, path: str, policy: TrackerApprovals, identity: 
             }
             return .None
         }
+        if session.retry { return .None }
         if !session.peers.is_empty() {
             queue_tracker_batch(mut session, t, file, progress, filter, mut record)?
         } else if std.sys.Clock.now() >= session.due {
             queue_tracker_refresh(mut session, t, progress, filter)?
-            if session.report.started == 0 { return .None }
+            if session.report.started == 0 || session.retry { return .None }
         } else {
             if session.due == std.u64.MAX { record.phase = "tracker-interval"; return .None }
             if !tracker_wait() { return .None }
