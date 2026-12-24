@@ -1,47 +1,98 @@
 namespace artery
 
-priv fn introduce(listener: std.os.Fd, t: Torrent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
-    let fd = std.sys.Net.accept(listener)?
-    defer std.sys.Net.close_quiet(move fd)
-    if !handshake(fd, t.hash, false, true, peer_id()?)?.extended { fail Invalid {} }
-    let hello = read_frame(fd, 256)?
-    if hello.len() < 3 || hello.view_of()[0] != 20 || hello.view_of()[1] != 0 { fail Invalid {} }
-    let body = hello.view_range(2, hello.len())
-    validate(body)?
-    let m = required(body, "m")?
-    let id = natural(body[m.start..m.end], "ut_pex")?
-    if id == 0 || id > 255 { fail Invalid {} }
-    send_extension(fd, 0, "d1:md6:ut_pexi9eee", b"")?
-    let contacts = std.bytes.Bytes.new()
-    contacts.push_str("d5:added6:")
-    contacts.push_u32_be(0x7f000001)
-    contacts.push_u16_be(51489)
-    contacts.push_str("7:added.f1:xe")
-    send_extension(fd, id.to_u8(), "", contacts)?
-}
-
-test "PEX uses the recipient extension ID when the other peer maps it differently" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
-        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
-        defer std.sys.Net.close_quiet(move l)
-        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
-        defer std.sys.Net.close_quiet(move c)
-        scope {
-            let task = fork { try { introduce(l, t)?; true } catch { Invalid {} => false, std.sys.IoError { .. } => false } }
-            let result: Option<Contacts> = try receive_pex(c, t)
-            assert std.tasks.Task.join_ok(move task)
-            let .Some(found) = result else { fail Invalid {} }
-            assert found.ipv4.len() == 6 && std.bytes.load_u16_be(found.ipv4, 4) == 51489
-        }
+test "PEX sends IPv4 and IPv6 additions and corresponding drops under the recipient extension ID" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let v4 = std.sys.SocketAddr.localhost(51489)
+        let v6 = std.sys.SocketAddr.localhost_v6(51490)
+        let pool = std.sync.Mutex.new(PexPool { live: [v4, v6] })
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        let exchange = PexLink { enabled: true }
+        pex_receive(pool, mut exchange, b"\x14\x00d1:md6:ut_pexi9eee", 0)?
+        pex_tick(server, pool, mut exchange, 0)?
+        let first = read_frame(client, 8194)?
+        assert first.view_of()[1] == 9
+        let additions = parse_pex(first.view_range(2, first.len()), true)?
+        assert additions.added == [v4, v6]
+        pool.with { mut state => pex_live(mut state, v4, false); pex_live(mut state, v6, false) }
+        pex_tick(server, pool, mut exchange, PEX_INTERVAL - 1)?
+        assert exchange.sent == .Some(0u64)
+        pex_tick(server, pool, mut exchange, PEX_INTERVAL)?
+        let second = read_frame(client, 8194)?
+        assert second.view_of()[1] == 9
+        let drops = parse_pex(second.view_range(2, second.len()), false)?
+        assert drops.dropped == [v4, v6]
+        pex_tick(server, pool, mut exchange, 2 * PEX_INTERVAL)?
+        assert exchange.sent == .Some(PEX_INTERVAL)
     }
 }
 
-test "peer exchange validates address widths, flags and conflicting drops" {
-    let contacts = parse_pex("d5:added6:abcdef7:added.f1:x6:added618:123456789012345678e")?
-    assert contacts.ipv4.view_of().eq("abcdef")
-    assert contacts.ipv6.len() == 18
+test "PEX flags require one byte per contact and deltas refuse conflicting entries" {
+    let contacts = parse_pex("d5:added6:abcdef7:added.f1:x6:added618:123456789012345678e", true)?
+    assert contacts.added.len() == 2
+    assert parse_pex("d5:added0:e", true)?.added.is_empty()
     for bad in ["de", "d5:added5:abcdee", "d5:added12:abcdefabcdefe", "d5:added6:abcdef7:dropped6:abcdefe", "d5:added6:abcdef7:added.f2:xxe", "d6:added66:abcdefe"] {
-        assert (try parse_pex(bad)).is_err()
+        assert (try parse_pex(bad, true)).is_err()
+    }
+    let peers: Vec<std.sys.SocketAddr> = []
+    for i in 0..51u64 { peers.push(std.sys.SocketAddr.localhost((51500 + i).to_u16())) }
+    let initial = pex_difference([], peers)
+    assert parse_pex(initial, true)?.added.len() == 51
+    assert (try parse_pex(initial, false)).is_err()
+    assert (try parse_pex(pex_difference(peers, []), true)).is_err()
+}
+
+test "PEX drops its own pending hints and bounds updates and address authority" {
+    let source = std.sys.SocketAddr.localhost(51800)
+    let local = std.sys.SocketAddr.localhost_v6(51801)
+    let global = endpoint("8.8.8.8:51801")?
+    let second_local = std.sys.SocketAddr.localhost_v6(51802)
+    let pool = std.sync.Mutex.new(PexPool { approved: [source] })
+    defer { let _ = std.sync.Mutex.into_inner(move pool) }
+    let link = PexLink { enabled: true, address: .Some(source) }
+    let added = pex_difference([], [global, local, second_local])
+    let dropped = pex_difference([local], [])
+    let frame = std.bytes.Bytes.new()
+    frame.push_byte(20)
+    frame.push_byte(PEX_ID)
+    frame.push_bytes(added)
+    pex_receive(pool, mut link, frame, 0)?
+    assert pool.with({ mut state => state.hints.is_empty() })
+    pex_receive(pool, mut link, b"\x14\x00d1:md6:ut_pexi9eee", 0)?
+    pex_receive(pool, mut link, frame, 0)?
+    assert pool.with({ mut state => state.hints.len() == 1 && state.hints[0].address == local })
+    let drop_frame = std.bytes.Bytes.new()
+    drop_frame.push_byte(20)
+    drop_frame.push_byte(PEX_ID)
+    drop_frame.push_bytes(dropped)
+    pex_receive(pool, mut link, drop_frame, PEX_INTERVAL - 1)?
+    assert pool.with({ mut state => state.hints.len() == 1 })
+    pex_receive(pool, mut link, drop_frame, PEX_INTERVAL)?
+    assert pool.with({ mut state => state.hints.is_empty() })
+}
+
+test "PEX public bootstrap authorizes only its configured host and private torrents cannot participate" {
+    let known = endpoint("8.8.8.8:51801")?
+    let state = PexPool { approved: [known] }
+    let filtered = PexPool { approved: [std.sys.SocketAddr.localhost(51801)], filter: parse_filter("::1/128\n")? }
+    assert !pex_allowed(filtered, std.sys.SocketAddr.localhost_v6(51802))
+    assert pex_allowed(filtered, std.sys.SocketAddr.localhost(51802))
+    assert pex_allowed(state, endpoint("8.8.8.8:51802")?)
+    assert !pex_allowed(state, endpoint("8.8.4.4:51802")?)
+    assert !pex_allowed(state, std.sys.SocketAddr.localhost(51802))
+    assert !pex_allowed(state, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x08080808), 80))
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:012345678901234567897:privatei1eee")?
+        assert t.restricted
+        let file = std.os.from_raw(-1i32)
+        defer { let _ = std.os.into_raw(move file) }
+        let loopback = std.sys.SocketAddr.localhost(51802)
+        assert try { let _ = pex_download(t, file, [loopback], IpFilter.disabled())?; false } catch { Invalid {} => true, std.sys.IoError { .. } => false }
+        assert try { let _ = pex_seed(t, file, loopback, [], IpFilter.disabled())?; false } catch { Invalid {} => true, std.sys.IoError { .. } => false }
     }
 }

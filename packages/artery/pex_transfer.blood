@@ -1,0 +1,209 @@
+namespace artery
+
+priv const PEX_PEERS: u64 = 8
+priv const PEX_IDLE: u64 = 150000000000
+priv const PEX_SESSION: u64 = 900000000000
+
+@derive(Copy)
+priv struct PexHint {
+    source: std.sys.SocketAddr
+    address: std.sys.SocketAddr
+}
+
+priv struct PexPool {
+    filter: IpFilter = IpFilter {}
+    approved: Vec<std.sys.SocketAddr> = []
+    attempted: Vec<std.sys.SocketAddr> = []
+    live: Vec<std.sys.SocketAddr> = []
+    hints: Vec<PexHint> = []
+    running: u64 = 0
+    stopping: bool = false
+}
+
+priv fn pex_host(address: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    match address {
+        .V4 { ip, .. } => std.sys.SocketAddr.v4(ip, 0)
+        .V6 { ip, scope_id, .. } => std.sys.SocketAddr.V6 { ip, scope_id, port: 0 }
+    }
+}
+
+priv fn pex_validate(peers: Vec<std.sys.SocketAddr>, local: bool) fails { Invalid } {
+    if peers.len() > PEX_PEERS { fail Invalid {} }
+    for peer in peers {
+        if !udp_tracker_allowed(peer) || udp_tracker_loopback(peer) != local { fail Invalid {} }
+    }
+}
+
+priv fn pex_allowed(state: PexPool, address: std.sys.SocketAddr) -> bool {
+    if !allowed_dial(state.filter, address) || state.approved.is_empty() || !udp_tracker_allowed(address) { return false }
+    if udp_tracker_loopback(state.approved[0]) { return udp_tracker_loopback(address) }
+    for peer in state.approved { if pex_host(peer) == pex_host(address) { return true } }
+    false
+}
+
+priv fn pex_apply(mut state: PexPool, source: std.sys.SocketAddr, delta: PexDelta) {
+    let remaining: Vec<PexHint> = []
+    for hint in state.hints {
+        if hint.source != source || !delta.dropped.contains(hint.address) { remaining.push(hint) }
+    }
+    for address in delta.added {
+        if remaining.len() == 32 { break }
+        if address == source || !pex_allowed(state, address) || state.attempted.contains(address) || state.approved.contains(address) { continue }
+        let existing = for hint in remaining {
+            if hint.source == source && pex_host(hint.address) == pex_host(address) { break true }
+        } else { false }
+        if !existing { remaining.push(PexHint { source, address }) }
+    }
+    state.hints = move remaining
+}
+
+priv fn pex_take(mut state: PexPool) -> Option<std.sys.SocketAddr> {
+    if state.attempted.len() >= PEX_PEERS { return .None }
+    for address in state.approved {
+        if state.attempted.contains(address) { continue }
+        state.attempted.push(address)
+        state.running += 1
+        return .Some(address)
+    }
+    for hint in state.hints {
+        if state.attempted.contains(hint.address) { continue }
+        state.attempted.push(hint.address)
+        state.running += 1
+        return .Some(hint.address)
+    }
+    .None
+}
+
+priv fn pex_live(mut state: PexPool, address: std.sys.SocketAddr, connected: bool) {
+    if connected {
+        if !state.live.contains(address) { state.live.push(address) }
+    } else {
+        let remaining: Vec<std.sys.SocketAddr> = []
+        for peer in state.live { if peer != address { remaining.push(peer) } }
+        state.live = move remaining
+    }
+}
+
+priv fn pex_download_peer(address: std.sys.SocketAddr, pool: std.sync.Mutex<PexPool>, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, id: [u8]) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let negotiated = initiate_handshake(fd, t.hash, hybrid_key(t), id, true)?
+    pool.with { mut state => pex_live(mut state, address, true) }
+    defer { pool.with { mut state => pex_live(mut state, address, false) } }
+    let link = PexLink { address: .Some(address), enabled: negotiated.extended }
+    if negotiated.extended {
+        send_extension(fd, 0, "d1:md6:ut_pexi2eee", b"")?
+    }
+    peer_work_discovery(fd, t, file, progress, lane, PEX_PEERS, negotiated.fast, pool, mut link)?
+}
+
+priv fn pex_download_lane(pool: std.sync.Mutex<PexPool>, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, id: [u8]) -> u64 needs { std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let sessions: u64 = 0
+    while !progress.with({ mut state => state.verified == t.count }) {
+        let (next, active) = pool.with { mut state =>
+            let next = pex_take(mut state)
+            (next, state.running != 0 && state.attempted.len() < PEX_PEERS)
+        }
+        if next is .Some(address) {
+            let result: Option<()> = try pex_download_peer(address, pool, t, file, progress, lane, id)
+            pool.with { mut state => state.running -= 1 }
+            if result.is_some() { sessions += 1 }
+        } else {
+            if !active { break }
+            std.tasks.sleep(std.time.millis(100)) catch { std.tasks.Cancelled {} => break }
+        }
+    }
+    sessions
+}
+
+priv fn pex_download_lanes(pool: std.sync.Mutex<PexPool>, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, id: [u8]) -> u64 needs { std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    scope {
+        let task = fork { pex_download_lane(pool, t, file, progress, lane, id) }
+        let others = if lane + 1 < PEX_PEERS { pex_download_lanes(pool, t, file, progress, lane + 1, id) } else { 0 }
+        others + std.tasks.Task.join_ok(move task)
+    }
+}
+
+pub fn pex_download(t: Torrent, file: std.os.Fd, move peers: Vec<std.sys.SocketAddr>, filter: IpFilter) -> u64 needs { std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    if t.restricted || peers.is_empty() { fail Invalid {} }
+    pex_validate(peers, udp_tracker_loopback(peers[0]))?
+    for peer in peers { if !allowed_dial(filter, peer) { fail Invalid {} } }
+    let pool = std.sync.Mutex.new(PexPool { approved: move peers, filter: IpFilter { ranges: filter.ranges.clone() } })
+    defer { let _ = std.sync.Mutex.into_inner(move pool) }
+    let progress = std.sync.Mutex.new(empty_progress(t))
+    defer { let _ = std.sync.Mutex.into_inner(move progress) }
+    let sessions = pex_download_lanes(pool, t, file, progress, 0, peer_id()?)
+    if progress.with({ mut state => state.verified != t.count }) { fail Invalid {} }
+    recheck(t, file)?
+    sessions
+}
+
+priv fn pex_upload_peer(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], pool: std.sync.Mutex<PexPool>, address: Option<std.sys.SocketAddr>) -> Upload needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let negotiated = if address.is_some() { initiate_handshake(fd, t.hash, hybrid_key(t), id, true)? }
+    else { seed_handshake(fd, t, id)? }
+    if address is .Some(peer) { pool.with { mut state => pex_live(mut state, peer, true) } }
+    defer { if address is .Some(peer) { pool.with { mut state => pex_live(mut state, peer, false) } } }
+    let link = PexLink { address, enabled: negotiated.extended }
+    let budget = std.sync.Mutex.new(UploadBudget {})
+    defer { let _ = std.sync.Mutex.into_inner(move budget) }
+    let ticket = UploadTicket {}
+    upload_blocks_discovery(fd, t, file, negotiated, SharePolicy {}, budget, mut ticket, pool, mut link)?
+}
+
+priv fn pex_seed_outgoing(address: std.sys.SocketAddr, t: Torrent, file: std.os.Fd, id: [u8], pool: std.sync.Mutex<PexPool>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = pex_upload_peer(fd, t, file, id, pool, .Some(address))?
+}
+
+priv fn pex_seed_accept(listener: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], pool: std.sync.Mutex<PexPool>) -> Upload needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    defer { pool.with { mut state => state.stopping = true } }
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    if !pool.with({ mut state => allowed_upload(state.filter, fd) }) { fail Invalid {} }
+    pex_upload_peer(fd, t, file, id, pool, .None)?
+}
+
+priv fn pex_seed_workers(peers: Vec<std.sys.SocketAddr>, lane: u64, listener: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], pool: std.sync.Mutex<PexPool>) -> Upload needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    if lane == peers.len() { return pex_seed_accept(listener, t, file, id, pool)? }
+    scope {
+        let task = fork {
+            try { pex_seed_outgoing(peers[lane], t, file, id, pool)? } catch {
+                Invalid {} | std.sys.IoError { .. } => {
+                    if !pool.with({ mut state => state.stopping }) {
+                        std.sys.Stdio.eprintln("PEX seed connection ended at ${peers[lane].text()}")
+                    }
+                }
+            }
+        }
+        defer std.tasks.Task.join_ok(move task)
+        pex_seed_workers(peers, lane + 1, listener, t, file, id, pool)?
+    }
+}
+
+pub fn pex_seed(t: Torrent, file: std.os.Fd, address: std.sys.SocketAddr, peers: Vec<std.sys.SocketAddr>, filter: IpFilter) -> Upload needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    if t.restricted || !udp_tracker_loopback(address) || peers.len() >= PEX_PEERS || peers.contains(address) { fail Invalid {} }
+    pex_validate(peers, true)?
+    check_filter_bind(filter, address)?
+    for peer in peers { if !allowed_dial(filter, peer) { fail Invalid {} } }
+    recheck(t, file)?
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out("Listening for PEX on ${address.text()}\n")?
+    let pool = std.sync.Mutex.new(PexPool { filter: IpFilter { ranges: filter.ranges.clone() } })
+    defer { let _ = std.sync.Mutex.into_inner(move pool) }
+    pex_seed_workers(peers, 0, listener, t, file, peer_id()?, pool)?
+}
+
+priv fn pex_next_frame(fd: std.os.Fd, count: u64, mut reader: PeerReader, pool: std.sync.Mutex<PexPool>, mut link: PexLink, start: u64) -> Option<std.bytes.Bytes> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    if !link.enabled { return read_peer_frame(fd, peer_frame_limit(count), std.sys.Clock.now())? }
+    let idle = std.sys.Clock.now()
+    while true {
+        let now = std.sys.Clock.now()
+        if now - idle >= PEX_IDLE || now - start >= PEX_SESSION || pool.with({ mut state => state.stopping }) { fail Invalid {} }
+        pex_tick(fd, pool, mut link, now)?
+        if peer_frame(fd, count, mut reader)? is .Some(frame) { return .Some(move frame) }
+        if reader.ended { return .None }
+    }
+    fail Invalid {}
+}

@@ -1,68 +1,144 @@
 namespace artery
 
-pub struct Contacts {
-    pub ipv4: std.bytes.Bytes
-    pub ipv6: std.bytes.Bytes
+priv const PEX_INTERVAL: u64 = 60000000000
+priv const PEX_ID: u8 = 2
+
+priv struct PexDelta {
+    added: Vec<std.sys.SocketAddr> = []
+    dropped: Vec<std.sys.SocketAddr> = []
 }
 
-priv fn pex_entries(data: [u8], key: str, width: u64, mut seen: std.BTreeSet<str>) -> std.bytes.Bytes fails { Invalid } {
-    let entries = std.bytes.Bytes.new()
-    if field(data, key)?.is_some() {
-        let span = string_field(data, key)?
-        let n = span.end - span.start
-        if n % width != 0 || n / width > 128 { fail Invalid {} }
-        for i in 0..(n / width) {
-            let offset = span.start + i * width
-            let contact = data[offset..offset + width]
-            let id = std.enc.hex_str(contact)
-            if seen.contains(id) { fail Invalid {} }
-            let _ = seen.insert(move id)
+priv fn pex_contacts(data: [u8], key: str, width: u64, mut out: Vec<std.sys.SocketAddr>) -> bool fails { Invalid } {
+    let span = field(data, key)?
+    let count: u64 = 0
+    if span.is_some() {
+        let value = string_field(data, key)?
+        let length = value.end - value.start
+        count = length / width
+        if length % width != 0 || count + out.len() > 128 { fail Invalid {} }
+        for i in 0..count {
+            let offset = value.start + i * width
+            let port = std.bytes.load_u16_be(data, offset + width - 2)
+            let address = if width == 6 {
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(data, offset)), port)
+            } else {
+                let ip = std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(data, offset), lo: std.bytes.load_u64_be(data, offset + 8) }
+                std.sys.SocketAddr.v6(ip, port)
+            }
+            if out.contains(address) { fail Invalid {} }
+            out.push(address)
         }
-        entries.push_bytes(data[span.start..span.end])
     }
-    let flags = "$key.f"
-    if field(data, flags)?.is_some() {
-        let span = string_field(data, flags)?
-        if span.end - span.start != entries.len() / width { fail Invalid {} }
+    if field(data, "$key.f")?.is_some() {
+        if !span.is_some() || key.starts_with("dropped") { fail Invalid {} }
+        let flags = string_field(data, "$key.f")?
+        if flags.end - flags.start != count { fail Invalid {} }
     }
-    entries
+    span.is_some()
 }
 
-priv fn parse_pex(data: [u8]) -> Contacts fails { Invalid } {
+priv fn parse_pex(data: [u8], first: bool) -> PexDelta fails { Invalid } {
     if data.len() > 8192 { fail Invalid {} }
     validate(data)?
-    let seen = std.BTreeSet.new<str>()
-    let ipv4 = pex_entries(data, "added", 6, mut seen)?
-    let ipv6 = pex_entries(data, "added6", 18, mut seen)?
-    let _ = pex_entries(data, "dropped", 6, mut seen)?
-    let _ = pex_entries(data, "dropped6", 18, mut seen)?
-    if seen.is_empty() || seen.len() > 128 { fail Invalid {} }
-    Contacts { ipv4: move ipv4, ipv6: move ipv6 }
+    let delta = PexDelta {}
+    let a = pex_contacts(data, "added", 6, mut delta.added)?
+    let a6 = pex_contacts(data, "added6", 18, mut delta.added)?
+    let d = pex_contacts(data, "dropped", 6, mut delta.dropped)?
+    let d6 = pex_contacts(data, "dropped6", 18, mut delta.dropped)?
+    if !(a || a6 || d || d6) || (!first && delta.added.len() > 50) || delta.dropped.len() > 50 { fail Invalid {} }
+    for address in delta.dropped { if delta.added.contains(address) { fail Invalid {} } }
+    delta
 }
 
-pub fn receive_pex(fd: std.os.Fd, t: Torrent) -> Contacts needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
-    if t.restricted { fail Invalid {} }
-    if !handshake(fd, t.hash, true, true, peer_id()?)?.extended { fail Invalid {} }
-    send_extension(fd, 0, "d1:md6:ut_pexi2eee", b"")?
-    let agreed = false
-    let start = std.sys.Clock.now()
-    for _ in 0..64u64 {
-        if std.sys.Clock.now() - start > 15000000000 { fail Invalid {} }
-        let frame = read_frame(fd, 50001)?
-        let data = frame.view_of()
-        if data.is_empty() || data[0] != 20 { continue }
-        if data.len() < 3 { fail Invalid {} }
-        let body = data[2..data.len()]
-        if data[1] == 0 {
-            validate(body)?
-            let map = required(body, "m")?
-            let remote = natural(body[map.start..map.end], "ut_pex")?
-            if remote == 0 || remote > 255 { fail Invalid {} }
-            agreed = true
-        } else if data[1] == 2 {
-            if !agreed { fail Invalid {} }
-            return parse_pex(body)?
+priv fn pex_pack(mut reply: std.bytes.Bytes, contacts: Vec<std.sys.SocketAddr>, key: str, ipv6: bool, added: bool) {
+    let bytes = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for address in contacts {
+        if address.is_v6() != ipv6 { continue }
+        match address {
+            .V4 { ip, port } => { bytes.push_u32_be(ip.bits()); bytes.push_u16_be(port) }
+            .V6 { ip, port, .. } => { bytes.push_u64_be(ip.hi); bytes.push_u64_be(ip.lo); bytes.push_u16_be(port) }
+        }
+        count += 1
+    }
+    if !bytes.is_empty() {
+        reply.push_str("${key.len()}:$key${bytes.len()}:")
+        reply.push_bytes(bytes)
+        if added {
+            reply.push_str("${key.len() + 2}:$key.f$count:")
+            for _ in 0..count { reply.push_byte(16) }
         }
     }
-    fail Invalid {}
+}
+
+priv fn pex_difference(previous: Vec<std.sys.SocketAddr>, current: Vec<std.sys.SocketAddr>) -> std.bytes.Bytes {
+    let delta = PexDelta {}
+    for address in current { if !previous.contains(address) { delta.added.push(address) } }
+    for address in previous { if !current.contains(address) { delta.dropped.push(address) } }
+    let reply = std.bytes.Bytes.new()
+    if delta.added.is_empty() && delta.dropped.is_empty() { return reply }
+    reply.push_byte(100)
+    pex_pack(mut reply, delta.added, "added", false, true)
+    pex_pack(mut reply, delta.added, "added6", true, true)
+    pex_pack(mut reply, delta.dropped, "dropped", false, false)
+    pex_pack(mut reply, delta.dropped, "dropped6", true, false)
+    reply.push_byte(101)
+    reply
+}
+
+priv fn pex_due(last: Option<u64>, now: u64) -> bool {
+    let .Some(previous) = last else { return true }
+    now >= previous && now - previous >= PEX_INTERVAL
+}
+
+priv fn pex_id(data: [u8]) -> Option<u8> fails { Invalid } {
+    if data.len() > 8192 { fail Invalid {} }
+    validate(data)?
+    let .Some(map) = field(data, "m")? else { return .None }
+    let ids = data[map.start..map.end]
+    if field(ids, "ut_pex")?.is_none() { return .None }
+    let value = natural(ids, "ut_pex")?
+    if value > 255 { fail Invalid {} }
+    .Some(value.to_u8())
+}
+
+priv struct PexLink {
+    enabled: bool = false
+    address: Option<std.sys.SocketAddr> = .None
+    remote: u8 = 0
+    received: Option<u64> = .None
+    sent: Option<u64> = .None
+    advertised: Vec<std.sys.SocketAddr> = []
+}
+
+priv fn pex_receive(pool: std.sync.Mutex<PexPool>, mut link: PexLink, frame: [u8], now: u64) fails { Invalid } {
+    if !link.enabled { return }
+    if frame.len() < 2 { fail Invalid {} }
+    let body = frame[2..frame.len()]
+    if frame[1] == 0 {
+        if pex_id(body)? is .Some(id) { link.remote = id }
+        return
+    }
+    if frame[1] != PEX_ID || link.remote == 0 || !pex_due(link.received, now) { return }
+    let delta = parse_pex(body, link.received.is_none())?
+    link.received = .Some(now)
+    if link.address is .Some(source) { pool.with { mut state => pex_apply(mut state, source, delta) } }
+}
+
+priv fn pex_tick(fd: std.os.Fd, pool: std.sync.Mutex<PexPool>, mut link: PexLink, now: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    if link.remote == 0 || !pex_due(link.sent, now) { return }
+    let current = pool.with { mut state => pex_other_live(state.live, link.address) }
+    let diff = pex_difference(link.advertised, current)
+    if diff.is_empty() { return }
+    send_extension(fd, link.remote, "", diff)?
+    link.sent = .Some(now)
+    link.advertised = move current
+}
+
+priv fn pex_other_live(live: Vec<std.sys.SocketAddr>, recipient: Option<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
+    let peers: Vec<std.sys.SocketAddr> = []
+    for address in live {
+        if recipient != .Some(address) { peers.push(address) }
+    }
+    peers
 }

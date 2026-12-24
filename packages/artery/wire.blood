@@ -132,6 +132,8 @@ priv fn packet(id: u8, length: u64) -> std.bytes.Bytes {
 }
 
 priv struct PeerReader {
+    allow_end: bool = false
+    ended: bool = false
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     started: Option<u64> = .None
     body: Option<u64> = .None
@@ -147,7 +149,11 @@ priv fn peer_frame(fd: std.os.Fd, count: u64, mut reader: PeerReader) -> Option<
         std.sys.IoError { kind: .WouldBlock, .. } => return .None
         _ => ?
     }
-    if received == 0 { fail Invalid {} }
+    if received == 0 {
+        if !reader.allow_end || reader.started.is_some() { fail Invalid {} }
+        reader.ended = true
+        return .None
+    }
     if reader.started.is_none() { reader.started = .Some(start) }
     if reader.bytes.len() < limit { return .None }
     if reader.body.is_none() {
@@ -234,6 +240,13 @@ priv fn seed_handshake(fd: std.os.Fd, t: Torrent, id: [u8]) -> Negotiated needs 
 }
 
 priv fn upload_blocks(fd: std.os.Fd, t: Torrent, file: std.os.Fd, negotiated: Negotiated, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, mut ticket: UploadTicket) -> Upload needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let discovery = std.sync.Mutex.new(PexPool {})
+    defer { let _ = std.sync.Mutex.into_inner(move discovery) }
+    let exchange = PexLink {}
+    upload_blocks_discovery(fd, t, file, negotiated, policy, budget, mut ticket, discovery, mut exchange)?
+}
+
+priv fn upload_blocks_discovery(fd: std.os.Fd, t: Torrent, file: std.os.Fd, negotiated: Negotiated, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, mut ticket: UploadTicket, discovery: std.sync.Mutex<PexPool>, mut exchange: PexLink) -> Upload needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let limit = policy.limit
     let extended = negotiated.extended
     let peer = Availability { fast: negotiated.fast }
@@ -250,7 +263,10 @@ priv fn upload_blocks(fd: std.os.Fd, t: Torrent, file: std.os.Fd, negotiated: Ne
         if count % 8 != 0 { bits.push_byte(255u8 << (8 - count % 8).to_u8()) }
         send_peer(fd, bits)?
     }
-    if extended { send_extension(fd, 0, "d1:md11:ut_metadatai1ee13:metadata_sizei${t.info.len()}ee", b"")? }
+    if extended {
+        let pex = if exchange.enabled { "6:ut_pexi2e" } else { "" }
+        send_extension(fd, 0, "d1:md11:ut_metadatai1e${pex}e13:metadata_sizei${t.info.len()}ee", b"")?
+    }
     let allowed: Vec<u64> = []
     if negotiated.fast {
         if policy.ipv4 is .Some(address) {
@@ -270,8 +286,10 @@ priv fn upload_blocks(fd: std.os.Fd, t: Torrent, file: std.os.Fd, negotiated: Ne
     let piece = std.bytes.Bytes.new()
     let implicit_padding = t.hashes.is_empty() && t.merkle.is_some()
     let upload_cap = if implicit_padding { 2 * (t.length + 16383) } else { 2 * t.length }
+    let reader = PeerReader { allow_end: true }
+    let started = std.sys.Clock.now()
     for _ in 0..(1024 + count * 4 + t.length / 4096) {
-        let incoming = read_peer_frame(fd, peer_frame_limit(t.count), std.sys.Clock.now()) catch {
+        let incoming = pex_next_frame(fd, count, mut reader, discovery, mut exchange, started) catch {
             std.sys.IoError { kind: .Other { code }, path } => {
                 if code == std.os.ECONNRESET && ticket.sent > 0 { return Upload { bytes: ticket.sent, reset: true } }
                 fail std.sys.io_of(code, path)
@@ -297,6 +315,7 @@ priv fn upload_blocks(fd: std.os.Fd, t: Torrent, file: std.os.Fd, negotiated: Ne
         }
         // A magnet peer can need metadata before it can declare availability.
         if m[0] == 20 && extended {
+            if exchange.enabled { pex_receive(discovery, mut exchange, m, std.sys.Clock.now())? }
             metadata_request(fd, t, m, mut remote, mut metadata_budget)?
             continue
         }
