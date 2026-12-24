@@ -9,7 +9,15 @@ priv struct BackupJob {
 }
 
 @derive(std.Json)
+priv struct OriginalBackup {
+    pub version: u64
+    pub download_limit: u64
+    pub jobs: Vec<BackupJob>
+}
+
+@derive(std.Json)
 priv struct QueueBackup {
+    pub modes: Vec<str> = []
     pub version: u64
     pub download_limit: u64
     pub jobs: Vec<BackupJob>
@@ -46,7 +54,7 @@ pub fn backup_queue(root: str, target: str) needs { std.sys.Fs } fails { Invalid
     defer std.sys.close_quiet(move daemon)
     let commands = command_lock(root)?
     defer std.sys.close_quiet(move commands)
-    let backup = QueueBackup { version: 1, download_limit: download_limit(root)?, jobs: [] }
+    let backup = QueueBackup { version: 2, download_limit: download_limit(root)?, jobs: [] }
     for item in queue_list(root)? {
         let id = item.id
         let job = BackupJob {
@@ -54,6 +62,7 @@ pub fn backup_queue(root: str, target: str) needs { std.sys.Fs } fails { Invalid
             labels: labels(root, id)?, priorities: priorities(root, id)?
         }
         validate_backup_job(root, job)?
+        backup.modes.push(selection(root, id)?)
         backup.jobs.push(move job)
     }
     let encoded = std.json.encode(backup)
@@ -70,9 +79,18 @@ priv fn read_backup(source: str) -> QueueBackup needs { std.sys.Fs } fails { Inv
     if !(stat.kind is .File) || stat.len > backup_limit() { fail Invalid {} }
     let bytes = read_range(fd, 0, stat.len)?
     let text = bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
-    let backup = std.json.decode<QueueBackup>(text) catch { std.json.Bad { .. } => fail Invalid {} }
-    // Accept only the emitted schema, including no unknown or duplicate keys.
-    if backup.version != 1 || backup.jobs.len() > 10032 || std.json.encode(backup) != text { fail Invalid {} }
+    // Preserve legacy snapshots without changing settings they did not capture.
+    let backup = if text.starts_with("{\"version\":1,") {
+        let old = std.json.decode<OriginalBackup>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+        if old.version != 1 || std.json.encode(old) != text { fail Invalid {} }
+        QueueBackup { version: 1, download_limit: old.download_limit, jobs: move old.jobs }
+    } else {
+        let current = std.json.decode<QueueBackup>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+        if current.version != 2 || current.modes.len() != current.jobs.len() || std.json.encode(current) != text { fail Invalid {} }
+        for mode in current.modes { check_selection(mode)? }
+        current
+    }
+    if backup.jobs.len() > 10032 { fail Invalid {} }
     let _ = rate_limit("${backup.download_limit}")?
     backup
 }
@@ -88,8 +106,10 @@ pub fn restore_queue(root: str, source: str) needs { std.sys.Fs } fails { Invali
         if !seen.insert(job.id.clone()) { fail Invalid {} }
         validate_backup_job(root, job)?
     }
-    for job in backup.jobs {
+    for i in 0..backup.jobs.len() {
+        let job = backup.jobs[i]
         let dir = std.path.join(root, job.id)
+        if backup.version == 2 { std.sys.Fs.write_atomic(std.path.join(dir, "selection"), backup.modes[i])? }
         std.sys.Fs.write_atomic(std.path.join(dir, "labels.json"), std.json.encode(job.labels))?
         std.sys.Fs.write_atomic(std.path.join(dir, "priorities"), job.priorities)?
     }
