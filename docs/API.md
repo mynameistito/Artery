@@ -21,6 +21,8 @@ Use a returned lowercase id for per-job calls.
 | pause, resume, recheck | id | Accepted command, applied asynchronously |
 | label | id, category, tags | Replaces both fields. Tags are comma-separated, at most 16. Each label is at most 64 UTF-8 bytes |
 | priority | id, ranks | Stores ranks for next resume, in files order |
+| selection | id | Current saved mode, `rarest` or `sequential` |
+| set_selection | id, mode | With control permission, saves the mode for the next start or resume |
 | add | id | Enqueues startup-approved metadata and peers |
 
 Launch with `--control` to enable mutations. Only `--control TORRENT PEERS` permits add, and only for that exact ID. Mutations record a request under QUEUE/audit before acting. A log entry does not establish success. No removal or payload deletion tool exists.

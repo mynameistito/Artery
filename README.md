@@ -39,7 +39,7 @@ Run the receiver from a second console in the same directory.
 
 The seed handles one peer. Start it again for the next transfer. Use `resume sample.torrent recovered.bin 51378 copy.bin` to reuse every intact piece in a new output. Creation defaults to the name payload.bin. Use `create-v2` or `create-hybrid` in place of `create` for BEP 52.
 
-A port means IPv4 loopback. Explicit numeric IP endpoints such as `[::1]:51378` are also supported. For a torrent file, get and resume accept up to eight comma-separated endpoints. For a quoted magnet, get uses one peer. Use `resolve MAGNET NEW_TORRENT ENDPOINT` to save metadata separately. Use `tracked TORRENT NEW_IMAGE TRACKER_URL` for one explicit tracker announce. See [interoperability](docs/INTEROPERABILITY.md) for a controlled tracker.
+A port means IPv4 loopback. Explicit numeric IP endpoints such as `[::1]:51378` are also supported. For a torrent file, get and resume accept up to eight comma-separated endpoints. For a quoted magnet, get uses one peer. Use `resolve MAGNET NEW_TORRENT ENDPOINT` to save metadata separately. Use `tracked TORRENT NEW_IMAGE TRACKER_URL` for one explicit tracker announce. Numeric UDP URLs accept either IP family, including `udp://[::1]:51383/announce`. See [interoperability](docs/INTEROPERABILITY.md) for a controlled tracker.
 
 ## Tracker tiers and web seeds
 
@@ -64,17 +64,40 @@ $id = ./bt.exe queue jobs add sample.torrent 51378
 
 In another console open `./Artery.exe queue jobs` and click Open to enable polling. Or use `./bt.exe queue jobs list`, `stats`, `health`, `status $id`, `pause $id`, `resume $id`, `recheck $id`, `labels $id` or `remove $id`. Use `arteryd queue jobs 2` for two concurrent downloads (default 1, maximum 4). Incomplete peer transfers retry after 2, 8 and 32 seconds. Restarting resets the retry timer. Resume jobs in the error state explicitly. Removal retains the image in `jobs/ID/payload` and adding the same torrent again rechecks that image. Use `./bt.exe queue jobs stop` for graceful shutdown. Start the daemon again to continue interrupted jobs. Closing the desktop does not stop the daemon.
 
+The default picker takes the rarest available piece within each priority tier. To prefer earlier pieces instead, use `bt queue jobs selection ID sequential` before starting or resuming. Use `rarest` to switch back or omit the mode to inspect it. Concurrent peers can still finish pieces out of order.
+
 Choose **Bandwidth** in the desktop or run `bt queue jobs limit 262144` to cap aggregate requested payload bytes per second across configured slots. Each slot gets an equal share, even when another is idle. Omit the value to read the setting. Use 0 for unlimited or a value from 32,768 to 1,099,511,627,776. The setting applies on start or resume. `arteryd session.json 262144` caps uploads in a seed service. Limits exclude protocol overhead and standalone get or seed commands.
 
 ## File trees and priorities
 
 In the desktop, open **Files** and click each rank to cycle through Normal, High and Skipped. Save before resuming. The view also lists configured peers.
 
-- `create-tree DIR NEW_TORRENT NEW_IMAGE` creates a v1 torrent and a contiguous seed image. `pack TORRENT NEW_IMAGE DIR` reconstructs an image. `extract TORRENT IMAGE NEW_DIR` verifies the entire image and creates a new tree.
+- `create-tree DIR NEW_TORRENT NEW_IMAGE` creates a v1 torrent and a contiguous seed image. `create-tree-v2 DIR NEW_TORRENT NEW_IMAGE` creates a BEP 52 tree with piece-aligned file offsets. `pack TORRENT NEW_IMAGE DIR` reconstructs an image. `extract TORRENT IMAGE NEW_DIR` verifies the entire image and creates a new tree. For v2-only torrents, `inspect` reports transferred payload in `bytes` and the packed image size including alignment gaps in `imageBytes`.
 - `files TORRENT` prints file order. Before the daemon starts or while paused, run `queue jobs priority ID 201` for three entries. Each digit means skipped (0), normal (1) or high (2). Use 0 for padding. At least one nonempty file must be selected. An empty string restores full download. Changes take effect on resume.
 - `queue jobs priorities ID` shows the saved ranks. A selected file shares boundary pieces with adjacent files. The queue counts all verified bytes. Phase `selected` means the selection is verified and the full image is incomplete. Use `export-file TORRENT IMAGE INDEX NEW_FILE` with a zero-based index. Each contributing piece is verified before its bytes are exported.
 
 See [local JSON-RPC and MCP](docs/API.md) for management permissions. CLI exit codes are 0 for success, 2 for usage or refused mode, 3 for invalid input or protocol failure and 4 for I/O errors.
+
+## Migrate a local qBittorrent backup
+
+Use a private, offline Artery queue and a read-only copy of a bencoded qBittorrent `BT_backup` directory. Supply trusted numeric peers. Artery ignores saved endpoints and paths.
+
+```powershell
+./bt.exe queue jobs migrate BT_backup 51378
+./bt.exe queue jobs list
+./bt.exe queue jobs adopt ID payload.bin
+./bt.exe queue jobs resume ID
+```
+
+Replace ID with a returned job hash. Migration scans the top level for lowercase `.torrent` files. New jobs start paused. Matching `.fastresume` data supplies categories, tags, sequential preferences and supported file priorities. Files marked skipped stay skipped. Values 1–4 become normal and 5–7 become high. Unsupported or malformed pairs count as rejected. Existing and removed jobs are untouched. Missing v2 layers require enough hash data to reconstruct and validate each root. SQLite profiles, arbitrary save layouts and application preferences are unsupported.
+
+Adoption is optional. It copies only verified pieces from an explicit single-file or packed image into an empty paused job. Resume rechecks the copy. A saved completion flag never authorizes seeding. Retry the same command after interruption. A forced shutdown may leave a `.pending-N` sibling. These files consume space and are never reused as verified payload.
+
+## Automation and settings
+
+- With the daemon running, start `bt queue jobs watch incoming 51378` in another console. It scans every two seconds, requires two matching file observations and processes up to eight new torrents per pass. Keep the directory private with at most 1,024 entries. The watcher leaves files in place and exits when the daemon stops. It ignores resume sidecars.
+- Stop the daemon before `bt queue jobs backup settings.json` or `bt queue jobs restore settings.json`. Use a new output file. Restore checks job identities and revisions before writing labels, file priorities, piece selection modes and the download limit. Backups exclude payloads and peer addresses. An I/O error during restore may leave a subset applied.
+- The desktop graph shows 60 seconds of verified download progress and settled uploads. Short transfers can fall between samples. Uploads appear when a session ends.
 
 ## Optional peer discovery
 

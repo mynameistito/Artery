@@ -31,6 +31,14 @@ Build interop.main. Use unused ports, a private directory and one fresh seed per
 
 - For two-hop DHT discovery, start `bt seed sample.torrent payload.bin 51498` and `interop dht sample.torrent 51499 51498`. Run `bt dht sample.torrent dht.bin 51499` and compare the bytes. The first node refers the client to a second node on an ephemeral port. The second supplies the peer. The fixture validates read-only mode, identity prefix and info hash.
 
+## Migration and IPv6
+
+- On Windows, isolated qBittorrent 5.3.0 bencoded backups for v1, v2 and hybrid jobs imported paused. Each separate image adoption verified 700,013 bytes. SHA-256 matched the corresponding source, repeat imports skipped the job and the source backup hashes remained unchanged. The two BEP 52 backups omitted piece layers and provided leaf hashes in resume data.
+- A separate v2 tree created by Artery and seeded by qBittorrent 5.3.0 had a 19,031-byte file, an empty file and a nested 601,003-byte UTF-8 file. All extracted files matched. The 863,147-byte image includes alignment gaps. Verified payload is 620,034 bytes. This case revealed a queue progress mismatch that could prevent sharing after completion.
+- With independent Windows processes, `interop sample.torrent local.torrent 51499 51498 udp6` served a connect and announce on IPv6 loopback. A seed on `[::1]:51498` and a tracked download via `udp://[::1]:51499/announce` transferred 700,013 matching bytes.
+- A watch process observed a new arrival, the daemon retrieved the same synthetic payload and both exited with status zero after queue stop.
+- In an isolated Windows queue, terminating image adoption after 3,145,728 bytes left the published payload empty. Retrying copied all 129 pieces and reproduced the 33,554,439-byte source. A separate regression test simulates loss of status after the final rename.
+
 ## Recovery and storage
 
 - A 4,200,103-byte v1 image transferred with two local seeders, IPv6 loopback and an unavailable endpoint in separate trials. Corrupting a middle piece allowed 16 of 17 pieces to be reused.

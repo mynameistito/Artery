@@ -11,6 +11,8 @@
 
 ## Trust decisions
 
+- Watch only operator-controlled directories. Scans cap all directory entries at 1,024 for watch and 10,000 for migration. An arriving torrent authorizes a download from the configured peers. Two stable observations filter partial writes but cannot prevent a hostile directory owner from replacing files. Imports refuse private torrents, open metadata without following final symlinks and ignore backup paths, peer lists, credentials and completion bits. Use separate local directories for the input and queue. Keep backup files private because they include identifiers, tags and categories.
+
 - DHT discovery is explicit. Use trusted loopback fixtures only. Up to 12 queries, 64 candidates, 1,200-byte replies and eight TCP peer addresses are permitted. A local node can point the client at other loopback ports. The public mode discloses the torrent identifier and contacts untrusted endpoints. BEP 42 address checks do not authenticate nodes. There is no DHT responder or peer publication.
 
 - Only use operator-controlled tracker URLs and endpoints. No automatic URL fetch from metadata. The explicit HTTP tracker client caps replies at 64 KiB and requests a 15-second timeout. The special local HTTP form is exactly http://127.0.0.1:PORT/announce. The web-seed loopback exception allows only /data or / at an explicit unprivileged port. Web-seed responses are bounded by the requested range, at most 16 MiB. External discovery filters private addresses. UDP verifies source, action and transaction ID. DNS rebinding and SSRF resistance have not been independently verified. Keep public networking disabled operationally.

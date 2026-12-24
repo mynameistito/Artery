@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added v2 tree creation, IPv6 UDP tracker discovery, priority-aware rarest-first and sequential downloads, and a desktop graph of sampled queue progress.
+- Added read-only qBittorrent backup import, verified image adoption, watched folders and offline settings backups. Settings writers now share the command lock.
+
 - Added parallel queue downloads with bounded retries and optional loopback seeding with persistent ratio caps. The CLI, desktop and stdio tools now read upload totals.
 - Added initial peer exchange and opt-in IPv4 local discovery. Bounded peer frame reads and socket write waits.
 
