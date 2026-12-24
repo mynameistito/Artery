@@ -25,9 +25,10 @@ priv fn create_aligned_tree(root: str, target: str, image: str, hybrid: bool) ne
     artery.store(torrent, 0, data)?
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Usage, artery.Invalid, std.sys.IoError } {
+priv fn run(args: Vec<str>, filter: artery.IpFilter) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Usage, artery.Invalid, std.sys.IoError } {
     if args.len() < 2 { fail Usage {} }
     let cmd = args[0]
+    if cmd == "filter" { return filter_command(args)? }
     if cmd == "feeds" { return feed_command(args)? }
     if cmd == "keygen" && args.len() == 2 { return admin.create_key(args[1])? }
     if cmd == "rpc" && (args.len() == 4 || args.len() == 5) { return rpc(args)? }
@@ -89,7 +90,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc }
         return
     }
     if args.len() == 4 && (cmd == "resolve" || cmd == "get") && args[1].starts_with("magnet:") {
-        let peer = std.sys.Net.connect(artery.endpoint(args[3])?, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        let peer = artery.filtered_connect(filter, artery.endpoint(args[3])?)?
         defer std.sys.Net.close_quiet(move peer)
         let t = artery.resolve(peer, args[1])?
         let dest = std.sys.Fs.open(args[2], .ReadWriteCreateNew)?
@@ -159,8 +160,10 @@ priv fn run(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc }
         let peers: Vec<std.sys.SocketAddr> = if cmd == "local-get" {
             let ip = std.sys.Ipv4Addr.parse(args[3]) catch { std.Malformed { .. } => fail Usage {} }
             [artery.local_peer(t, ip)?]
-        } else if cmd == "pex-get" { exchange_peers(t, artery.endpoint(args[3])?)? }
+        } else if cmd == "pex-get" { exchange_peers(t, artery.endpoint(args[3])?, filter)? }
         else { artery.endpoints(args[3])? }
+        let allowed = artery.allowed_peers(filter, peers)
+        if allowed.is_empty() { fail artery.Invalid {} }
         let dest = std.sys.Fs.open(args[2], .ReadWriteCreateNew)?
         defer std.sys.close_quiet(move dest)
         let state = if cmd == "resume" {
@@ -169,13 +172,14 @@ priv fn run(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc }
             artery.recover(t, old, dest)?
         } else { artery.empty_progress(t) }
         let reused = state.verified
-        let sessions = artery.swarm(peers, t, dest, move state)?
+        let sessions = artery.swarm(allowed, t, dest, move state)?
         std.sys.Stdio.write_out("Verified ${artery.payload_size(t)} bytes ($reused pieces reused, $sessions clean peer sessions)\n")?
         return
     }
     let address = artery.endpoint(args[3])?
     let port = address.port()
     if (cmd == "seed" && (args.len() == 4 || args.len() == 5)) || (cmd == "local-seed" && args.len() == 4) {
+        artery.check_filter_bind(filter, address)?
         let file = std.sys.Fs.open(args[2], .Read)?
         defer std.sys.close_quiet(move file)
         artery.recheck(t, file)?
@@ -193,6 +197,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc }
         }
         let peer = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move peer)
+        if !artery.allowed_upload(filter, peer) { fail artery.Invalid {} }
         let upload = artery.serve_as(peer, t, file, identity, 0)?
         std.sys.Stdio.write_out("Sent ${upload.bytes} payload bytes (peer reset: ${upload.reset})\n")?
         return
@@ -210,12 +215,18 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     webseed(args)?
                 }
             } else {
-                provide { std.os.Libc } { run(args)? }
+                provide { std.os.Libc } {
+                    if args.len() > 0 && args[0] == "--ip-filter" { filtered_command(args)? }
+                    else { run(args, artery.IpFilter.disabled())? }
+                }
             }
         }
         0
     } catch {
         Usage {} => {
+            std.sys.Stdio.eprintln("bt filter import SOURCE DESTINATION | inspect FILE | verify FILE [IP]")
+            std.sys.Stdio.eprintln("bt --ip-filter FILE get|resolve|resume|seed|local-get|local-seed|pex-get ...")
+            std.sys.Stdio.eprintln("bt queue ROOT filter-import FILE | filter-inspect | filter-verify IP | filter-clear")
             std.sys.Stdio.eprintln("bt keygen NEW_KEYFILE | rpc PORT KEYFILE METHOD [PARAMS_JSON] | rpc PORT KEYFILE follow [CURSOR]")
             std.sys.Stdio.eprintln("bt queue ROOT init|run|stop|health|list|stats | events|follow [CURSOR] | limit [BYTES_PER_SECOND] | add TORRENT_OR_MAGNET PEERS | pause|resume|recheck|remove|status|live|uploaded|labels|priorities ID | label ID CATEGORY TAGS | priority ID RANKS | selection ID [rarest|sequential]")
             std.sys.Stdio.eprintln("bt queue ROOT backup NEW_FILE | restore FILE | migrate DIRECTORY PEERS | adopt ID SOURCE_IMAGE | watch DIRECTORY PEERS")
@@ -232,7 +243,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             std.sys.Stdio.eprintln("bt daemon start|stop SESSION.json | create|create-v2|create-hybrid SOURCE TORRENT | tracked TORRENT NEW_IMAGE TRACKER_URL | create-tree|create-tree-v2|create-tree-hybrid DIR NEW_TORRENT NEW_IMAGE | inspect TORRENT | files TORRENT | extract TORRENT IMAGE NEW_DIR | pack TORRENT NEW_IMAGE DIR | recheck TORRENT FILE | seed TORRENT FILE PORT [UDP_TRACKER_PORT] | resolve MAGNET NEW_TORRENT PORT | get TORRENT_OR_MAGNET NEW_FILE PEERS | resume TORRENT NEW_FILE PEERS OLD_FILE")
             2
         }
-        artery.Invalid {} => { std.sys.Stdio.eprintln("Invalid or unsupported torrent, peer response or file contents"); 3 }
+        artery.Invalid {} => { std.sys.Stdio.eprintln("Invalid or unsupported torrent, peer, address policy or file contents"); 3 }
         std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("I/O failure $path (${kind.message()})"); 4 }
     }
 }

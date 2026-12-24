@@ -1,0 +1,188 @@
+namespace artery
+
+priv const FILTER_BYTES: u64 = 524288
+priv const FILTER_RULES: u64 = 4096
+priv const FILTER_LINE: u64 = 256
+
+@derive(Copy)
+priv struct FilterAddress {
+    v6: bool = false
+    hi: u64 = 0
+    lo: u64
+}
+
+@derive(Copy)
+priv struct FilterRange {
+    first: FilterAddress
+    last: FilterAddress
+}
+
+pub struct IpFilter {
+    priv ranges: Vec<FilterRange> = []
+}
+
+pub fn IpFilter.disabled() -> IpFilter {
+    IpFilter {}
+}
+
+priv fn filter_order(a: FilterAddress, b: FilterAddress) -> Ordering {
+    if a.v6 != b.v6 { return if a.v6 { .Greater } else { .Less } }
+    if a.hi != b.hi { return a.hi.cmp(b.hi) }
+    a.lo.cmp(b.lo)
+}
+
+priv fn filter_address(text: str) -> FilterAddress fails { Invalid } {
+    if text.contains(":") {
+        let ip = std.sys.Ipv6Addr.parse(text) catch { std.Malformed { .. } => fail Invalid {} }
+        return FilterAddress { v6: true, hi: ip.hi, lo: ip.lo }
+    }
+    let ip = std.sys.Ipv4Addr.parse(text) catch { std.Malformed { .. } => fail Invalid {} }
+    FilterAddress { lo: ip.bits().to_u64() }
+}
+
+priv fn filter_host_mask(bits: u64) -> u64 {
+    if bits == 0 { return 0 }
+    std.u64.MAX >> (64 - bits).to_u8()
+}
+
+priv fn filter_cidr(ip: FilterAddress, prefix: str) -> FilterRange fails { Invalid } {
+    if prefix.is_empty() || prefix.len() > 3 { fail Invalid {} }
+    for i in 0..prefix.len() {
+        if prefix.byte(i) < 48 || prefix.byte(i) > 57 { fail Invalid {} }
+    }
+    let width: u64 = if ip.v6 { 128 } else { 32 }
+    let length = std.num.parse_u64(prefix) ?? std.u64.MAX
+    if length > width { fail Invalid {} }
+    let host = width - length
+    let hi = if host > 64 { filter_host_mask(host - 64) } else { 0 }
+    let lo = filter_host_mask(std.num.min(host, 64))
+    FilterRange {
+        first: FilterAddress { v6: ip.v6, hi: ip.hi & ~hi, lo: ip.lo & ~lo },
+        last: FilterAddress { v6: ip.v6, hi: ip.hi | hi, lo: ip.lo | lo }
+    }
+}
+
+priv fn filter_range(line: str) -> FilterRange fails { Invalid } {
+    let slash: Option<u64> = try line.find("/")
+    if slash is .Some(at) {
+        return filter_cidr(filter_address(line[0..at])?, line[at + 1..line.len()])?
+    }
+    let dash: Option<u64> = try line.find("-")
+    if dash is .Some(at) {
+        let first = filter_address(line[0..at].trim())?
+        let last = filter_address(line[at + 1..line.len()].trim())?
+        if first.v6 != last.v6 || filter_order(first, last) is .Greater { fail Invalid {} }
+        return FilterRange { first, last }
+    }
+    let address = filter_address(line)?
+    FilterRange { first: address, last: address }
+}
+
+pub fn parse_filter(text: str) -> IpFilter fails { Invalid } {
+    if text.is_empty() || text.len() > FILTER_BYTES { fail Invalid {} }
+    let rules: Vec<FilterRange> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        if end - start > FILTER_LINE { fail Invalid {} }
+        let line = text[start..end]
+        let comment = line.find("#") ?? line.len()
+        let rule = line[0..comment].trim()
+        if !rule.is_empty() {
+            if rules.len() == FILTER_RULES { fail Invalid {} }
+            rules.push(filter_range(rule)?)
+        }
+        start = end + 1
+    }
+    if rules.is_empty() { fail Invalid {} }
+    rules.sort_by { a, b => filter_order(a.first, b.first) }
+    let ranges: Vec<FilterRange> = []
+    let current = rules[0]
+    for i in 1..rules.len() {
+        let next = rules[i]
+        if filter_order(next.first, current.last) is .Greater {
+            ranges.push(current)
+            current = next
+        } else if filter_order(next.last, current.last) is .Greater {
+            current.last = next.last
+        }
+    }
+    ranges.push(current)
+    IpFilter { ranges: move ranges }
+}
+
+priv fn filter_address_text(ip: FilterAddress) -> str {
+    if ip.v6 { return std.sys.Ipv6Addr { hi: ip.hi, lo: ip.lo }.text() }
+    std.sys.Ipv4Addr.from_bits(ip.lo.to_u32()).text()
+}
+
+pub fn filter_text(filter: IpFilter) -> str {
+    let text = ""
+    for range in filter.ranges {
+        let first = filter_address_text(range.first)
+        text.push(first)
+        if !(filter_order(range.first, range.last) is .Equal) {
+            text.push(" - ")
+            text.push(filter_address_text(range.last))
+        }
+        text.push("\n")
+    }
+    text
+}
+
+priv fn filter_contains(filter: IpFilter, ip: FilterAddress) -> bool {
+    let low: u64 = 0
+    let high = filter.ranges.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let range = filter.ranges[mid]
+        if filter_order(ip, range.first) is .Less { high = mid }
+        else if filter_order(ip, range.last) is .Greater { low = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+priv fn filter_blocks(filter: IpFilter, ip: FilterAddress) -> bool {
+    if filter_contains(filter, ip) { return true }
+    // A mapped IPv6 socket address must also satisfy the IPv4 deny list.
+    ip.v6 && ip.hi == 0 && ip.lo >> 32 == 0xffff && filter_contains(filter, FilterAddress { lo: ip.lo & 0xffffffff })
+}
+
+pub fn filter_ip(filter: IpFilter, address: str) -> bool fails { Invalid } {
+    filter_blocks(filter, filter_address(address)?)
+}
+
+priv fn allowed_dial(filter: IpFilter, address: std.sys.SocketAddr) -> bool {
+    if filter.ranges.is_empty() { return true }
+    let ip = match address {
+        .V4 { ip, .. } => FilterAddress { lo: ip.bits().to_u64() },
+        .V6 { ip, .. } => FilterAddress { v6: true, hi: ip.hi, lo: ip.lo }
+    }
+    // Some kernels treat unspecified TCP destinations as loopback.
+    (ip.hi != 0 || (ip.lo != 0 && !(ip.v6 && ip.lo == 0xffff00000000))) && !filter_blocks(filter, ip)
+}
+
+pub fn allowed_peers(filter: IpFilter, peers: [std.sys.SocketAddr]) -> Vec<std.sys.SocketAddr> {
+    let allowed: Vec<std.sys.SocketAddr> = []
+    for peer in peers {
+        if allowed_dial(filter, peer) { allowed.push(peer) }
+    }
+    allowed
+}
+
+pub fn filtered_connect(filter: IpFilter, peer: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { Invalid, std.sys.IoError } {
+    if !allowed_dial(filter, peer) { fail Invalid {} }
+    std.sys.Net.connect(peer, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+}
+
+pub fn check_filter_bind(filter: IpFilter, address: std.sys.SocketAddr) fails { Invalid } {
+    if !filter.ranges.is_empty() && address.is_v6() { fail Invalid {} }
+}
+
+pub fn allowed_upload(filter: IpFilter, peer: std.os.Fd) -> bool needs { std.sys.Net, std.os.Libc } {
+    if filter.ranges.is_empty() { return true }
+    if std.sys.Net.native_fd(peer).is_none() { return false }
+    let ip = std.os.peer_addr(peer) catch { std.os.Errno { .. } => return false }
+    !filter_blocks(filter, FilterAddress { lo: ip.to_u64() })
+}

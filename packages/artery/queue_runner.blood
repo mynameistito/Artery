@@ -4,8 +4,8 @@ priv fn interrupted(root: str, path: str, revision: u64) -> bool needs { std.sys
     std.sys.Fs.exists(std.path.join(root, "stop"))? || job_at(path)?.revision != revision
 }
 
-priv fn monitor(root: str, path: str, mut record: Status, progress: std.sync.Mutex<Progress>, done: std.sync.Atomic<bool>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
-    let cursor: Option<SampleCursor> = try sample_cursor(root, path, progress)
+priv fn monitor(root: str, path: str, mut record: Status, progress: std.sync.Mutex<Progress>, done: std.sync.Atomic<bool>, peers: Vec<std.sys.SocketAddr>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let cursor: Option<SampleCursor> = try sample_cursor(root, peers, progress)
     while !done.load(.Acquire) {
         if interrupted(root, path, record.revision)? { return }
         if std.mem.take(mut cursor) is .Some(current) {
@@ -46,7 +46,7 @@ priv fn inspect_image(root: str, path: str, revision: u64, t: Torrent, file: std
     true
 }
 
-priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, schedule: std.sync.Mutex<Scheduler>) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
     if job.id != record.id { fail Invalid {} }
     record.revision = job.revision
     if job.action == "pause" || job.action == "remove" {
@@ -54,7 +54,7 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
         return
     }
     if job.action != "resume" && job.action != "recheck" { fail Invalid {} }
-    let peers = endpoints(job.peers)?
+    let peers = allowed_peers(filter, endpoints(job.peers)?)
     let t = load(std.path.join(path, "meta.torrent"))?
     if t.restricted || identifier(t) != job.id { fail Invalid {} }
     let file = std.sys.Fs.open(std.path.join(path, "payload"), .ReadWriteNoFollow)?
@@ -90,6 +90,7 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     if record.verified == record.pieces { record.phase = "complete"; return }
     if selected_ready(state) { record.phase = "selected"; return }
     if job.action == "recheck" { record.phase = "incomplete"; return }
+    if peers.is_empty() { record.phase = "unavailable"; return }
     let policy = queue_storage(root)?
     if !storage_allowed(policy, t.length) { record.phase = "storage-limit"; return }
     let allocation = allocate_image(policy, file, path, t.length)?
@@ -106,7 +107,7 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
             done.store(true, .Release)
             n
         }
-        let outcome: Option<()> = try monitor(root, path, mut record, progress, done)
+        let outcome: Option<()> = try monitor(root, path, mut record, progress, done, peers)
         progress.with { mut p => p.stopping = true }
         let _ = std.tasks.Task.join_ok(move task)
         if outcome.is_none() { record.phase = "error" }
@@ -142,9 +143,10 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
 pub fn queue_tick(root: str) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let lease = acquire_queue(root)?
     defer release_queue(move lease)
+    let filter = queue_filter(root)?
     let schedule = std.sync.Mutex.new(queue_scheduler(root, 1))
     defer { let _ = std.sync.Mutex.into_inner(move schedule) }
-    scan_jobs(root, schedule)?
+    scan_jobs(root, schedule, filter)?
 }
 
 pub fn run_queue(root: str) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
@@ -189,22 +191,23 @@ pub fn run_locked(lease: QueueLease, slots: u64, sharing: Sharing) needs { std.s
     let root = lease.root
     if slots == 0 || slots > 4 || sharing.ratio_milli > 1000000 || (sharing.port != 0 && sharing.port < 1024) { fail Invalid {} }
     let _ = rate_limit("${sharing.limit}")?
+    let filter = queue_filter(root)?
     start_activity(root)?
     let schedule = std.sync.Mutex.new(queue_scheduler(root, slots))
     defer { let _ = std.sync.Mutex.into_inner(move schedule) }
     note_event(root, schedule, QueueEvent { phase: "started" })
     if sharing.port == 0 {
-        if !run_lanes(root, schedule, slots) { fail Invalid {} }
+        if !run_lanes(root, schedule, slots, filter) { fail Invalid {} }
     } else {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(sharing.port), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let ok = scope {
             let task = fork {
-                let served: Option<()> = try share_loop(root, listener, sharing, schedule)
+                let served: Option<()> = try share_loop(root, listener, sharing, schedule, filter)
                 if served.is_none() { schedule.with { mut s => s.stopping = true } }
                 served.is_some()
             }
-            let downloads = run_lanes(root, schedule, slots)
+            let downloads = run_lanes(root, schedule, slots, filter)
             schedule.with { mut s => s.stopping = true }
             std.tasks.Task.join_ok(move task) && downloads
         }
