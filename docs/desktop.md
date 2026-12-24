@@ -14,7 +14,7 @@ blood build desktop.main -o Artery.exe
 
 Click a column heading to sort and click again to reverse the order. The name column is always visible. The transfer and file lists mount only the rows intersecting the viewport. Use the wheel or scrollbar to browse. With a row focused, use Up and Down, Page Up and Page Down, or Home and End. Enter or Space activates a transfer row or changes the priority of a focused file. Padding files have no priority control.
 
-Open **Files** and select **Peers and pieces** for current download inventories and availability across up to 16 ranges. The tab keeps pending priority edits. Configured endpoints are shown separately. Changing views or closing the desktop leaves the daemon running.
+Open **Files** and select **Peers and pieces** for current download inventories and availability across up to 16 ranges. While seeding, this tab shows the incoming TCP connections, their IP addresses where available, protocol versions, connection ages, sent bytes and rates. **Seeding** in Transfers selects completed jobs with recent incoming connections. They remain visible under **Complete**. The graph uses the sharing daemon’s session counter when available so that closing a socket cannot add the same data twice. The tab keeps pending priority edits. Configured endpoints are shown separately. Changing views or closing the desktop leaves the daemon running.
 
 Select **Trackers** in the transfer details to see the torrent’s saved tracker tiers. The standalone **Inspector** also shows tiers from the selected torrent file, including the private flag. Tracker addresses show the scheme, host and explicit port. Announce activity is unavailable in these views. [Tracker inspection](protocol/inspection.md)
 
