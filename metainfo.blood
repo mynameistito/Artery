@@ -1,0 +1,93 @@
+namespace artery
+
+pub struct Torrent {
+    pub hash: [u8; 20]
+    pub length: u64
+    pub piece: u64
+    pub hashes: std.bytes.Bytes
+    pub restricted: bool
+}
+
+pub fn parse(data: [u8]) -> Torrent fails { Invalid } {
+    validate(data)?
+    let raw = required(data, "info")?
+    let info = data[raw.start..raw.end]
+    if field(info, "files")?.is_some() || field(info, "meta version")?.is_some() { fail Invalid {} }
+    let name = string_field(info, "name")?
+    if name.end == name.start || name.end - name.start > 1024 { fail Invalid {} }
+    let length = natural(info, "length")?
+    let piece = natural(info, "piece length")?
+    let pieces = string_field(info, "pieces")?
+    if length == 0 || piece == 0 || piece > 16777216 { fail Invalid {} }
+    if (length - 1) / piece + 1 > 400000 { fail Invalid {} }
+    if pieces.end - pieces.start != ((length - 1) / piece + 1) * 20 { fail Invalid {} }
+    let flag = if field(info, "private")?.is_some() { natural(info, "private")? } else { 0 }
+    if flag > 1 { fail Invalid {} }
+    let hashes = std.bytes.Bytes.new()
+    hashes.push_bytes(info[pieces.start..pieces.end])
+    Torrent { hash: std.crypto.sha1(info), length, piece, hashes, restricted: flag == 1 }
+}
+
+pub fn piece_size(t: Torrent, index: u64) -> u64 fails { Invalid } {
+    if index >= t.hashes.len() / 20 { fail Invalid {} }
+    std.num.min(t.piece, t.length - index * t.piece)
+}
+
+pub fn verify(t: Torrent, index: u64, data: [u8]) fails { Invalid } {
+    if data.len() != piece_size(t, index)? { fail Invalid {} }
+    if !t.hashes.view_range(index * 20, index * 20 + 20).eq(std.crypto.sha1(data)) { fail Invalid {} }
+}
+
+pub fn read_range(fd: std.os.Fd, at: u64, count: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let result = std.bytes.Bytes.new()
+    while result.len() < count {
+        let offset = result.len()
+        if std.sys.Fs.read_at(fd, at + offset, count - offset, mut result)? == 0 { fail Invalid {} }
+    }
+    result
+}
+
+pub fn load(path: str) -> Torrent needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size > 8388608 { fail Invalid {} }
+    parse(read_range(fd, 0, size)?)?
+}
+
+pub fn store(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let n = std.sys.Fs.write_at(fd, at + pos, data[pos..data.len()])?
+        if n == 0 { fail Invalid {} }
+        pos += n
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+pub fn create(source: str, target: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(source, .Read)?
+    defer std.sys.close_quiet(move fd)
+    let length = std.sys.Fs.size(fd)?
+    let piece: u64 = 262144
+    if length == 0 || length > piece * 400000 { fail Invalid {} }
+    let count = (length - 1) / piece + 1
+    let out = std.bytes.Bytes.new()
+    out.push_str("d4:infod6:lengthi${length}e4:name11:payload.bin12:piece lengthi${piece}e6:pieces${count * 20}:")
+    for i in 0..count {
+        let block = read_range(fd, i * piece, std.num.min(piece, length - i * piece))?
+        out.push_bytes(std.crypto.sha1(block))
+    }
+    out.push_str("ee")
+    let dest = std.sys.Fs.open(target, .CreateNew)?
+    defer std.sys.close_quiet(move dest)
+    store(dest, 0, out)?
+}
+
+pub fn recheck(t: Torrent, fd: std.os.Fd) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if std.sys.Fs.size(fd)? != t.length { fail Invalid {} }
+    for i in 0..(t.hashes.len() / 20) {
+        let data = read_range(fd, i * t.piece, piece_size(t, i)?)?
+        verify(t, i, data)?
+    }
+}
