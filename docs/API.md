@@ -10,9 +10,11 @@ Use a returned lowercase id for per-job calls.
 
 | Method after v1. | Parameters | Result |
 | --- | --- | --- |
-| list, stats | none | Saved rows or totals in bytes |
+| list | none | Saved rows |
+| stats | none | `jobs`, `verifiedBytes`, `totalBytes`, and `uploadedBytes` across listed jobs. Totals exceeding the unsigned 64-bit range return an error |
 | health | none | Whether the queue daemon lock is held |
 | status, files, peers | id | Saved row, file layout or configured endpoints |
+| uploaded | id | Persisted upload bytes as an integer. Defaults to zero for jobs without a saved counter |
 | labels, priorities | id | Category and tags or rank string |
 | limit | none | Queue download payload limit in bytes per second |
 | set_limit | bytesPerSecond | Authorized update effective at next start or resume. Use integer 0 for unlimited or 32768 through 1099511627776 |
