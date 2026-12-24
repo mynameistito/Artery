@@ -1,0 +1,94 @@
+namespace artery
+
+// libtorrent can insert virtual padding files after partial final pieces.
+priv fn resume_slots(files: Vec<FileEntry>, piece: u64, count: u64) -> Vec<u64> fails { Invalid } {
+    let slots: Vec<u64> = []
+    for i in 0..files.len() {
+        slots.push(i)
+        if count > files.len() && !files[i].padding && files[i].length % piece != 0 {
+            slots.push(files.len())
+        }
+    }
+    if slots.len() != count { fail Invalid {} }
+    slots
+}
+
+// qBittorrent may omit the top-level piece layers from its backup. Accept
+// complete leaf arrays or complete piece arrays only. The BEP 52 parser
+// checks the derived layer against each root in the original info bytes.
+priv fn restored_layer(nodes: [u8], size: u64, piece: u64) -> V2Layer fails { Invalid } {
+    let count = (size - 1) / piece + 1
+    let hashes = std.bytes.Bytes.new()
+    if nodes.len() == 32 * count {
+        hashes.push_bytes(nodes)
+    } else {
+        if nodes.len() != 32 * ((size - 1) / 16384 + 1) { fail Invalid {} }
+        let width = piece / 16384 * 32
+        for i in 0..count {
+            let group = std.bytes.Bytes.new()
+            group.push_bytes(nodes[i * width..std.num.min(nodes.len(), (i + 1) * width)])
+            group.resize(width, 0)
+            hashes.push_bytes(reduce_tree(group, 1)?)
+        }
+    }
+    let root = reduce_tree(hashes, piece / 16384)?
+    V2Layer { root: move root, hashes: move hashes }
+}
+
+priv fn restore_metainfo(data: [u8], resume: [u8]) -> Torrent fails { Invalid } {
+    validate(data)?
+    validate(resume)?
+    if field(data, "piece layers")?.is_some() { return parse(data)? }
+    let raw = required(data, "info")?
+    let info = data[raw.start..raw.end]
+    if field(info, "meta version")?.is_none() { return parse(data)? }
+    let piece = natural(info, "piece length")?
+    if piece < 16384 || piece > 16777216 || (piece & (piece - 1)) != 0 { fail Invalid {} }
+    let merkle = Merkle { hashes: std.bytes.Bytes.new(), layers: std.bytes.Bytes.new() }
+    let tree = TreeIndex { layer: std.BTreeMap.new(), used: std.BTreeSet.new(), merkle: move merkle, piece, collecting: true }
+    let span = required(info, "file tree")?
+    walk_tree(mut tree, [], info[span.start..span.end], 0)?
+    let layers: Vec<V2Layer> = []
+    if !tree.roots.is_empty() {
+        let list = required(resume, "trees")?
+        if resume[list.start] != 108 { fail Invalid {} }
+        let pos = list.start + 1
+        let budget: u64 = 100000
+        let spans: Vec<Span> = []
+        while pos < list.end - 1 {
+            let start = pos
+            scan(resume, mut pos, 0, mut budget)?
+            spans.push(Span { start, end: pos })
+        }
+        let slots = resume_slots(tree.files, piece, spans.len())?
+        for i in 0..slots.len() {
+            let item = resume[spans[i].start..spans[i].end]
+            let h = string_field(item, "hashes")?
+            if slots[i] == tree.files.len() {
+                if h.start != h.end { fail Invalid {} }
+                continue
+            }
+            let file = tree.files[slots[i]]
+            if file.length <= piece { continue }
+            let layer = restored_layer(item[h.start..h.end], file.length, piece)?
+            let key = std.enc.hex_str(layer.root)
+            if !tree.layer.contains(key) { fail Invalid {} }
+            if tree.used.insert(move key) { layers.push(move layer) }
+        }
+        if pos != list.end - 1 { fail Invalid {} }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("d4:info")
+    out.push_bytes(info)
+    out.push_str("12:piece layersd")
+    layers.sort_by { a, b => std.enc.hex_str(a.root).cmp(std.enc.hex_str(b.root)) }
+    for layer in layers {
+        if out.len() + 48 + layer.hashes.len() > 8388608 { fail Invalid {} }
+        out.push_str("32:")
+        out.push_bytes(layer.root)
+        out.push_str("${layer.hashes.len()}:")
+        out.push_bytes(layer.hashes)
+    }
+    out.push_str("ee")
+    parse(out)?
+}
