@@ -1,9 +1,10 @@
 # Build unsigned Artery test packages
 
 Use these packages with synthetic data on trusted machines. The Windows x64
-package contains `Artery.exe`, `bt.exe`, `arteryd.exe`, `management.exe` and
+package contains `Artery.exe`, `bt.exe`, `arteryd.exe`, `management.exe`, `artery-migrate.exe` and
 the app-local Visual C++ runtime.
-The Linux x64 headless package contains `bt`, `arteryd` and `management`.
+The Linux x64 headless package contains `bt`, `arteryd`, `management` and `artery-migrate`.
+The [offline importer](../tools/migrate/README.md) is the only binary that uses Blood’s SQLite reader.
 Extract the archive in a private directory and run the executables directly.
 No installation or service registration is required. Windows desktop rendering
 uses the system Direct3D 12 and DirectWrite stack. Linux uses the build host's
@@ -67,6 +68,7 @@ requires independent security, platform and redistribution review, and separate 
    & $blood build bt.main -o (Join-Path $bins "bt$suffix")
    & $blood build daemon.main -o (Join-Path $bins "arteryd$suffix")
    & $blood build management.main -o (Join-Path $bins "management$suffix")
+   & $blood build migrate.main -o (Join-Path $bins "artery-migrate$suffix")
    if ($IsWindows) {
        if ((Get-AuthenticodeSignature -LiteralPath $runtime).Status -ne 'Valid') {
            throw 'Visual C++ runtime vendor signature is invalid'

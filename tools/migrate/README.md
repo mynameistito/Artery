@@ -29,7 +29,7 @@ On Windows, use `artery-migrate.exe` and `bt.exe` for the build outputs.
 ```
 
 The importer accepts up to 10,000 rows from schema v10 at the qBittorrent
-revision in [the migration decision](../../docs/adr/0013-qbittorrent-sqlite-import.md).
+revision in [the migration decision](../../docs/adr/0016-qbittorrent-sqlite-import.md).
 Each valid row becomes a paused job with an empty payload and zero verified
 bytes. The importer uses the metainfo identity, validates the database ID and
 full resume hashes, and imports valid categories, tags, sequential selection
