@@ -22,7 +22,8 @@ and UPnP disabled.
 Run these commands from a Linux checkout. Set `qbit` to the absolute path
 of the cached qBittorrent-nox binary and export the corresponding
 `LD_LIBRARY_PATH` and `QT_PLUGIN_PATH` from the performance run. The driver
-uses the existing system `curl` as its WebUI HTTP transport.
+uses Blood’s first-party HTTP client, with a fixed loopback destination, a
+two-second deadline and a 256 KiB response limit.
 
 ```sh
 export BLOOD_JOBS=2 BLOOD_THREADS=1
@@ -33,15 +34,14 @@ cd "$out/source"
 blood pkg fetch
 blood build bt.main --dev -o "$out/bt"
 blood build migrate.main --dev -o "$out/artery-migrate"
-sed -i 's|"tools/migrate",|"tools/migrate", "tools/migrate/verify",|' workspace.blood
 blood build migration_verify.main --dev -o "$out/verify"
 trial=$(mktemp -d "$out/trial.XXXXXX")
 timeout 140s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
   "$out/verify" "$out/bt" "$out/artery-migrate" "$qbit" "$trial"
 ```
 
-The fixture package is registered only in the scratch workspace. This
-keeps its process-launch capability outside the importer package.
+The fixture is a separate workspace member. Only that test executable
+launches qBittorrent and contacts its WebUI. The importer stays offline.
 
 ## Coverage
 
