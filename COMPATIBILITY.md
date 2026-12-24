@@ -2,8 +2,8 @@
 
 | Platform | Compiler | Engine and networking | Native UI | Packaging and tests |
 | --- | --- | --- | --- | --- |
-| Windows 11 Pro x64, Ryzen 7 7700 | 0.0.22 executed | TCP and UDP tracker v4/v6, HTTP tracker, SHA-1/256, local queue | D3D12 host opened and closed, queue actions tested | Five development executables, 76 passing tests, no installer |
-| Ubuntu 26.04 x64 under WSL2 | 0.0.22 executed with Clang 21.1.8 | TCP transfer with Transmission, local hybrid transfer, offset I/O | Headerless build exits 2, GPU unverified | Headless binaries, 76 passing tests |
+| Windows 11 Pro x64, Ryzen 7 7700 | 0.0.22 executed | TCP and UDP tracker v4/v6, HTTP tracker, SHA-1/256, local queue | D3D12 host opened and closed, queue actions tested | Five development executables, 105 passing tests at f7eee21, no installer |
+| Ubuntu 26.04 x64 under WSL2 | 0.0.22 executed with Clang 21.1.8 | TCP transfer with Transmission, local hybrid transfer, offset I/O | Headerless build exits 2, GPU unverified | Headless binaries, 105 passing tests at f7eee21 |
 | macOS ARM64 | Release available | Unverified | Unverified | Unverified |
 | Linux ARM64 | Release available | Unverified | Unverified | Unverified |
 | Windows ARM64 | Experimental cross target | Unverified | Unverified | Unverified |
