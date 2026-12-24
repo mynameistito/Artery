@@ -8,7 +8,7 @@
 | BEP 6 | Fast negotiation, Have All/None, hint validation, choked request rejection, IPv4 Allowed Fast offers, rejection retries and late-block handling | Cross-client Fast validation and adaptive scheduling |
 | BEP 19 | Explicit HTTP ranges, cross-file assembly and padding | Automatic source selection, concurrent peer and web-seed scheduling |
 | BEP 27 | Single approved embedded tracker for private downloads, no DHT, PEX or LSD | Authenticated private tracker seeding and persistent private sessions |
-| BEP 47, 52 | Padding layouts, v2 tree and hybrid single-file creation, multi-file reading, Merkle roots and piece layers, v2 magnet resolution | Full hash proofs, leaf requests, broader hybrid interoperability |
+| BEP 47, 52 | Padding layouts, v2 and hybrid tree creation, multi-file reading, Merkle roots and piece layers, authenticated TCP magnet and complete-seed hash exchange | Hash exchange with partial peers and over uTP, automatic hybrid handshake upgrades, broader client coverage. See [BEP 52](docs/protocol/bep52.md). |
 | BEP 5, 32, 42, 43 | IPv4 and IPv6 lookups, address checks, explicit loopback nodes with routing persistence, refresh and token-authenticated announce_peer | Public serving, public interoperability, daemon integration |
 | BEP 11, 14 | Initial inbound PEX and one-shot IPv4 multicast discovery | Periodic exchange, dropped peers, IPv6 multicast |
 | BEP 29 | Explicit single-peer uTP get and seed, v1/v2/hybrid loopback transfers, v1 transfers with Transmission in both directions, loss recovery and ordered delivery | Adaptive MTU, zero-window probing, discovery and queue integration, WAN validation |

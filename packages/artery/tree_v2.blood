@@ -23,6 +23,12 @@ pub fn align_tree_v2(mut files: Vec<FileEntry>) -> u64 fails { Invalid } {
     length
 }
 
+pub fn align_tree_hybrid(mut files: Vec<FileEntry>) -> u64 fails { Invalid } {
+    let length = align_tree_v2(mut files)?
+    if files.len() == 1 { return length }
+    ((length - 1) / TREE_V2_PIECE + 1) * TREE_V2_PIECE
+}
+
 priv struct V2Layer {
     root: std.bytes.Bytes
     hashes: std.bytes.Bytes
@@ -53,8 +59,50 @@ priv fn append_v2_leaf(mut out: std.bytes.Bytes, mut layers: Vec<V2Layer>, mut s
 
 // Files must arrive in bencoded path order, with offsets from align_tree_v2.
 pub fn encode_tree_v2(image: std.os.Fd, files: Vec<FileEntry>) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    encode_aligned_tree(image, files, false)?
+}
+
+pub fn encode_tree_hybrid(image: std.os.Fd, files: Vec<FileEntry>) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    encode_aligned_tree(image, files, true)?
+}
+
+priv fn append_hybrid_files(mut out: std.bytes.Bytes, files: Vec<FileEntry>) fails { Invalid } {
+    out.push_str("5:filesl")
+    let entries = files.len()
+    for file in files {
+        out.push_str("d6:lengthi${file.length}e4:pathl")
+        for part in file.path { out.push_str("${part.len()}:${part}") }
+        out.push_str("ee")
+        if files.len() > 1 && file.length % TREE_V2_PIECE != 0 {
+            let pad = TREE_V2_PIECE - file.length % TREE_V2_PIECE
+            let name = "${pad}"
+            out.push_str("d4:attr1:p6:lengthi${pad}e4:pathl4:.pad${name.len()}:${name}ee")
+            entries += 1
+        }
+        if out.len() > 8388608 || entries > 10000 { fail Invalid {} }
+    }
+    out.push_byte(101)
+}
+
+priv fn append_hybrid_pieces(mut out: std.bytes.Bytes, image: std.os.Fd, files: Vec<FileEntry>, length: u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let count = (length - 1) / TREE_V2_PIECE + 1
+    out.push_str("6:pieces${count * 20}:")
+    for file in files {
+        let offset: u64 = 0
+        while offset < file.length {
+            let start = file.offset + offset
+            let actual = std.num.min(TREE_V2_PIECE, file.length - offset)
+            let data = read_range(image, start, std.num.min(TREE_V2_PIECE, length - start))?
+            for i in actual..data.len() { if data.view_of()[i] != 0 { fail Invalid {} } }
+            out.push_bytes(std.crypto.sha1(data))
+            offset += actual
+        }
+    }
+}
+
+priv fn encode_aligned_tree(image: std.os.Fd, files: Vec<FileEntry>, hybrid: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let aligned = files.clone()
-    let length = align_tree_v2(mut aligned)?
+    let length = if hybrid { align_tree_hybrid(mut aligned)? } else { align_tree_v2(mut aligned)? }
     if std.sys.Fs.size(image)? != length { fail Invalid {} }
     let out = std.bytes.Bytes.new()
     let layers: Vec<V2Layer> = []
@@ -85,7 +133,13 @@ pub fn encode_tree_v2(image: std.os.Fd, files: Vec<FileEntry>) -> std.bytes.Byte
         previous = file.path.clone()
     }
     for _ in 0..previous.len() { out.push_byte(101) }
-    out.push_str("e12:meta versioni2e4:name7:payload12:piece lengthi${TREE_V2_PIECE}ee12:piece layersd")
+    out.push_byte(101)
+    if hybrid { append_hybrid_files(mut out, files)? }
+    out.push_str("12:meta versioni2e4:name7:payload12:piece lengthi${TREE_V2_PIECE}e")
+    let v1_bytes = if hybrid { ((length - 1) / TREE_V2_PIECE + 1) * 20 } else { 0 }
+    if out.len() + layer_bytes + layers.len() * 48 + v1_bytes + 128 > 8388608 { fail Invalid {} }
+    if hybrid { append_hybrid_pieces(mut out, image, files, length)? }
+    out.push_str("e12:piece layersd")
     layers.sort_by { a, b => std.enc.hex_str(a.root).cmp(std.enc.hex_str(b.root)) }
     for layer in layers {
         out.push_str("32:")
