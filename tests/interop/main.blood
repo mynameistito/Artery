@@ -1,0 +1,61 @@
+namespace interop
+
+// Introduce a local client to one known seeder. Never proxy or contact a supplied address.
+priv fn run(args: Vec<str>) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if args.len() != 4 { fail artery.Invalid {} }
+    let t = artery.load(args[0])?
+    let port = std.num.parse_u64(args[2]) ?? 0
+    let seed = std.num.parse_u64(args[3]) ?? 0
+    if t.restricted || port < 1024 || port > 65535 || seed < 1024 || seed > 65535 { fail artery.Invalid {} }
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(port.to_u16()))?
+    defer std.sys.Net.close_quiet(move fd)
+    let url = "udp://127.0.0.1:$port/announce"
+    let meta = std.bytes.Bytes.new()
+    meta.push_str("d8:announce${url.len()}:${url}4:info")
+    meta.push_bytes(t.info)
+    meta.push_byte(101)
+    let dest = std.sys.Fs.open(args[1], .CreateNew)?
+    artery.store(dest, 0, meta) catch {
+        artery.Invalid {} => { std.sys.close_quiet(move dest); fail artery.Invalid {} }
+        std.sys.IoError { kind, path } => { std.sys.close_quiet(move dest); fail std.sys.io(kind, path) }
+    }
+    std.sys.Fs.close(move dest)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let cookie = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail artery.Invalid {} }
+    let client: Option<std.sys.SocketAddr> = .None
+    for _ in 0..32u64 {
+        if std.sys.Poll.wait(mut poller, mut events, .Some(30000000000))? == 0 { fail artery.Invalid {} }
+        let req = std.bytes.Bytes.new()
+        let src = std.sys.Net.recv_from(fd, mut req, 2048)?
+        if src.len < 16 || src.addr != std.sys.SocketAddr.localhost(src.addr.port()) { continue }
+        let action = std.bytes.load_u32_be(req, 8)
+        let reply = std.bytes.Bytes.new()
+        reply.push_bytes(req.view_range(8, 16))
+        if action == 0 && std.bytes.load_u64_be(req, 0) == 0x41727101980 {
+            client = .Some(src.addr)
+            reply.push_bytes(cookie)
+        } else if action == 1 && src.len >= 98 && req.view_range(0, 8).eq(cookie) && req.view_range(16, 36).eq(t.hash) {
+            let .Some(addr) = client else { continue }
+            if src.addr != addr { continue }
+            reply.push_u32_be(120)
+            reply.push_u32_be(1)
+            reply.push_u32_be(1)
+            reply.push_u32_be(0x7f000001)
+            reply.push_u16_be(seed.to_u16())
+        } else { continue }
+        let _ = std.sys.Net.send_to(fd, src.addr, reply)?
+        std.sys.Stdio.write_out("Tracker action $action\n")?
+        if action == 1 { return }
+    }
+    fail artery.Invalid {}
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { run(std.os.args())?; 0 } catch {
+        artery.Invalid {} => { std.sys.Stdio.eprintln("interop SOURCE.torrent NEW.torrent TRACKER_PORT SEED_PORT"); 2 }
+        std.sys.IoError { .. } => 3
+    }
+}
