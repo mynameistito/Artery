@@ -1,0 +1,263 @@
+namespace performance
+
+priv const ARTERY_PORT: u64 = 49370
+priv const PEER_PORT: u64 = 49371
+priv const WEB_PORT: u64 = 49372
+priv const PAYLOAD_BYTES: u64 = 8 * 1024 * 1024 + 13
+
+@derive(Copy)
+priv enum Peer {
+    Artery,
+    QBit,
+    Libtorrent,
+}
+
+priv struct Programs {
+    bt: str,
+    daemon: str,
+    qbit: str,
+    libtorrent: str,
+}
+
+priv struct Fixture {
+    source: str,
+    torrent: str,
+    digest: str,
+}
+
+priv fn label(peer: Peer) -> str {
+    match peer {
+        Peer.Artery => "artery",
+        Peer.QBit => "qbittorrent",
+        Peer.Libtorrent => "libtorrent",
+    }
+}
+
+priv fn service_port(peer: Peer) -> u64 {
+    if peer is .Artery { ARTERY_PORT } else { PEER_PORT }
+}
+
+priv fn create_fixture(dir: str) -> Fixture needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let source = "$dir/payload.bin"
+    let torrent = "$dir/sample.torrent"
+    let data = std.bytes.Bytes.with_capacity(PAYLOAD_BYTES)
+    let state: u64 = 42
+    for _ in 0..PAYLOAD_BYTES {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        data.push_byte((state & 255).to_u8())
+    }
+    let file = std.sys.Fs.open(source, .CreateNew)?
+    defer std.sys.close_quiet(move file)
+    artery.store(file, 0, data)?
+    artery.create(source, torrent)?
+    Fixture { source, torrent, digest: artery.identifier(artery.load(torrent)?) }
+}
+
+priv fn qbit_command(program: str, dir: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let configs = "$dir/config/qBittorrent"
+    std.sys.Fs.make_dir_all(configs)?
+    let config = "[BitTorrent]\nSession\\Port=$PEER_PORT\nSession\\Interface=lo\nSession\\InterfaceAddress=127.0.0.1\nSession\\DHTEnabled=false\nSession\\PeXEnabled=false\nSession\\LSDEnabled=false\nSession\\BTProtocol=1\nSession\\Encryption=2\n"
+    config.push("[Preferences]\nConnection\\UPnP=false\nConnection\\ResolvePeerCountries=false\nWebUI\\Address=127.0.0.1\nWebUI\\Port=$WEB_PORT\nWebUI\\LocalHostAuth=false\nWebUI\\UPnP=false\n")
+    std.sys.write_text("$configs/qBittorrent.conf", config)?
+    peer_profile(command(program, ["--confirm-legal-notice", "--webui-port=$WEB_PORT"]), dir)
+}
+
+priv fn libtorrent_command(program: str, dir: str, refresh_ms: u64) -> std.sys.Command needs { std.sys.Env } {
+    peer_profile(command(program, ["--listen_interfaces=127.0.0.1:$PEER_PORT",
+        "--enable_dht=false", "--enable_lsd=false", "--enable_upnp=false", "--enable_natpmp=false",
+        "--enable_outgoing_utp=false", "--enable_incoming_utp=false",
+        "--out_enc_policy=2", "--in_enc_policy=2",
+        "-F", "$refresh_ms", "-s", dir.clone()]), dir)
+}
+
+priv fn qapi(action: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = command("/usr/bin/curl", ["--disable", "--noproxy", "*", "--silent", "--show-error",
+        "--fail", "--max-time", "2", "--referer", "http://127.0.0.1:$WEB_PORT/",
+        "http://127.0.0.1:$WEB_PORT/api/v2/$action"])
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd
+}
+
+priv fn qbit_add(f: Fixture, dir: str) needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+    wait_listening(WEB_PORT, "qBittorrent WebUI")?
+    let result = run(qapi("torrents/add", ["--form", "torrents=@${f.torrent}", "--form-string", "savepath=$dir",
+        "--form-string", "autoTMM=false"]))?
+    if result.trim() != "Ok." { fail rejection("qBittorrent refused local metainfo") }
+}
+
+priv fn qbit_wait(f: Fixture, filter: str) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < DEADLINE_NS {
+        let result = run(qapi("torrents/info?hashes=${f.digest}&filter=$filter", []))?
+        let row: Option<std.json.Cursor> = try std.json.Cursor.new(result).index(0)
+        if row is .Some(job) {
+            let hash = job.str_or("hash", "") ?? ""
+            let left = job.u64_or("amount_left", PAYLOAD_BYTES) ?? PAYLOAD_BYTES
+            if hash == f.digest && (filter != "seeding" || left == 0) { return }
+        }
+        tick()
+    }
+    fail rejection("qBittorrent did not report a torrent matching the $filter filter")
+}
+
+priv fn libtorrent_ready(dir: str, f: Fixture) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let path = "$dir/.resume/${f.digest}.resume"
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < DEADLINE_NS {
+        if std.sys.Fs.exists(path)? { return }
+        tick()
+    }
+    fail rejection("libtorrent did not save its initial torrent metadata")
+}
+
+priv fn check_copy(f: Fixture, destination: str) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    if std.sys.Fs.lstat(destination)?.len != PAYLOAD_BYTES {
+        fail rejection("Unexpected received payload length")
+    }
+    let original = std.sys.Fs.read(f.source)?
+    let copy = std.sys.Fs.read(destination)?
+    if !original.view_of().eq(copy.view_of()) { fail rejection("Received bytes differ from the fixture") }
+}
+
+priv fn artery_seed(p: Programs, f: Fixture) -> std.sys.Command {
+    let cmd = command(p.bt, ["seed", f.torrent.clone(), f.source.clone(), "$ARTERY_PORT"])
+    cmd.stdout = .Null
+    cmd.stderr = .Inherit
+    cmd
+}
+
+priv fn peer_seed(p: Programs, f: Fixture, peer: Peer, dir: str) -> std.sys.Command needs { std.sys.Host } fails { std.sys.IoError } {
+    if peer is .Artery { return artery_seed(p, f) }
+    let data = std.sys.Fs.read(f.source)?
+    std.sys.Fs.write("$dir/payload.bin", data)?
+    if peer is .QBit { return qbit_command(p.qbit, dir)? }
+    let cmd = libtorrent_command(p.libtorrent, dir, 25)
+    cmd.args.push("-G")
+    cmd.args.push(f.torrent.clone())
+    cmd
+}
+
+priv fn one_upload(p: Programs, f: Fixture, peer: Peer, trial: u64, metadata: bool) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let temp = std.r#test.TempDir.with_prefix("artery-bench-seed")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path()
+    let seed = launch(peer_seed(p, f, peer, dir)?)?
+    defer seed.abort()
+    let port = service_port(peer)
+    wait_listening(port, label(peer))?
+    if peer is .QBit {
+        qbit_add(f, dir)?
+        qbit_wait(f, "seeding")?
+    } else if peer is .Libtorrent {
+        libtorrent_ready(dir, f)?
+    }
+    // A fresh libtorrent session can report completion before the first upload is ready.
+    if !(peer is .Artery) { std.time.sleep(std.time.millis(2000)) }
+    if metadata {
+        let destination = "$dir/resolved.torrent"
+        let start = std.perf.now_ns()
+        let _ = run(command(p.bt, ["resolve", "magnet:?xt=urn:btih:${f.digest}", destination.clone(), "$port"]))?
+        let elapsed = std.perf.now_ns() - start
+        let expected = artery.load(f.torrent)?
+        let actual = artery.load(destination)?
+        if !actual.info.view_of().eq(expected.info.view_of()) { fail rejection("Resolved info dictionary differs") }
+        output("metadata,$trial,${label(peer)},$elapsed,${actual.info.len()}")?
+    } else {
+        let destination = "$dir/received.bin"
+        let start = std.perf.now_ns()
+        let _ = run(command(p.bt, ["get", f.torrent.clone(), destination.clone(), "$port"]))?
+        let elapsed = std.perf.now_ns() - start
+        check_copy(f, destination)?
+        output("transfer,$trial,${label(peer)},upload,$elapsed,$PAYLOAD_BYTES")?
+    }
+}
+
+priv fn download(p: Programs, f: Fixture, peer: Peer, trial: u64) needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+    let temp = std.r#test.TempDir.with_prefix("artery-bench-receive")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path()
+    let seed = launch(artery_seed(p, f))?
+    defer seed.abort()
+    wait_listening(ARTERY_PORT, "Artery seed")?
+    let destination = "$dir/payload.bin"
+    let elapsed = if peer is .QBit {
+        let receiver = launch(qbit_command(p.qbit, dir)?)?
+        defer receiver.abort()
+        qbit_add(f, dir)?
+        qbit_wait(f, "downloading")?
+        let start = std.perf.now_ns()
+        let response = run(qapi("torrents/addPeers", ["--data", "hashes=${f.digest}", "--data", "peers=127.0.0.1:$ARTERY_PORT"]))?
+        let added = try { std.json.Cursor.new(response).field(f.digest)?.field("added")?.as_u64()? } catch {
+            std.json.Bad { .. } => 0u64
+        }
+        if added != 1 { fail rejection("qBittorrent refused the explicit loopback peer") }
+        qbit_wait(f, "seeding")?
+        std.perf.now_ns() - start
+    } else if peer is .Libtorrent {
+        let cmd = libtorrent_command(p.libtorrent, dir, 10)
+        for arg in ["-1", "-r", "127.0.0.1:$ARTERY_PORT", f.torrent.clone()] { cmd.args.push(arg.clone()) }
+        let start = std.perf.now_ns()
+        let receiver = launch(cmd)?
+        defer receiver.abort()
+        if !(receiver.wait_within(DEADLINE_NS)? is .Some(std.sys.Exit.Code { code: 0 })) {
+            fail rejection("libtorrent downloader failed or timed out")
+        }
+        std.perf.now_ns() - start
+    } else {
+        let start = std.perf.now_ns()
+        let _ = run(command(p.bt, ["get", f.torrent.clone(), destination.clone(), "$ARTERY_PORT"]))?
+        std.perf.now_ns() - start
+    }
+    check_copy(f, destination)?
+    output("transfer,$trial,${label(peer)},download,$elapsed,$PAYLOAD_BYTES")?
+}
+
+priv fn startup(p: Programs, peer: Peer, trial: u64) needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+    let temp = std.r#test.TempDir.with_prefix("artery-bench-idle")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path()
+    let cmd = if peer is .Artery {
+        let root = "$dir/queue"
+        artery.queue_init(root)?
+        quiet(command(p.daemon, ["queue", root, "1", "$ARTERY_PORT"]), dir)
+    } else if peer is .QBit { qbit_command(p.qbit, dir)? }
+    else { libtorrent_command(p.libtorrent, dir, 1000) }
+    let start = std.perf.now_ns()
+    let child = launch(cmd)?
+    defer child.abort()
+    idle(label(peer), trial, child.pid(), start, service_port(peer))?
+}
+
+priv fn network(p: Programs, samples: u64) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    if samples == 0 || samples > 5 { fail rejection("Choose between one and five samples") }
+    for path in [p.bt.clone(), p.daemon.clone(), p.qbit.clone(), p.libtorrent.clone()] {
+        if !path.starts_with("/") { fail rejection("Use absolute executable paths") }
+    }
+    verify_loopback()?
+    let temp = std.r#test.TempDir.with_prefix("artery-bench-fixture")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path()
+    let version_cmd = peer_profile(command(p.qbit, ["--version"]), dir)
+    version_cmd.stdout = .Capture
+    let version = run(version_cmd)?
+    output("environment,qbittorrent,${version.trim()}")?
+    output("environment,clock_ticks_per_second,${run(command("/usr/bin/getconf", ["CLK_TCK"]))?.trim()}")?
+    let f = create_fixture(dir)?
+    let source = std.sys.Fs.read(f.source)?
+    output("fixture,${f.digest},${std.enc.hex_str(std.crypto.sha256(source))},$PAYLOAD_BYTES")?
+    let peers = [Peer.Artery, Peer.QBit, Peer.Libtorrent]
+    for trial in 0..samples {
+        for offset in 0..3u64 {
+            let peer = peers[(trial + offset) % 3]
+            startup(p, peer, trial + 1)?
+            one_upload(p, f, peer, trial + 1, false)?
+            download(p, f, peer, trial + 1)?
+            one_upload(p, f, peer, trial + 1, true)?
+        }
+        let start = std.perf.now_ns()
+        let _ = run(command(p.bt, ["recheck", f.torrent.clone(), f.source.clone()]))?
+        output("recheck,${trial + 1},artery,${std.perf.now_ns() - start},$PAYLOAD_BYTES")?
+    }
+}
