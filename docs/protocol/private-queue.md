@@ -20,7 +20,7 @@ The local CLI shows the job identifier, status and announce counts. `bt queue RO
 
 ## Loopback fixture
 
-Build `bt.main`, `daemon.main` and `interop.main` with Blood 0.0.22 and `--dev`, then run the fixture with a fresh absolute directory. Linux enables completion export and verifies that the output directory stays empty.
+Build `bt.main`, `daemon.main` and `interop.main` with Blood 0.0.22 and `--dev`, then run the fixture with a fresh absolute directory. On Linux and Windows x64, the fixture enables completion export and verifies that the output directory stays empty.
 
 ```powershell
 ./interop.exe private-queue ./bt.exe ./arteryd.exe (Join-Path $PWD private-queue-test)

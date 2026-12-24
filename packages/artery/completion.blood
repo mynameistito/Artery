@@ -28,20 +28,20 @@ pub fn queue_completion(root: str) -> CompletionPolicy needs { std.sys.Fs } fail
 }
 
 pub fn set_queue_completion(root: str, directory: str) needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
-    let lease = acquire_queue(root)?
-    defer release_queue(move lease)
     let policy = if directory == "" { CompletionPolicy {} } else {
         if !completion_supported() { fail std.sys.io_of(std.os.ENOTSUP, directory) }
-        if !directory.starts_with("/") || directory.len() > 512 { fail Invalid {} }
+        if !export_absolute(directory) || directory.len() > 512 { fail Invalid {} }
         try {
             let queue = export_dir(root)?
             defer std.os.DirFd.close_quiet(move queue)
-            let output = export_dir(directory, .Some(queue.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?))?
+            let output = export_dir(directory, .Some(export_dir_stat(queue)?))?
             defer std.os.DirFd.close_quiet(move output)
             let stat = private_export_dir(output)?
             CompletionPolicy { directory: directory.clone(), device: std.sys.stat_dev(stat), inode: std.sys.stat_ino(stat) }
         } catch { std.os.Errno { code } => fail std.sys.io_of(code, directory), _ => ? }
     }
+    let lease = acquire_queue(root)?
+    defer release_queue(move lease)
     std.sys.Fs.write_durable(std.path.join(root, "completion.json"), std.json.encode(policy), .Stable)?
 }
 
@@ -115,10 +115,11 @@ priv fn advance_export(root: str, path: str, revision: u64, t: Torrent, source: 
 
 priv fn copy_export(root: str, path: str, revision: u64, t: Torrent, files: Vec<FileEntry>, source: std.os.Fd, dest: std.os.DirFd) needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError, std.os.Errno } {
     let piece = ExportPiece { bytes: std.bytes.Bytes.new() }
+    let directories = std.BTreeMap.new<u64, str>()
     for file in files {
         if file.padding { continue }
         if file.path.is_empty() || file.offset > t.length || file.length > t.length - file.offset { fail Invalid {} }
-        let leaf = open_export_leaf(dest, file.path, 0)?
+        let leaf = open_export_leaf(dest, file.path, 0, mut directories)?
         defer std.os.close_quiet(move leaf)
         let offset = file.offset
         let end = offset + file.length
@@ -142,7 +143,7 @@ priv fn make_export_stage(dir: std.os.DirFd, id: str) -> str needs { std.os.Libc
     for n in 0..32u64 {
         let stage = ".artery-$id-$n"
         try {
-            dir.mkdir_at_bytes(stage, 448)?
+            create_export_dir(dir, stage)?
             return stage
         } catch { std.os.Errno { code } => if code != std.os.EEXIST { fail std.os.Errno { code } } }
     }
@@ -154,6 +155,8 @@ priv fn export_matches(output: std.os.DirFd, id: str, stat: std.sys.CStat, recei
         std.sys.stat_dev(stat) != receipt.device || std.sys.stat_ino(stat) != receipt.stamp { return false }
     let directory = output.open_dir_at_nofollow(id)?
     defer std.os.DirFd.close_quiet(move directory)
+    let opened = export_dir_stat(directory)?
+    if std.sys.stat_dev(opened) != receipt.device || std.sys.stat_ino(opened) != receipt.stamp { return false }
     let file = open_export_source(directory, "receipt")?
     defer std.os.close_quiet(move file)
     let saved = std.sys.Fs.stat_fd(file)?
@@ -170,9 +173,10 @@ priv fn discard_abandoned_export(output: std.os.DirFd, id: str, receipt: Complet
 
 priv fn run_completion(root: str, path: str, job: Job, policy: CompletionPolicy, mut report: CompletionReport) needs { std.sys.Fs, std.os.Libc, std.sys.Random, CompletionPlatform } fails { Invalid, std.sys.IoError, std.os.Errno } {
     if !completion_supported() { fail std.os.Errno { code: std.os.ENOTSUP } }
+    if !export_absolute(policy.directory) || policy.directory.len() > 512 { fail Invalid {} }
     let queue = export_dir(root)?
     defer std.os.DirFd.close_quiet(move queue)
-    let queue_stat = queue.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    let queue_stat = export_dir_stat(queue)?
     let output = export_dir(policy.directory, .Some(queue_stat))?
     defer std.os.DirFd.close_quiet(move output)
     let output_stat = private_export_dir(output)?
@@ -198,6 +202,7 @@ priv fn run_completion(root: str, path: str, job: Job, policy: CompletionPolicy,
     defer std.os.close_quiet(move source)
     let source_stat = std.sys.Fs.stat_fd(source)?
     if !(source_stat.kind is .File) || source_stat.nlink != 1 || source_stat.len != t.length { fail Invalid {} }
+    if std.os.windows() && source_stat.file_id().is_none() { fail Invalid {} }
     let space = CompletionPlatform.free(output)?
     let files = logical_files(t.clone())?
     let bytes: u64 = 0
@@ -206,29 +211,32 @@ priv fn run_completion(root: str, path: str, job: Job, policy: CompletionPolicy,
     let stage = make_export_stage(output, job.id)?
     let published = false
     defer { if !published { let _ = try output.remove_tree_at_bytes(stage) } }
-    let staging = output.open_dir_at_nofollow(stage)?
-    defer std.os.DirFd.close_quiet(move staging)
-    report.stamp = std.sys.stat_ino(private_export_dir(staging)?)
-    report.staging_name = stage.clone()
-    let ticket = std.enc.hex_str(std.sys.Random.bytes(16)?)
-    let receipt = staging.open_at_bytes("receipt", std.sys.open_flags(.CreateNew) | std.os.o_nofollow(), 384)?
-    defer std.os.close_quiet(move receipt)
-    std.sys.Fs.write_all(receipt, ticket)?
-    std.sys.Fs.sync(receipt, .Stable)?
-    staging.sync()?
-    output.sync()?
-    report.ticket = move ticket
-    report.phase = "staging"
     let record_path = std.path.join(path, "completion.json")
-    std.sys.Fs.write_durable(record_path, std.json.encode(report), .Stable)?
-    staging.mkdir_at_bytes("files", 448)?
-    let tree = staging.open_dir_at_nofollow("files")?
-    defer std.os.DirFd.close_quiet(move tree)
-    copy_export(root, path, job.revision, t, files, source, tree)?
-    staging.sync()?
+    // Close all stage handles before renaming the directory on Windows.
+    {
+        let staging = output.open_dir_at_nofollow(stage)?
+        defer std.os.DirFd.close_quiet(move staging)
+        report.stamp = std.sys.stat_ino(private_export_dir(staging)?)
+        report.staging_name = stage.clone()
+        let ticket = std.enc.hex_str(std.sys.Random.bytes(16)?)
+        let receipt = staging.open_at_bytes("receipt", std.sys.open_flags(.CreateNew) | std.os.o_nofollow(), 384)?
+        defer std.os.close_quiet(move receipt)
+        std.sys.Fs.write_all(receipt, ticket)?
+        std.sys.Fs.sync(receipt, .Stable)?
+        staging.sync()?
+        output.sync()?
+        report.ticket = move ticket
+        report.phase = "staging"
+        std.sys.Fs.write_durable(record_path, std.json.encode(report), .Stable)?
+        create_export_dir(staging, "files")?
+        let tree = staging.open_dir_at_nofollow("files")?
+        defer std.os.DirFd.close_quiet(move tree)
+        copy_export(root, path, job.revision, t, files, source, tree)?
+        staging.sync()?
+    }
     if std.sys.Fs.stat_fd(source)? != source_stat { fail Invalid {} }
     let still = source_dir.fstatat("payload", std.os.AT_SYMLINK_NOFOLLOW)?
-    if std.sys.stat_dev(still) != source_stat.dev || std.sys.stat_ino(still) != source_stat.inode { fail Invalid {} }
+    if std.sys.stat_meta(still).file_id() != source_stat.file_id() { fail Invalid {} }
     let commands = command_lock(root)?
     defer std.sys.close_quiet(move commands)
     if interrupted(root, path, job.revision)? { fail std.os.Errno { code: std.os.EINTR } }
@@ -236,11 +244,13 @@ priv fn run_completion(root: str, path: str, job: Job, policy: CompletionPolicy,
     defer std.os.DirFd.close_quiet(move current)
     let current_stat = private_export_dir(current)?
     if std.sys.stat_dev(current_stat) != policy.device || std.sys.stat_ino(current_stat) != policy.inode { fail Invalid {} }
-    let stage_now = output.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?
-    if std.sys.stat_ino(stage_now) != report.stamp || std.sys.stat_dev(stage_now) != policy.device || std.sys.stat_mode(stage_now) & 61440 != 16384 { fail Invalid {} }
+    let prepared = output.open_dir_at_nofollow(stage)?
+    defer std.os.DirFd.close_quiet(move prepared)
+    let stage_now = export_dir_stat(prepared)?
+    if std.sys.stat_ino(stage_now) != report.stamp || std.sys.stat_dev(stage_now) != policy.device { fail Invalid {} }
     report.phase = "publishing"
     std.sys.Fs.write_durable(record_path, std.json.encode(report), .Stable)?
-    CompletionPlatform.publish(output, stage, job.id)?
+    CompletionPlatform.publish(output, stage, job.id, report.stamp)?
     published = true
     output.sync()?
     report.phase = "exported"
