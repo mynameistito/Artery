@@ -1,0 +1,146 @@
+namespace artery
+
+// The daemon treats these names as wakeups only. The command and status
+// records are authoritative, including after a missed write or restart.
+priv const WAKE_WINDOW: u64 = 32
+priv const WAKE_POLL_NS: u64 = 150000000
+priv const RESCAN_NS: u64 = 60000000000
+
+@derive(std.Json)
+priv struct WakePage {
+    serial: u64 = 0
+    jobs: Vec<str> = []
+}
+
+priv fn read_wakes(root: str) -> WakePage needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, "wake.json")
+    if !std.sys.Fs.exists(path)? { return WakePage {} }
+    let text = read_record(path)?
+    let page = std.json.decode<WakePage>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if page.jobs.len() != std.num.min(page.serial, WAKE_WINDOW) { fail Invalid {} }
+    for id in page.jobs { if !valid_id(id) { fail Invalid {} } }
+    page
+}
+
+priv fn push_wake(mut page: WakePage, id: str) {
+    if page.serial == std.u64.MAX {
+        page.serial = 0
+        page.jobs.clear()
+    }
+    if page.jobs.len() == WAKE_WINDOW { let _ = page.jobs.remove(0) ?? "" }
+    page.jobs.push(id.clone())
+    page.serial += 1
+}
+
+priv fn write_wake(root: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Queues never started by a daemon need no cross-process notifications.
+    if !std.sys.Fs.exists(std.path.join(root, "run-id"))? { return }
+    let previous: Option<WakePage> = try read_wakes(root)
+    let page = if previous is .Some(existing) { move existing } else { WakePage {} }
+    push_wake(mut page, id)
+    std.sys.Fs.write_atomic(std.path.join(root, "wake.json"), std.json.encode(page))?
+}
+
+// Called after publication while holding the command lock. A failed hint must
+// never report failure for a command that is already committed.
+priv fn wake_job(root: str, id: str) needs { std.sys.Fs } {
+    let _hint: Option<()> = try write_wake(root, id)
+}
+
+priv struct Dispatch {
+    ready: std.VecDeque<str> = std.VecDeque.new()
+    wanted: std.BTreeSet<str> = std.BTreeSet.new()
+    serial: u64 = 0
+    next_poll: u64 = 0
+    next_scan: u64 = 0
+    next_retry: u64 = std.u64.MAX
+    polling: bool = false
+}
+
+priv fn request_job(mut s: Scheduler, id: str) {
+    if s.dispatch.wanted.insert(id.clone()) && !s.active.contains(id) {
+        s.dispatch.ready.push_back(id.clone())
+    }
+}
+
+priv fn claim_ready(mut s: Scheduler) -> Option<str> {
+    if s.stopping || s.active.len() >= s.slots { return .None }
+    let .Some(id) = s.dispatch.ready.pop_front() else { return .None }
+    let _ = s.dispatch.wanted.remove(id)
+    if !claim_job(mut s, id) { return .None }
+    .Some(move id)
+}
+
+priv fn release_job(mut s: Scheduler, id: str) {
+    let _ = s.active.remove(id)
+    // A pause, remove or new revision can arrive while the old one drains.
+    if s.dispatch.wanted.contains(id) { s.dispatch.ready.push_back(id.clone()) }
+}
+
+priv fn due_retries(mut s: Scheduler, now: u64) {
+    if now < s.dispatch.next_retry { return }
+    s.dispatch.next_retry = std.u64.MAX
+    for id in s.retries.keys_cloned() {
+        if s.retries.get_cloned(id) is .Some(retry) {
+            if retry.due <= now { request_job(mut s, id) }
+            else { s.dispatch.next_retry = std.num.min(s.dispatch.next_retry, retry.due) }
+        }
+    }
+}
+
+priv fn pending_jobs(root: str) -> Vec<str> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let ready: Vec<str> = []
+    let jobs = queue_list(root)?
+    for record in jobs {
+        if record.phase == "damaged" { continue }
+        let path = std.path.join(root, record.id)
+        let command: Option<Job> = try job_at(path)
+        if command is .Some(job) {
+            if job.revision == record.revision && record.phase != "checking" &&
+               record.phase != "downloading" && record.phase != "retrying" { continue }
+        }
+        ready.push(record.id.clone())
+    }
+    ready
+}
+
+priv fn wake_changes(page: WakePage, serial: u64) -> Option<Vec<str>> {
+    if serial > page.serial || page.serial - serial > page.jobs.len() { return .None }
+    let start = page.jobs.len() - (page.serial - serial)
+    .Some(page.jobs.slice(start, page.jobs.len()))
+}
+
+priv fn refresh_work(root: str, schedule: std.sync.Mutex<Scheduler>, now: u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (poll, serial, rescan) = schedule.with { mut s =>
+        due_retries(mut s, now)
+        let poll = !s.dispatch.polling && now >= s.dispatch.next_poll && !s.stopping
+        if poll {
+            s.dispatch.polling = true
+            if s.journal_pending { flush_events(root, mut s) }
+        }
+        (poll, s.dispatch.serial, now >= s.dispatch.next_scan)
+    }
+    if !poll { return }
+    // Read the cursor first. A concurrent publication during the directory
+    // walk will be observed again by the next poll.
+    let saved: Option<WakePage> = try read_wakes(root)
+    let page = if saved is .Some(snapshot) { move snapshot } else { WakePage {} }
+    let changes: Option<Vec<str>> = if rescan { .None } else { wake_changes(page, serial) }
+    let full = changes.is_none()
+    let jobs = if changes is .Some(ids) { move ids } else { pending_jobs(root)? }
+    schedule.with { mut s =>
+        for id in jobs { request_job(mut s, id) }
+        s.dispatch.serial = page.serial
+        s.dispatch.next_poll = now + WAKE_POLL_NS
+        if full { s.dispatch.next_scan = now + RESCAN_NS }
+        s.dispatch.polling = false
+    }
+}
+
+priv fn run_ready(root: str, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter) -> bool needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    refresh_work(root, schedule, std.sys.Clock.now())?
+    let .Some(id) = schedule.with({ mut s => claim_ready(mut s) }) else { return false }
+    defer { schedule.with { mut s => release_job(mut s, id) } }
+    process_job(root, id, schedule, filter)?
+    true
+}
