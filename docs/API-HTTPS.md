@@ -38,3 +38,11 @@ wait "$daemon_pid"
 The listener allows up to eight concurrent connections and sixteen requests per connection. The TLS handshake deadline is three seconds. HTTP request and write deadlines are five seconds each, with a two-second read-progress deadline and a 64 KiB request body limit. Cooperative queue shutdown allows one second of listener draining.
 
 Use per-request test trust and validate the server name before transmitting the bearer key. Blood 0.0.22 TLS is unaudited. This mode is limited to controlled tests.
+
+## Local verification
+
+Windows 11 x64, Blood 0.0.22, OpenSSL 4.1.0 and curl 8.23.0 with Schannel exercised this listener on loopback at revision `6607028`. A one-day P-256 certificate for `artery.test` was trusted for individual requests. The client used a static loopback resolution. No trust store changed.
+
+A wrong bearer returned 401. A browser origin and an unexpected Host each returned 403. A valid server request, a limit change and shutdown returned 200. The local CLI read back the new 77,331 B/s limit. The daemon exited successfully with two mutation audit entries.
+
+The isolated Linux run covered the IPv4 bind opt-in using a documentation address assigned to loopback, client trust checks, request refusals, timeouts, the connection cap and shutdown. Neither run establishes security on a public network.
