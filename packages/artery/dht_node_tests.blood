@@ -1,0 +1,180 @@
+namespace artery
+
+priv fn dht_test_contact(port: u16, head: u8, tail: u8) -> DhtContact {
+    let id = Vec.zeroed_u8(20)
+    id[0] = head
+    id[19] = tail
+    DhtContact { address: std.sys.SocketAddr.localhost(port), id: move id }
+}
+
+test "DHT splits its own bucket, keeps healthy incumbents and replaces bad ones" {
+    let own = dht_test_contact(51000, 0, 0)
+    let routing = dht_routing(own, 0)
+    for i in 0..8u64 { dht_verified(mut routing, dht_test_contact((51001 + i).to_u16(), 128, i.to_u8()), 0) }
+    let newcomer = dht_test_contact(51010, 129, 0)
+    dht_verified(mut routing, newcomer, 0)
+    assert routing.buckets.len() == 2
+    assert routing.buckets[0].routes.len() == 8 && routing.buckets[1].routes.is_empty()
+    let incumbent = dht_test_contact(51001, 128, 0)
+    dht_missed(mut routing, incumbent)
+    dht_verified(mut routing, newcomer, 1)
+    assert dht_same(routing.buckets[0].routes[0].contact, incumbent)
+    dht_missed(mut routing, incumbent)
+    dht_verified(mut routing, newcomer, 2)
+    assert dht_same(routing.buckets[0].routes[0].contact, newcomer)
+    let nearest = dht_nearest(routing, newcomer.id, 2, false, own.address, DHT_K)
+    assert nearest.len() == 8 && dht_same(nearest[0], newcomer)
+    assert dht_nearest(routing, newcomer.id, DHT_FRESH + 2, false, own.address, DHT_K).is_empty()
+    provide { std.sys.Random.Fixed } {
+        for i in 0..2u64 { assert dht_bucket(routing, dht_refresh_target(routing, i)?) == i }
+    }
+}
+
+test "DHT token binds address and hash and expires across epochs and restart" {
+    let requester = dht_test_contact(51011, 0, 1)
+    let hash = Vec.zeroed_u8(20)
+    let tag = dht_token(b"first ephemeral key", requester.address, hash, 0)
+    let query = DhtQuery { method: .Announce, contact: requester.clone(), tx: [], read_only: true, target: move hash }
+    query.token.push_bytes(tag[0..16])
+    assert dht_token_valid(b"first ephemeral key", query, 0)
+    assert dht_token_valid(b"first ephemeral key", query, DHT_TOKEN_EPOCH)
+    assert !dht_token_valid(b"first ephemeral key", query, 2 * DHT_TOKEN_EPOCH)
+    assert !dht_token_valid(b"new process key", query, 0)
+    query.contact.address = std.sys.SocketAddr.localhost(51012)
+    assert dht_token_valid(b"first ephemeral key", query, 0)
+    query.contact.address = std.sys.SocketAddr.localhost_v6(51012)
+    assert !dht_token_valid(b"first ephemeral key", query, 0)
+    query.contact.address = requester.address
+    query.target[19] = 1
+    assert !dht_token_valid(b"first ephemeral key", query, 0)
+}
+
+test "DHT publishes a verified token to a source address and forgets expired peers" {
+    let own = dht_test_contact(51000, 0, 0)
+    let requester = dht_test_contact(51011, 0, 1)
+    let node = DhtNode { routing: dht_routing(own, 0), secret: Vec.zeroed_u8(32) }
+    let hash = Vec.zeroed_u8(20)
+    let get = dht_encode_query(.Get, requester, hash, b"get", true, 0, b"")
+    let answer = dht_answer(mut node, requester.address, get, 0)?
+    let referral = dht_decode_reply(answer, own, own.address, b"get", .Get)?
+    assert answer.len() <= get.len() && referral.token.len() == 16 && referral.peers.is_empty()
+    let forged = dht_encode_query(.Announce, requester, hash, b"add", true, 51012, Vec.zeroed_u8(16))
+    assert (try dht_answer(mut node, requester.address, forged, 0)).is_err()
+    let announce = dht_encode_query(.Announce, requester, hash, b"add", true, 51012, referral.token)
+    let ack = dht_answer(mut node, requester.address, announce, 0)?
+    assert ack.len() <= announce.len()
+    let again = dht_answer(mut node, requester.address, get, 0)?
+    let found = dht_decode_reply(again, own, own.address, b"get", .Get)?
+    assert found.peers.len() == 1 && found.peers[0] == std.sys.SocketAddr.localhost(51012)
+    assert node.routing.buckets[0].routes.is_empty()
+    let expired = dht_answer(mut node, requester.address, get, DHT_PEER_LIFE)?
+    assert dht_decode_reply(expired, own, own.address, b"get", .Get)?.peers.is_empty()
+}
+
+test "DHT rejects malformed, oversized and off-scope datagrams and caps small replies" {
+    let own = dht_test_contact(51000, 0, 0)
+    let requester = dht_test_contact(51011, 0, 1)
+    let node = DhtNode { routing: dht_routing(own, 0), secret: Vec.zeroed_u8(32) }
+    let hash = Vec.zeroed_u8(20)
+    let packet = dht_encode_query(.Find, requester, hash, b"xy", true, 0, b"")
+    assert (try dht_answer(mut node, requester.address, Vec.zeroed_u8(DHT_PACKET + 1), 0)).is_err()
+    assert (try dht_answer(mut node, requester.address, b"d1:tl1:ae1:y1:qe", 0)).is_err()
+    assert (try dht_answer(mut node, std.sys.SocketAddr.localhost_v6(51011), packet, 0)).is_err()
+    assert (try dht_answer(mut node, requester.address, packet.view_range(0, packet.len() - 1), 0)).is_err()
+    for i in 0..8u64 { dht_verified(mut node.routing, dht_test_contact((51100 + i).to_u16(), 128, i.to_u8()), 0) }
+    let query = dht_decode_query(packet, requester.address)?
+    let long = dht_response(mut node, query, packet.len(), 0)?
+    let short = dht_response(mut node, query, 84, 0)?
+    assert dht_decode_reply(long, own, own.address, b"xy", .Find)?.nodes.len() == 8
+    assert short.len() <= 84 && dht_decode_reply(short, own, own.address, b"xy", .Find)?.nodes.len() < 8
+    assert (try dht_decode_reply(long, own, requester.address, b"xy", .Find)).is_err()
+    assert (try dht_decode_reply(long, own, own.address, b"zz", .Find)).is_err()
+}
+
+test "DHT snapshots bind identity to an endpoint and restore contacts as candidates" {
+    provide { std.sys.MemFs } {
+        let own = dht_test_contact(51000, 0, 0)
+        let neighbor = dht_test_contact(51011, 128, 1)
+        let routing = dht_routing(own, 0)
+        assert dht_load("node.snapshot", own.address)?.is_none()
+        dht_verified(mut routing, neighbor, 0)
+        dht_save("node.snapshot", routing, 0)?
+        let .Some(snapshot) = dht_load("node.snapshot", own.address)? else { assert false; return }
+        assert dht_same(own, snapshot.own)
+        assert snapshot.contacts.len() == 1 && dht_same(snapshot.contacts[0], neighbor)
+        let restarted = dht_routing(snapshot.own, 0)
+        assert dht_nearest(restarted, own.id, 0, false, own.address, DHT_K).is_empty()
+        let mismatch: Option<Option<DhtSnapshot>> = try dht_load("node.snapshot", neighbor.address)
+        assert mismatch.is_none()
+        std.sys.Fs.write_atomic("node.snapshot", b"ADHT1broken")?
+        let damaged: Option<Option<DhtSnapshot>> = try dht_load("node.snapshot", own.address)
+        assert damaged.is_none()
+    }
+}
+
+test "DHT candidate and publication limits survive duplicates and expiry" {
+    let own = dht_test_contact(51000, 0, 0)
+    let target = Vec.zeroed_u8(20)
+    let walk = DhtWalk { target: target.clone() }
+    for i in 0..70u64 {
+        let candidate = dht_test_contact((51100 + i).to_u16(), 128, i.to_u8())
+        dht_add(mut walk, candidate, own.address)
+        dht_add(mut walk, candidate, own.address)
+    }
+    assert walk.pending.len() == DHT_CANDIDATES
+    for _ in 0..DHT_ROUND { assert dht_next(mut walk, DHT_ROUND).is_some() }
+    assert dht_next(mut walk, DHT_ROUND).is_none()
+    let peers: Vec<DhtAnnouncement> = []
+    let query = DhtQuery { method: .Announce, contact: own.clone(), tx: [], read_only: true, target: move target }
+    for i in 0..DHT_K {
+        query.port = (51200 + i).to_u16()
+        dht_publish(mut peers, query, 0)?
+        dht_publish(mut peers, query, 0)?
+    }
+    query.port = 51210
+    assert peers.len() == DHT_K && (try dht_publish(mut peers, query, 0)).is_err()
+    dht_publish(mut peers, query, DHT_PEER_LIFE)?
+    assert peers.len() == 1 && peers[0].address.port() == query.port
+}
+
+test "DHT receives a valid UDP packet after dropping an oversized one" {
+    provide { std.sys.Host } {
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(socket)?)
+        let peer = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move peer)
+        let poller = dht_poll(socket)?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let events: Vec<std.sys.PollEvent> = []
+        let data = std.bytes.Bytes.new()
+        assert std.sys.Net.send_to(peer, address, Vec.zeroed_u8(DHT_PACKET + 1))? == DHT_PACKET + 1
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(DHT_TIMEOUT))? > 0
+        assert dht_receive(socket, mut data)?.is_none() && data.is_empty()
+        assert std.sys.Net.send_to(peer, address, b"ping")? == 4
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(DHT_TIMEOUT))? > 0
+        let sender = std.sys.SocketAddr.localhost(std.sys.Net.local_port(peer)?)
+        assert dht_receive(socket, mut data)? == .Some(sender) && data.view_of().eq(b"ping")
+    }
+}
+
+test "DHT supports compact IPv6 referrals and checks external IPv6 prefix" {
+    provide { std.sys.Random.Fixed } {
+        let own_addr = std.sys.SocketAddr.localhost_v6(51000)
+        let own = DhtContact { address: own_addr, id: dht_new_id(own_addr)? }
+        let route = dht_test_contact(51001, 128, 0)
+        route.address = std.sys.SocketAddr.localhost_v6(51001)
+        let node = DhtNode { routing: dht_routing(own, 0), secret: Vec.zeroed_u8(32) }
+        dht_verified(mut node.routing, route, 0)
+        let sender = std.sys.SocketAddr.localhost_v6(51011)
+        let query = dht_encode_query(.Find, route, own.id, b"v6", true, 0, b"")
+        let answer = dht_answer(mut node, sender, query, 0)?
+        let decoded = dht_decode_reply(answer, own, own_addr, b"v6", .Find)?
+        assert decoded.nodes.len() == 1 && dht_same(decoded.nodes[0], route)
+        let external = std.sys.SocketAddr.parse("[2606:4700:4700::1111]:51413")?
+        let wrong = std.sys.SocketAddr.parse("[2606:4700:4701::1111]:51413")?
+        let id = dht_new_id(external)?
+        assert dht_identity(external, id) && !dht_identity(wrong, id)
+        assert dht_scope(external, wrong) && !dht_scope(external, own_addr)
+    }
+}

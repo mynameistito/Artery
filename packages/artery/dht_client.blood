@@ -1,0 +1,91 @@
+namespace artery
+
+priv struct DhtGrant {
+    priv contact: DhtContact
+    priv token: Vec<u8>
+}
+
+priv struct DhtDiscovery {
+    priv peers: Vec<std.sys.SocketAddr> = []
+    priv grants: Vec<DhtGrant> = []
+}
+
+priv fn dht_bind(own: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    let local = udp_tracker_loopback(own)
+    if own.is_v6() {
+        if local { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    } else {
+        if local { std.sys.SocketAddr.localhost(0) } else { std.sys.SocketAddr.unspecified(0) }
+    }
+}
+
+priv fn dht_request(fd: std.os.Fd, mut poller: std.sys.Poller, own: DhtContact, next: DhtContact, method: DhtMethod, target: [u8], port: u16, token: [u8]) -> DhtReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let probe = dht_send(fd, own, next, method, target, true, port, token)?
+    dht_exchange(fd, mut poller, probe)?
+}
+
+priv fn dht_discover(fd: std.os.Fd, mut poller: std.sys.Poller, own: DhtContact, bootstrap: std.sys.SocketAddr, t: Torrent, publishing: bool) -> DhtDiscovery needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let result = DhtDiscovery {}
+    let hash: Vec<u8> = []
+    hash.push_bytes(t.hash)
+    let walk = DhtWalk { target: move hash }
+    dht_add(mut walk, DhtContact { address: bootstrap }, own.address)
+    while dht_next(mut walk, DHT_ROUND) is .Some(next) {
+        let response: Option<DhtReply> = try dht_request(fd, mut poller, own, next, .Get, t.hash, 0, b"")
+        let .Some(reply) = response else { continue }
+        if publishing && !reply.token.is_empty() {
+            result.grants.push(DhtGrant { contact: reply.contact.clone(), token: reply.token.clone() })
+        }
+        for address in reply.peers {
+            if !result.peers.contains(address) && result.peers.len() < DHT_K { result.peers.push(address) }
+        }
+        if !publishing && !result.peers.is_empty() { break }
+        for contact in reply.nodes { dht_add(mut walk, contact, own.address) }
+    }
+    result
+}
+
+pub fn probe_dht(bootstrap: std.sys.SocketAddr) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    if !udp_tracker_loopback(bootstrap) || bootstrap.port() < 1024 { fail Invalid {} }
+    let bind = dht_bind(bootstrap)
+    let fd = std.sys.bind_udp(bind)?
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = dht_poll(fd)?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let own = DhtContact { address: bind, id: dht_new_id(bind)? }
+    let reply = dht_request(fd, mut poller, own, DhtContact { address: bootstrap }, .Ping, b"", 0, b"")?
+    std.enc.hex_str(reply.contact.id)
+}
+
+pub fn find_dht_peers(t: Torrent, bootstrap: std.sys.SocketAddr, address: std.sys.SocketAddr) -> Vec<std.sys.SocketAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    if t.restricted || !udp_tracker_allowed(address) || !dht_scope(bootstrap, address) { fail Invalid {} }
+    let bind = dht_bind(address)
+    let fd = std.sys.bind_udp(bind)?
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = dht_poll(fd)?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let own = DhtContact { address: bind, id: dht_new_id(address)? }
+    let result = dht_discover(fd, mut poller, own, bootstrap, t, false)
+    if result.peers.is_empty() { fail Invalid {} }
+    result.peers.clone()
+}
+
+pub fn announce_dht_peer(t: Torrent, peer: std.sys.SocketAddr, bootstrap: std.sys.SocketAddr) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    if t.restricted || !udp_tracker_loopback(peer) || peer.port() < 1024 || !dht_scope(bootstrap, peer) { fail Invalid {} }
+    let bind = dht_bind(peer)
+    let fd = std.sys.bind_udp(bind)?
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = dht_poll(fd)?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let own = DhtContact { address: bind, id: dht_new_id(bind)? }
+    let result = dht_discover(fd, mut poller, own, bootstrap, t, true)
+    result.grants.sort_by { a, b => dht_order(a.contact, b.contact, t.hash) }
+    let successes: u64 = 0
+    for i in 0..std.num.min(4, result.grants.len()) {
+        let grant = result.grants[i]
+        let answer: Option<DhtReply> = try dht_request(fd, mut poller, own, grant.contact, .Announce, t.hash, peer.port(), grant.token)
+        if answer.is_some() { successes += 1 }
+    }
+    if successes == 0 { fail Invalid {} }
+    successes
+}
