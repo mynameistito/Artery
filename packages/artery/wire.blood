@@ -55,22 +55,32 @@ priv struct Negotiated {
 priv fn handshake(fd: std.os.Fd, hash: [u8], outgoing: bool, extensions: bool, id: [u8]) -> Negotiated needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
     if hash.len() != 20 { fail Invalid {} }
     std.sys.Net.set_nonblocking(fd, true)?
+    let hello = greeting(hash, id, extensions, !outgoing || !extensions)?
+    if outgoing { send_peer(fd, hello)? }
+    let other = receive_by(fd, 68, std.sys.Clock.now())?
+    if !other.view_range(0, 20).eq(hello.view_range(0, 20)) || !other.view_range(28, 48).eq(hash) { fail Invalid {} }
+    if !outgoing { send_peer(fd, hello)? }
+    negotiate(hello, other)
+}
+
+priv fn negotiate(hello: std.bytes.Bytes, other: std.bytes.Bytes) -> Negotiated {
+    Negotiated {
+        extended: (hello.view_of()[25] & other.view_of()[25] & 16) != 0
+        fast: (hello.view_of()[27] & other.view_of()[27] & 4) != 0
+    }
+}
+
+priv fn greeting(hash: [u8], id: [u8], extensions: bool, offer_fast: bool) -> std.bytes.Bytes fails { Invalid } {
     let hello = std.bytes.Bytes.new()
     hello.push_byte(19)
     hello.push_str("BitTorrent protocol")
-    // Magnet resolution does not know the piece count at handshake time.
-    let offer_fast = !outgoing || !extensions
     let reserved: u64 = if extensions { 0x100000 } else { 0 }
     if offer_fast { reserved += 4 }
     hello.push_u64_be(reserved)
     hello.push_bytes(hash)
     if id.len() != 20 { fail Invalid {} }
     hello.push_bytes(id)
-    if outgoing { send_peer(fd, hello)? }
-    let other = receive_by(fd, 68, std.sys.Clock.now())?
-    if !other.view_range(0, 20).eq(hello.view_range(0, 20)) || !other.view_range(28, 48).eq(hash) { fail Invalid {} }
-    if !outgoing { send_peer(fd, hello)? }
-    Negotiated { extended: extensions && (other.view_of()[25] & 16) != 0, fast: offer_fast && (other.view_of()[27] & 4) != 0 }
+    hello
 }
 
 priv fn message(fd: std.os.Fd, t: Torrent) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
@@ -113,6 +123,12 @@ pub fn serve_as(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], limit: u64
     if limit != 0 && (limit < 32768 || limit > 1099511627776) { fail Invalid {} }
     if t.restricted { fail Invalid {} }
     let negotiated = handshake(fd, t.hash, false, true, id)?
+    let sent: u64 = 0
+    upload_blocks(fd, t, file, negotiated, SharePolicy { limit }, mut sent)?
+}
+
+priv fn upload_blocks(fd: std.os.Fd, t: Torrent, file: std.os.Fd, negotiated: Negotiated, policy: SharePolicy, mut sent: u64) -> Upload needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let limit = policy.limit
     let extended = negotiated.extended
     let peer = Availability { fast: negotiated.fast }
     let remote: u8 = 0
@@ -131,7 +147,7 @@ pub fn serve_as(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], limit: u64
     let ready = false
     let cached = count
     let piece = std.bytes.Bytes.new()
-    let sent: u64 = 0
+    let reserved: u64 = 0
     for _ in 0..(1024 + count * 4 + t.length / 4096) {
         let frame = message(fd, t) catch {
             std.sys.IoError { kind: .Other { code }, path } => {
@@ -140,6 +156,7 @@ pub fn serve_as(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], limit: u64
             }
             _ => ?
         }
+        if !policy.root.is_empty() && interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
         let m = frame.view_of()
         if m.len() == 0 { continue }
         if m[0] == 7 || m[0] == 16 { fail Invalid {} }
@@ -174,6 +191,7 @@ pub fn serve_as(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], limit: u64
             let start = std.bytes.load_u32_be(m, 5).to_u64()
             let size = std.bytes.load_u32_be(m, 9).to_u64()
             if size == 0 || size > 16384 || start + size > piece_size(t, i)? { fail Invalid {} }
+            if size > policy.remaining - sent { return Upload { bytes: sent, reset: false } }
             if cached != i {
                 piece = read_range(file, i * t.piece, piece_size(t, i)?)?
                 verify(t, i, piece)?
@@ -183,6 +201,14 @@ pub fn serve_as(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], limit: u64
             reply.push_bytes(m[1..9])
             reply.push_bytes(piece.view_range(start, start + size))
             if limit != 0 { wait_until(reserve_block(std.sys.Clock.now(), 0, size, limit)) }
+            if !policy.root.is_empty() {
+                // Reserve before sending. A crash can strand at most one window.
+                if sent + size > reserved {
+                    reserved = std.num.min(policy.remaining, sent + 262144)
+                    std.sys.Fs.write_atomic(std.path.join(policy.path, "upload-charge"), "${policy.charged + reserved}")?
+                }
+                if interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
+            }
             send_peer(fd, reply)?
             sent += size
             if sent > 2 * t.length { fail Invalid {} }
