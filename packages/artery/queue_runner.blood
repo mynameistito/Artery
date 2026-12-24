@@ -46,7 +46,7 @@ priv fn inspect_image(root: str, path: str, revision: u64, t: Torrent, file: std
     true
 }
 
-priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
     if job.id != record.id { fail Invalid {} }
     record.revision = job.revision
     if job.action == "pause" || job.action == "remove" {
@@ -54,9 +54,13 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
         return
     }
     if job.action != "resume" && job.action != "recheck" { fail Invalid {} }
-    let peers = allowed_peers(filter, endpoints(job.peers)?)
     let t = load(std.path.join(path, "meta.torrent"))?
     if t.restricted || identifier(t) != job.id { fail Invalid {} }
+    let peers = if job.tracker_approvals.is_none() { allowed_peers(filter, endpoints(job.peers)?) } else { [] }
+    if job.tracker_approvals is .Some(approvals) {
+        if t.hashes.is_empty() || job.peers != "" { fail Invalid {} }
+        let _ = validate_approvals(approvals)?
+    }
     schedule.with { mut s => if s.sharing { index_share(mut s.shares, t, job.id) } }
     let file = std.sys.Fs.open(std.path.join(path, "payload"), .ReadWriteNoFollow)?
     defer std.sys.close_quiet(move file)
@@ -91,7 +95,9 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     if record.verified == record.pieces { record.phase = "complete"; return }
     if selected_ready(state) { record.phase = "selected"; return }
     if job.action == "recheck" { record.phase = "incomplete"; return }
-    if peers.is_empty() { record.phase = "unavailable"; return }
+    if job.tracker_approvals is .Some(approvals) {
+        if approvals.tiers.is_empty() { record.phase = "tracker-cleared"; return }
+    } else if peers.is_empty() { record.phase = "unavailable"; return }
     let policy = queue_storage(root)?
     if !storage_allowed(policy, t.length) { record.phase = "storage-limit"; return }
     let allocation = allocate_image(policy, file, path, t.length)?
@@ -103,16 +109,24 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     publish_phase(root, path, record, schedule)?
     let progress = std.sync.Mutex.new(move state)
     let done = std.sync.Atomic.new<bool>(false)
-    scope {
-        let task = fork {
-            if job.transport == "utp" { utp_workers(peers, 0, t, file, progress) }
-            else { let _ = workers(peers, 0, t, file, progress) }
-            done.store(true, .Release)
+    let tracker_verified: Option<std.sys.Stat> = .None
+    if job.tracker_approvals is .Some(approvals) {
+        let share_port = schedule.with { mut s => s.announce_port }
+        let outcome: Option<Option<std.sys.Stat>> = try queue_tracker_run(root, path, approvals, share_port, t, file, progress, filter, mut record)
+        if outcome is .Some(stamp) { tracker_verified = stamp }
+        else { record.phase = "error" }
+    } else {
+        scope {
+            let task = fork {
+                if job.transport == "utp" { utp_workers(peers, 0, t, file, progress) }
+                else { let _ = workers(peers, 0, t, file, progress) }
+                done.store(true, .Release)
+            }
+            let outcome: Option<()> = try monitor(root, path, mut record, progress, done, peers)
+            progress.with { mut p => p.stopping = true }
+            let _ = std.tasks.Task.join_ok(move task)
+            if outcome.is_none() { record.phase = "error" }
         }
-        let outcome: Option<()> = try monitor(root, path, mut record, progress, done, peers)
-        progress.with { mut p => p.stopping = true }
-        let _ = std.tasks.Task.join_ok(move task)
-        if outcome.is_none() { record.phase = "error" }
     }
     let result = std.sync.Mutex.into_inner(move progress)
     if result.disk_full {
@@ -124,7 +138,7 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     if record.phase == "error" || interrupted(root, path, job.revision)? { return }
     let after = std.sys.Fs.stat_fd(file)?
     if result.verified == record.pieces {
-        recheck(t, file)?
+        if !(tracker_verified is .Some(checked) && checked == after) { recheck(t, file)? }
         if std.sys.Fs.stat_fd(file)? != after { fail Invalid {} }
         if key is .Some(enabled) { let _saved: Option<()> = try save_checkpoint(path, t, file, enabled, after, result) }
     } else if key is .Some(enabled) {
@@ -137,6 +151,7 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     }
     record.verified = result.verified
     record.bytes = result.bytes
+    if record.phase == "tracker-interval" { return }
     if !selected_ready(result) { record.phase = "unavailable"; return }
     if record.verified != record.pieces { record.phase = "selected"; return }
     record.phase = "complete"
@@ -148,7 +163,7 @@ pub fn queue_tick(root: str) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs,
     let filter = queue_filter(root)?
     let schedule = std.sync.Mutex.new(queue_scheduler(root, 1))
     defer { let _ = std.sync.Mutex.into_inner(move schedule) }
-    scan_jobs(root, schedule, filter)?
+    provide { DisabledQueueTracker } { scan_jobs(root, schedule, filter)? }
 }
 
 pub fn run_queue(root: str) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
@@ -160,10 +175,10 @@ priv layer SeedAddress.Unavailable: SeedAddress {
 }
 
 pub fn run_parallel(root: str, slots: u64) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
-    provide { SeedAddress.Unavailable } { run_managed(root, slots, Sharing {})? }
+    provide { SeedAddress.Unavailable, DisabledQueueTracker } { run_managed(root, slots, Sharing {})? }
 }
 
-pub fn run_managed(root: str, slots: u64, sharing: Sharing) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress } fails { Invalid, std.sys.IoError } {
+pub fn run_managed(root: str, slots: u64, sharing: Sharing) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress } fails { Invalid, std.sys.IoError } {
     let lease = acquire_queue(root)?
     defer release_queue(move lease)
     run_locked(lease, slots, sharing)?
@@ -189,13 +204,14 @@ pub fn release_queue(move lease: QueueLease) needs { std.sys.Fs } {
     std.sys.close_quiet(move lock)
 }
 
-pub fn run_locked(lease: QueueLease, slots: u64, sharing: Sharing) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress } fails { Invalid, std.sys.IoError } {
+pub fn run_locked(lease: QueueLease, slots: u64, sharing: Sharing) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress } fails { Invalid, std.sys.IoError } {
     let root = lease.root
     if slots == 0 || slots > 4 || sharing.ratio_milli > 1000000 || (sharing.port != 0 && sharing.port < 1024) { fail Invalid {} }
     let _ = rate_limit("${sharing.limit}")?
     let filter = queue_filter(root)?
     start_activity(root)?
     let state = queue_scheduler(root, slots)
+    state.announce_port = sharing.port
     if sharing.port != 0 { restore_shares(root, mut state)? }
     let schedule = std.sync.Mutex.new(move state)
     defer { let _ = std.sync.Mutex.into_inner(move schedule) }
