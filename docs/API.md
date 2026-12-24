@@ -27,7 +27,9 @@ Paths below start with `/api/v2/`. The wire family is 2.0, with `X-Artery-Compat
 | Request | Parameters and behavior |
 | --- | --- |
 | GET app/version, app/webapiVersion, app/preferences, transfer/downloadLimit | Product identifier, protocol family and configured download limit |
-| GET torrents/info | Optional hashes separated by pipes, category, tag, nonnegative offset, limit and filter. Filters include all, downloading, completed, stopped, paused, checking, errored and stalled_downloading |
+| GET transfer/info | Download limit and, when a sharing sample is available, session payload sent and current upload speed |
+| GET torrents/info | Optional hashes separated by pipes, category, tag, nonnegative offset, limit and filter. Filters include all, downloading, seeding, completed, stopped, paused, checking, errored, stalled_uploading and stalled_downloading |
+| GET torrents/trackers | One hash. Returns [redacted tracker origins](protocol/inspection.md) |
 | GET torrents/files, torrents/properties | One hash. File results skip padding indices |
 | GET sync/maindata | Poll with rid=0, then the last rid. Returns a full queue and limit snapshot when changed, otherwise just the ID. The content-derived 30-bit ID can collide. Refresh with zero periodically |
 | GET sync/torrentPeers | hash and optional rid. Returns observed download peers, with progress only for known, full-selection inventories |
@@ -70,6 +72,8 @@ Use a returned lowercase id for per-job calls.
 | live | id | Current participating download peers, advertised selected pieces, verified bytes per second and up to 16 bands in physical piece order, or null |
 | events | Optional after integer | Up to 128 newer phase changes, cursor and reset flag. Refresh the queue when reset is true |
 | uploaded | id | Persisted upload bytes as an integer. Defaults to zero for jobs without a saved counter |
+| uploads | id | Up to four sampled TCP connections serving this job, or an empty array |
+| trackers | id | Redacted metadata tracker tiers and private flag |
 | labels, priorities | id | Category and tags or rank string |
 | limit | none | Queue download payload limit in bytes per second |
 | set_limit | bytesPerSecond | Authorized update effective at next start or resume. Use integer 0 for unlimited or 32768 through 1099511627776 |
@@ -88,4 +92,8 @@ Launch with `--control` to enable mutations. Only `--control TORRENT PEERS` perm
 
 For MCP use `management mcp QUEUE` with the same optional arguments. Send initialize, notifications/initialized, tools/list and tools/call using [MCP stdio 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports). Tool names omit v1. Results are JSON in text content. The launching process and directory ACLs establish trust. Never forward the pipe to a network socket.
 
-Use `live` to inspect a sampled inventory. Each band reports its first zero-based piece number, total count, selected count and how many of the selected pieces are available, receiving or verified. A peer with no inventory has `known=false`. The advertised count includes only selected pieces. A current sample may have zero peers. Samples expire after 3.5 seconds, when the job revision or daemon identity changes, or when the job leaves downloading. Brief transfers can finish between samples. This view excludes seeding connections.
+Use `live` to inspect a sampled inventory. Each band reports its first zero-based piece number, total count, selected count and how many of the selected pieces are available, receiving or verified. A peer with no inventory has `known=false`. The advertised count includes only selected pieces. A current sample may have zero peers. Samples expire after 3.5 seconds, when the job revision or daemon identity changes, or when the job leaves downloading. Brief transfers can finish between samples. Use `uploads` for incoming seeding connections.
+
+The seeding sampler records a slot number, IPv4 address when available, connection age in milliseconds, negotiated Fast and v2 flags, payload bytes handed to the socket and a sampled rate in bytes per second. The slot is reused after disconnect. The pinned cross-platform peer address API omits the remote port. The compatibility `sync/torrentPeers` view therefore covers outgoing download connections only. `torrents/info` and `sync/maindata` expose observed seeding counts and upload rates. A connected job uses `uploading` or `stalledUP` depending on its sampled rate.
+
+The sampler writes one bounded queue snapshot every 500 ms during activity. Very short sessions may appear only in the session total. Active samples expire after 3.5 seconds. The queue runner and job revisions must still match. `uploaded` and `stats.uploadedBytes` update on settlement. Adding them to the session count would double-count finished connections.

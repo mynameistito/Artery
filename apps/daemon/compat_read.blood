@@ -1,6 +1,36 @@
 namespace daemon
 
-priv fn compat_state(row: artery.Status) -> str {
+@derive(Copy)
+priv struct SendingRate {
+    count: u64 = 0
+    speed: u64 = 0
+}
+
+priv fn sending_rate(uploads: Option<artery.UploadActivity>, row: artery.Status) -> SendingRate {
+    let result = SendingRate {}
+    if row.phase == "complete" && uploads is .Some(sample) {
+        for peer in sample.peers {
+            if peer.id != row.id || peer.revision != row.revision { continue }
+            result.count += 1
+            result.speed += peer.bytes_per_second
+        }
+    }
+    result
+}
+
+priv fn transfer_state(root: str, uploads: Option<artery.UploadActivity>) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let state = "{\"dl_rate_limit\":${artery.download_limit(root)?}"
+    if uploads is .Some(sample) {
+        let speed: u64 = 0
+        for peer in sample.peers { speed += peer.bytes_per_second }
+        state.push(",\"up_info_data\":${sample.sent},\"up_info_speed\":$speed")
+    }
+    state.push("}")
+    state
+}
+
+priv fn compat_state(row: artery.Status, rate: SendingRate) -> str {
+    if rate.count > 0 { return if rate.speed > 0 { "uploading" } else { "stalledUP" } }
     match row.phase {
         "complete" => "stoppedUP"
         "downloading" => "downloading"
@@ -14,11 +44,13 @@ priv fn compat_state(row: artery.Status) -> str {
     }
 }
 
-priv fn matches(row: artery.Status, filter: str) -> bool fails { artery.Invalid } {
-    let state = compat_state(row)
+priv fn matches(row: artery.Status, filter: str, rate: SendingRate) -> bool fails { artery.Invalid } {
+    let state = compat_state(row, rate)
     match filter {
         "all" => true
         "downloading" => state == "downloading" || (state.ends_with("DL") && state != "stoppedDL")
+        "seeding" => rate.count > 0
+        "stalled_uploading" => state == "stalledUP"
         "completed" => row.total > 0 && row.bytes == row.total
         "stopped" => state.starts_with("stopped")
         "paused" => state.starts_with("stopped")
@@ -29,13 +61,14 @@ priv fn matches(row: artery.Status, filter: str) -> bool fails { artery.Invalid 
     }
 }
 
-priv fn row_text(root: str, row: artery.Status, labels: artery.Labels) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
-    let state = compat_state(row)
+priv fn row_text(root: str, row: artery.Status, labels: artery.Labels, rate: SendingRate) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let state = compat_state(row, rate)
     let progress = if row.total == 0 { 0.0 } else { row.bytes.to_f64() / row.total.to_f64() }
     let tags = std.text.join(labels.tags, ", ")
     let text = "{\"hash\":\"${row.id}\",\"name\":${std.json.encode(row.name)},\"state\":\"$state\","
     text.push("\"size\":${row.total},\"total_size\":${row.total},\"amount_left\":${row.total - row.bytes},")
     text.push("\"completed\":${row.bytes},\"progress\":${std.json.encode(progress)},")
+    if rate.count > 0 { text.push("\"num_leechs\":${rate.count},\"upspeed\":${rate.speed},") }
     if row.phase != "damaged" {
         let sent = artery.uploaded(root, row.id)?
         let ratio = if row.bytes == 0 { 0.0 } else { sent.to_f64() / row.bytes.to_f64() }
@@ -50,7 +83,7 @@ priv fn row_labels(root: str, row: artery.Status) -> artery.Labels needs { std.s
     artery.labels(root, row.id)?
 }
 
-priv fn info_rows(root: str, f: Fields) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+priv fn info_rows(root: str, f: Fields) -> str needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
     form_only(f, ["hashes", "filter", "category", "tag", "offset", "limit"])?
     let hashes: Vec<str> = []
     if f.names.contains("hashes") {
@@ -66,9 +99,11 @@ priv fn info_rows(root: str, f: Fields) -> str needs { std.sys.Fs } fails { arte
     let skip = form_number(f, "offset", 0)?
     let sent: u64 = 0
     let result = "["
+    let uploads = artery.queue_uploads(root)?
     for row in artery.queue_list(root)? {
         if !hashes.is_empty() && !hashes.contains(row.id) { continue }
-        if !matches(row, filter)? { continue }
+        let rate = sending_rate(uploads, row)
+        if !matches(row, filter, rate)? { continue }
         let labels = row_labels(root, row)?
         if f.names.contains("category") && category != labels.category { continue }
         if f.names.contains("tag") {
@@ -77,7 +112,7 @@ priv fn info_rows(root: str, f: Fields) -> str needs { std.sys.Fs } fails { arte
         }
         if skip > 0 { skip -= 1; continue }
         if sent > 0 { result.push(",") }
-        result.push(row_text(root, row, labels)?)
+        result.push(row_text(root, row, labels, rate)?)
         if result.len() > 16777000 { fail artery.Invalid {} }
         sent += 1
         if sent == limit { break }
@@ -86,19 +121,20 @@ priv fn info_rows(root: str, f: Fields) -> str needs { std.sys.Fs } fails { arte
     result
 }
 
-priv fn main_data(root: str, f: Fields) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+priv fn main_data(root: str, f: Fields) -> str needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
     form_only(f, ["rid"])?
     let prior = form_number(f, "rid", 0)?
     let text = "\"full_update\":true,\"torrents\":{"
     let first = true
+    let uploads = artery.queue_uploads(root)?
     for row in artery.queue_list(root)? {
         if !first { text.push(",") }
         first = false
         text.push("\"${row.id}\":")
-        text.push(row_text(root, row, row_labels(root, row)?)?)
+        text.push(row_text(root, row, row_labels(root, row)?, sending_rate(uploads, row))?)
         if text.len() > 16777000 { fail artery.Invalid {} }
     }
-    text.push("},\"server_state\":{\"dl_rate_limit\":${artery.download_limit(root)?}}")
+    text.push("},\"server_state\":${transfer_state(root, uploads)?}")
     sync_response(text, prior)
 }
 

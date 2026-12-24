@@ -15,6 +15,7 @@ bt --queue /home/operator/private/jobs status FULL_JOB_ID --json
 | --- | --- |
 | `list` | List active and saved jobs with their IDs, phases and verified bytes. |
 | `status ID` | Show the saved state and piece counts for one full lowercase ID. |
+| `uploads ID` | List recent incoming TCP peers with payload bytes sent and current rate. `bt queue ROOT uploads ID` is the JSON equivalent. |
 | `add TORRENT_OR_MAGNET PEERS` | Queue public metadata. Supply one to eight comma-separated numeric peer addresses. A bare port uses IPv4 loopback. For a public magnet, `add MAGNET --dht BOOTSTRAP` authorizes [loopback discovery](protocol/magnet-discovery.md). The command returns the job ID. |
 | `pause ID`, `resume ID`, `recheck ID` | Publish a request for the next runner pass. |
 | `remove ID` | Request removal from the queue. The job directory and payload are retained. |
