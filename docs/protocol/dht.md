@@ -26,6 +26,8 @@ bt recheck sample.torrent copy.bin
 
 Stop the entry process and start `bt dht-node entry.snapshot 51491` to exercise saved routing. Verify `dht-test` prints the same identity. Start another seed and fetch to a new output file to verify that the restarted entry node can still refer the receiver to the storage node. For IPv6, replace each bare port with `[::1]:PORT`. The seed verifies the image, publishes its listening address and serves one TCP peer. If a seed is already listening, use `bt dht-announce TORRENT PEER_ENDPOINT BOOTSTRAP`.
 
+The Windows x64 verification used Artery peers built from this change with Blood 0.0.22. On both loopback families, independent processes transferred 350,000 bytes across two clean TCP peer sessions. `fc.exe /b` matched the original in both runs. The entry node kept its identity and recovered the route to the storage node after restart without a bootstrap argument. The legacy `bt dht` command also fetched a byte-identical copy through the restarted IPv4 entry node.
+
 ### Scope
 
 The persistent listener, probe and announcement commands accept only `127.0.0.1` and `::1`. `bt dht-fetch TORRENT NEW_IMAGE BOOTSTRAP OWN_PUBLIC_IP` explicitly enables external read-only discovery with numeric endpoints. It reveals the torrent hash to queried nodes. Public swarm interoperability is unverified. The implementation uses separate single-family instances and has no cross-family `want` negotiation, automatic bootstrap, torrent `nodes` import or peer-protocol `PORT` exchange.
