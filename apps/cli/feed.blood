@@ -1,0 +1,116 @@
+namespace bt
+
+@derive(std.Json, Copy)
+priv struct FeedReport {
+    feeds: u64 = 0
+    added: u64 = 0
+    existing: u64 = 0
+    refused: u64 = 0
+    retry: u64 = 0
+}
+
+priv fn fetch_feed_body(url: str, limit: u64) -> Vec<u8> needs { http.Client } fails { artery.Invalid } {
+    let request = http.ClientRequest.get(url).with_max_response_bytes(limit).with_timeout(http.ClientTimeout { total_ms: 10000 })
+    let response: Option<http.ClientResponse> = try http.Client.execute(request)
+    let .Some(reply) = response else { fail artery.Invalid {} }
+    if reply.status != 200 || reply.body.len() > limit { fail artery.Invalid {} }
+    if reply.header("Content-Encoding") is .Some(encoding) {
+        if !std.text.eq_ignore_ascii_case(encoding, "identity") { fail artery.Invalid {} }
+    }
+    move reply.body
+}
+
+priv fn request_feed(url: str, enclosure: bool) -> Vec<u8> needs { std.sys.Host } fails { artery.Invalid } {
+    let local = artery.feed_loopback(url, enclosure)
+    let limit = if enclosure { artery.FEED_META_BYTES } else { artery.FEED_BYTES }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: local, allow_private_ips: local }) } {
+        fetch_feed_body(url, limit)?
+    }
+}
+
+priv fn poll_feeds(root: str) -> FeedReport needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let poll = artery.begin_feed_poll(root)?
+    defer artery.FeedPoll.close(move poll)
+    let report = FeedReport {}
+    for i in 0..poll.count() {
+        let entry = poll.entry(i)?
+        let sub = entry.subscription
+        report.feeds += 1
+        let items: Option<Vec<artery.FeedItem>> = try { artery.parse_feed(request_feed(sub.source, false)?)? }
+        let .Some(feed) = items else {
+            report.retry += 1
+            continue
+        }
+        for result in artery.feed_matches(entry, feed) {
+            let torrent: Option<artery.Torrent> = try { artery.parse(request_feed(sub.enclosures[result.enclosure], true)?)? }
+            let .Some(meta) = torrent else {
+                report.retry += 1
+                continue
+            }
+            if meta.restricted || meta.length > artery.FEED_IMAGE_BYTES {
+                report.refused += 1
+            } else {
+                let queued: Option<bool> = try artery.enqueue_feed(root, meta, sub)
+                match queued {
+                    .Some(true) => report.added += 1
+                    .Some(false) => report.existing += 1
+                    .None => {
+                        report.retry += 1
+                        continue
+                    }
+                }
+            }
+            poll.record(i, result)?
+        }
+    }
+    report
+}
+
+priv fn feed_command(args: Vec<str>) needs { std.sys.Host } fails { Usage, artery.Invalid, std.sys.IoError } {
+    if args.len() < 3 { fail Usage {} }
+    let root = args[1]
+    let op = args[2]
+    if op == "add" && args.len() >= 10 && args.len() <= 13 {
+        if args[8].len() > 1039 { fail artery.Invalid {} }
+        let tags: Vec<str> = []
+        if !args[8].is_empty() {
+            for tag in args[8].split(",") { tags.push(tag.trim()) }
+        }
+        let labels = artery.Labels { category: args[7].clone(), tags: move tags }
+        return artery.add_feed(root, artery.FeedSubscription {
+            name: args[3].clone(),
+            source: args[4].clone(),
+            peers: args[5].clone(),
+            title_contains: args[6].clone(),
+            labels: move labels,
+            enclosures: args.slice(9, args.len()),
+        })?
+    }
+    if op == "remove" && args.len() == 4 { return artery.remove_feed(root, args[3])? }
+    if op == "list" && args.len() == 3 {
+        std.sys.Stdio.write_out("${std.json.encode(artery.list_feeds(root)?)}\n")?
+        return
+    }
+    if op == "poll" && args.len() == 3 {
+        std.sys.Stdio.write_out("${std.json.encode(poll_feeds(root)?)}\n")?
+        return
+    }
+    if op == "watch" && (args.len() == 3 || args.len() == 4) {
+        let seconds = if args.len() == 4 { std.num.parse_u64(args[3]) ?? 0 } else { 60 }
+        if seconds < 5 || seconds > 3600 || !artery.running(root)? { fail artery.Invalid {} }
+        let stop = std.path.join(root, "stop")
+        while artery.running(root)? && !std.sys.Fs.exists(stop)? {
+            let result = poll_feeds(root) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => FeedReport { retry: 1 }
+                _ => ?
+            }
+            std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+            for _ in 0..seconds {
+                if !artery.running(root)? || std.sys.Fs.exists(stop)? { return }
+                std.sys.Clock.sleep(std.time.millis(1000))
+            }
+        }
+        return
+    }
+    fail Usage {}
+}
