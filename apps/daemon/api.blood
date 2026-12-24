@@ -5,11 +5,12 @@ priv struct Policy {
     key: str
     server: admin.Server
     compat: bool = false
+    authority: str = ""
 }
 
-priv fn safe_headers(req: http.Request, port: u16) -> bool {
+priv fn safe_headers(req: http.Request, authority: str) -> bool {
     if req.head.authority.len != 0 || req.head.chunked || req.head.upgrade || req.head.header_count > 32 { return false }
-    if (req.header("Host") ?? "") != "127.0.0.1:$port" { return false }
+    if (req.header("Host") ?? "") != authority { return false }
     let span = req.head.headers
     let begin = span.off.to_u64()
     let raw = req.rx.to_str_range(begin, begin + span.len.to_u64()) catch { std.Malformed { .. } => return false }
@@ -45,7 +46,7 @@ priv fn safe_headers(req: http.Request, port: u16) -> bool {
 priv layer Gateway(move policy: Policy): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Post, "/api/v1/rpc", 1)?
-        b.add_stream(.Get, "/api/v1/events", 4)?
+        if policy.authority.is_empty() { b.add_stream(.Get, "/api/v1/events", 4)? }
         if policy.compat {
             b.add(.Get, "/api/v2/{group}/{action}", 2)?
             b.add(.Post, "/api/v2/{group}/{action}", 3)?
@@ -53,7 +54,8 @@ priv layer Gateway(move policy: Policy): http.App needs { std.sys.Fs, std.sys.Cl
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if !safe_headers(req, policy.port) { return http.Response.status(403) }
+        let authority = if policy.authority.is_empty() { "127.0.0.1:${policy.port}" } else { policy.authority.clone() }
+        if !safe_headers(req, authority) { return http.Response.status(403) }
         let compat = policy.compat && (req.route_id == 2 || req.route_id == 3)
         let token = if compat { req.bearer() ?? (req.header("X-API-Key") ?? "") } else { req.bearer() ?? "" }
         if !admin.permits(policy.key, token) {
@@ -79,6 +81,19 @@ priv layer Gateway(move policy: Policy): http.App needs { std.sys.Fs, std.sys.Cl
     }
 }
 
+priv fn api_limits() -> http.Config {
+    http.Config {
+        max_body: 65536, max_chunked_wire: 131072, idle_ms: 5000, read_progress_ms: 2000,
+        write_ms: 5000, linger_ms: 200, linger_max_bytes: 65536, max_requests: 16
+    }
+}
+
+priv fn stop_api_queue(root: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.open(std.path.join(root, "stop"), .CreateNew)) is .Ok(fd) {
+        std.sys.close_quiet(move fd)
+    }
+}
+
 priv fn manage(move policy: Policy, slots: u64, sharing: artery.Sharing) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, artery.SeedAddress } fails { artery.Invalid, std.sys.IoError } {
     let root = policy.server.root.clone()
     let lease = artery.acquire_queue(root)?
@@ -86,13 +101,7 @@ priv fn manage(move policy: Policy, slots: u64, sharing: artery.Sharing) needs {
     let listener = http.listen(policy.port)?
     defer std.sys.Net.close_quiet(move listener)
     let done = std.sync.Atomic.new<bool>(false)
-    let options = http.ServeOptions {
-        tick_ms: .Some(200), max_conns: 8, drain_ms: 1000,
-        config: http.Config {
-            max_body: 65536, max_chunked_wire: 131072, idle_ms: 5000, read_progress_ms: 2000,
-            write_ms: 5000, linger_ms: 200, linger_max_bytes: 65536, max_requests: 16
-        }
-    }
+    let options = http.ServeOptions { tick_ms: .Some(200), max_conns: 8, drain_ms: 1000, config: api_limits() }
     let ok = scope {
         let task = fork {
             let ran: Option<()> = try artery.run_locked(lease, slots, sharing)
@@ -103,9 +112,7 @@ priv fn manage(move policy: Policy, slots: u64, sharing: artery.Sharing) needs {
             try serve_events(root, listener, options, done)
         }
         if served.is_none() && !done.load(.Acquire) {
-            if (try std.sys.Fs.open(std.path.join(root, "stop"), .CreateNew)) is .Ok(fd) {
-                std.sys.close_quiet(move fd)
-            }
+            stop_api_queue(root)
             std.tasks.Task.cancel(move task)
             false
         } else {
@@ -119,9 +126,15 @@ priv fn start_api(args: Vec<str>, at: u64, slots: u64, sharing: artery.Sharing) 
     if args.len() < at + 3 { fail artery.Invalid {} }
     let port = std.num.parse_u64(args[at + 1]) ?? 0
     if port < 1024 || port > 65535 || port == sharing.port.to_u64() { fail artery.Invalid {} }
-    let server = admin.Server { root: args[1].clone(), api: true, listener: true }
     let compat = args.len() > at + 3 && args[at + 3] == "--compat"
     let pos = if compat { at + 4 } else { at + 3 }
+    let server = api_server(args, pos)?
+    let key = admin.load_key(args[at + 2])?
+    manage(Policy { port: port.to_u16(), key: move key, server: move server, compat }, slots, sharing)?
+}
+
+priv fn api_server(args: Vec<str>, pos: u64) -> admin.Server needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let server = admin.Server { root: args[1].clone(), api: true, listener: true }
     if args.len() > pos {
         if args[pos] != "--control" || (args.len() != pos + 1 && args.len() != pos + 3) { fail artery.Invalid {} }
         server.control = true
@@ -133,6 +146,5 @@ priv fn start_api(args: Vec<str>, at: u64, slots: u64, sharing: artery.Sharing) 
             server.peers = args[pos + 2].clone()
         }
     }
-    let key = admin.load_key(args[at + 2])?
-    manage(Policy { port: port.to_u16(), key: move key, server: move server, compat }, slots, sharing)?
+    server
 }
