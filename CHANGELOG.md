@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added native per-transfer rate, piece order and transport controls and aggregate tracker announce results. The desktop preserves pending limit edits during refresh and closes details when a job leaves the queue.
+
 - Added authenticated MCP access to a running daemon, per-tool write permissions and bounded audit storage.
 
 - Added per-torrent bandwidth and transport controls and redacted announce status to API v1 and MCP. Added compatible per-torrent speed queries and updates. Removal now hides jobs from management as soon as the command commits.

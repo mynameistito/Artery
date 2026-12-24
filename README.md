@@ -57,7 +57,7 @@ Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a di
 
 Use `bt dht TORRENT NEW_IMAGE BOOTSTRAP_PORT` for a read-only IPv4 lookup. See the [persistent DHT guide](docs/protocol/dht.md) for `dht-node`, `dht-fetch`, `dht-seed`, `dht-announce` and restart testing over IPv4 or IPv6. Serving and publication are limited to loopback. External lookup requires an operator-supplied public address for BEP 42 and remains unverified.
 
-The [desktop](docs/desktop.md) supports creating v1, v2 and hybrid torrents from a file or directory, adding public magnets, editing file priorities and viewing peers, tracker origins and events. Windows x64 has a [file picker and a system theme setting](docs/compatibility/native-windows.md).
+The [desktop](docs/desktop.md) supports creating v1, v2 and hybrid torrents from a file or directory, adding public magnets, editing file priorities, bandwidth, transport and piece order, and viewing peers, tracker activity and events. Windows x64 has a [file picker and a system theme setting](docs/compatibility/native-windows.md).
 
 ## Queue a download
 
