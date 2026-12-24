@@ -1,0 +1,31 @@
+# Persistent DHT protocol
+
+Artery's persistent UDP listener is an opt-in, single-family loopback service for controlled testing. It supports BEP 5 `ping`, `find_node`, `get_peers` and `announce_peer`. IPv6 uses the BEP 32 `nodes6` field and 18-byte compact peer addresses. External lookup requires an explicit public source address for BEP 42 identity generation and checks external responder and referral IDs against their addresses. The existing `bt dht` command remains available.
+
+The listener admits only same-family loopback traffic and returns at most one datagram no larger than the request. Artery pads loopback find and lookup queries to make room for compact contacts. Incoming queries can refresh previously verified contacts. New contacts enter the routing table only after matching a solicited response by address, transaction and known identity. The node never starts a query in response to an unsolicited packet.
+
+Peer publication uses 16-byte HMAC-SHA-256 tags bound to the source IP and torrent hash. The current and previous five-minute epochs are accepted. Each process starts with a fresh random key. Announcements expire after 30 minutes. Keep private torrents out of discovery and publication. The CLI refuses torrents marked private before contacting nodes or opening transfer endpoints.
+
+Each routing bucket holds eight contacts. Full buckets containing the local ID can be split up to 32 buckets, and contacts with two missed queries can be replaced. The node refreshes stale buckets using random targets in their ranges. Only verified contacts heard from in the last 15 minutes are returned. Each ordinary lookup makes at most 12 queries with a two-second deadline each and considers up to 64 addresses. An announcement then contacts up to four nodes that returned tokens. The server accepts datagrams up to 1,200 bytes and keeps at most eight peer entries per hash and 256 entries overall. Invalid requests are dropped.
+
+The atomically replaced snapshot holds the node identity, bind endpoint and up to 64 routing contacts. Keep it and its lock file in a private directory. Reuse the same bind endpoint on restart. Saved endpoints are candidates until they respond again. Peer announcements and token keys are process-local.
+
+## Loopback transfer
+
+Run these commands from a private test directory with `bt` on the path and a synthetic `payload.bin`. Start each long-running command in its own terminal.
+
+```text
+bt create payload.bin sample.torrent
+bt dht-node storage.snapshot 51490
+bt dht-node entry.snapshot 51491 51490
+bt dht-test 51491
+bt dht-seed sample.torrent payload.bin 51492 51490
+bt dht-fetch sample.torrent copy.bin 51491
+bt recheck sample.torrent copy.bin
+```
+
+Stop the entry process and start `bt dht-node entry.snapshot 51491` to exercise saved routing. Verify `dht-test` prints the same identity. Start another seed and fetch to a new output file to verify that the restarted entry node can still refer the receiver to the storage node. For IPv6, replace each bare port with `[::1]:PORT`. The seed verifies the image, publishes its listening address and serves one TCP peer. If a seed is already listening, use `bt dht-announce TORRENT PEER_ENDPOINT BOOTSTRAP`.
+
+### Scope
+
+The persistent listener, probe and announcement commands accept only `127.0.0.1` and `::1`. `bt dht-fetch TORRENT NEW_IMAGE BOOTSTRAP OWN_PUBLIC_IP` explicitly enables external read-only discovery with numeric endpoints. It reveals the torrent hash to queried nodes. Public swarm interoperability is unverified. The implementation uses separate single-family instances and has no cross-family `want` negotiation, automatic bootstrap, torrent `nodes` import or peer-protocol `PORT` exchange.
