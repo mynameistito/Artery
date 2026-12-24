@@ -1,0 +1,146 @@
+namespace artery
+
+@derive(Copy, std.Json)
+pub struct JobRates {
+    pub download: u64 = 0
+    pub upload: u64 = 0
+}
+
+@derive(Copy, std.Json)
+pub struct SpeedSchedule {
+    pub days: u8
+    pub start_minute: u64
+    pub end_minute: u64
+    pub rates: JobRates
+}
+
+@derive(Copy)
+priv struct WeekMinute {
+    day: u64
+    minute: u64
+}
+
+priv fn week_minute(ns: i64) -> WeekMinute {
+    let minute = ns / 60000000000
+    if ns < 0 && ns % 60000000000 != 0 { minute -= 1 }
+    // Unix time started on Thursday. Normalize to a Monday-based UTC week.
+    let week = ((minute + 4320) % 10080 + 10080) % 10080
+    WeekMinute { day: (week / 1440).to_u64(), minute: (week % 1440).to_u64() }
+}
+
+priv fn schedule_active(schedule: SpeedSchedule, time: WeekMinute) -> bool {
+    let start = schedule.start_minute
+    let end = schedule.end_minute
+    let day = time.day
+    if start < end {
+        return schedule.days & (1u8 << day.to_u8()) != 0 && time.minute >= start && time.minute < end
+    }
+    if time.minute >= start { return schedule.days & (1u8 << day.to_u8()) != 0 }
+    let previous = (day + 6) % 7
+    time.minute < end && schedule.days & (1u8 << previous.to_u8()) != 0
+}
+
+priv fn scheduled_rates(normal: JobRates, schedule: Option<SpeedSchedule>, time: WeekMinute) -> JobRates {
+    if schedule is .Some(rule) && schedule_active(rule, time) { return rule.rates }
+    normal
+}
+
+priv fn cap_rate(queue: u64, job: u64) -> u64 {
+    if queue == 0 { return job }
+    if job == 0 { return queue }
+    std.num.min(queue, job)
+}
+
+priv fn check_rates(rates: JobRates) fails { Invalid } {
+    if !valid_rate(rates.download) || !valid_rate(rates.upload) { fail Invalid {} }
+}
+
+priv fn check_schedule(rule: SpeedSchedule) fails { Invalid } {
+    if rule.days == 0 || rule.days > 127 || rule.start_minute >= 1440 || rule.end_minute >= 1440 || rule.start_minute == rule.end_minute {
+        fail Invalid {}
+    }
+    check_rates(rule.rates)?
+}
+
+priv fn parse_days(text: str) -> u8 fails { Invalid } {
+    if text == "daily" { return 127 }
+    if text.len() > 27 { fail Invalid {} }
+    let days: u8 = 0
+    for item in text.split(",") {
+        let bit: u8 = match item {
+            "mon" => 1,
+            "tue" => 2,
+            "wed" => 4,
+            "thu" => 8,
+            "fri" => 16,
+            "sat" => 32,
+            "sun" => 64,
+            _ => fail Invalid {},
+        }
+        if days & bit != 0 { fail Invalid {} }
+        days |= bit
+    }
+    days
+}
+
+priv fn clock_minute(text: str) -> u64 fails { Invalid } {
+    if text.len() != 5 || text.byte(2) != ':' { fail Invalid {} }
+    for i in [0u64, 1, 3, 4] {
+        if text.byte(i) < '0' || text.byte(i) > '9' { fail Invalid {} }
+    }
+    let hour = 10 * (text.byte(0) - '0').to_u64() + (text.byte(1) - '0').to_u64()
+    let minute = 10 * (text.byte(3) - '0').to_u64() + (text.byte(4) - '0').to_u64()
+    if hour >= 24 || minute >= 60 { fail Invalid {} }
+    hour * 60 + minute
+}
+
+pub fn speed_schedule(days: str, start: str, end: str, rates: JobRates) -> SpeedSchedule fails { Invalid } {
+    let rule = SpeedSchedule { days: parse_days(days)?, start_minute: clock_minute(start)?, end_minute: clock_minute(end)?, rates }
+    check_schedule(rule)?
+    rule
+}
+
+pub fn queue_schedule(root: str) -> Option<SpeedSchedule> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, "speed-schedule")
+    if !std.sys.Fs.exists(path)? { return .None }
+    let text = read_record(path)?
+    if text == "off" { return .None }
+    let rule = std.json.decode<SpeedSchedule>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    check_schedule(rule)?
+    .Some(rule)
+}
+
+pub fn set_queue_schedule(root: str, rule: Option<SpeedSchedule>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let text = if rule is .Some(schedule) {
+        check_schedule(schedule)?
+        std.json.encode(schedule)
+    } else { "off" }
+    std.sys.Fs.write_atomic(std.path.join(root, "speed-schedule"), text)?
+}
+
+priv fn job_rates_at(path: str) -> JobRates needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let file = std.path.join(path, "bandwidth.json")
+    if !std.sys.Fs.exists(file)? { return JobRates {} }
+    let text = read_record(file)?
+    let rates = std.json.decode<JobRates>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    check_rates(rates)?
+    rates
+}
+
+pub fn job_rates(root: str, id: str) -> JobRates needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    job_rates_at(folder(root, id)?)?
+}
+
+pub fn set_job_rates(root: str, id: str, rates: JobRates) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    check_rates(rates)?
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let path = folder(root, id)?
+    let job = job_at(path)?
+    if job.id != id || job.action == "remove" { fail Invalid {} }
+    std.sys.Fs.write_atomic(std.path.join(path, "bandwidth.json"), std.json.encode(rates))?
+}

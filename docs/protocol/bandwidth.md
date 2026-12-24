@@ -1,0 +1,17 @@
+# Queue bandwidth
+
+`bt queue ROOT limit [DOWN]` reads or sets the normal aggregate download rate. The optional final rate argument to `arteryd queue ROOT SLOTS PORT RATIO UP` sets the normal aggregate upload rate.
+
+`bt queue ROOT schedule` shows the alternative schedule, and `bt queue ROOT schedule off` disables it. To opt in, use `bt queue ROOT schedule DAYS START END DOWN UP`. Use `daily` or a comma-separated list of `mon,tue,wed,thu,fri,sat,sun`, and give times as `HH:MM` in UTC. For example, `bt queue jobs schedule sat,sun 22:00 06:00 262144 131072` selects the alternative rates on weekend nights. The start is inclusive and the end is exclusive. An overnight window belongs to the day on which it starts. Equal start and end times are invalid.
+
+The schedule command returns `null` when disabled. An enabled schedule reports minutes since midnight and a day mask with Monday in bit 0 through Sunday in bit 6.
+
+`bt queue ROOT job-limit ID [DOWN UP]` shows or sets the two rates for a job. Write `0 0` to clear both. All rates are bytes per second. Use `0` for unlimited or an integer from `32768` through `1099511627776`. Within a scheduled window the alternative rates replace the normal queue rates. The job cap still applies, even when the selected queue rate is unlimited.
+
+Downloads divide the selected queue cap across configured slots and apply the job cap to that slot. Downloads count requested blocks, including retries and duplicate requests. The four queue upload workers share one queue cap and one cap per job. A transfer can have previously requested blocks in flight at a boundary. Upload payload still counts toward the daemon's persistent ratio quota. Standalone transfers use their own settings.
+
+Downloads load policy when starting an attempt. The sharing daemon loads the schedule on startup, and loads a job's upload limits when the first connection starts sharing that job. Restart the daemon to reload all settings immediately. Once loaded, scheduled transitions take effect during transfers without a restart. Queue backups omit the schedule and job limits.
+
+Run `interop queue-bandwidth BT DAEMON NEW_DIRECTORY` to measure the transition on IPv4 loopback. It waits for a UTC minute boundary, samples verified bytes during a queue download and four simultaneous uploads, compares all five images byte for byte, and checks that an additional upload is refused at the ratio cap.
+
+On Windows x64 build 26300 with Blood 0.0.22 and Artery processes from the same build, each of the five images was 2,097,171 bytes. All four uploads completed 14.794 seconds after the rate change.

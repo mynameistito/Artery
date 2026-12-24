@@ -11,9 +11,18 @@ priv struct UploadTicket {
     sent: u64 = 0
 }
 
-@derive(Copy)
+priv struct UploadRate {
+    path: str = ""
+    users: u64 = 0
+    limit: u64 = 0
+    bucket: Pacer = Pacer {}
+}
+
 priv struct UploadBudget {
-    due: u64 = 0
+    queue: Pacer = Pacer {}
+    schedule: Option<SpeedSchedule> = .None
+    jobs: Vec<UploadRate> = []
+    pending: Vec<PacedBlock> = []
     failed: bool = false
 }
 
@@ -75,12 +84,87 @@ priv fn finish_upload(budget: std.sync.Mutex<UploadBudget>, path: str, ticket: U
     }
 }
 
-priv fn pace_upload(budget: std.sync.Mutex<UploadBudget>, limit: u64, size: u64) needs { std.sys.Clock } {
-    if limit == 0 { return }
-    let now = std.sys.Clock.now()
-    let due = budget.with { mut pool =>
-        pool.due = reserve_block(now, pool.due, size, limit)
-        pool.due
+priv fn attach_upload_rate(budget: std.sync.Mutex<UploadBudget>, path: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    budget.with { mut pool =>
+        let vacant: Option<u64> = .None
+        for i in 0..pool.jobs.len() {
+            if pool.jobs[i].path == path {
+                pool.jobs[i].users += 1
+                return i
+            }
+            if pool.jobs[i].users == 0 { vacant = .Some(i) }
+        }
+        let .Some(i) = vacant else { fail Invalid {} }
+        pool.jobs[i] = UploadRate { path: path.clone(), users: 1, limit: job_rates_at(path)?.upload }
+        i
     }
-    wait_until(due)
+}
+
+priv fn detach_upload_rate(budget: std.sync.Mutex<UploadBudget>, i: u64) {
+    budget.with { mut pool =>
+        pool.jobs[i].users -= 1
+        if pool.jobs[i].users == 0 { pool.jobs[i] = UploadRate {} }
+    }
+}
+
+priv fn upload_delay(mut queue: Pacer, mut job: UploadRate, now: u64, rate: u64, size: u64) -> u64 {
+    let queue_wait = pace_delay(mut queue, now, rate, size)
+    let job_wait = pace_delay(mut job.bucket, now, job.limit, size)
+    if queue_wait == 0 && job_wait == 0 {
+        pay_block(mut queue, size)
+        pay_block(mut job.bucket, size)
+    }
+    std.num.max(queue_wait, job_wait)
+}
+
+priv fn upload_rate(normal: u64, schedule: Option<SpeedSchedule>) -> u64 needs { std.sys.Clock } {
+    if schedule.is_none() { return normal }
+    scheduled_rates(JobRates { upload: normal }, schedule, week_minute(std.time.wall_ns())).upload
+}
+
+priv fn queued_upload_delay(mut pool: UploadBudget, now: u64, rate: u64, lane: u64) -> u64 fails { Invalid } {
+    // Older waiters get first use of shared credit. A job waiting for its own
+    // credit cannot hold the queue back when another job can send.
+    for block in mut pool.pending {
+        let delay = if block.ready { 0 } else {
+            upload_delay(mut pool.queue, mut pool.jobs[block.job], now, rate, block.size)
+        }
+        if delay == 0 { block.ready = true }
+        if block.lane == lane { return delay }
+    }
+    fail Invalid {}
+}
+
+priv fn pace_standalone(budget: std.sync.Mutex<UploadBudget>, limit: u64, size: u64) needs { std.sys.Clock } {
+    if limit == 0 { return }
+    while true {
+        let delay = budget.with { mut pool =>
+            let wait = pace_delay(mut pool.queue, std.sys.Clock.now(), limit, size)
+            if wait == 0 { pay_block(mut pool.queue, size) }
+            wait
+        }
+        if delay == 0 { return }
+        wait_rate(delay)
+    }
+}
+
+priv fn pace_upload(budget: std.sync.Mutex<UploadBudget>, policy: SharePolicy, size: u64) needs { std.sys.Clock, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if size > MAX_PACED_BYTES { fail Invalid {} }
+    if policy.root.is_empty() { return pace_standalone(budget, policy.limit, size) }
+    let queued = budget.with { mut pool =>
+        if policy.limit == 0 && pool.jobs[policy.rate_slot].limit == 0 && pool.schedule.is_none() { return false }
+        pool.pending.push(PacedBlock { lane: policy.lane, job: policy.rate_slot, size })
+        true
+    }
+    if !queued { return }
+    defer { budget.with { mut pool => remove_paced_block(mut pool.pending, policy.lane) } }
+    while true {
+        let delay = budget.with { mut pool =>
+            let rate = upload_rate(policy.limit, pool.schedule)
+            queued_upload_delay(mut pool, std.sys.Clock.now(), rate, policy.lane)?
+        }
+        if delay == 0 { return }
+        if interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
+        wait_rate(delay)
+    }
 }

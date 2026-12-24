@@ -12,6 +12,8 @@ priv struct SharePolicy {
     path: str = ""
     revision: u64 = 0
     limit: u64 = 0
+    rate_slot: u64 = 0
+    lane: u64 = 0
     maximum: u64 = std.u64.MAX
     ipv4: Option<u32> = .None
 }
@@ -66,7 +68,7 @@ priv fn find_share(root: str, id: str) -> Status needs { std.sys.Fs } fails { In
     record
 }
 
-priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SeedAddress } fails { Invalid, std.sys.IoError } {
+priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SeedAddress } fails { Invalid, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let other = receive_by(fd, 68, std.sys.Clock.now())?
     if other.view_of()[0] != 19 || !other.view_range(1, 20).eq("BitTorrent protocol") { fail Invalid {} }
@@ -86,15 +88,17 @@ priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
     defer std.sys.close_quiet(move file)
     let stat = std.sys.Fs.stat_fd(file)?
     if !(stat.kind is .File) || stat.len != t.length || stat.nlink != 1 { fail Invalid {} }
+    let rate_slot = attach_upload_rate(budget, path)?
+    defer detach_upload_rate(budget, rate_slot)
     let (hello, negotiated) = seed_response(t, other, peer_id()?)?
     send_peer(fd, hello)?
-    let policy = SharePolicy { root: root.clone(), path: path.clone(), revision: job.revision, limit: settings.limit, maximum, ipv4: SeedAddress.ipv4(fd) }
+    let policy = SharePolicy { root: root.clone(), path: path.clone(), revision: job.revision, limit: settings.limit, rate_slot, lane, maximum, ipv4: SeedAddress.ipv4(fd) }
     let ticket = UploadTicket {}
     defer finish_upload(budget, path, ticket)
     let _ = upload_blocks(fd, t, file, negotiated, policy, budget, mut ticket)?
 }
 
-priv fn share_lane(root: str, listener: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, budget: std.sync.Mutex<UploadBudget>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, SeedAddress } fails { std.sys.IoError } {
+priv fn share_lane(root: str, listener: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, SeedAddress } fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut p) }
     std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
@@ -111,7 +115,7 @@ priv fn share_lane(root: str, listener: std.os.Fd, settings: Sharing, schedule: 
         }
         defer std.sys.Net.close_quiet(move fd)
         if !allowed_upload(filter, fd) { continue }
-        let _peer: Option<()> = try share_connection(root, fd, settings, schedule, budget)
+        let _peer: Option<()> = try share_connection(root, fd, settings, schedule, budget, lane)
         if budget.with({ mut pool => pool.failed }) { fail std.sys.io(.Invalid, root) }
     }
 }
@@ -119,7 +123,7 @@ priv fn share_lane(root: str, listener: std.os.Fd, settings: Sharing, schedule: 
 priv fn share_group(root: str, listener: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, budget: std.sync.Mutex<UploadBudget>, slots: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, SeedAddress, std.tasks.Tasks } {
     scope {
         let worker = fork {
-            let served: Option<()> = try share_lane(root, listener, settings, schedule, filter, budget)
+            let served: Option<()> = try share_lane(root, listener, settings, schedule, filter, budget, slots - 1)
             if served.is_none() { schedule.with { mut s => s.stopping = true } }
             served.is_some()
         }
@@ -128,9 +132,11 @@ priv fn share_group(root: str, listener: std.os.Fd, settings: Sharing, schedule:
     }
 }
 
-priv fn share_loop(root: str, listener: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, SeedAddress, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn share_loop(root: str, listener: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, SeedAddress, std.tasks.Tasks } fails { Invalid, std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
-    let pool = std.sync.Mutex.new(UploadBudget {})
+    let rates: Vec<UploadRate> = []
+    for _ in 0..UPLOAD_SLOTS { rates.push(UploadRate {}) }
+    let pool = std.sync.Mutex.new(UploadBudget { schedule: queue_schedule(root)?, jobs: move rates })
     defer { let _ = std.sync.Mutex.into_inner(move pool) }
     if !share_group(root, listener, settings, schedule, filter, pool, UPLOAD_SLOTS) {
         fail std.sys.io(.Invalid, root)
