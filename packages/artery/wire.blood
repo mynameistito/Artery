@@ -63,9 +63,9 @@ pub struct Upload {
     pub reset: bool
 }
 
-pub fn serve(fd: std.os.Fd, t: Torrent, file: std.os.Fd) -> Upload needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
+pub fn serve(fd: std.os.Fd, t: Torrent, file: std.os.Fd) -> Upload needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
     if t.restricted { fail Invalid {} }
-    serve_as(fd, t, file, peer_id()?)?
+    serve_as(fd, t, file, peer_id()?, 0)?
 }
 
 pub fn peer_id() -> Vec<u8> needs { std.sys.Random } fails { Invalid } {
@@ -74,7 +74,8 @@ pub fn peer_id() -> Vec<u8> needs { std.sys.Random } fails { Invalid } {
     id
 }
 
-pub fn serve_as(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8]) -> Upload needs { std.sys.Poll, std.sys.Net, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+pub fn serve_as(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], limit: u64) -> Upload needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    if limit != 0 && (limit < 32768 || limit > 1099511627776) { fail Invalid {} }
     if t.restricted { fail Invalid {} }
     let negotiated = handshake(fd, t.hash, false, true, id)?
     let extended = negotiated.extended
@@ -146,6 +147,7 @@ pub fn serve_as(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8]) -> Upload 
             let reply = packet(7, 9 + size)
             reply.push_bytes(m[1..9])
             reply.push_bytes(piece.view_range(start, start + size))
+            if limit != 0 { wait_until(reserve_block(std.sys.Clock.now(), 0, size, limit)) }
             std.sys.Net.send(fd, reply)?
             sent += size
             if sent > 2 * t.length { fail Invalid {} }
@@ -166,9 +168,9 @@ priv fn assembly(index: u64, size: u64) -> Assembly {
     Assembly { index, data: std.bytes.Bytes.zeroed(size), received: Vec.zeroed_u8((size + 16383) / 16384) }
 }
 
-priv fn requests(mut a: Assembly) -> std.bytes.Bytes {
+priv fn requests(mut a: Assembly, window_size: u64) -> std.bytes.Bytes {
     let batch = std.bytes.Bytes.new()
-    while a.requested < a.received.len() && a.requested - a.complete < 8 {
+    while a.requested < a.received.len() && a.requested - a.complete < window_size {
         let start = a.requested * 16384
         batch.push_u32_be(13)
         batch.push_byte(6)
@@ -243,12 +245,16 @@ priv fn available(peer: Availability, i: u64) -> bool {
     !peer.known || (i / 8 < peer.bits.len() && (peer.bits[i / 8] & (128u8 >> (i % 8).to_u8())) != 0)
 }
 
-priv fn fetch_piece(fd: std.os.Fd, t: Torrent, index: u64, mut peer: Availability) -> std.bytes.Bytes needs { std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
+priv fn fetch_piece(fd: std.os.Fd, t: Torrent, index: u64, mut peer: Availability, progress: std.sync.Mutex<Progress>) -> std.bytes.Bytes needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let limited = progress.with { mut state => state.limit != 0 }
     let a = assembly(index, piece_size(t, index)?)
     for _ in 0..(128 + a.received.len()) {
         if peer.ready && available(peer, index) {
-            let batch = requests(mut a)
-            if !batch.is_empty() { std.sys.Net.send(fd, batch)? }
+            let batch = requests(mut a, if limited { 1 } else { 8 })
+            if !batch.is_empty() {
+                if limited { pace_download(progress, std.bytes.load_u32_be(batch, 13).to_u64())? }
+                std.sys.Net.send(fd, batch)?
+            }
         }
         let frame = message(fd, t)?
         let m = frame.view_of()
@@ -266,7 +272,7 @@ priv fn fetch_piece(fd: std.os.Fd, t: Torrent, index: u64, mut peer: Availabilit
     fail Invalid {}
 }
 
-pub fn transfer(fd: std.os.Fd, t: Torrent, file: std.os.Fd) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+pub fn transfer(fd: std.os.Fd, t: Torrent, file: std.os.Fd) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let progress = std.sync.Mutex.new(empty_progress(t))
     defer { let _ = std.sync.Mutex.into_inner(move progress) }
     peer_work(fd, t, file, progress, 0, 1, false)?
