@@ -1,0 +1,97 @@
+namespace management
+
+priv fn failure(id: str, code: i32, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn success(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn invoke(server: Server, request: jsonrpc.RequestView) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.json.Bad, std.sys.IoError, artery.Invalid } {
+    if server.api {
+        let name = request.method_str() catch { jsonrpc.Error { .. } => fail artery.Invalid {} }
+        if !name.starts_with("v1.") { fail artery.Invalid {} }
+        return execute(server, name[3..name.len()], request.params_raw)?
+    }
+    let params = std.json.Cursor.new(request.params_raw)
+    let op = params.field("name")?.as_str()?
+    if op == "list" || op == "stats" { return execute(server, op, b"{}")? }
+    execute(server, op, params.field("arguments")?.raw()?)?
+}
+
+priv fn handle(mut server: Server, line: [u8]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let req = jsonrpc.parse_request_view(line) catch {
+        jsonrpc.Error { code, .. } => return failure("null", code, "Malformed JSON-RPC request")
+    }
+    let .Some(raw) = req.id else {
+        if server.initialized && req.method_eq("notifications/initialized") { server.ready = true }
+        return ""
+    }
+    if raw.is_null() { return failure("null", -32600, "Expected integer or string ID") }
+    let buf1 = std.bytes.Bytes.new()
+    jsonrpc.encode_id_view_into(raw, mut buf1)
+    let id = buf1.to_str() catch { std.Malformed { .. } => return failure("null", -32600, "Invalid ID") }
+    if req.method_eq("ping") { return success(id, "{}") }
+    if !server.api {
+        if req.method_eq("initialize") {
+            if server.initialized { return failure(id, -32600, "Already initialized") }
+            server.initialized = true
+            return success(id, "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"artery\",\"version\":\"0.1.0-dev\"}}")
+        }
+        if !server.ready { return failure(id, -32002, "Initialize first") }
+        if req.method_eq("tools/list") { return success(id, catalogue(server)) }
+        if !req.method_eq("tools/call") { return failure(id, -32601, "Method not found") }
+    }
+    let data = invoke(server, req) catch {
+        std.json.Bad { .. } => return failure(id, -32602, "Invalid parameters")
+        artery.Invalid {} => return failure(id, -32602, "Unsupported request or permission denied")
+        std.sys.IoError { .. } => return failure(id, -32001, "Queue operation failed")
+    }
+    if server.api { return success(id, data) }
+    success(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(data)}}]}")
+}
+
+priv fn serve(mut server: Server) needs { std.sys.Host } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let overflow = false
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for c in chunk.view_of() {
+            if c == 10 {
+                let out = if overflow { failure("null", -32600, "Request exceeds 64 KiB") } else { handle(mut server, line) }
+                if !out.is_empty() { std.sys.Stdio.write_out("$out\n")? }
+                line.clear()
+                overflow = false
+            } else if line.len() < 65536 {
+                line.push_byte(c)
+            } else { overflow = true }
+        }
+        chunk.clear()
+    }
+}
+
+priv fn start(args: Vec<str>) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if args.len() < 2 || (args[0] != "api" && args[0] != "mcp") { fail artery.Invalid {} }
+    let server = Server { root: args[1].clone(), api: args[0] == "api" }
+    artery.check_root(server.root)?
+    if args.len() > 2 {
+        if args[2] != "--control" || (args.len() != 3 && args.len() != 5) { fail artery.Invalid {} }
+        server.control = true
+        if args.len() == 5 {
+            let _ = artery.endpoints(args[4])?
+            let t = artery.load(args[3])?
+            if t.restricted { fail artery.Invalid {} }
+            server.approved = .Some(move t)
+            server.peers = args[4].clone()
+        }
+    }
+    serve(mut server)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { start(std.os.args())?; 0 } catch {
+        artery.Invalid {} => { std.sys.Stdio.eprintln("management mcp|api QUEUE [--control [TORRENT PEERS]]"); 2 }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln(kind.message()); 4 }
+    }
+}

@@ -1,0 +1,86 @@
+namespace management
+
+priv struct Server {
+    root: str
+    api: bool = false
+    control: bool = false
+    approved: Option<artery.Torrent> = .None
+    peers: str = ""
+    initialized: bool = false
+    ready: bool = false
+}
+
+priv fn catalogue(server: Server) -> str {
+    let tools: Vec<str> = []
+    for name in ["list", "stats", "status", "files", "peers", "pause", "resume", "recheck", "add"] {
+        if (name == "pause" || name == "resume" || name == "recheck") && !server.control { continue }
+        if name == "add" && server.approved.is_none() { continue }
+        let description = match name {
+            "list" => "List saved transfer states"
+            "stats" => "Sum verified and total bytes"
+            "status" => "Inspect a transfer by info hash"
+            "files" => "List paths and lengths from stored torrent metadata"
+            "peers" => "Show configured peer endpoints, not live connections"
+            "pause" => "Request pause after the current piece"
+            "resume" => "Verify saved pieces and resume a transfer"
+            "recheck" => "Recheck saved pieces without downloading"
+            _ => "Add the one torrent approved at process startup by info hash"
+        }
+        let fields = if name == "list" || name == "stats" {
+            "\"properties\":{}"
+        } else {
+            "\"properties\":{\"id\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{40}$$\"}},\"required\":[\"id\"]"
+        }
+        tools.push("{\"name\":\"$name\",\"description\":${std.json.encode(description)},\"inputSchema\":{\"type\":\"object\",$fields,\"additionalProperties\":false}}")
+    }
+    "{\"tools\":[${std.text.join(tools, ",")}]}"
+}
+
+priv fn audit(server: Server, op: str, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, artery.Invalid } {
+    let nonce = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => fail artery.Invalid {} }
+    let stamp = std.sys.Clock.wall().ns
+    let logs = std.path.join(server.root, "audit")
+    if !std.sys.Fs.exists(logs)? { std.sys.Fs.create_dir_mode(logs, 448)? }
+    if !(std.sys.Fs.lstat(logs)?.kind is .Dir) { fail artery.Invalid {} }
+    let path = std.path.join(logs, "audit-${std.enc.hex_str(nonce)}.json")
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.close_quiet(move fd)
+    artery.store(fd, 0, "{\"timestampNs\":$stamp,\"request\":\"$op\",\"id\":\"$id\"}\n")?
+}
+
+priv fn execute(server: Server, op: str, args: [u8]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { artery.Invalid, std.sys.IoError, std.json.Bad } {
+    if op == "list" || op == "stats" {
+        let jobs = artery.queue_list(server.root)?
+        if op == "list" { return std.json.encode(jobs) }
+        let total: u64 = 0
+        let verified: u64 = 0
+        for job in jobs {
+            total += job.total
+            verified += job.bytes
+        }
+        return "{\"jobs\":${jobs.len()},\"verifiedBytes\":$verified,\"totalBytes\":$total}"
+    }
+    let id = std.json.Cursor.new(args).field("id")?.as_str()?
+    if id.len() != 40 || !std.enc.is_lower_hex(id) { fail artery.Invalid {} }
+    if op == "add" {
+        let .Some(t) = server.approved else { fail artery.Invalid {} }
+        if !server.control || std.enc.hex_str(t.hash) != id { fail artery.Invalid {} }
+        audit(server, op, id)?
+        let _ = artery.enqueue(server.root, t, server.peers)?
+        return std.json.encode(artery.status(server.root, id)?)
+    }
+    let record = artery.status(server.root, id)?
+    if record.phase == "removed" { fail artery.Invalid {} }
+    if op == "status" { return std.json.encode(record) }
+    if op == "files" || op == "peers" {
+        let dir = std.path.join(server.root, id)
+        if op == "peers" { return std.json.encode(artery.configured_peers(server.root, id)?) }
+        let t = artery.load(std.path.join(dir, "meta.torrent"))?
+        if std.enc.hex_str(t.hash) != id { fail artery.Invalid {} }
+        return std.json.encode(t.files)
+    }
+    if !server.control || (op != "pause" && op != "resume" && op != "recheck") { fail artery.Invalid {} }
+    audit(server, op, id)?
+    artery.control(server.root, id, op)?
+    "{\"accepted\":true}"
+}
