@@ -43,7 +43,7 @@ Use a returned lowercase id for per-job calls.
 | selection | id | Current saved mode, `rarest` or `sequential` |
 | set_selection | id, mode | With control permission, saves the mode for the next start or resume |
 | add | id | Enqueues startup-approved metadata and peers |
-| remove | id | With control, removes the job while retaining its image |
+| remove | id | HTTP control only, removes the job while retaining its image |
 | shutdown | none | HTTP control only, requests a cooperative stop |
 
 Launch with `--control` to enable mutations. Only `--control TORRENT PEERS` permits add, and only for that exact ID. Mutations record a request under QUEUE/audit before acting. A log entry does not establish success. The MCP catalogue excludes server, remove and shutdown. No transport offers payload deletion.
