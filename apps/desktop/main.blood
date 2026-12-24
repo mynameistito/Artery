@@ -4,9 +4,9 @@ namespace desktop
 priv enum Screen { Transfers, Inspector, Preferences, Activity, AddTransfer, CreateTorrent }
 
 priv enum Msg {
-    Start, Pump, Tick(u64), Navigate(Screen), Theme(bool), Density(bool), ShowColumn(Column, bool), Graph(bool),
+    Start, Pump, Tick(u64), Navigate(Screen), Theme(bool), SystemTheme, Density(bool), ShowColumn(Column, bool), Graph(bool),
     BackFromPreferences, ResetPreferences, RetryPreferences, Notify(bool),
-    Path(str), File(str), Inspect, CancelInspect, Root(str), Search(str), Filter(str), Limit(str),
+    Path(str), BrowseTorrent, TorrentPicked(PickerResult), File(str), Inspect, CancelInspect, Root(str), Search(str), Filter(str), Limit(str),
     Open, Create, Action(str), SaveLimit, DetailsTab(DetailTab), CloseFiles, SaveFiles, CycleRank(u64), Sort(Column), Select(str),
     IntakeMode(IntakeKind), IntakePath(str), MagnetUri(str), PeerMode(PeerSource), PeerList(str), Bootstrap(str),
     AuthorSource(str), AuthorOutput(str), AuthorFormat(TorrentFormat), AuthorVerify(bool), InspectCreated,
@@ -21,6 +21,8 @@ priv struct State {
     queue: QueueView = QueueView {}
     history: History = History {}
     prefs: Preferences = Preferences {}
+    native_options: bool = false
+    system_light: Option<bool> = .None
     pref_dir: str = ""
     pref_write: PreferenceWrite = PreferenceWrite {}
     prefs_back: Screen = .Transfers
@@ -34,6 +36,8 @@ priv struct State {
     workflow_phase: u64 = 0
     cancel_workflow: bool = false
     created: str = ""
+    picker_requested: bool = false
+    picker_note: str = ""
     path: str = ""
     file: str = ""
     inspection: Inspection = Inspection { status: "Choose a local torrent to inspect." }
@@ -70,6 +74,12 @@ priv fn request_inspection(mut s: State) {
     if busy(s) || s.path.trim().is_empty() { return }
     s.inspection = Inspection { status: if s.file.is_empty() { "Reading metadata…" } else { "Verifying pieces…" } }
     submit(mut s, Request { epoch: 0, kind: .Inspect, path: s.path.clone(), value: s.file.clone() })
+}
+
+priv fn set_inspection_path(mut s: State, move path: str) {
+    cancel(mut s)
+    s.path = move path
+    s.inspection = Inspection { status: "Ready to inspect." }
 }
 
 priv fn request_history(mut s: State) {
@@ -155,6 +165,8 @@ priv fn navigate(mut s: State, screen: Screen, mut cmds: ui.Cmds<Msg>) {
     if s.screen == screen { return }
     if workflow_screen(s.screen) && busy(s) { return }
     if workflow_screen(screen) && (busy(s) || (screen == .AddTransfer && !s.queue.opened)) { return }
+    s.picker_requested = false
+    s.picker_note = ""
     let previous = s.screen
     if s.active_work is .Some(kind) && kind == .Inspect {
         s.inspection = Inspection { status: "Verification cancelled." }
@@ -169,7 +181,7 @@ priv fn navigate(mut s: State, screen: Screen, mut cmds: ui.Cmds<Msg>) {
         cmds.focus(workflow_key(screen).child("inputs").child("source"))
     } else if screen == .Preferences {
         if !workflow_screen(previous) { s.prefs_back = previous }
-        cmds.focus(ui.key("app").child("preferences").child("appearance").child("theme").child(if s.prefs.light { "light" } else { "dark" }))
+        cmds.focus(ui.key("app").child("preferences").child("appearance").child("theme").child(theme_choice_key(s)))
     } else if screen == .Activity {
         request_history(mut s)
         cmds.focus(ui.key("app").child("nav").child("activity"))
@@ -269,12 +281,22 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             navigate(mut s, screen, mut cmds)
         }
         .ResetPreferences => {
-            apply_preferences(mut s, Preferences {})
+            let follow_system = s.native_options
+            apply_preferences(mut s, Preferences { follow_system })
             s.pref_write.retry = true
         }
         .RetryPreferences => s.pref_write.retry = true
         .Notify(enabled) => s.prefs.notify = enabled
-        .Theme(light) => s.prefs.light = light
+        .Theme(light) => {
+            s.prefs.follow_system = false
+            s.prefs.light = light
+        }
+        .SystemTheme => {
+            if s.native_options {
+                s.prefs.follow_system = true
+                s.prefs.light = false
+            }
+        }
         .Density(compact) => {
             s.prefs.compact = compact
             s.queue.offset = 0.0
@@ -299,12 +321,13 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.prefs.show_graph = show
         }
         .Path(path) => {
-            if s.screen == .Inspector {
-                cancel(mut s)
-                s.path = move path
-                s.inspection = Inspection { status: "Ready to inspect." }
-            }
+            s.picker_note = ""
+            if s.screen == .Inspector { set_inspection_path(mut s, move path) }
         }
+        .BrowseTorrent => {
+            if can_browse_torrent(s) { s.picker_requested = true }
+        }
+        .TorrentPicked(result) => apply_picker(mut s, move result, mut cmds)
         .File(file) => {
             cancel(mut s)
             s.file = move file
@@ -335,6 +358,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Create => queue_request(mut s, .Create)
         .IntakeMode(mode) => {
             if !busy(s) {
+                s.picker_requested = false
                 s.intake.kind = mode
                 s.intake.source = .Direct
                 s.workflow_note = ""
@@ -503,13 +527,14 @@ priv fn drive(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, inbox: std.s
     move cmds
 }
 
-priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Completion>, epoch: std.sync.Atomic<u64>, progress: std.sync.Atomic<u64>) needs { ui.WindowHost } {
+priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Completion>, epoch: std.sync.Atomic<u64>, progress: std.sync.Atomic<u64>) -> bool needs { ui.WindowHost, TorrentPicker, WindowsAppearance, std.Unsafe, std.sys.Clock } {
     let scene = ui.Scene.new<Msg>(1120.0, 780.0)
     ui.dispatch_with(mut scene, mut s, .Start, draw) { mut s, move msg, move cmds =>
         drive(mut s, move msg, move cmds, inbox, outbox, epoch, progress)
     }
     let empty = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
     let events = std.buf.filled<ui.engine.HostEvent>(32, empty)
+    let last_theme_read = std.sys.Clock.now()
     loop {
         let frame = scene.step_host_with(s, mut sh, draw)
         let active = scene.wants_frame()
@@ -517,13 +542,28 @@ priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Req
             let _ = sh.present(mut scene, frame, active)
         }
         let buffer: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
-        let light = s.prefs.light
+        let light = desktop_light(s)
+        let followed_system = s.prefs.follow_system
         let open = sh.poll_inputs_with(16, mut buffer, mut scene, mut s, ui.OutlineText {}, draw) { mut s, move msg, move cmds =>
             drive(mut s, move msg, move cmds, inbox, outbox, epoch, progress)
         }
-        if !open { break }
-        if light != s.prefs.light {
-            let _ = sh.set_theme(if s.prefs.light { .Light } else { .Dark })
+        if !open { return true }
+        if resolve_picker(mut s) is .Some(result) {
+            if result is .DirectoryLost { return false }
+            ui.dispatch_with(mut scene, mut s, .TorrentPicked(move result), draw) { mut s, move msg, move cmds =>
+                drive(mut s, move msg, move cmds, inbox, outbox, epoch, progress)
+            }
+        }
+        if s.native_options && s.prefs.follow_system {
+            let now = std.sys.Clock.now()
+            if !followed_system || now - last_theme_read >= 1000000000 {
+                s.system_light = system_light()
+                last_theme_read = now
+            }
+        }
+        let next_light = desktop_light(s)
+        if light != next_light {
+            let _ = sh.set_theme(if next_light { .Light } else { .Dark })
             scene.invalidate()
         }
         if !s.announcement.is_empty() {
@@ -533,9 +573,10 @@ priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Req
     }
 }
 
-priv fn run_desktop(mut s: State, prefs_dir: str) -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } {
+priv fn run_desktop(mut s: State, prefs_dir: str) -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, TorrentPicker, WindowsAppearance, std.Unsafe } {
     restore_preferences(mut s, prefs_dir)
-    let sh = ui.Window.open(1120.0, 780.0, "Artery", if s.prefs.light { .Light } else { .Dark }, ui.SurfaceMode.Standard {})
+    if s.native_options && s.prefs.follow_system { s.system_light = system_light() }
+    let sh = ui.Window.open(1120.0, 780.0, "Artery", if desktop_light(s) { .Light } else { .Dark }, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2 }
     defer sh.close()
     let _ = sh.set_min_size(760.0, 580.0)
@@ -546,22 +587,30 @@ priv fn run_desktop(mut s: State, prefs_dir: str) -> u8 needs { ui.WindowHost, s
     defer std.sync.Channel.release(move outbox)
     let epoch = std.sync.Atomic.new<u64>(0)
     let progress = std.sync.Atomic.new<u64>(PREPARING)
-    scope {
+    let closed = scope {
         let task = fork { worker(inbox, outbox, epoch, progress) }
-        window_loop(mut sh, mut s, inbox, outbox, epoch, progress)
+        let closed = window_loop(mut sh, mut s, inbox, outbox, epoch, progress)
         workflow_cancel(progress)
         epoch.store(std.u64.MAX, .Release)
         std.sync.Channel.close(inbox)
         // There is at most one in-flight result, so the worker can finish its last write.
         std.tasks.Task.join_ok(move task)
+        closed
     }
+    if !closed { return 4 }
     if preference_pending(s) { return if finish_preference_changes(s) { 0 } else { 3 } }
     if outbox.try_recv() is .Ok(last) && last.outcome is .PreferenceSaved(false) { return 3 }
     0
 }
 
+priv layer TorrentPicker.Live: TorrentPicker needs { WindowsPicker, std.Unsafe } {
+    fn select() -> PickerResult { select_windows_torrent() }
+}
+
 pub fn main() -> u8 needs { std.sys.Env } {
-    let s = State {}
+    let native_options = native_desktop_options()
+    let defaults = Preferences { follow_system: native_options }
+    let s = State { native_options, prefs: defaults, pref_write: PreferenceWrite { submitted: defaults } }
     let args = std.os.args()
     if args.len() == 2 && args[0] == "queue" { s.queue.root = args[1].clone() }
     else if !args.is_empty() {
@@ -570,7 +619,7 @@ pub fn main() -> u8 needs { std.sys.Env } {
         if args.len() > 1 { s.file = args[1].clone() }
     }
     let prefs_dir = preferences_directory()
-    provide { ui.WindowHost, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks } {
-        run_desktop(mut s, prefs_dir)
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, WindowsAppearance, WindowsPicker, std.Unsafe } {
+        provide { TorrentPicker.Live } { run_desktop(mut s, prefs_dir) }
     }
 }
