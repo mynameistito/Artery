@@ -1,0 +1,104 @@
+namespace artery
+
+priv fn base_layer(piece: u64) -> u32 {
+    let level: u32 = 0
+    let n: u64 = 16384
+    while n < piece { n *= 2; level += 1 }
+    level
+}
+
+priv fn padded_size(count: u64) -> u64 {
+    let n: u64 = 2
+    while n < count { n *= 2 }
+    n
+}
+
+priv fn fetch_layer(fd: std.os.Fd, root: [u8], count: u64, piece: u64, mut result: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let offset: u64 = 0
+    while offset < count {
+        let length = std.num.min(512, padded_size(count - offset))
+        let request = packet(21, 49)
+        request.push_bytes(root)
+        request.push_u32_be(base_layer(piece))
+        request.push_u32_be(offset.to_u32())
+        request.push_u32_be(length.to_u32())
+        request.push_u32_be(0)
+        std.sys.Net.send(fd, request)?
+        let received = false
+        for _ in 0..16u64 {
+            let frame = read_frame(fd, 50001)?
+            if frame.is_empty() { continue }
+            if frame.view_of()[0] == 23 { fail Invalid {} }
+            if frame.view_of()[0] != 22 { continue }
+            if frame.len() != 49 + 32 * length || !frame.view_range(1, 49).eq(request.view_range(5, 53)) { fail Invalid {} }
+            result.push_bytes(frame.view_range(49, 49 + 32 * std.num.min(count - offset, length)))
+            received = true
+            break
+        }
+        if !received { fail Invalid {} }
+        offset += length
+    }
+}
+
+priv fn resolve_layers(fd: std.os.Fd, info: [u8]) -> Torrent needs { std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let piece = natural(info, "piece length")?
+    if natural(info, "meta version")? != 2 || piece < 16384 || piece > 16777216 || (piece & (piece - 1)) != 0 { fail Invalid {} }
+    let merkle = Merkle { hashes: std.bytes.Bytes.new(), layers: std.bytes.Bytes.new() }
+    let tree = TreeIndex { layer: std.BTreeMap.new(), used: std.BTreeSet.new(), merkle: move merkle, piece, collecting: true }
+    let span = required(info, "file tree")?
+    walk_tree(mut tree, [], info[span.start..span.end], 0)?
+    tree.roots.sort()
+    let result = std.bytes.Bytes.new()
+    result.push_str("d4:info")
+    result.push_bytes(info)
+    result.push_str("12:piece layersd")
+    for key in tree.roots {
+        let .Some(range) = tree.layer.get_cloned(key) else { fail Invalid {} }
+        let root = std.enc.hex_decode_vec(key) catch { std.Malformed { .. } => fail Invalid {} }
+        let count = range.end
+        if result.len() + 48 + count * 32 > 8388608 { fail Invalid {} }
+        result.push_str("32:")
+        result.push_bytes(root)
+        result.push_str("${count * 32}:")
+        fetch_layer(fd, root, count, piece, mut result)?
+    }
+    result.push_str("ee")
+    parse(result)?
+}
+
+priv fn layer_reply(t: Torrent, frame: [u8]) -> std.bytes.Bytes fails { Invalid } {
+    if frame.len() != 49 { fail Invalid {} }
+    let reject = packet(23, 49)
+    reject.push_bytes(frame[1..49])
+    let .Some(tree) = t.merkle else { return reject }
+    let base = std.bytes.load_u32_be(frame, 33)
+    let offset = std.bytes.load_u32_be(frame, 37).to_u64()
+    let count = std.bytes.load_u32_be(frame, 41).to_u64()
+    let proofs = std.bytes.load_u32_be(frame, 45)
+    if proofs != 0 || base != base_layer(t.piece) || count < 2 || count > 512 || count != padded_size(count) || offset % count != 0 { return reject }
+    let layers = tree.layers.view_of()
+    let pos: u64 = 1
+    while pos < layers.len() - 1 {
+        let key = blob(layers, mut pos)?
+        let span = blob(layers, mut pos)?
+        if !layers[key.start..key.end].eq(frame[1..33]) { continue }
+        let nodes = (span.end - span.start) / 32
+        if offset >= nodes || offset + count > padded_size(nodes) { return reject }
+        let reply = packet(22, 49 + count * 32)
+        reply.push_bytes(frame[1..49])
+        reply.push_bytes(layers[(span.start + offset * 32)..std.num.min(span.end, span.start + (offset + count) * 32)])
+        if offset + count > nodes {
+            let zero = std.bytes.Bytes.zeroed(32)
+            for _ in 0..base.to_u64() {
+                let pair = std.bytes.Bytes.new()
+                pair.push_bytes(zero)
+                pair.push_bytes(zero)
+                zero.clear()
+                zero.push_bytes(std.crypto.sha256(pair))
+            }
+            for _ in nodes..(offset + count) { reply.push_bytes(zero) }
+        }
+        return reply
+    }
+    reject
+}
