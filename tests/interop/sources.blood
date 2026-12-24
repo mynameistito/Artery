@@ -1,0 +1,87 @@
+namespace interop
+
+priv fn source_ready(path: str, contains: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..1000u64 {
+        let saved: Option<str> = try std.sys.Fs.read_text(path)
+        if saved is .Some(text) && !text.is_empty() && text.contains(contains) { return text }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, path)
+}
+
+priv fn source_matches(path: str, expected: str) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let copy = std.sys.Fs.read(path)?
+    if !copy.view_of().eq(std.sys.Fs.read(expected)?) { fail artery.Invalid {} }
+}
+
+priv fn source_mixed(bt: str, interop: str, dir: str, filter: str, mode: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let root = std.path.join(dir, mode)
+    std.sys.Fs.create_dir_mode(root, 448)?
+    make_mixed_fixture(root)?
+    let web = storage_child(interop, ["mixed-web", "web", mode.clone(), root.clone()], std.path.join(root, "web.log"))?
+    defer std.sys.IoChild.abort(move web)
+    let tcp = storage_child(interop, ["mixed-web", "tcp", mode.clone(), root.clone()], std.path.join(root, "tcp.log"))?
+    defer std.sys.IoChild.abort(move tcp)
+    let http_port = source_ready(std.path.join(root, "web.port"), "")?
+    let peer = source_ready(std.path.join(root, "tcp.port"), "")?
+    let meta = std.path.join(root, "sample.torrent")
+    let dest = std.path.join(root, "image")
+    let args: Vec<str> = ["--ip-filter", filter.clone(), "mixed-get", meta.clone(), dest.clone(),
+        "127.0.0.2:$peer,$peer", "http://127.0.0.1:$http_port/data"]
+    if mode == "resume" { args.push(std.path.join(root, "partial")) }
+    let output = storage_command(bt, move args)?
+    if !(web.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    if !(tcp.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    source_matches(dest, std.path.join(root, "payload"))?
+    let expected = match mode {
+        "mixed" => "0 pieces reused, 3 from web seed, 1 from TCP peers"
+        "resume" => "2 pieces reused, 1 from web seed, 1 from TCP peers"
+        "bad-web" | "unavailable-web" => "0 pieces reused, 0 from web seed, 4 from TCP peers"
+        _ => "0 pieces reused, 4 from web seed, 0 from TCP peers"
+    }
+    if !output.contains(expected) { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("$mode ${output.trim()}\n")?
+}
+
+priv fn source_port_v6() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+priv fn source_pex(bt: str, interop: str, dir: str, filter: str, v6: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let root = std.path.join(dir, if v6 { "pex6" } else { "pex4" })
+    std.sys.Fs.create_dir_mode(root, 448)?
+    make_mixed_fixture(root)?
+    let meta = std.path.join(root, "sample.torrent")
+    let original = std.path.join(root, "payload")
+    let output = std.path.join(root, "image")
+    let port6 = source_port_v6()?
+    let port4 = storage_port()?
+    let bootstrap = if v6 { "[::1]:$port6" } else { "$port4" }
+    let target = if v6 { "$port4" } else { "[::1]:$port6" }
+    let log = std.path.join(root, "seed.log")
+    let seed = storage_child(bt, ["seed", meta.clone(), original.clone(), target.clone()], log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(log, "Listening on")?
+    let peer_log = std.path.join(root, "pex.log")
+    let offer = storage_child(interop, ["pex", meta.clone(), bootstrap.clone(), target.clone()], peer_log)?
+    defer std.sys.IoChild.abort(move offer)
+    let _ = source_ready(peer_log, "PEX fixture ready")?
+    let _ = storage_command(bt, ["--ip-filter", filter.clone(), "pex-get", meta.clone(), output.clone(), bootstrap.clone()])?
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    if !(offer.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    source_matches(output, original)?
+    std.sys.Stdio.write_out("Verified PEX $bootstrap to $target.\n")?
+}
+
+priv fn source_matrix(bt: str, interop: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let filter = std.path.join(dir, "filter")
+    std.sys.write_text(filter, "127.0.0.2/32\n2001:db8::/32\n")?
+    for mode in ["mixed", "resume", "bad-web", "bad-tcp", "unavailable-web", "unavailable-tcp"] {
+        source_mixed(bt, interop, dir, filter, mode)?
+    }
+    source_pex(bt, interop, dir, filter, false)?
+    source_pex(bt, interop, dir, filter, true)?
+}
