@@ -13,25 +13,22 @@ pub struct ImportReport {
     pub rejected: u64 = 0
 }
 
-priv fn resume_options(t: Torrent, data: std.bytes.Bytes) -> ImportOptions fails { Invalid } {
-    validate(data)?
+priv fn check_resume_identity(t: Torrent, data: [u8]) fails { Invalid } {
     if !t.hashes.is_empty() {
         let h = string_field(data, "info-hash")?
-        if !data.view_range(h.start, h.end).eq(t.hash) { fail Invalid {} }
+        if !data[h.start..h.end].eq(t.hash) { fail Invalid {} }
     }
     if t.merkle is .Some(tree) {
         let h = string_field(data, "info-hash2")?
-        if std.enc.hex_str(data.view_range(h.start, h.end)) != tree.digest { fail Invalid {} }
+        if std.enc.hex_str(data[h.start..h.end]) != tree.digest { fail Invalid {} }
     }
-    let options = ImportOptions { paused: true }
-    if field(data, "sequential_download")?.is_some() {
-        let flag = natural(data, "sequential_download")?
-        if flag > 1 { fail Invalid {} }
-        options.sequential = flag == 1
-    }
+}
+
+priv fn resume_labels(data: std.bytes.Bytes) -> Labels fails { Invalid } {
+    let labels = Labels {}
     if field(data, "qBt-category")?.is_some() {
         let value = string_field(data, "qBt-category")?
-        options.labels.category = data.to_str_range(value.start, value.end) catch { std.Malformed { .. } => fail Invalid {} }
+        labels.category = data.to_str_range(value.start, value.end) catch { std.Malformed { .. } => fail Invalid {} }
     }
     let bytes = data.view_of()
     if field(data, "qBt-tags")? is .Some(tags) {
@@ -39,21 +36,34 @@ priv fn resume_options(t: Torrent, data: std.bytes.Bytes) -> ImportOptions fails
         let pos = tags.start + 1
         while pos < tags.end - 1 {
             let tag = blob(bytes, mut pos)?
-            if options.labels.tags.len() >= 16 || tag.end - tag.start > 64 { fail Invalid {} }
+            if labels.tags.len() >= 16 || tag.end - tag.start > 64 { fail Invalid {} }
             let text = data.to_str_range(tag.start, tag.end) catch { std.Malformed { .. } => fail Invalid {} }
-            options.labels.tags.push(move text)
+            labels.tags.push(move text)
         }
     }
-    validate_labels(options.labels)?
-    if field(data, "file_priority")? is .Some(span) {
+    labels
+}
+
+priv fn resume_options(t: Torrent, bytes: [u8], move labels: Labels) -> ImportOptions fails { Invalid } {
+    check_resume_identity(t, bytes)?
+    validate_labels(labels)?
+    let options = ImportOptions { paused: true, labels: move labels }
+    if field(bytes, "sequential_download")?.is_some() {
+        let flag = natural(bytes, "sequential_download")?
+        if flag > 1 { fail Invalid {} }
+        options.sequential = flag == 1
+    }
+    if field(bytes, "file_priority")? is .Some(span) {
         if bytes[span.start] != 108 { fail Invalid {} }
         let pos = span.start + 1
-        // Single-file v1 jobs have no rank vector. Reject a skipped sole file.
+        // Single-file v1 stores one logical rank. The only file must be wanted.
         if t.files.is_empty() && pos < span.end - 1 {
             if bytes[pos] != 105 { fail Invalid {} }
             pos += 1
             let only = number(bytes, mut pos, 101)?
             if only == 0 || only > 7 || pos != span.end - 1 { fail Invalid {} }
+            options.ranks = if only > 4 { "2" } else { "1" }
+            return options
         }
         let values: Vec<u64> = []
         while pos < span.end - 1 {
@@ -79,6 +89,50 @@ priv fn resume_options(t: Torrent, data: std.bytes.Bytes) -> ImportOptions fails
     options
 }
 
+priv fn publish_import(root: str, t: Torrent, id: str, peers: str, options: ImportOptions) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, id)
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    if std.sys.Fs.exists(path)? { return false }
+    if std.sys.Fs.list(root)?.len() >= 10000 { fail Invalid {} }
+    insert_job(path, t, id, peers, options)?
+    wake_job(root, id)
+    true
+}
+
+pub struct QbittorrentRow {
+    pub id: str
+    pub category: str
+    pub tags: str
+}
+
+priv fn check_absent_hash(data: [u8], name: str, size: u64) fails { Invalid } {
+    if field(data, name)?.is_none() { return }
+    let h = string_field(data, name)?
+    if h.end - h.start != size { fail Invalid {} }
+    for byte in data[h.start..h.end] { if byte != 0 { fail Invalid {} } }
+}
+
+pub fn import_qbittorrent_row(root: str, peers: str, row: QbittorrentRow, metadata: [u8], resume: [u8]) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let _ = endpoints(peers)?
+    let t = restore_metainfo(metadata, resume)?
+    if t.restricted { fail Invalid {} }
+    let id = identifier(t)
+    let expected = if t.merkle is .Some(tree) { tree.digest[0..40].clone() } else { id.clone() }
+    if row.id != expected { fail Invalid {} }
+    let format = string_field(resume, "file-format")?
+    let version = natural(resume, "file-version")?
+    if !resume[format.start..format.end].eq(b"libtorrent resume file") || (version != 1 && version != 2) || field(resume, "info")?.is_some() { fail Invalid {} }
+    if t.hashes.is_empty() { check_absent_hash(resume, "info-hash", 20)? }
+    if t.merkle.is_none() { check_absent_hash(resume, "info-hash2", 32)? }
+    if row.category.len() > 64 || row.tags.len() > 1039 { fail Invalid {} }
+    let labels = Labels { category: row.category.clone() }
+    if !row.tags.is_empty() { labels.tags = row.tags.split(",") }
+    let options = resume_options(t, resume, move labels)?
+    publish_import(root, t, id, peers, options)?
+}
+
 priv fn import_entry(root: str, source: ImportSource, name: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let dir = source.directory
     let paused = source.paused
@@ -100,14 +154,8 @@ priv fn import_entry(root: str, source: ImportSource, name: str) -> bool needs {
     let path = std.path.join(root, id)
     if std.sys.Fs.exists(path)? { return false }
     let options = ImportOptions { paused }
-    if !saved.is_empty() { options = resume_options(t, saved)? }
-    let lock = command_lock(root)?
-    defer std.sys.close_quiet(move lock)
-    if std.sys.Fs.exists(path)? { return false }
-    if std.sys.Fs.list(root)?.len() >= 10000 { fail Invalid {} }
-    insert_job(path, t, id, source.peers, options)?
-    wake_job(root, id)
-    true
+    if !saved.is_empty() { options = resume_options(t, saved, resume_labels(saved)?)? }
+    publish_import(root, t, id, source.peers, options)?
 }
 
 pub fn import_directory(root: str, dir: str, peers: str, paused: bool, entries: Vec<str>) -> ImportReport needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
