@@ -1,0 +1,29 @@
+# Private queue downloads
+
+Use `bt queue ROOT add-private TORRENT APPROVED_URL` to enqueue a private v1 or hybrid torrent. Supply exactly one supported HTTP, HTTPS or numeric UDP URL that matches an entry in the effective embedded tracker list. `announce-list` takes precedence over `announce`. The `private=1` flag must be in the torrent's `info` dictionary. Use an account-private queue and controlled endpoints. The approval URL may be visible in shell history and process listings.
+
+```powershell
+bt queue ROOT add-private sample.torrent http://127.0.0.1:53128/announce
+arteryd queue ROOT
+bt queue ROOT tracker-status ID
+bt queue ROOT pause ID
+bt queue ROOT resume ID
+```
+
+The queue saves the approval and the metainfo with its approved announce URL. Each attempt verifies both records against the job identifier and confirms the private TCP-only mode before contacting the tracker. Pauses, rechecks, retries and daemon restarts preserve the job's approval and reuse verified payload. A different tracker requires a new explicit intake into another queue. The public tracker replacement and clearing commands are unavailable for private jobs.
+
+The approved tracker is the sole discovery source for a private job. The queue declines tracker redirects and ignores other embedded URLs. Peer connections use the existing address and queue IP filters. The private job opens no inbound peer session, advertises no extension protocol or DHT support, and exchanges no metadata or peer lists. A separate loopback port is reserved for the announce identity while the attempt lives. The queue sharing listener serves public jobs only, even after private payload verification or a restart.
+
+`started`, regular announces and terminal events use the same peer ID, key and port within an attempt. After a tracker failure, the queue drains the attempt and retries using its normal backoff. A fully verified download sends `completed`, and each acknowledged session makes a best-effort `stopped` request when it drains. HTTP terminal requests have a three-second budget each. For UDP each terminal connect or announce exchange has a three-second budget. Force-killing the process can prevent `stopped`.
+
+The local CLI shows the job identifier, status and announce counts. `bt queue ROOT trackers ID` shows the private flag and omits all tracker origins. Desktop, HTTP and stdio management omit private jobs. The phase journal, peer samples, settings backup and completion export omit them as well. Protect full filesystem copies of the queue, which contain the private command records, metainfo and payload.
+
+## Loopback fixture
+
+Build `bt.main`, `daemon.main` and `interop.main` with Blood 0.0.22 and `--dev`, then run the fixture with a fresh absolute directory. Linux enables completion export and verifies that the output directory stays empty.
+
+```powershell
+./interop.exe private-queue ./bt.exe ./arteryd.exe (Join-Path $PWD private-queue-test)
+```
+
+The fixture uses ephemeral loopback ports, an in-tree peer, a controlled HTTP tracker and synthetic data. On Windows x64, Blood 0.0.22 (compiler `bf91a928`, store `97d9c993`) compared all six payload bytes after a pause, daemon restart and automatic retry. The fixture confirmed that an altered approval failed before any tracker connection, the unapproved tracker received no connection, the sharing listener refused the private handshake before and after restart, and management omitted the job and rejected direct operations. The fixture exercises HTTP with a v1 torrent. UDP, HTTPS, hybrid metainfo and third-party private trackers have no independent-process evidence from this fixture.
