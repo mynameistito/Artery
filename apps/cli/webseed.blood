@@ -1,0 +1,82 @@
+namespace bt
+
+priv fn local_seed(url: str) -> bool {
+    if !url.starts_with("http://127.0.0.1:") { return false }
+    let rest = url[17..url.len()].clone()
+    let parts = rest.split("/")
+    if parts.len() != 2 || (!parts[1].is_empty() && parts[1] != "data") { return false }
+    let port = std.num.parse_u64(parts[0]) ?? 0
+    port >= 1024 && port <= 65535 && url == "http://127.0.0.1:$port/${parts[1]}"
+}
+
+priv fn seed_base(t: artery.Torrent, url: str) -> str fails { artery.Invalid } {
+    if t.restricted || url.len() > 2048 || url.contains("@") || url.contains("?") || url.contains("#") || url.contains("\\") { fail artery.Invalid {} }
+    if !url.starts_with("http://") && !url.starts_with("https://") { fail artery.Invalid {} }
+    if !url.ends_with("/") {
+        if t.files.len() > 1 || artery.field(t.info, "files")?.is_some() { fail artery.Invalid {} }
+        return url.clone()
+    }
+    let span = artery.string_field(t.info, "name")?
+    let name = t.info.to_str_range(span.start, span.end) catch { std.Malformed { .. } => fail artery.Invalid {} }
+    if !artery.safe_component(name) { fail artery.Invalid {} }
+    let base = url.clone()
+    std.enc.push_percent_bytes(mut base, name, .Component)
+    base
+}
+
+priv fn read_http(url: str, start: u64, size: u64, total: u64) -> Vec<u8> needs { http.Client } fails { artery.Invalid } {
+    if size == 0 || size > 16777216 || start >= total || size > total - start || url.len() > 8192 { fail artery.Invalid {} }
+    let last = start + size - 1
+    let request = http.ClientRequest.get(url).with_max_response_bytes(size).with_timeout(http.ClientTimeout { total_ms: 30000 })
+    let prepared: Option<http.ClientRequest> = try request.with_header("Range", "bytes=$start-$last")
+    let .Some(req) = prepared else { fail artery.Invalid {} }
+    let response: Option<http.ClientResponse> = try http.Client.execute(req)
+    let .Some(reply) = response else { fail artery.Invalid {} }
+    if reply.body.len() != size { fail artery.Invalid {} }
+    if reply.status == 206 {
+        let .Some(span) = reply.header("Content-Range") else { fail artery.Invalid {} }
+        if span != "bytes $start-$last/$total" { fail artery.Invalid {} }
+    } else if reply.status != 200 || start != 0 || size != total { fail artery.Invalid {} }
+    move reply.body
+}
+
+priv fn webseed(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { artery.Invalid, std.sys.IoError } {
+    let t = artery.load(args[1])?
+    let base = seed_base(t, args[3])?
+    let multi = t.files.len() > 1 || artery.field(t.info, "files")?.is_some()
+    let dest = std.sys.Fs.open(args[2], .ReadWriteCreateNew)?
+    defer std.sys.close_quiet(move dest)
+    let cursor: u64 = 0
+    for i in 0..t.count {
+        let offset = i * t.piece
+        let size = artery.piece_size(t, i)?
+        let bytes = std.bytes.Bytes.zeroed(size)
+        if !multi {
+            let data = read_http(base, offset, size, t.length)?
+            bytes.copy_from_slice(0, data, 0, size)
+        } else {
+            while cursor < t.files.len() {
+                let file = t.files[cursor]
+                if file.offset >= offset + size { break }
+                let end = file.offset + file.length
+                if !file.padding && file.length > 0 && end > offset {
+                    let url = base.clone()
+                    for part in file.path {
+                        url.push("/")
+                        std.enc.push_percent_bytes(mut url, part, .Component)
+                    }
+                    let start = std.num.max(offset, file.offset)
+                    let n = std.num.min(end, offset + size) - start
+                    let data = read_http(url, start - file.offset, n, file.length)?
+                    bytes.copy_from_slice(start - offset, data, 0, n)
+                }
+                if end > offset + size { break }
+                cursor += 1
+            }
+        }
+        artery.verify(t, i, bytes)?
+        artery.store(dest, offset, bytes)?
+    }
+    artery.recheck(t, dest)?
+    std.sys.Stdio.write_out("Verified ${t.length} bytes\n")?
+}
