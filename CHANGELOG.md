@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added an opt-in authenticated loopback API, `bt keygen` and `bt rpc`, with read-only defaults, per-request control checks and data-preserving removal.
+
 - Added v2 tree creation, IPv6 UDP tracker discovery, priority-aware rarest-first and sequential downloads, and a desktop graph of sampled queue progress.
 - Added read-only qBittorrent backup import, verified image adoption, watched folders and offline settings backups. Settings writers now share the command lock.
 

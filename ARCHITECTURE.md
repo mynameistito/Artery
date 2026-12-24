@@ -2,6 +2,8 @@
 
 Artery is one Blood workspace. packages/artery owns wire formats, integrity, storage, session policy and queue transitions. apps/cli handles paths, file trees, explicit tracker requests and process arguments. apps/daemon runs either the persistent download scheduler or a seed service. apps/desktop uses Blood UI and apps/mcp supplies two stdio protocols. Only tests/interop runs a tracker fixture.
 
+The admin package handles RPC authorization, MCP tools, key files and audit records. The daemon owns the optional loopback listener under the same lease as the scheduler. See [the listener decision](docs/adr/0004-management-listener.md) and [management API](docs/API.md).
+
 ## Transfer path
 
 1. Validate canonical bencode with bounded depth, values and length. Hash the original info bytes. Verify v2 layer roots and hybrid consistency. Magnet resolution verifies the requested identity before using metadata.

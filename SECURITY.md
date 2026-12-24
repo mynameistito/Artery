@@ -9,6 +9,12 @@
 - Private torrents are refused for network sessions. Do not supply private identifiers in magnets. A metadata request reveals its identifier before the private flag can be learned.
 - Plain peer traffic and tracker requests disclose identifiers. Bare ports use IPv4 loopback. A numeric bind address can expose the seeder externally. Anyone who reaches it and knows the hash can request data. Local discovery broadcasts the hash via IPv4 multicast. Peer exchange can lead to additional connections within the permitted address scope. Enable these only on trusted networks. No analytics or mandatory telemetry.
 
+## Local administration
+
+The optional HTTP listener requires a 256-bit bearer key for every request. It accepts numeric IPv4 loopback only, with bounded requests, connection counts, read, write and drain times. Store the key outside the queue, under an account-private directory. Key creation is exclusive. Loading refuses final symlinks, multiple hard links and Unix group or other permissions. Windows access depends on the inherited ACL. Never log the key or pass it as a command argument.
+
+This plain HTTP listener authenticates clients but cannot identify the server to the client. An attacker who binds the port first can obtain the key. Verify the daemon is running before connecting and use only trusted single-user machines. Do not forward the port. Rotate by generating a fresh file and restarting with the new path. Control grants the ability to request a shutdown or remove a job while preserving data. Audit files grow with each mutation. See [API](docs/API.md).
+
 ## Trust decisions
 
 - Watch only operator-controlled directories. Scans cap all directory entries at 1,024 for watch and 10,000 for migration. An arriving torrent authorizes a download from the configured peers. Two stable observations filter partial writes but cannot prevent a hostile directory owner from replacing files. Imports refuse private torrents, open metadata without following final symlinks and ignore backup paths, peer lists, credentials and completion bits. Use separate local directories for the input and queue. Keep backup files private because they include identifiers, tags and categories.

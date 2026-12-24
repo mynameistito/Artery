@@ -14,6 +14,6 @@
 | BEP 29 | Pending | uTP |
 | Storage | Exclusive outputs, directory-relative tree operations, offset I/O over 4 GiB, verified noncontiguous recovery, atomic JSON, crash restart | Fast resume, allocation and cache settings, automatic moves, free-space and power-loss handling |
 | Desktop | Windows native queue, upload totals, ratios and sampled rate graph, search, paging, filters, controls, file ranks, configured peers, labels, inspector and light/dark themes | Live peers, tracker details, system theme, tray, keyboard and accessibility testing, background inspection and virtualization |
-| Headless | Up to four downloads, retry backoff, optional loopback sharing and ratio caps, cooperative stop, shared local control, lock health | Concurrent upload peers, authenticated IPC, service setup, logs and events |
+| Headless | Up to four downloads, retry backoff, optional loopback sharing and ratio caps, cooperative stop, shared local control, lock health, optional authenticated loopback RPC | Concurrent upload peers, service setup, logs and events |
 | Integrations | JSON-RPC v1 and MCP over stdio, CLI, labels, file ranks, audit requests, settings backup, watch folders, bencoded qBittorrent migration | Remote management, qBittorrent Web API, RSS, SQLite migration, automation rules, proxy, VPN and IP filters, completion |
 | Delivery | Windows binaries, Linux headless, CI definitions | Hosted runs, security scans, comparative benchmarks, SBOM, provenance, installers, licensing and signing |
