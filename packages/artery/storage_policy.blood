@@ -1,6 +1,7 @@
 namespace artery
 
 priv const MAX_IMAGE_BYTES: u64 = 6710886400000
+priv const MAX_QUEUE_PAYLOAD_BYTES: u64 = 67108864000000000
 
 @derive(std.Json)
 pub struct StoragePolicy {
@@ -32,6 +33,75 @@ pub fn queue_storage(root: str) -> StoragePolicy needs { std.sys.Fs } fails { In
 
 priv fn storage_allowed(policy: StoragePolicy, length: u64) -> bool {
     policy.max_image_bytes == 0 || length <= policy.max_image_bytes
+}
+
+pub fn set_queue_budget(root: str, value: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let limit = std.num.parse_u64(value) ?? std.u64.MAX
+    if limit > MAX_QUEUE_PAYLOAD_BYTES { fail Invalid {} }
+    let lease = acquire_queue(root)?
+    defer release_queue(move lease)
+    std.sys.Fs.write_durable(std.path.join(root, "payload-budget"), "$limit", .Stable)?
+}
+
+priv fn payload_budget(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, "payload-budget")
+    if !std.sys.Fs.exists(path)? { return 0 }
+    let limit = std.num.parse_u64(read_record(path)?) ?? std.u64.MAX
+    if limit > MAX_QUEUE_PAYLOAD_BYTES { fail Invalid {} }
+    limit
+}
+
+priv fn observed_payloads(root: str, promises: std.BTreeMap<str, u64>) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let jobs = std.sys.Fs.list(root)?
+    if jobs.len() > 10032 { fail Invalid {} }
+    let used: u64 = 0
+    for job in jobs {
+        if !valid_id(job.name) { continue }
+        if !(job.kind is .Dir) { fail Invalid {} }
+        let path = std.path.join(root, job.name)
+        let entries = std.sys.Fs.list(path)?
+        if entries.len() > 128 { fail Invalid {} }
+        let payload: u64 = 0
+        for entry in entries {
+            if entry.name != "payload" && !entry.name.starts_with("payload.pending-") { continue }
+            let stat = std.sys.Fs.lstat(std.path.join(path, entry.name))?
+            if !(stat.kind is .File) || stat.nlink != 1 || stat.len > std.u64.MAX - used { fail Invalid {} }
+            if entry.name == "payload" { payload = stat.len }
+            else { used += stat.len }
+        }
+        let charge = std.num.max(payload, promises.get_cloned(job.name) ?? 0)
+        if charge > std.u64.MAX - used { fail Invalid {} }
+        used += charge
+    }
+    used
+}
+
+priv fn budget_fits(root: str, id: str, length: u64, mut promises: std.BTreeMap<str, u64>) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let limit = payload_budget(root)?
+    if limit == 0 { return true }
+    promises.insert(id.clone(), length)
+    if observed_payloads(root, promises)? <= limit { return true }
+    let _ = promises.remove(id)
+    false
+}
+
+@derive(std.Json, Copy)
+pub struct QueueBudget {
+    pub max_payload_bytes: u64
+    pub observed_payload_bytes: u64
+    pub available_volume_bytes: Option<u64>
+}
+
+pub fn queue_budget(root: str) -> QueueBudget needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let space: Option<u64> = if completion_supported() {
+        try {
+            let dir = export_dir(root)?
+            defer std.os.DirFd.close_quiet(move dir)
+            CompletionPlatform.free(dir)?
+        }
+    } else { .None }
+    QueueBudget { max_payload_bytes: payload_budget(root)?, observed_payload_bytes: observed_payloads(root, std.BTreeMap.new())?, available_volume_bytes: space }
 }
 
 priv fn storage_full(kind: std.sys.IoKind) -> bool {

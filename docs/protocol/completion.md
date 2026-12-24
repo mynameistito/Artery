@@ -18,3 +18,14 @@ The exporter opens paths component by component without following symlinks and c
 The queue's `complete` phase and completion export status are independent. Export status reports `disabled`, `pending`, `staging`, `publishing`, `exported`, `collision`, `invalid`, `storage-full`, `interrupted`, `unsupported` or `io-error`. `exported` records a successful publication. Use a new `recheck ID` command after correcting a failure. A collision needs a vacant destination or a different configured output directory. Disabling exports leaves past copies in place. If the queue volume cannot save the export status, the activity journal attempts to record `export-status-error`. The privacy guarantee assumes no hostile processes under the queue account and no changes to mount topology or ancestors while running. Windows and macOS refuse export configuration with this toolchain. Process restart is covered. Power-loss behavior remains unverified.
 
 With Blood 0.0.22 and Artery peers built from the same source on WSL2 Linux 6.18.58.1 and ext4, independent loopback transfers produced a byte-identical 2,097,159-byte v1 file and a 1,572,864-byte hybrid packed image. The unpacked hybrid tree matched all 1,048,588 bytes, including its empty file. After restart the daemon served the original hybrid image again, and both export directories were retained.
+
+## Queue payload budget
+
+```text
+bt queue ROOT storage-budget 10737418240
+bt queue ROOT storage-budget
+```
+
+Set the optional total logical payload limit in bytes while the queue is stopped. `0` disables it. The queue counts observed payload and interrupted adoption file lengths, including retained files from removed jobs. Active downloads reserve their full logical image extent against the limit until they stop. Before a new download or adoption can grow the queue, the projected total must fit. A blocked download reports `storage-budget`. After increasing the limit or making space, issue `resume ID`. Existing images remain available to recheck.
+
+The budget measures logical bytes. It excludes export copies, filesystem metadata and other files on the volume. `available_volume_bytes` is a separate Linux `fstatvfs` observation of the queue volume, or `null` when unavailable. Exports check the output volume before copying and still handle write-time exhaustion because free space can change.
