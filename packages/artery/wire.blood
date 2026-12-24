@@ -95,34 +95,95 @@ pub fn serve(fd: std.os.Fd, t: Torrent, file: std.os.Fd) needs { std.sys.Poll, s
     fail Invalid {}
 }
 
-priv fn fetch_piece(fd: std.os.Fd, t: Torrent, index: u64, mut ready: bool) -> std.bytes.Bytes needs { std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
-    let size = piece_size(t, index)?
-    let piece = std.bytes.Bytes.new()
-    let pending = false
-    for _ in 0..(128 + size / 8192) {
-        let start = piece.len()
-        let n = std.num.min(16384, size - start)
-        if ready && !pending {
-            let req = packet(6, 13)
-            req.push_u32_be(index.to_u32())
-            req.push_u32_be(start.to_u32())
-            req.push_u32_be(n.to_u32())
-            std.sys.Net.send(fd, req)?
-            pending = true
+priv struct Assembly {
+    index: u64
+    data: std.bytes.Bytes
+    received: Vec<u8>
+    requested: u64 = 0
+    complete: u64 = 0
+}
+
+priv fn assembly(index: u64, size: u64) -> Assembly {
+    Assembly { index, data: std.bytes.Bytes.zeroed(size), received: Vec.zeroed_u8((size + 16383) / 16384) }
+}
+
+priv fn requests(mut a: Assembly) -> std.bytes.Bytes {
+    let batch = std.bytes.Bytes.new()
+    while a.requested < a.received.len() && a.requested - a.complete < 8 {
+        let start = a.requested * 16384
+        batch.push_u32_be(13)
+        batch.push_byte(6)
+        batch.push_u32_be(a.index.to_u32())
+        batch.push_u32_be(start.to_u32())
+        batch.push_u32_be(std.num.min(16384, a.data.len() - start).to_u32())
+        a.requested += 1
+    }
+    batch
+}
+
+priv fn accept_block(mut a: Assembly, frame: [u8]) fails { Invalid } {
+    if frame.len() < 10 || frame[0] != 7 || std.bytes.load_u32_be(frame, 1).to_u64() != a.index { fail Invalid {} }
+    let offset = std.bytes.load_u32_be(frame, 5).to_u64()
+    let block = offset / 16384
+    if offset % 16384 != 0 || block >= a.requested || a.received[block] != 0 { fail Invalid {} }
+    let size = std.num.min(16384, a.data.len() - offset)
+    if frame.len() != 9 + size { fail Invalid {} }
+    a.data.copy_from_slice(offset, frame, 9, size)
+    a.received[block] = 1
+    a.complete += 1
+}
+
+priv struct Availability {
+    ready: bool = false
+    known: bool = false
+    bits: Vec<u8> = []
+}
+
+priv fn update_peer(mut peer: Availability, count: u64, m: [u8]) fails { Invalid } {
+    if m.len() == 0 { return }
+    if m[0] <= 3 && m.len() != 1 { fail Invalid {} }
+    if m[0] == 0 { fail Invalid {} }
+    if m[0] == 1 { peer.ready = true }
+    if m[0] == 5 {
+        if peer.known || m.len() != 1 + (count + 7) / 8 { fail Invalid {} }
+        if count % 8 != 0 && (m[m.len() - 1] & (255u8 >> (count % 8).to_u8())) != 0 { fail Invalid {} }
+        peer.bits.push_bytes(m[1..m.len()])
+        peer.known = true
+    }
+    if m[0] == 4 {
+        if m.len() != 5 { fail Invalid {} }
+        let i = std.bytes.load_u32_be(m, 1).to_u64()
+        if i >= count { fail Invalid {} }
+        if !peer.known {
+            peer.bits = Vec.zeroed_u8((count + 7) / 8)
+            peer.known = true
+        }
+        peer.bits[i / 8] = peer.bits[i / 8] | (128u8 >> (i % 8).to_u8())
+    }
+}
+
+priv fn available(peer: Availability, i: u64) -> bool {
+    !peer.known || (i / 8 < peer.bits.len() && (peer.bits[i / 8] & (128u8 >> (i % 8).to_u8())) != 0)
+}
+
+priv fn fetch_piece(fd: std.os.Fd, t: Torrent, index: u64, mut peer: Availability) -> std.bytes.Bytes needs { std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
+    let a = assembly(index, piece_size(t, index)?)
+    for _ in 0..(128 + a.received.len()) {
+        if peer.ready && available(peer, index) {
+            let batch = requests(mut a)
+            if !batch.is_empty() { std.sys.Net.send(fd, batch)? }
         }
         let frame = message(fd, t)?
         let m = frame.view_of()
         if m.len() == 0 { continue }
-        if m[0] == 1 && m.len() == 1 { ready = true }
-        if m[0] == 0 { fail Invalid {} }
         if m[0] == 7 {
-            if !pending || m.len() != n + 9 || std.bytes.load_u32_be(m, 1).to_u64() != index || std.bytes.load_u32_be(m, 5).to_u64() != start { fail Invalid {} }
-            piece.push_bytes(m[9..m.len()])
-            pending = false
-            if piece.len() == size {
-                verify(t, index, piece)?
-                return piece
+            accept_block(mut a, m)?
+            if a.complete == a.received.len() {
+                verify(t, index, a.data)?
+                return move a.data
             }
+        } else {
+            update_peer(mut peer, t.hashes.len() / 20, m)?
         }
     }
     fail Invalid {}
@@ -137,9 +198,9 @@ pub fn download(fd: std.os.Fd, t: Torrent, file: std.os.Fd, first: u64) needs { 
 pub fn transfer(fd: std.os.Fd, t: Torrent, file: std.os.Fd, first: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } fails { Invalid, std.sys.IoError } {
     if t.restricted { fail Invalid {} }
     std.sys.Net.send(fd, packet(2, 1))?
-    let ready = false
+    let peer = Availability {}
     for i in first..(t.hashes.len() / 20) {
-        let piece = fetch_piece(fd, t, i, mut ready)?
+        let piece = fetch_piece(fd, t, i, mut peer)?
         store(file, i * t.piece, piece)?
     }
     std.sys.Net.send(fd, packet(3, 1))?
