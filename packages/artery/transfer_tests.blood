@@ -78,6 +78,67 @@ priv fn seed_once(listener: std.os.Fd, source: str, t: Torrent) needs { std.sys.
     let _ = serve_seed(socket, t, fd, peer_id()?, 0, .Some(0x7f000001))?
 }
 
+priv fn seed_after_peer_shutdown(tail: [u8]) -> Option<Upload> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("seed-shutdown")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let source = dir.join("payload")?
+    let meta = dir.join("sample.torrent")?
+    std.sys.write_text(source, "abc")?
+    create(source, meta)?
+    let t = load(meta)?
+    let file = std.sys.Fs.open(source, .Read)?
+    defer std.sys.close_quiet(move file)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move peer)
+    let seed = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move seed)
+
+    let id = "-AR0001-000000000000"
+    let stream = greeting(t.hash, id, false, false)?
+    stream.push_bytes(packet(2, 1))
+    block_packet(mut stream, 6, BlockRequest { index: 0, block: 0, size: 3 })
+    stream.push_bytes(tail)
+    std.sys.Net.send(peer, stream)?
+    std.sys.Net.shutdown_write(peer)?
+
+    let outcome: Option<Upload> = try { .Some(serve_seed(seed, t, file, id, 0, .None)?) } catch {
+        Invalid {} => .None
+        _ => ?
+    }
+    let _ = receive_by(peer, 68, std.sys.Clock.now())?
+    assert message(peer, t)?.view_of().eq([5, 128])
+    assert message(peer, t)?.view_of().eq([1])
+    let piece = message(peer, t)?
+    assert piece.view_of()[0] == 7 && piece.view_range(9, 12).eq("abc")
+    outcome
+}
+
+test "seed accepts TCP EOF after a complete final Have without Not Interested" {
+    provide { std.sys.Host } {
+        let .Some(upload) = seed_after_peer_shutdown([0, 0, 0, 5, 4, 0, 0, 0, 0])? else {
+            assert false
+            return
+        }
+        assert upload.bytes == 3
+        assert !upload.reset
+    }
+}
+
+test "seed rejects TCP EOF within a frame header or body after sending payload" {
+    provide { std.sys.Host } {
+        assert seed_after_peer_shutdown([0, 0])?.is_none()
+        assert seed_after_peer_shutdown([0, 0, 0, 5, 4, 0])?.is_none()
+    }
+}
+
+test "seed rejects a malformed Not Interested even when the peer then closes" {
+    provide { std.sys.Host } {
+        assert seed_after_peer_shutdown([0, 0, 0, 2, 3, 0])?.is_none()
+    }
+}
+
 test "resume across a partial block and verify the short final piece over TCP" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("transfer")?
