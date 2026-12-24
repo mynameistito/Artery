@@ -1,0 +1,99 @@
+namespace artery
+
+pub const TREE_V2_PIECE: u64 = 262144
+
+// The image stops at the last non-empty file. Only gaps between files are stored.
+pub fn align_tree_v2(mut files: Vec<FileEntry>) -> u64 fails { Invalid } {
+    if files.is_empty() || files.len() > 10000 { fail Invalid {} }
+    let count: u64 = 0
+    let length: u64 = 0
+    for i in 0..files.len() {
+        let file = files[i]
+        if file.padding || file.length > TREE_V2_PIECE * 400000 { fail Invalid {} }
+        let offset = count * TREE_V2_PIECE
+        let size = file.length
+        files[i].offset = offset
+        if size != 0 {
+            count += (size - 1) / TREE_V2_PIECE + 1
+            if count > 400000 { fail Invalid {} }
+            length = offset + size
+        }
+    }
+    if length == 0 { fail Invalid {} }
+    length
+}
+
+priv struct V2Layer {
+    root: std.bytes.Bytes
+    hashes: std.bytes.Bytes
+}
+
+priv fn append_v2_leaf(mut out: std.bytes.Bytes, mut layers: Vec<V2Layer>, mut seen: std.BTreeSet<str>, mut layer_bytes: u64, image: std.os.Fd, file: FileEntry) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    out.push_str("0:d6:lengthi${file.length}e")
+    if file.length != 0 {
+        let hashes = std.bytes.Bytes.new()
+        let count = (file.length - 1) / TREE_V2_PIECE + 1
+        if count * 32 > 8388608 { fail Invalid {} }
+        for i in 0..count {
+            let offset = i * TREE_V2_PIECE
+            let data = read_range(image, file.offset + offset, std.num.min(file.length - offset, TREE_V2_PIECE))?
+            hashes.push_bytes(piece_root(data, std.num.min(file.length, TREE_V2_PIECE))?)
+        }
+        let root = reduce_tree(hashes, TREE_V2_PIECE / 16384)?
+        out.push_str("11:pieces root32:")
+        out.push_bytes(root)
+        if count > 1 && seen.insert(std.enc.hex_str(root)) {
+            layer_bytes += hashes.len()
+            if layer_bytes > 8388608 { fail Invalid {} }
+            layers.push(V2Layer { root: move root, hashes: move hashes })
+        }
+    }
+    out.push_byte(101)
+}
+
+// Files must arrive in bencoded path order, with offsets from align_tree_v2.
+pub fn encode_tree_v2(image: std.os.Fd, files: Vec<FileEntry>) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let aligned = files.clone()
+    let length = align_tree_v2(mut aligned)?
+    if std.sys.Fs.size(image)? != length { fail Invalid {} }
+    let out = std.bytes.Bytes.new()
+    let layers: Vec<V2Layer> = []
+    let seen = std.BTreeSet.new<str>()
+    let layer_bytes: u64 = 0
+    let previous: Vec<str> = []
+    out.push_str("d4:infod9:file treed")
+    for i in 0..files.len() {
+        let file = files[i]
+        if file.offset != aligned[i].offset || file.path.is_empty() || file.path.len() > 32 { fail Invalid {} }
+        let path_bytes: u64 = 0
+        for part in file.path {
+            if !safe_component(part) { fail Invalid {} }
+            path_bytes += part.len()
+        }
+        if path_bytes > 4096 { fail Invalid {} }
+        let common: u64 = 0
+        while common < std.num.min(previous.len(), file.path.len()) && previous[common] == file.path[common] { common += 1 }
+        if common == file.path.len() || (common != 0 && common == previous.len()) { fail Invalid {} }
+        if common < previous.len() && !ordered(previous[common], file.path[common]) { fail Invalid {} }
+        for _ in common..previous.len() { out.push_byte(101) }
+        for j in common..file.path.len() {
+            let part = file.path[j]
+            out.push_str("${part.len()}:${part}d")
+        }
+        append_v2_leaf(mut out, mut layers, mut seen, mut layer_bytes, image, file)?
+        if out.len() + layer_bytes > 8388608 { fail Invalid {} }
+        previous = file.path.clone()
+    }
+    for _ in 0..previous.len() { out.push_byte(101) }
+    out.push_str("e12:meta versioni2e4:name7:payload12:piece lengthi${TREE_V2_PIECE}ee12:piece layersd")
+    layers.sort_by { a, b => std.enc.hex_str(a.root).cmp(std.enc.hex_str(b.root)) }
+    for layer in layers {
+        out.push_str("32:")
+        out.push_bytes(layer.root)
+        out.push_str("${layer.hashes.len()}:")
+        out.push_bytes(layer.hashes)
+    }
+    out.push_str("ee")
+    let _ = parse(out)?
+    out
+}
