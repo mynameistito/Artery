@@ -22,7 +22,31 @@ priv fn monitor(root: str, path: str, mut record: Status, progress: std.sync.Mut
     }
 }
 
-priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+priv fn inspect_image(root: str, path: str, revision: u64, t: Torrent, file: std.os.Fd, stamp: std.sys.Stat, mut state: Progress, candidates_only: bool) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    state.verified = 0
+    state.bytes = 0
+    for i in 0..t.count {
+        if i % 16 == 0 && interrupted(root, path, revision)? { return false }
+        if candidates_only && state.pieces[i] != 2 { continue }
+        state.pieces[i] = 0
+        let size = piece_size(t, i)?
+        let offset = i * t.piece
+        if offset > stamp.len || size > stamp.len - offset {
+            if candidates_only { fail Invalid {} }
+            break
+        }
+        let data = read_range(file, offset, size)?
+        if (try verify(t, i, data)).is_ok() {
+            state.pieces[i] = 2
+            state.verified += 1
+            state.bytes += size
+        }
+    }
+    if std.sys.Fs.stat_fd(file)? != stamp { fail Invalid {} }
+    true
+}
+
+priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
     if job.id != record.id { fail Invalid {} }
     record.revision = job.revision
     if job.action == "pause" || job.action == "remove" {
@@ -37,34 +61,41 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64) 
     defer std.sys.close_quiet(move file)
     let stat = std.sys.Fs.stat_fd(file)?
     if !(stat.kind is .File) || stat.nlink != 1 || stat.len > t.length { fail Invalid {} }
-    let state = empty_progress(t)
-    let (order, high) = ranked_order(t, priorities(root, job.id)?)?
-    state.order = move order
-    state.high_priority = high
-    state.sequential = selection(root, job.id)? == "sequential"
-    state.limit = download_limit(root)? / slots
     record.phase = "checking"
     record.total = payload_size(t)
-    record.pieces = state.pieces.len()
+    record.pieces = t.count
     record.verified = 0
     record.bytes = 0
     publish(path, record)?
-    for i in 0..record.pieces {
-        if i % 16 == 0 && interrupted(root, path, job.revision)? { return }
-        let size = piece_size(t, i)?
-        if i * t.piece + size > stat.len { break }
-        let buf1 = read_range(file, i * t.piece, size)?
-        if (try verify(t, i, buf1)).is_ok() {
-            state.pieces[i] = 2
-            state.verified += 1
-            state.bytes += size
+    if interrupted(root, path, job.revision)? { return }
+    let key: Option<ResumeKey> = try resume_key(root, path)
+    let cached: Option<Progress> = if job.action == "resume" && key is .Some(enabled) {
+        try load_checkpoint(path, t, file, enabled)
+    } else { .None }
+    let state = if cached is .Some(previous) { move previous } else {
+        let checked = empty_progress(t)
+        if !inspect_image(root, path, job.revision, t, file, stat, mut checked, false)? { return }
+        // Failure to publish the cache does not discard directly verified pieces.
+        if key is .Some(enabled) {
+            let _saved: Option<()> = try save_checkpoint(path, t, file, enabled, stat, checked)
         }
+        move checked
     }
+    let (order, high) = ranked_order(t, priorities(root, job.id)?)?
+    state.order = move order
+    state.high_priority = high
     record.verified = state.verified
     record.bytes = state.bytes
+    if interrupted(root, path, job.revision)? { return }
     if record.verified == record.pieces { record.phase = "complete"; return }
     if selected_ready(state) { record.phase = "selected"; return }
     if job.action == "recheck" { record.phase = "incomplete"; return }
+    let policy = queue_storage(root)?
+    if !storage_allowed(policy, t.length) { record.phase = "storage-limit"; return }
+    let allocation = allocate_image(policy, file, path, t.length)?
+    if allocation != "" { record.phase = move allocation; return }
+    state.sequential = selection(root, job.id)? == "sequential"
+    state.limit = download_limit(root)? / slots
     record.phase = "downloading"
     publish(path, record)?
     let progress = std.sync.Mutex.new(move state)
@@ -81,30 +112,50 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64) 
         if outcome.is_none() { record.phase = "error" }
     }
     let result = std.sync.Mutex.into_inner(move progress)
+    if result.disk_full {
+        record.verified = result.verified
+        record.bytes = result.bytes
+        record.phase = "storage-full"
+        return
+    }
+    if record.phase == "error" || interrupted(root, path, job.revision)? { return }
+    let after = std.sys.Fs.stat_fd(file)?
+    if result.verified == record.pieces {
+        recheck(t, file)?
+        if std.sys.Fs.stat_fd(file)? != after { fail Invalid {} }
+        if key is .Some(enabled) { let _saved: Option<()> = try save_checkpoint(path, t, file, enabled, after, result) }
+    } else if key is .Some(enabled) {
+        if after != stat && result.verified > 0 {
+            // A partial transfer may have modified the image. Check every bit
+            // again after the writers join before signing the new file stamp.
+            if !inspect_image(root, path, job.revision, t, file, after, mut result, true)? { return }
+            let _saved: Option<()> = try save_checkpoint(path, t, file, enabled, after, result)
+        }
+    }
     record.verified = result.verified
     record.bytes = result.bytes
-    if record.phase == "error" || interrupted(root, path, job.revision)? { return }
     if !selected_ready(result) { record.phase = "unavailable"; return }
     if record.verified != record.pieces { record.phase = "selected"; return }
-    recheck(t, file)?
     record.phase = "complete"
 }
 
-pub fn queue_tick(root: str) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+pub fn queue_tick(root: str) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let lease = acquire_queue(root)?
+    defer release_queue(move lease)
     let schedule = std.sync.Mutex.new(scheduler(1))
     defer { let _ = std.sync.Mutex.into_inner(move schedule) }
     scan_jobs(root, schedule)?
 }
 
-pub fn run_queue(root: str) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+pub fn run_queue(root: str) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
     run_parallel(root, 1)?
 }
 
-pub fn run_parallel(root: str, slots: u64) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+pub fn run_parallel(root: str, slots: u64) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
     run_managed(root, slots, Sharing {})?
 }
 
-pub fn run_managed(root: str, slots: u64, sharing: Sharing) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+pub fn run_managed(root: str, slots: u64, sharing: Sharing) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let lease = acquire_queue(root)?
     defer release_queue(move lease)
     run_locked(lease, slots, sharing)?
@@ -130,7 +181,7 @@ pub fn release_queue(move lease: QueueLease) needs { std.sys.Fs } {
     std.sys.close_quiet(move lock)
 }
 
-pub fn run_locked(lease: QueueLease, slots: u64, sharing: Sharing) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+pub fn run_locked(lease: QueueLease, slots: u64, sharing: Sharing) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let root = lease.root
     if slots == 0 || slots > 4 || sharing.ratio_milli > 1000000 || (sharing.port != 0 && sharing.port < 1024) { fail Invalid {} }
     let _ = rate_limit("${sharing.limit}")?

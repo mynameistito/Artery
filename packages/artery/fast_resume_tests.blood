@@ -1,0 +1,107 @@
+namespace artery
+
+test "fast resume authenticates a checkpoint and manual recheck replaces it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let supported: Option<std.sys.Stat> = try private_resume_dir(root)
+        if supported.is_none() {
+            let enabled: Option<()> = try enable_fast_resume(root)
+            assert enabled.is_none()
+            assert !std.sys.Fs.exists(std.path.join(root, "fast-resume.key"))?
+            return
+        }
+        enable_fast_resume(root)?
+        let source = dir.join("source")?
+        let meta = dir.join("meta")?
+        std.sys.write_text(source, "abcdef")?
+        create(source, meta)?
+        let t = load(meta)?
+        let id = enqueue(root, t, "51501")?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        let checkpoint = std.path.join(path, "fast-resume")
+        std.sys.write_text(payload, "abcdef")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "complete"
+        let before = std.sys.Fs.lstat(checkpoint)?
+        let key = resume_key(root, path)?
+        let file = std.sys.Fs.open(payload, .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move file)
+        assert load_checkpoint(path, t, file, key)?.bytes == 6
+        control(root, id, "resume")?
+        queue_tick(root)?
+        assert std.sys.Fs.lstat(checkpoint)? == before
+        control(root, id, "recheck")?
+        queue_tick(root)?
+        assert std.sys.Fs.lstat(checkpoint)? != before
+
+        let saved = std.sys.Fs.read(checkpoint)?
+        let end = saved.len() - 1
+        saved[end] = saved[end] ^ 1
+        std.sys.Fs.write(checkpoint, saved)?
+        let corrupt: Option<Progress> = try load_checkpoint(path, t, file, key)
+        assert corrupt.is_none()
+        control(root, id, "resume")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "complete"
+        assert load_checkpoint(path, t, file, key)?.bytes == 6
+
+        let renamed = dir.join("saved-checkpoint")?
+        std.sys.Fs.rename(checkpoint, renamed)?
+        std.sys.Fs.symlink(renamed, checkpoint)?
+        let linked: Option<Progress> = try load_checkpoint(path, t, file, key)
+        assert linked.is_none()
+        std.sys.Fs.remove(checkpoint)?
+        std.sys.Fs.rename(renamed, checkpoint)?
+
+        let old = std.sys.Fs.stat_fd(file)?
+        store(file, 0, "xbcdef")?
+        std.sys.Fs.set_times_fd(file, .Omit, .At { value: old.modified })?
+        let changed = std.sys.Fs.stat_fd(file)?
+        assert changed.len == old.len && changed.modified == old.modified && changed.changed != old.changed
+        let stale: Option<Progress> = try load_checkpoint(path, t, file, key)
+        assert stale.is_none()
+        control(root, id, "recheck")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "incomplete"
+        assert status(root, id)?.bytes == 0
+    }
+}
+
+test "fast resume stores a verified piece above 4 GiB without rounding its offset" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-offset")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let supported: Option<std.sys.Stat> = try private_resume_dir(root)
+        if supported.is_none() { return }
+        enable_fast_resume(root)?
+        let meta = std.bytes.Bytes.new()
+        meta.push_str("d4:infod6:lengthi4294967301e4:name5:large12:piece lengthi16777216e6:pieces5140:")
+        meta.push_bytes(Vec.zeroed_u8(5120))
+        meta.push_bytes(std.crypto.sha1("tail!"))
+        meta.push_str("ee")
+        let t = parse(meta)?
+        let id = enqueue(root, t, "51501")?
+        let path = folder(root, id)?
+        let file = std.sys.Fs.open(std.path.join(path, "payload"), .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move file)
+        store(file, 4294967296, "tail!")?
+        let key = resume_key(root, path)?
+        let stamp = resume_stamp(path, file, key)?
+        let tail = read_range(file, 4294967296, 5)?
+        verify(t, 256, tail)?
+        let state = empty_progress(t)
+        state.pieces[256] = 2
+        state.verified = 1
+        state.bytes = 5
+        save_checkpoint(path, t, file, key, stamp, state)?
+        let restored = load_checkpoint(path, t, file, key)?
+        assert restored.verified == 1 && restored.bytes == 5 && restored.pieces[256] == 2
+        assert restored.pieces[0] == 0 && stamp.len == 4294967301
+    }
+}

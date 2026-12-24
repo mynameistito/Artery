@@ -1,0 +1,64 @@
+namespace artery
+
+priv const MAX_IMAGE_BYTES: u64 = 6710886400000
+
+@derive(std.Json)
+pub struct StoragePolicy {
+    pub allocation: str
+    pub max_image_bytes: u64
+}
+
+priv fn storage_policy(allocation: str, limit: u64) -> StoragePolicy fails { Invalid } {
+    if (allocation != "sparse" && allocation != "reserve") || limit > MAX_IMAGE_BYTES { fail Invalid {} }
+    StoragePolicy { allocation: allocation.clone(), max_image_bytes: limit }
+}
+
+pub fn set_storage_policy(root: str, allocation: str, max_bytes: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let settings = storage_policy(allocation, std.num.parse_u64(max_bytes) ?? std.u64.MAX)?
+    let lease = acquire_queue(root)?
+    defer release_queue(move lease)
+    let commands = command_lock(root)?
+    defer std.sys.close_quiet(move commands)
+    std.sys.Fs.write_atomic(std.path.join(root, "storage.json"), std.json.encode(settings))?
+}
+
+pub fn queue_storage(root: str) -> StoragePolicy needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, "storage.json")
+    if !std.sys.Fs.exists(path)? { return StoragePolicy { allocation: "sparse", max_image_bytes: 0 } }
+    let text = read_record(path)?
+    let settings = std.json.decode<StoragePolicy>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    storage_policy(settings.allocation, settings.max_image_bytes)?
+}
+
+priv fn storage_allowed(policy: StoragePolicy, length: u64) -> bool {
+    policy.max_image_bytes == 0 || length <= policy.max_image_bytes
+}
+
+priv fn storage_full(kind: std.sys.IoKind) -> bool {
+    kind == std.sys.IoKind.Other { code: std.os.ENOSPC }
+}
+
+priv fn allocate_image(policy: StoragePolicy, file: std.os.Fd, path: str, length: u64) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if policy.allocation == "sparse" { return "" }
+    reserve_image(file, path, length)?
+}
+
+// Darwin only reserves past EOF. Linux reserves existing holes as well.
+priv fn reserve_image(file: std.os.Fd, path: str, length: u64) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux | .MacOs) || std.sys.Fs.native_fd(file).is_none() { return "storage-unsupported" }
+    if std.os.target() is .MacOs && std.sys.Fs.size(file)? != 0 { return "storage-unsupported" }
+    std.os.preallocate(file, length) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOSPC { return "storage-full" }
+            if code == std.os.ENOSYS || code == std.os.ENOTSUP { return "storage-unsupported" }
+            fail std.sys.io_of(code, path)
+        }
+    }
+    std.sys.Fs.sync(file, .Stable) catch {
+        std.sys.IoError { kind, path: failed_path } => {
+            if storage_full(kind) { return "storage-full" }
+            fail std.sys.io(kind, failed_path)
+        }
+    }
+    ""
+}
