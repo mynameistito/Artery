@@ -1,6 +1,6 @@
 # Artery
 
-Experimental native Blood BitTorrent client for controlled transfers. Artery handles v1, v2 and hybrid torrents, magnet metadata, multi-peer transfers and persistent download queues. The Windows desktop, CLI, stdio management server and headless daemon share the same on-disk queue. Use synthetic data in a private directory. Read [SECURITY.md](SECURITY.md) and [current limitations](FEATURE-PARITY.md) first.
+Experimental native Blood BitTorrent client for controlled transfers. Artery handles v1, v2 and hybrid torrents, magnet metadata, multi-peer transfers and persistent download queues. The [Windows](docs/desktop.md) and [Linux X11](docs/compatibility/linux-ui.md) desktops, CLI, stdio management server and headless daemon share the same on-disk queue. Use synthetic data in a private directory. Read [SECURITY.md](SECURITY.md) and [current limitations](FEATURE-PARITY.md) first.
 
 ## Build
 
@@ -39,13 +39,13 @@ Run the receiver from a second console in the same directory.
 
 The seed handles one peer. Start it again for the next transfer. Use `resume sample.torrent recovered.bin 51378 copy.bin` to reuse every intact piece in a new output. Creation defaults to the name payload.bin. Use `create-v2` or `create-hybrid` in place of `create` for BEP 52.
 
-A port means IPv4 loopback. Explicit numeric IP endpoints such as `[::1]:51378` are also supported. For a torrent file, get and resume accept up to eight comma-separated endpoints. For a quoted magnet, get uses one peer. Use `resolve MAGNET NEW_TORRENT ENDPOINT` to save metadata separately. Use `tracked TORRENT NEW_IMAGE TRACKER_URL` for one explicit tracker announce. Numeric UDP URLs accept either IP family, including `udp://[::1]:51383/announce`. See [interoperability](docs/INTEROPERABILITY.md) for a controlled tracker.
+A port means IPv4 loopback. Explicit numeric IP endpoints such as `[::1]:51378` are also supported. For a torrent file, get and resume accept up to eight comma-separated endpoints. For a quoted magnet, get uses one peer. Use `resolve MAGNET NEW_TORRENT ENDPOINT` to save metadata separately. Use `tracked TORRENT NEW_IMAGE TRACKER_URL` for a download with one explicitly approved tracker. Numeric UDP URLs accept either IP family, including `udp://[::1]:51383/announce`. See [interoperability](docs/INTEROPERABILITY.md) for a controlled tracker.
 
 Use `bt utp-seed TORRENT IMAGE BIND_ADDRESS` and `bt utp-get TORRENT NEW_IMAGE PEER` for a direct UDP transfer with a single peer. See [uTP transfers](docs/protocol/utp.md) for supported endpoints, verification and transport limits.
 
 ## Tracker tiers and web seeds
 
-Run `bt trackers TORRENT` to inspect tiers as JSON. This may print sensitive tracker URLs. Use `bt tiers TORRENT NEW_IMAGE APPROVED_URL...` to try at most eight exact approved URLs in torrent tier order. The client shuffles within tiers and stops at the first usable peer list. A private flag blocks discovery.
+Run `bt trackers TORRENT` to inspect tiers as JSON. This may print sensitive tracker URLs. Use `bt tiers TORRENT NEW_IMAGE APPROVED_URL...` to try at most eight exact approved URLs in torrent tier order. The client shuffles within tiers and records successful trackers for the session. `bt tracked-private TORRENT NEW_IMAGE APPROVED_URL` requires the exact embedded URL. See [tracker events and private policy](docs/protocol/trackers.md).
 
 Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a directory URL ending in a slash. Multi-file torrents require a directory URL. The client appends encoded torrent paths, requests matching byte ranges and verifies shared pieces. Only HTTP has been exercised. Never supply URLs from untrusted sources without inspection.
 
@@ -56,6 +56,8 @@ Use `bt dht TORRENT NEW_IMAGE BOOTSTRAP_PORT` for a read-only IPv4 lookup. See t
 See the [desktop guide](docs/desktop.md) for virtual scrolling, keyboard commands and bulk selection.
 
 ## Queue a download
+
+The optional [RSS and Atom watcher](docs/protocol/feeds.md) can enqueue public releases from explicitly approved feed and torrent URLs.
 
 Start a fresh seed in another console. In a private workspace run
 

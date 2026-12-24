@@ -1,4 +1,4 @@
-# 5. Explicit tracker transfer lifecycle
+# 6. Explicit tracker transfer lifecycle
 
 The tracker download commands acquire tracker endpoints from explicit arguments. Tiered downloads intersect the embedded tiers with that allowlist. A private download requires one exact effective embedded URL and uses its replies as the sole source of outbound peers. The private path never accepts inbound peer connections or enables peer discovery extensions. Direct transfers, seeding and queue operations continue to enforce their existing private-torrent boundary.
 
