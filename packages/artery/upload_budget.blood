@@ -1,0 +1,86 @@
+namespace artery
+
+priv const UPLOAD_SLOTS: u64 = 4
+priv const UPLOAD_WINDOW: u64 = 262144
+
+// One durable reservation per connection. A failed send can include a partial block.
+@derive(Copy)
+priv struct UploadTicket {
+    reserved: u64 = 0
+    attempted: u64 = 0
+    sent: u64 = 0
+}
+
+@derive(Copy)
+priv struct UploadBudget {
+    due: u64 = 0
+    failed: bool = false
+}
+
+priv fn grant_upload(charged: u64, maximum: u64, need: u64, window: u64) -> u64 {
+    if maximum <= charged || need == 0 || need > window { return 0 }
+    let available = maximum - charged
+    if need > available { return 0 }
+    // Near the cap another worker may also need a final short block.
+    if available / UPLOAD_SLOTS <= window { return need }
+    window
+}
+
+priv fn reconcile_upload(sent: u64, charged: u64, ticket: UploadTicket) -> (u64, u64) fails { Invalid } {
+    if sent > charged || ticket.reserved > charged - sent || ticket.attempted > ticket.reserved || ticket.sent > ticket.attempted { fail Invalid {} }
+    (sent + ticket.sent, charged - (ticket.reserved - ticket.attempted))
+}
+
+priv fn upload_counters(path: str) -> (u64, u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let sent = counter(std.path.join(path, "uploaded"))?
+    (sent, std.num.max(sent, counter(std.path.join(path, "upload-charge"))?))
+}
+
+priv fn claim_upload(policy: SharePolicy, need: u64, held: u64) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (_, charged) = upload_counters(policy.path)?
+    let grant = grant_upload(charged, policy.maximum, need, UPLOAD_WINDOW - held)
+    if grant != 0 {
+        std.sys.Fs.write_atomic(std.path.join(policy.path, "upload-charge"), "${charged + grant}")?
+    }
+    grant
+}
+
+priv fn reserve_upload(budget: std.sync.Mutex<UploadBudget>, policy: SharePolicy, mut ticket: UploadTicket, size: u64) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if policy.root.is_empty() { return true }
+    if ticket.sent > ticket.reserved || size == 0 || size > 16384 { fail Invalid {} }
+    let held = ticket.reserved - ticket.sent
+    if size <= held { return true }
+    let grant = budget.with { mut pool =>
+        if pool.failed { 0u64 } else { claim_upload(policy, size - held, held)? }
+    }
+    if grant == 0 { return false }
+    ticket.reserved += grant
+    true
+}
+
+priv fn settle_upload(path: str, ticket: UploadTicket) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (sent, charged) = upload_counters(path)?
+    let (total, cost) = reconcile_upload(sent, charged, ticket)?
+    // Persist delivered bytes before releasing unused credit. A crash between the
+    // two writes can overcharge the job but cannot make quota available twice.
+    if total != sent { std.sys.Fs.write_atomic(std.path.join(path, "uploaded"), "$total")? }
+    if cost != charged { std.sys.Fs.write_atomic(std.path.join(path, "upload-charge"), "$cost")? }
+}
+
+priv fn finish_upload(budget: std.sync.Mutex<UploadBudget>, path: str, ticket: UploadTicket) needs { std.sys.Fs } {
+    if ticket.reserved == 0 { return }
+    budget.with { mut pool =>
+        let saved: Option<()> = try settle_upload(path, ticket)
+        if saved.is_none() { pool.failed = true }
+    }
+}
+
+priv fn pace_upload(budget: std.sync.Mutex<UploadBudget>, limit: u64, size: u64) needs { std.sys.Clock } {
+    if limit == 0 { return }
+    let now = std.sys.Clock.now()
+    let due = budget.with { mut pool =>
+        pool.due = reserve_block(now, pool.due, size, limit)
+        pool.due
+    }
+    wait_until(due)
+}
