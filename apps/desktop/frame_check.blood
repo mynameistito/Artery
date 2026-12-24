@@ -1,0 +1,84 @@
+namespace desktop
+
+// Separate build entry for native host verification. The interactive desktop
+// does not capture frames. Never exercise this against a personal queue.
+priv fn save_frame(path: str, w: u32, h: u32, pixels: [u8]) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let output = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.close_quiet(move output)
+    let header = std.bytes.Bytes.new()
+    header.push_str("BM")
+    header.push_u32_le(54 + pixels.len().to_u32())
+    header.push_u32_le(0)
+    header.push_u32_le(54)
+    header.push_u32_le(40)
+    header.push_u32_le(w)
+    header.push_u32_le(std.u32.MAX - h + 1)
+    header.push_u16_le(1)
+    header.push_u16_le(32)
+    header.push_u32_le(0)
+    header.push_u32_le(pixels.len().to_u32())
+    for _ in 0..4u64 { header.push_u32_le(0) }
+    artery.store(output, 0, header)?
+    artery.store(output, 54, pixels)?
+}
+
+priv fn native_frame(mut sh: ui.Window, mut scene: ui.Scene<Msg>, s: State, path: str) -> str needs { ui.WindowHost, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let frame = scene.step_host_text_with(s, mut sh, sh.host_text(), draw)
+    let _ = sh.present_offscreen(mut scene, frame, false)
+    let size = sh.pixel_size()
+    if size.w != 1120 || size.h != 780 { fail artery.Invalid {} }
+    let bytes = size.w.to_u64() * size.h.to_u64() * 4
+    let pixels = std.buf.filled<u8>(bytes, 0u8)
+    let raw: [u8] = std.buf.slice_u8_mut(mut pixels, 0, bytes)
+    if sh.read_pixels(mut raw) != bytes { fail artery.Invalid {} }
+    let varied = for i in 1..(bytes / 4) {
+        if raw[i * 4] != raw[0] { break true }
+    } else { false }
+    if !varied { fail artery.Invalid {} }
+    if !path.is_empty() { save_frame(path, size.w, size.h, raw)? }
+    std.enc.hex_str(std.crypto.sha256(raw))
+}
+
+priv fn frame_event(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut cmds)
+    move cmds
+}
+
+priv fn check_views(args: Vec<str>) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError, Superseded } {
+    let sh = ui.Window.open(1120.0, 780.0, "Artery frame check", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { fail artery.Invalid {} }
+    defer sh.close()
+    let scene = ui.Scene.new<Msg>(1120.0, 780.0)
+    let epoch = std.sync.Atomic.new<u64>(1)
+    let s = State { queue: QueueView { root: args[0].clone() } }
+    let open = Request { epoch: 1, kind: .Open, root: args[0].clone() }
+    apply_snapshot(mut s.queue, read_queue(open, epoch)?)
+    let id = args[1]
+    if find_job(s.queue, id).is_none() { fail artery.Invalid {} }
+    let capture = args.len() == 3
+    let overview = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "overview.bmp") } else { "" })?
+    scene.input_with(mut s, .Focus { id: row_key(id) }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    if s.queue.active != id { fail artery.Invalid {} }
+    s.queue.details = open_details(s.queue.root, id)?
+    scene.invalidate()
+    let files = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "files.bmp") } else { "" })?
+    let tab = ui.key("app").child("details").child("heading").child("tab")
+    if scene.rect_of(tab).is_none() { fail artery.Invalid {} }
+    scene.input_with(mut s, .Focus { id: tab }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    if !s.queue.details.network { fail artery.Invalid {} }
+    let network = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "peers.bmp") } else { "" })?
+    if overview == files || overview == network || files == network { fail artery.Invalid {} }
+    let count = if s.queue.details.live is .Some(live) { live.peers.len() } else { 0 }
+    std.sys.Stdio.write_out("Rendered three distinct 1120x780 frames. Participating peers $count\n")?
+}
+
+pub fn check_frames(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if args.len() < 2 || args.len() > 3 { return 2 }
+    try { check_views(args)?; 0 } catch {
+        artery.Invalid {} => { std.sys.Stdio.eprintln("Native frame or interaction check failed"); 3 }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln(kind.message()); 4 }
+        Superseded {} => 5
+    }
+}
