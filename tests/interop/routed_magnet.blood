@@ -1,0 +1,119 @@
+namespace interop
+
+priv fn route_endpoint(v6: bool, tcp: bool = false) -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoError } {
+    let any = if v6 { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.localhost(0) }
+    let fd = std.sys.bind_udp(any)?
+    defer std.sys.Net.close_quiet(move fd)
+    let port = std.sys.Net.local_port(fd)?
+    let address = if v6 { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
+    if tcp {
+        let probe = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1 })?
+        std.sys.Net.close_quiet(move probe)
+    }
+    address
+}
+
+priv fn route_identity(address: std.sys.SocketAddr) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 10000000000 {
+        let identity: Option<str> = try artery.probe_dht(address)
+        if identity is .Some(value) { return value }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    fail std.sys.io(.TimedOut, "DHT startup")
+}
+
+priv fn await_contacts(path: str, initial: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..500u64 {
+        let size: Option<u64> = try { std.sys.Fs.lstat(path)?.len }
+        if (size ?? 0) > initial { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail std.sys.io(.TimedOut, "DHT contacts")
+}
+
+priv fn queue_magnet(bt: str, dir: str, v6: bool, peer: str, magnet: str, id: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let storage = route_endpoint(v6)?
+    let snapshot = std.path.join(dir, "store.snapshot")
+    let store = storage_child(bt, ["dht-node", snapshot.clone(), storage.text()], std.path.join(dir, "store.log"))?
+    defer std.sys.IoChild.abort(move store)
+    let _ = route_identity(storage)?
+    let initial = std.sys.Fs.lstat(snapshot)?.len
+    let entry = route_endpoint(v6)?
+    let routing = std.path.join(dir, "entry.snapshot")
+    let identity = {
+        let first = storage_child(bt, ["dht-node", routing.clone(), entry.text(), storage.text()], std.path.join(dir, "first.log"))?
+        defer std.sys.IoChild.abort(move first)
+        await_contacts(routing, initial)?
+        route_identity(entry)?
+    }
+    // Restart without a bootstrap address. Only the saved contact can lead to the seed.
+    let next = storage_child(bt, ["dht-node", routing.clone(), entry.text()], std.path.join(dir, "restart.log"))?
+    defer std.sys.IoChild.abort(move next)
+    if route_identity(entry)? != identity { fail artery.Invalid {} }
+
+    let log = std.path.join(dir, "metadata.log")
+    let meta = std.path.join(dir, "source.torrent")
+    let data = std.path.join(dir, "source.bin")
+    let seed = storage_child(bt, ["dht-seed", meta, data, peer.clone(), storage.text()], log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(log, "DHT nodes")?
+    let root = std.path.join(dir, "jobs")
+    let _ = storage_command(bt, ["--queue", root.clone(), "--json", "config", "init"])?
+    let added = storage_command(bt, ["--queue", root.clone(), "--json", "add", magnet.clone(), "--dht", entry.text()])?
+    if !added.contains("\"accepted\":true") || !added.contains("\"id\":\"$id\"") { fail artery.Invalid {} }
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let resolved = artery.load(std.path.join(std.path.join(root, id), "meta.torrent"))?
+    let expected = artery.load(std.path.join(dir, "source.torrent"))?
+    if !resolved.info.view_of().eq(expected.info) { fail artery.Invalid {} }
+}
+
+priv fn route_download(bt: str, dir: str, peer: str, id: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let root = std.path.join(dir, "jobs")
+    let _ = storage_command(bt, ["queue", root.clone(), "job-limit", id.clone(), "262144", "0"])?
+    let _ = storage_command(bt, ["--queue", root.clone(), "--json", "pause", id.clone()])?
+    let args: Vec<str> = ["--queue", root.clone(), "--json", "daemon", "start", "--slots", "2"]
+    let runner = storage_child(bt, move args, std.path.join(dir, "runner.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    storage_phase(root, id, "paused")?
+    let _ = storage_command(bt, ["queue", root.clone(), "transport", id.clone(), "utp"])?
+    if artery.status(root, id)?.phase != "paused" { fail artery.Invalid {} }
+
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let log = std.path.join(dir, "utp.log")
+    let seed = storage_child(bt, ["utp-seed", meta.clone(), source.clone(), peer.clone()], log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(log, "Listening for uTP")?
+    let started = std.sys.Clock.now()
+    let _ = storage_command(bt, ["--queue", root.clone(), "--json", "resume", id.clone()])?
+    storage_phase(root, id, "complete")?
+    if std.sys.Clock.now() - started < 2000000000 { fail artery.Invalid {} }
+    if !(seed.wait_within(10000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["--queue", root.clone(), "--json", "daemon", "stop", "--wait"])?
+    if !(runner.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    source_matches(payload, source)?
+    let _ = storage_command(bt, ["recheck", meta, payload])?
+}
+
+priv fn route_fixture(bt: str, dir: str, family: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let v6 = family == "6"
+    if !v6 && family != "4" { fail artery.Invalid {} }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let data = Vec.zeroed_u8(870015)
+    for i in 0..data.len() { data[i] = ((i * 41 + i / 4096) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create_v2(source, meta, true)?
+    let t = artery.load(meta)?
+    let id = artery.identifier(t)
+    let digest = std.enc.hex_str(std.crypto.sha256(t.info))
+    let uri = "magnet:?xt=urn:btih:$id&xt=urn:btmh:1220$digest"
+    let peer = route_endpoint(v6, true)?.text()
+    queue_magnet(bt, dir, v6, peer, uri, id)?
+    // Both DHT nodes and the TCP seed are gone before the first payload request.
+    route_download(bt, dir, peer, id)?
+    std.sys.Stdio.write_out("IPv$family hybrid magnet via restored DHT and queued uTP matched ${data.len()} bytes\n")?
+}

@@ -32,3 +32,9 @@ See [uTP transfers](utp.md) for the BEP 29 transport limits.
 - A TCP-only loopback endpoint led to a uTP retry without a TCP connection. The daemon stopped during the next UDP handshake. A filtered standalone download was refused before creating an output file. Native tests also cover a blocked IPv6 SYN, a corrupt piece, and old job records.
 
 The queued path was tested with Artery peers on loopback. The existing standalone guide records separate Transmission coverage.
+
+## Hybrid magnet regression
+
+Run `interop routed-magnet ABSOLUTE_BT_PATH NEW_ABSOLUTE_DIRECTORY 4` and repeat with an unused directory and `6`. The fixture starts two local [BEP 5 nodes](https://www.bittorrent.org/beps/bep_0005.html), restarts the entry node with only its saved routing table and adds a [mixed magnet](https://www.bittorrent.org/beps/bep_0009.html) through that node. A separate process serves the hybrid metadata. After those three processes exit, the test pauses the job, switches it to uTP, resumes against a UDP seed at the saved peer address, and stops the queue gracefully. It compares the entire image, runs a second metainfo recheck and checks that the configured 256 KiB/s cap delays completion.
+
+Both address families passed on Windows 11 x64 with 870,015 synthetic bytes and Blood 0.0.22. This case uses TCP to resolve metadata and uTP to fetch the payload.
