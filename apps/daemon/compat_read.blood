@@ -1,0 +1,158 @@
+namespace daemon
+
+priv fn compat_state(row: artery.Status) -> str {
+    match row.phase {
+        "complete" => "stoppedUP"
+        "downloading" => "downloading"
+        "queued" => "queuedDL"
+        "checking" => "checkingDL"
+        "retrying" => "stalledDL"
+        "unavailable" => "stalledDL"
+        "error" => "error"
+        "damaged" => "error"
+        _ => if row.total > 0 && row.bytes == row.total { "stoppedUP" } else { "stoppedDL" }
+    }
+}
+
+priv fn matches(row: artery.Status, filter: str) -> bool fails { artery.Invalid } {
+    let state = compat_state(row)
+    match filter {
+        "all" => true
+        "downloading" => state == "downloading" || (state.ends_with("DL") && state != "stoppedDL")
+        "completed" => row.total > 0 && row.bytes == row.total
+        "stopped" => state.starts_with("stopped")
+        "paused" => state.starts_with("stopped")
+        "checking" => state == "checkingDL"
+        "errored" => state == "error"
+        "stalled_downloading" => state == "stalledDL"
+        _ => fail artery.Invalid {}
+    }
+}
+
+priv fn row_text(root: str, row: artery.Status, labels: artery.Labels) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let state = compat_state(row)
+    let progress = if row.total == 0 { 0.0 } else { row.bytes.to_f64() / row.total.to_f64() }
+    let tags = std.text.join(labels.tags, ", ")
+    let text = "{\"hash\":\"${row.id}\",\"name\":${std.json.encode(row.name)},\"state\":\"$state\","
+    text.push("\"size\":${row.total},\"total_size\":${row.total},\"amount_left\":${row.total - row.bytes},")
+    text.push("\"completed\":${row.bytes},\"progress\":${std.json.encode(progress)},")
+    if row.phase != "damaged" {
+        let sent = artery.uploaded(root, row.id)?
+        let ratio = if row.bytes == 0 { 0.0 } else { sent.to_f64() / row.bytes.to_f64() }
+        text.push("\"uploaded\":$sent,\"ratio\":${std.json.encode(ratio)},")
+    }
+    text.push("\"category\":${std.json.encode(labels.category)},\"tags\":${std.json.encode(tags)}}")
+    text
+}
+
+priv fn row_labels(root: str, row: artery.Status) -> artery.Labels needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    if row.phase == "damaged" { return artery.Labels {} }
+    artery.labels(root, row.id)?
+}
+
+priv fn info_rows(root: str, f: Fields) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    form_only(f, ["hashes", "filter", "category", "tag", "offset", "limit"])?
+    let hashes: Vec<str> = []
+    if f.names.contains("hashes") {
+        for id in form_value(f, "hashes").split("|") {
+            if hashes.len() >= 128 { fail artery.Invalid {} }
+            hashes.push(compat_id(id)?)
+        }
+    }
+    let filter = form_value(f, "filter", "all")
+    let category = form_value(f, "category")
+    let tag = form_value(f, "tag")
+    let limit = form_number(f, "limit", 0)?
+    let skip = form_number(f, "offset", 0)?
+    let sent: u64 = 0
+    let result = "["
+    for row in artery.queue_list(root)? {
+        if !hashes.is_empty() && !hashes.contains(row.id) { continue }
+        if !matches(row, filter)? { continue }
+        let labels = row_labels(root, row)?
+        if f.names.contains("category") && category != labels.category { continue }
+        if f.names.contains("tag") {
+            if tag.is_empty() && !labels.tags.is_empty() { continue }
+            if !tag.is_empty() && !labels.tags.contains(tag) { continue }
+        }
+        if skip > 0 { skip -= 1; continue }
+        if sent > 0 { result.push(",") }
+        result.push(row_text(root, row, labels)?)
+        if result.len() > 16777000 { fail artery.Invalid {} }
+        sent += 1
+        if sent == limit { break }
+    }
+    result.push("]")
+    result
+}
+
+priv fn main_data(root: str, f: Fields) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    form_only(f, ["rid"])?
+    let prior = form_number(f, "rid", 0)?
+    let text = "\"full_update\":true,\"torrents\":{"
+    let first = true
+    for row in artery.queue_list(root)? {
+        if !first { text.push(",") }
+        first = false
+        text.push("\"${row.id}\":")
+        text.push(row_text(root, row, row_labels(root, row)?)?)
+        if text.len() > 16777000 { fail artery.Invalid {} }
+    }
+    text.push("},\"server_state\":{\"dl_rate_limit\":${artery.download_limit(root)?}}")
+    let digest = std.crypto.sha256(text)
+    let rid = (std.bytes.load_u32_be(digest, 0) & 0x3fffffff).to_u64() + 1
+    if prior == rid { return "{\"rid\":$rid}" }
+    "{\"rid\":$rid,$text}"
+}
+
+priv fn compat_torrent(root: str, id: str) -> artery.Torrent needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let record = artery.status(root, id)?
+    if record.phase == "removed" { fail artery.Invalid {} }
+    let metadata = artery.load(std.path.join(std.path.join(root, id), "meta.torrent"))?
+    if artery.identifier(metadata) != id || metadata.restricted { fail artery.Invalid {} }
+    metadata
+}
+
+priv fn file_rank(file: artery.FileEntry, ranks: str, i: u64) -> u64 fails { artery.Invalid } {
+    if file.padding { return 0 }
+    if ranks.is_empty() { return 1 }
+    if i >= ranks.len() { fail artery.Invalid {} }
+    match ranks.byte(i) {
+        48 => 0
+        49 => 1
+        50 => 6
+        _ => fail artery.Invalid {}
+    }
+}
+
+priv fn torrent_info(root: str, id: str, action: str) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let t = compat_torrent(root, id)?
+    if action == "torrents/properties" {
+        let record = artery.status(root, id)?
+        let sent = artery.uploaded(root, id)?
+        return "{\"total_size\":${record.total},\"piece_size\":${t.piece},\"pieces_num\":${t.count},\"pieces_have\":${record.verified},\"total_uploaded\":$sent}"
+    }
+    let piece = t.piece
+    let files = artery.logical_files(move t)?
+    let ranks = artery.priorities(root, id)?
+    let result = "["
+    let first = true
+    for i in 0..files.len() {
+        let file = files[i]
+        if file.padding { continue }
+        if !first { result.push(",") }
+        first = false
+        let name = std.json.encode(std.text.join(file.path, "/"))
+        let rank = file_rank(file, ranks, i)?
+        result.push("{\"index\":$i,\"name\":$name,\"size\":${file.length},\"priority\":$rank")
+        if file.length > 0 {
+            let start = file.offset / piece
+            let end = (file.offset + file.length - 1) / piece
+            result.push(",\"piece_range\":[$start,$end]")
+        }
+        result.push("}")
+        if result.len() > 16777000 { fail artery.Invalid {} }
+    }
+    result.push("]")
+    result
+}

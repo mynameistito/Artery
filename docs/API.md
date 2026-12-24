@@ -16,6 +16,27 @@ Append `--control` to the **daemon** arguments for mutations. Append the torrent
 
 The HTTP endpoint accepts one JSON-RPC request with an ID per POST to `http://127.0.0.1:51922/api/v1/rpc`. Supply `Authorization: Bearer <key file contents>` and `Content-Type: application/json`. The Host must match the numeric address and port. Content is limited to 64 KiB. No chunked requests, browser credentials, origins, query tokens or redirects. HTTP 401 indicates a missing or invalid key. HTTP 200 can carry a JSON-RPC error. Treat the listener as experimental on trusted machines only. A hostile process that binds the chosen port before the daemon can impersonate the listener and steal the key. Never forward this port or enable it on shared untrusted hosts.
 
+## Optional qBittorrent compatibility
+
+Add `--compat` immediately after the key path for a subset of the [WebUI v2 protocol](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29). For example, use `arteryd queue jobs 2 --api 51922 local.artery-key --compat --control`. Send one bearer key or `X-API-Key` as in the [pinned API key implementation](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/webapplication.cpp). Browser login, cookie sessions and wildcard hashes are disabled.
+
+Paths below start with `/api/v2/`. The wire family is 2.0, with `X-Artery-Compatibility: partial` on routed responses. Clients requiring all qBittorrent fields or exact version matching may fail.
+
+| Request | Parameters and behavior |
+| --- | --- |
+| GET app/version, app/webapiVersion, app/preferences, transfer/downloadLimit | Product identifier, protocol family and configured download limit |
+| GET torrents/info | Optional hashes separated by pipes, category, tag, nonnegative offset, limit and filter. Filters include all, downloading, completed, stopped, paused, checking, errored and stalled_downloading |
+| GET torrents/files, torrents/properties | One hash. File results skip padding indices |
+| GET sync/maindata | Poll with rid=0, then the last rid. Returns a full queue and limit snapshot when changed, otherwise just the ID. The content-derived 30-bit ID can collide. Refresh with zero periodically |
+| POST transfer/setDownloadLimit | limit in bytes per second |
+| POST torrents/add | urls must be a magnet matching the single pre-approved identifier. Tracker and peer hints are ignored |
+| POST torrents/start, resume, stop, pause, recheck | hashes must name exactly one job |
+| POST torrents/delete | Requires one hashes value and explicit deleteFiles=false. Retains the entire job directory |
+| POST torrents/setCategory, addTags, removeTags | One hashes value, plus category or tags respectively |
+| POST torrents/filePrio | hash, pipe-separated id indices and priority. Values 0 and 1 are skip and normal. Both 6 and 7 map to high, reported as 6 |
+
+POST requires control permission and `application/x-www-form-urlencoded` with up to 16 fields and 16 KiB of body. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
+
 ## Stdio and methods
 
 Run `management api QUEUE` in a trusted local child process with a private pipe. Each line contains one UTF-8 JSON-RPC 2.0 request, at most 64 KiB. Both transports default to read-only and accept individual requests.
@@ -40,6 +61,8 @@ Use a returned lowercase id for per-job calls.
 | pause, resume, recheck | id | Accepted command, applied asynchronously |
 | label | id, category, tags | Replaces both fields. Tags are comma-separated, at most 16. Each label is at most 64 UTF-8 bytes |
 | priority | id, ranks | Stores ranks for next resume, in files order |
+| file_priority | id, indices, rank | JSON-RPC only. Set nonempty distinct file indices to 0, 1 or 2 under the command lock |
+| set_category, add_tags, remove_tags | id, value | JSON-RPC only. Edit the category or comma-separated tags under the command lock |
 | selection | id | Current saved mode, `rarest` or `sequential` |
 | set_selection | id, mode | With control permission, saves the mode for the next start or resume |
 | add | id | Enqueues startup-approved metadata and peers |
