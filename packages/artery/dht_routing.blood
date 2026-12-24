@@ -1,0 +1,204 @@
+namespace artery
+
+priv const DHT_K: u64 = 8
+priv const DHT_BUCKETS: u64 = 32
+priv const DHT_CANDIDATES: u64 = 64
+priv const DHT_ROUND: u64 = 12
+priv const DHT_FRESH: u64 = 900000000000
+
+priv struct DhtRoute {
+    priv contact: DhtContact
+    priv seen: u64
+    priv misses: u8 = 0
+}
+
+priv struct DhtBucket {
+    priv routes: Vec<DhtRoute> = []
+    priv changed: u64
+    priv attempted: u64
+}
+
+priv struct DhtRouting {
+    priv own: DhtContact
+    priv buckets: Vec<DhtBucket>
+    priv dirty: bool = false
+}
+
+priv fn dht_routing(own: DhtContact, now: u64) -> DhtRouting {
+    DhtRouting { own: own.clone(), buckets: [DhtBucket { changed: now, attempted: now }] }
+}
+
+priv fn dht_mask(bit: u64) -> u8 { 128u8 >> (bit % 8).to_u8() }
+
+priv fn dht_split_side(id: [u8], own: [u8], bit: u64) -> bool {
+    ((id[bit / 8] ^ own[bit / 8]) & dht_mask(bit)) != 0
+}
+
+priv fn dht_bucket(routing: DhtRouting, id: [u8]) -> u64 {
+    let home = routing.buckets.len() - 1
+    for bit in 0..home {
+        if dht_split_side(id, routing.own.id, bit) { return bit }
+    }
+    home
+}
+
+priv fn dht_same(a: DhtContact, b: DhtContact) -> bool {
+    a.address == b.address && a.id.view_of().eq(b.id)
+}
+
+priv fn dht_order(a: DhtContact, b: DhtContact, target: [u8]) -> Ordering {
+    if a.id.is_empty() { return if b.id.is_empty() { .Equal } else { .Less } }
+    if b.id.is_empty() { return .Greater }
+    for i in 0..20u64 {
+        let x = a.id[i] ^ target[i]
+        let y = b.id[i] ^ target[i]
+        if x != y { return x.cmp(y) }
+    }
+    .Equal
+}
+
+priv fn dht_verified(mut routing: DhtRouting, contact: DhtContact, now: u64) {
+    if contact.address == routing.own.address || contact.id.view_of().eq(routing.own.id) { return }
+    for bucket in mut routing.buckets {
+        for route in mut bucket.routes {
+            if dht_same(route.contact, contact) {
+                route.seen = now
+                route.misses = 0
+                bucket.changed = now
+                return
+            }
+            if route.contact.address == contact.address || route.contact.id.view_of().eq(contact.id) { return }
+        }
+    }
+    while true {
+        let i = dht_bucket(routing, contact.id)
+        let bucket = routing.buckets[i]
+        if bucket.routes.len() < DHT_K {
+            routing.buckets[i].routes.push(DhtRoute { contact: contact.clone(), seen: now })
+            routing.buckets[i].changed = now
+            routing.dirty = true
+            return
+        }
+        for j in 0..DHT_K {
+            if bucket.routes[j].misses >= 2 {
+                routing.buckets[i].routes[j] = DhtRoute { contact: contact.clone(), seen: now }
+                routing.buckets[i].changed = now
+                routing.dirty = true
+                return
+            }
+        }
+        if i + 1 != routing.buckets.len() || routing.buckets.len() == DHT_BUCKETS { return }
+        let previous = routing.buckets.pop() catch { std.NotFound { .. } => return }
+        let sibling = DhtBucket { changed: previous.changed, attempted: previous.attempted }
+        let home = DhtBucket { changed: previous.changed, attempted: previous.attempted }
+        for route in previous.routes {
+            if dht_split_side(route.contact.id, routing.own.id, i) {
+                sibling.routes.push(route.clone())
+            } else {
+                home.routes.push(route.clone())
+            }
+        }
+        routing.buckets.push(move sibling)
+        routing.buckets.push(move home)
+    }
+}
+
+priv fn dht_good(route: DhtRoute, now: u64) -> bool {
+    route.misses < 2 && now - route.seen < DHT_FRESH
+}
+
+priv fn dht_heard(mut routing: DhtRouting, contact: DhtContact, now: u64) {
+    let i = dht_bucket(routing, contact.id)
+    for route in mut routing.buckets[i].routes {
+        if route.misses < 2 && dht_same(route.contact, contact) {
+            route.seen = now
+            return
+        }
+    }
+}
+
+priv fn dht_missed(mut routing: DhtRouting, contact: DhtContact) {
+    if contact.id.is_empty() { return }
+    let i = dht_bucket(routing, contact.id)
+    for route in mut routing.buckets[i].routes {
+        if route.misses < 2 && dht_same(route.contact, contact) {
+            route.misses += 1
+            if route.misses == 2 { routing.dirty = true }
+            return
+        }
+    }
+}
+
+priv fn dht_nearest(routing: DhtRouting, target: [u8], now: u64, include_questionable: bool, exclude: std.sys.SocketAddr, limit: u64) -> Vec<DhtContact> {
+    let contacts: Vec<DhtContact> = []
+    for bucket in routing.buckets {
+        for route in bucket.routes {
+            if route.contact.address == exclude || route.misses >= 2 || (!include_questionable && !dht_good(route, now)) { continue }
+            contacts.push(route.contact.clone())
+        }
+    }
+    contacts.sort_by { a, b => dht_order(a, b, target) }
+    while contacts.len() > limit {
+        let _ = contacts.pop() catch { std.NotFound { .. } => break }
+    }
+    contacts
+}
+
+priv fn dht_stale(routing: DhtRouting, now: u64) -> Option<u64> {
+    let oldest = now
+    let index: Option<u64> = .None
+    for i in 0..routing.buckets.len() {
+        let last = std.num.max(routing.buckets[i].changed, routing.buckets[i].attempted)
+        if last <= oldest && now - last >= DHT_FRESH {
+            oldest = last
+            index = .Some(i)
+        }
+    }
+    index
+}
+
+priv fn dht_oldest(bucket: DhtBucket, now: u64) -> Option<DhtContact> {
+    let oldest = now
+    let candidate: Option<DhtContact> = .None
+    for route in bucket.routes {
+        if route.misses < 2 && !dht_good(route, now) && route.seen <= oldest {
+            oldest = route.seen
+            candidate = .Some(route.contact.clone())
+        }
+    }
+    candidate
+}
+
+priv fn dht_refresh_target(routing: DhtRouting, bucket: u64) -> Vec<u8> needs { std.sys.Random } fails { Invalid } {
+    let target = std.sys.Random.bytes(20) catch { std.os.Errno { .. } => fail Invalid {} }
+    for bit in 0..bucket {
+        let mask = dht_mask(bit)
+        target[bit / 8] = (target[bit / 8] & ~mask) | (routing.own.id[bit / 8] & mask)
+    }
+    if bucket + 1 < routing.buckets.len() {
+        let mask = dht_mask(bucket)
+        target[bucket / 8] = (target[bucket / 8] & ~mask) | (~routing.own.id[bucket / 8] & mask)
+    }
+    target
+}
+
+priv struct DhtWalk {
+    priv target: Vec<u8>
+    priv pending: Vec<DhtContact> = []
+    priv seen: Vec<std.sys.SocketAddr> = []
+    priv queried: u64 = 0
+}
+
+priv fn dht_add(mut walk: DhtWalk, contact: DhtContact, own: std.sys.SocketAddr) {
+    if walk.seen.len() >= DHT_CANDIDATES || contact.address == own || walk.seen.contains(contact.address) || !dht_scope(contact.address, own) { return }
+    walk.seen.push(contact.address)
+    walk.pending.push(contact.clone())
+}
+
+priv fn dht_next(mut walk: DhtWalk, limit: u64) -> Option<DhtContact> {
+    if walk.queried >= limit || walk.pending.is_empty() { return .None }
+    let target = walk.target.view_of()
+    walk.pending.sort_by { a, b => dht_order(b, a, target) }
+    walk.queried += 1
+    try walk.pending.pop()
+}
