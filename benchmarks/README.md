@@ -25,6 +25,21 @@ timeout 180s unshare --user --map-root-user --net --pid --fork --mount-proc --ki
 
 The runner requires PID 1, one interface named `lo` in the UP state and empty IPv4 and IPv6 main routing tables before launching any peer executable. The namespace has no external interface. Its PID namespace reaps remaining children if the run is interrupted. Use the invocation above with unprivileged namespaces. The harness uses ports 49370–49372 inside that namespace, one peer per TCP transfer and no tracker. It builds one trackerless synthetic v1 torrent and checks bytes and metainfo outside the timed windows. It rotates peer order and accepts one to five samples. A failed case ends the run with a diagnostic and a nonzero exit code. Each listener or transfer phase has a deadline.
 
+## Daemon scheduling
+
+Use the same network isolation for the daemon workload. It creates 1, 10, 100, 1,000 and 10,000 one-byte jobs with the engine, pauses them all, then launches a new daemon for each count. Queue setup uses the same platform filesystem capability as the daemon. No handwritten FFI symbols are added. Allow enough space for 10,000 job directories.
+
+```sh
+getconf CLK_TCK
+TMPDIR=/dev/shm timeout 220s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
+  bash -ec 'ip link set lo up; exec "$@"' bash \
+  "$out/performance" scheduler "$out/arteryd" 4 | tee "$out/scheduler.csv"
+```
+
+Columns give the workload name, slots, jobs, startup to first pause acknowledgement in ns, idle observation in ns, process CPU ticks, resident KiB, second pause acknowledgement in ns and shutdown in ns. Each pause must change the visible revision. Acknowledgement includes polling in 10 ms intervals. Idle measurement starts 1.5 seconds after the first acknowledgement and lasts about 3 seconds. The last job in ID order receives the commands. Each measured process must exit cleanly.
+
+## Queue listing and native microbenchmarks
+
 Run the queue workload and native Blood benchmarks separately. The queue workload uses the production enqueue and list functions. `TMPDIR=/dev/shm` measures warmed tmpfs and keeps the writes off the host disk. Omit it to measure your normal temporary filesystem instead. The harness removes its temporary paths on success and reported failures.
 
 ```sh
