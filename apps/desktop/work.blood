@@ -1,0 +1,175 @@
+namespace desktop
+
+@derive(Copy, Eq)
+priv enum WorkKind { Refresh, Open, Create, Add, Control, Labels, Files, Priorities, Limit, Inspect }
+
+priv struct Request {
+    epoch: u64
+    kind: WorkKind
+    root: str = ""
+    path: str = ""
+    value: str = ""
+    id: str = ""
+    ids: Vec<str> = []
+    tags: str = ""
+}
+
+priv struct Snapshot {
+    jobs: Vec<artery.Status>
+    labels: Vec<artery.Labels>
+    uploads: Vec<Option<u64>>
+    online: bool
+    limit: Option<u64>
+    at: u64
+}
+
+priv struct Inspection {
+    digest: str = ""
+    summary: str = ""
+    status: str
+}
+
+priv enum Outcome {
+    Queue(Snapshot, str), Inspect(Inspection), Files(Details), Saved(str), Error(str), Cancelled
+}
+
+priv struct Completion {
+    epoch: u64
+    kind: WorkKind
+    outcome: Outcome
+}
+
+@derive(Copy)
+priv struct Superseded {}
+
+priv fn current(epoch: std.sync.Atomic<u64>, expected: u64) fails { Superseded } {
+    if epoch.load(.Acquire) != expected { fail Superseded {} }
+}
+
+priv fn read_queue(r: Request, epoch: std.sync.Atomic<u64>) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError, Superseded } {
+    artery.check_root(r.root)?
+    let jobs = artery.queue_list(r.root)?
+    let online = artery.running(r.root)?
+    let labels: Vec<artery.Labels> = []
+    let uploads: Vec<Option<u64>> = []
+    for job in jobs {
+        current(epoch, r.epoch)?
+        let saved: Option<artery.Labels> = try artery.labels(r.root, job.id)
+        labels.push(saved ?? artery.Labels {})
+        let uploaded: Option<u64> = try artery.uploaded(r.root, job.id)
+        uploads.push(move uploaded)
+    }
+    let limit: Option<u64> = try artery.download_limit(r.root)
+    Snapshot { jobs: move jobs, labels: move labels, uploads: move uploads, online, limit: move limit, at: std.sys.Clock.now() }
+}
+
+priv fn verify_file(t: artery.Torrent, path: str, epoch: std.sync.Atomic<u64>, expected: u64) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError, Superseded } {
+    current(epoch, expected)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let accepted = std.sys.Fs.stat_fd(fd)?
+    if !(accepted.kind is .File) || accepted.len != t.length { fail artery.Invalid {} }
+    // The metainfo parser bounds the piece count and size before verification.
+    for i in 0..t.count {
+        current(epoch, expected)?
+        let data = artery.read_range(fd, i * t.piece, artery.piece_size(t, i)?)?
+        artery.verify(t, i, data)?
+    }
+    current(epoch, expected)?
+}
+
+priv fn inspect_file(r: Request, epoch: std.sync.Atomic<u64>) -> Inspection needs { std.sys.Fs } fails { Superseded } {
+    let t = artery.load(r.path) catch {
+        artery.Invalid {} => return Inspection { status: "Invalid or unsupported torrent." }
+        std.sys.IoError { .. } => return Inspection { status: "Unable to read the torrent path." }
+    }
+    let digest = artery.identifier(t)
+    let kind = if t.restricted { "Private" } else { "Public" }
+    let summary = "$kind  ·  ${artery.payload_size(t)} bytes  ·  ${t.count} pieces  ·  ${t.piece} bytes per piece"
+    let status = if r.value.is_empty() { "Metadata loaded. Supply a file to verify its contents." } else {
+        try {
+            verify_file(t, r.value, epoch, r.epoch)?
+            "All pieces verified."
+        } catch {
+            artery.Invalid {} => "File size or piece hash mismatch."
+            std.sys.IoError { .. } => "Unable to read the data file."
+            Superseded {} => fail Superseded {}
+        }
+    }
+    Inspection { digest: move digest, summary: move summary, status: move status }
+}
+
+priv fn perform(r: Request, epoch: std.sync.Atomic<u64>) -> Outcome needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError, Superseded } {
+    current(epoch, r.epoch)?
+    match r.kind {
+        .Inspect => .Inspect(inspect_file(r, epoch)?)
+        .Files => .Files(open_details(r.root, r.id)?)
+        .Priorities => {
+            artery.set_priorities(r.root, r.id, r.value)?
+            .Saved("Saved. Resume the transfer to use these priorities.")
+        }
+        .Limit => {
+            artery.set_download_limit(r.root, r.value)?
+            .Saved("Download limit saved. It applies on the next start or resume.")
+        }
+        _ => {
+            let note = match r.kind {
+                .Refresh => ""
+                .Open => "Queue opened."
+                .Create => {
+                    artery.queue_init(r.root)?
+                    "Queue created."
+                }
+                .Add => {
+                    let t = artery.load(r.path)?
+                    current(epoch, r.epoch)?
+                    let _ = artery.enqueue(r.root, t, r.value)?
+                    "Transfer added to the queue."
+                }
+                .Labels => {
+                    artery.set_labels(r.root, r.id, artery.LabelInput { category: r.value.clone(), tags: r.tags.clone() })?
+                    "Category and tags saved."
+                }
+                .Control => {
+                    let saved: u64 = 0
+                    for id in r.ids {
+                        current(epoch, r.epoch)?
+                        let wrote: Option<()> = if r.ids.len() == 1 {
+                            artery.control(r.root, id, r.value)?
+                            .Some(())
+                        } else { try artery.control(r.root, id, r.value) }
+                        if wrote.is_some() { saved += 1 }
+                    }
+                    if saved == r.ids.len() { "Request saved for $saved transfer(s). The daemon applies changes at its next checkpoint." }
+                    else { "Saved $saved of ${r.ids.len()} requests. Some transfers could not be updated." }
+                }
+                _ => ""
+            }
+            current(epoch, r.epoch)?
+            .Queue(read_queue(r, epoch)?, move note)
+        }
+    }
+}
+
+priv fn process(r: Request, epoch: std.sync.Atomic<u64>) -> Completion needs { std.sys.Fs, std.sys.Clock } {
+    let outcome = perform(r, epoch) catch {
+        Superseded {} => .Cancelled
+        artery.Invalid {} => .Error(match r.kind {
+            .Priorities => "Select at least one nonempty file in an active torrent."
+            .Limit => "Enter 0 or 32,768–1,099,511,627,776 bytes/s without commas."
+            .Labels => "Check the category and tags. Use unique, comma-separated tags."
+            .Files => "Could not load files for this transfer."
+            _ => "Check the queue, torrent and peer addresses."
+        })
+        std.sys.IoError { kind, .. } => .Error(kind.message())
+    }
+    Completion { epoch: r.epoch, kind: r.kind, outcome: move outcome }
+}
+
+priv fn worker(inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Completion>, epoch: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        let r = inbox.recv() catch { std.sync.ChannelClosed {} => return }
+        let result = process(r, epoch)
+        if !outbox.send(move result).is_ok() { return }
+    }
+}

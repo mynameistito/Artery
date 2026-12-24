@@ -1,147 +1,369 @@
 namespace desktop
 
+@derive(Copy, Eq)
+priv enum Screen { Transfers, Inspector, Preferences }
+
 priv enum Msg {
-    Path(str), File(str), Inspect, Theme, Switch, Root(str), Peers(str), Search(str),
-    CloseFiles, SaveFiles, CycleRank(u64), FilePage(u64), Limit(str),
-    Filter(str), Action(str, str), Tick(u64), Previous, Next, EditLabels(u64), Category(str), Tags(str), CancelLabels
+    Start, Pump, Tick(u64), Navigate(Screen), Theme(bool), Density(bool), ShowColumn(Column, bool), Graph(bool),
+    Path(str), File(str), Inspect, CancelInspect, Root(str), Peers(str), Search(str), Filter(str), Limit(str),
+    Open, Create, Add, Action(str), SaveLimit, CloseFiles, SaveFiles, CycleRank(u64), Sort(Column), Select(str),
+    SelectMode, SelectAll, ClearSelection, Move(MoveRow, f32, str), MoveFile(MoveRow, f32, u64),
+    ScrollRows(bool, f32, f32), ScrollTo(bool, f32, f32),
+    EditLabels, Category(str), Tags(str), SaveLabels, CancelLabels, Remove, ConfirmRemove, CancelRemove, FocusSearch
 }
 
 priv struct State {
     queue: QueueView = QueueView {}
-    transfers: bool = true
+    prefs: Preferences = Preferences {}
+    display_face: u8 = ui.FACE_SEMIBOLD
+    screen: Screen = .Transfers
+    add_path: str = ""
     path: str = ""
     file: str = ""
-    status: str = "Choose a local torrent to inspect."
-    digest: str = ""
-    summary: str = ""
-    light: bool = false
+    inspection: Inspection = Inspection { status: "Choose a local torrent to inspect." }
+    epoch: u64 = 0
+    active_work: Option<WorkKind> = .None
+    pending: Option<Request> = .None
+    running: bool = false
+    pumping: bool = false
 }
 
-priv fn inspect(mut s: State) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
-    let t = artery.load(s.path)?
-    s.digest = if t.merkle is .Some(tree) { tree.digest.clone() } else { std.enc.hex_str(t.hash) }
-    let kind = if t.restricted { "Private" } else { "Public" }
-    s.summary = "$kind   /   ${artery.payload_size(t)} bytes   /   ${t.count} pieces   /   ${t.piece} bytes per piece"
-    s.status = "Metadata loaded. Supply a file to verify its contents."
-    if !s.file.is_empty() {
-        let fd = std.sys.Fs.open(s.file, .Read)?
-        defer std.sys.close_quiet(move fd)
-        artery.recheck(t, fd)?
-        s.status = "All pieces verified."
+priv fn cancel(mut s: State) {
+    s.epoch += 1
+    s.active_work = .None
+    s.pending = .None
+}
+
+priv fn busy(s: State) -> bool {
+    s.active_work is .Some(kind) && kind != .Refresh
+}
+
+priv fn submit(mut s: State, move request: Request) {
+    s.epoch += 1
+    request.epoch = s.epoch
+    s.active_work = .Some(request.kind)
+    s.pending = .Some(move request)
+}
+
+priv fn queue_request(mut s: State, kind: WorkKind) {
+    if busy(s) || s.queue.root.trim().is_empty() { return }
+    submit(mut s, Request { epoch: 0, kind, root: s.queue.root.clone(), path: s.add_path.clone(), value: s.queue.peers.clone() })
+}
+
+priv fn request_inspection(mut s: State) {
+    if s.path.trim().is_empty() { return }
+    s.inspection = Inspection { status: if s.file.is_empty() { "Reading metadata…" } else { "Verifying pieces…" } }
+    submit(mut s, Request { epoch: 0, kind: .Inspect, path: s.path.clone(), value: s.file.clone() })
+}
+
+priv fn schedule_refresh(s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.queue.watching && s.screen == .Transfers {
+        cmds.after(std.time.millis(1500), .Tick(s.epoch))
     }
 }
 
-priv fn refresh(mut s: State) needs { std.sys.Fs } {
-    s.digest = ""
-    s.summary = ""
-    inspect(mut s) catch {
-        artery.Invalid {} => s.status = if s.digest.is_empty() { "Invalid or unsupported torrent." } else { "File size or piece hash mismatch." }
-        std.sys.IoError { .. } => s.status = "Unable to read the selected path."
+priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) {
+    if result.epoch != s.epoch { return }
+    s.active_work = .None
+    match move result.outcome {
+        .Queue(snapshot, note) => {
+            apply_snapshot(mut s.queue, move snapshot)
+            s.queue.watching = true
+            if !note.is_empty() { s.queue.note = move note }
+            if result.kind == .Labels { s.queue.editing = "" }
+            if result.kind == .Control { s.queue.confirm = "" }
+        }
+        .Inspect(report) => s.inspection = move report
+        .Files(details) => s.queue.details = move details
+        .Saved(note) => {
+            if result.kind == .Limit {
+                s.queue.limit_dirty = false
+                s.queue.limit_note = move note
+            } else { s.queue.details.note = move note }
+        }
+        .Error(note) => {
+            if result.kind == .Priorities { s.queue.details.note = move note }
+            else if result.kind == .Limit { s.queue.limit_note = move note }
+            else if result.kind == .Refresh || result.kind == .Open { s.queue.read_error = move note }
+            else { s.queue.note = move note }
+        }
+        .Cancelled => ()
     }
+    schedule_refresh(s, mut cmds)
 }
 
-priv fn draw(s: State, mut v: ui.View<Msg>) {
-    let t = if s.light { ui.Theme.light() } else { ui.Theme.dark() }
-    let page = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(28.0) })
-    let heading = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) })
-    let label = v.style(ui.Style { color: .Some(t.muted) })
-    let body = v.style(ui.Style { color: .Some(t.text) })
-    let input = v.style(ui.Style { color: .Some(t.text), bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
-    v.col("page", ui.Box { style: page, h: .Fill, gap: 14.0 }) { mut v =>
-        v.row("header", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
-            v.text("brand", "Artery", heading)
-            v.text("section", if s.transfers { "Transfers" } else { "Torrent inspector" }, label)
-            v.space()
-            v.button("switch", if s.transfers { "Inspector" } else { "Transfers" }, .Switch)
-            v.button("theme", if s.light { "Dark mode" } else { "Light mode" }, .Theme)
-        }
-        if s.transfers {
-            draw_queue(s, mut v, t, input, body, label)
-            return
-        }
-        v.text("torrent-label", "Torrent path", label)
-        v.field("torrent", "Local .torrent file", s.path, ui.FieldSpec { w: .Fill, h: .Fixed(42.0), style: input }) { move path => .Path(move path) }
-        v.text("file-label", "File to verify (optional)", label)
-        v.field("file", "Local data file", s.file, ui.FieldSpec { w: .Fill, h: .Fixed(42.0), style: input }) { move path => .File(move path) }
-        v.row("action", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
-            v.button("inspect", if s.file.is_empty() { "Inspect" } else { "Verify" }, .Inspect)
-            v.text("status", s.status, body)
-        }
-        if !s.digest.is_empty() {
-            v.text("summary", s.summary, body)
-            v.text("hash", "Info hash    ${s.digest}", label)
-        }
+priv fn navigate(mut s: State, screen: Screen) {
+    if s.screen == screen { return }
+    if s.active_work is .Some(kind) && kind == .Inspect {
+        s.inspection = Inspection { status: "Verification cancelled." }
     }
+    cancel(mut s)
+    s.screen = screen
+    if screen == .Transfers && s.queue.watching { queue_request(mut s, .Refresh) }
 }
 
-priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Clock } {
+priv fn select_row(mut q: QueueView, id: str) {
+    if find_job(q, id).is_none() { return }
+    if q.active != id {
+        q.editing = ""
+        q.confirm = ""
+    }
+    q.active = id.clone()
+    if q.selecting && !q.selected.remove(id) { let _ = q.selected.insert(id.clone()) }
+}
+
+priv fn target_ids(q: QueueView) -> Vec<str> {
+    if !q.selecting { return if q.active.is_empty() { [] } else { [q.active.clone()] } }
+    let ids: Vec<str> = []
+    for i in q.visible {
+        let id = q.jobs[i].id
+        if q.selected.contains(id) { ids.push(id.clone()) }
+    }
+    ids
+}
+
+priv fn control(mut s: State, action: str) {
+    if busy(s) { return }
+    let ids: Vec<str> = if action == "remove" { [s.queue.confirm.clone()] } else { target_ids(s.queue) }
+    if ids.is_empty() || ids[0].is_empty() { return }
+    submit(mut s, Request { epoch: 0, kind: .Control, root: s.queue.root.clone(), value: action.clone(), ids: move ids })
+}
+
+priv fn row_key(id: str) -> ui.Id {
+    ui.key("app").child("queue").child("table").child("list-frame").child("list-body").child("transfers").child(id).child("name")
+}
+
+priv fn keyboard_move(mut q: QueueView, direction: MoveRow, height: f32, row: f32, from: str, mut cmds: ui.Cmds<Msg>) {
+    if q.visible.is_empty() { return }
+    let index: Option<u64> = .None
+    for i in 0..q.visible.len() {
+        if q.jobs[q.visible[i]].id == from {
+            index = .Some(i)
+            break
+        }
+    }
+    let next = move_row(index, q.visible.len(), direction, std.num.max(1, (height / row).to_u64()))
+    let id = q.jobs[q.visible[next]].id
+    if q.active != id {
+        q.editing = ""
+        q.confirm = ""
+    }
+    q.active = id.clone()
+    q.offset = reveal_row(q.offset, next, q.visible.len(), row, height)
+    cmds.focus(row_key(id))
+}
+
+priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Theme => s.light = !s.light
-        .Inspect => refresh(mut s)
-        .File(file) => { s.file = move file; s.digest = ""; s.status = "Ready to inspect" }
-        .Path(path) => { s.path = move path; s.digest = ""; s.status = "Ready to inspect" }
-        .Switch => {
-            s.transfers = !s.transfers
-            s.queue.watching = false
-            s.queue.bandwidth = Bandwidth {}
-            if s.transfers && !s.queue.root.is_empty() { dispatch_queue(mut s, "open", "", mut cmds) }
+        .Start => {
+            if s.screen == .Inspector { request_inspection(mut s) }
+            else { queue_request(mut s, .Open) }
+        }
+        .Pump => s.pumping = false
+        .Tick(epoch) => {
+            if epoch == s.epoch && s.queue.watching && s.screen == .Transfers { queue_request(mut s, .Refresh) }
+        }
+        .Navigate(screen) => navigate(mut s, screen)
+        .Theme(light) => s.prefs.light = light
+        .Density(compact) => {
+            s.prefs.compact = compact
+            s.queue.offset = 0.0
+        }
+        .ShowColumn(column, show) => {
+            match column {
+                .Name => ()
+                .State => s.prefs.phase = show
+                .Progress => s.prefs.progress = show
+                .Size => s.prefs.size = show
+                .Category => s.prefs.category = show
+            }
+            if !show && s.queue.sort == column { display_order(mut s.queue, .Name) }
+        }
+        .Graph(show) => s.queue.show_graph = show
+        .Path(path) => {
+            if s.screen == .Inspector {
+                cancel(mut s)
+                s.path = move path
+                s.inspection = Inspection { status: "Ready to inspect." }
+            } else { s.add_path = move path }
+        }
+        .File(file) => {
+            cancel(mut s)
+            s.file = move file
+            s.inspection = Inspection { status: "Ready to inspect." }
+        }
+        .Inspect => request_inspection(mut s)
+        .CancelInspect => {
+            cancel(mut s)
+            s.inspection = Inspection { status: "Verification cancelled." }
         }
         .Root(path) => {
-            let generation = s.queue.generation + 1
-            s.queue = QueueView { root: move path, generation }
+            cancel(mut s)
+            let show_graph = s.queue.show_graph
+            s.queue = QueueView { root: move path, show_graph }
         }
         .Peers(value) => s.queue.peers = move value
-        .Limit(value) => s.queue.limit = move value
-        .CloseFiles => s.queue.details = Details {}
-        .SaveFiles => save_selection(s.queue.root, mut s.queue.details)
-        .FilePage(page) => { if page <= 625 && page * 16 < s.queue.details.files.len() { s.queue.details.page = page } }
-        .CycleRank(i) => {
-            if i < s.queue.details.ranks.len() && !s.queue.details.files[i].padding {
-                let rank = s.queue.details.ranks[i]
-                s.queue.details.ranks[i] = if rank == 50 { 48 } else { rank + 1 }
-                s.queue.details.note = "Unsaved changes. Click a priority to cycle through Normal, High and Skipped."
+        .Search(value) => { s.queue.search = move value; filter_changed(mut s.queue) }
+        .Filter(value) => { s.queue.filter = move value; filter_changed(mut s.queue) }
+        .Limit(value) => {
+            if !busy(s) {
+                s.queue.limit = move value
+                s.queue.limit_dirty = true
+                s.queue.limit_note = ""
             }
         }
-        .EditLabels(i) => {
-            if i < s.queue.jobs.len() {
-                s.queue.editing = s.queue.jobs[i].id.clone()
+        .Open => queue_request(mut s, .Open)
+        .Create => queue_request(mut s, .Create)
+        .Add => queue_request(mut s, .Add)
+        .Action(action) => {
+            if action == "files" {
+                if !busy(s) && !s.queue.active.is_empty() {
+                    submit(mut s, Request { epoch: 0, kind: .Files, root: s.queue.root.clone(), id: s.queue.active.clone() })
+                }
+            } else { control(mut s, action) }
+        }
+        .SaveLimit => {
+            if !busy(s) && s.queue.opened {
+                submit(mut s, Request { epoch: 0, kind: .Limit, root: s.queue.root.clone(), value: s.queue.limit.clone() })
+            }
+        }
+        .CloseFiles => {
+            if s.active_work is .Some(kind) && kind == .Priorities {
+                cancel(mut s)
+                schedule_refresh(s, mut cmds)
+            }
+            s.queue.details = Details {}
+        }
+        .SaveFiles => {
+            if !busy(s) && !s.queue.details.id.is_empty() && !s.queue.details.ranks.is_empty() {
+                let ranks = std.text.from_utf8_slice(s.queue.details.ranks) catch { std.Malformed { .. } => return }
+                submit(mut s, Request { epoch: 0, kind: .Priorities, root: s.queue.root.clone(), id: s.queue.details.id.clone(), value: move ranks })
+            }
+        }
+        .CycleRank(i) => {
+            if !busy(s) && i < s.queue.details.ranks.len() && !s.queue.details.files[i].padding {
+                let rank = s.queue.details.ranks[i]
+                s.queue.details.ranks[i] = if rank == 50 { 48 } else { rank + 1 }
+                s.queue.details.note = "Unsaved changes."
+            }
+        }
+        .Sort(column) => display_order(mut s.queue, column)
+        .Select(id) => select_row(mut s.queue, id)
+        .SelectMode => {
+            s.queue.selecting = !s.queue.selecting
+            s.queue.selected.clear()
+            s.queue.editing = ""
+            s.queue.confirm = ""
+        }
+        .SelectAll => {
+            s.queue.selecting = true
+            s.queue.editing = ""
+            s.queue.confirm = ""
+            for i in s.queue.visible { let _ = s.queue.selected.insert(s.queue.jobs[i].id.clone()) }
+        }
+        .ClearSelection => s.queue.selected.clear()
+        .Move(direction, height, from) => keyboard_move(mut s.queue, direction, height, row_height(s.prefs), from, mut cmds)
+        .MoveFile(direction, height, from) => move_file_focus(mut s.queue.details, direction, height, from, mut cmds)
+        .ScrollRows(files, dy, height) => {
+            if files {
+                let start = clamp_offset(s.queue.details.offset, s.queue.details.files.len(), FILE_ROW, height)
+                s.queue.details.offset = clamp_offset(start + dy, s.queue.details.files.len(), FILE_ROW, height)
+            } else {
+                let row = row_height(s.prefs)
+                let start = clamp_offset(s.queue.offset, s.queue.visible.len(), row, height)
+                s.queue.offset = clamp_offset(start + dy, s.queue.visible.len(), row, height)
+            }
+        }
+        .ScrollTo(files, ratio, height) => {
+            if files { s.queue.details.offset = ratio * scroll_end(s.queue.details.files.len(), FILE_ROW, height) }
+            else { s.queue.offset = ratio * scroll_end(s.queue.visible.len(), row_height(s.prefs), height) }
+        }
+        .EditLabels => {
+            if !busy(s) && find_job(s.queue, s.queue.active) is .Some(i) {
+                s.queue.confirm = ""
+                s.queue.editing = s.queue.active.clone()
                 s.queue.category = s.queue.labels[i].category.clone()
                 s.queue.tags = std.text.join(s.queue.labels[i].tags, ", ")
             }
         }
-        .CancelLabels => s.queue.editing = ""
-        .Category(value) => s.queue.category = move value
-        .Tags(value) => s.queue.tags = move value
-        .Search(value) => { s.queue.search = move value; s.queue.page = 0; filter_jobs(mut s.queue) }
-        .Filter(value) => { s.queue.filter = move value; s.queue.page = 0; filter_jobs(mut s.queue) }
-        .Action(action, id) => dispatch_queue(mut s, action, id, mut cmds)
-        .Tick(generation) => {
-            if s.queue.watching && generation == s.queue.generation { dispatch_queue(mut s, "tick", "", mut cmds) }
+        .Category(value) => { if !busy(s) { s.queue.category = move value } }
+        .Tags(value) => { if !busy(s) { s.queue.tags = move value } }
+        .SaveLabels => {
+            if !busy(s) && !s.queue.editing.is_empty() {
+                submit(mut s, Request { epoch: 0, kind: .Labels, root: s.queue.root.clone(), id: s.queue.editing.clone(), value: s.queue.category.clone(), tags: s.queue.tags.clone() })
+            }
         }
-        .Previous => { if s.queue.page > 0 { s.queue.page -= 1 } }
-        .Next => { if (s.queue.page + 1) * 12 < s.queue.visible.len() { s.queue.page += 1 } }
+        .CancelLabels => s.queue.editing = ""
+        .Remove => {
+            s.queue.editing = ""
+            s.queue.confirm = s.queue.active.clone()
+        }
+        .ConfirmRemove => control(mut s, "remove")
+        .CancelRemove => s.queue.confirm = ""
+        .FocusSearch => cmds.focus(ui.key("app").child("queue").child("filters").child("search"))
+    }
+}
+
+priv fn drive(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Completion>, epoch: std.sync.Atomic<u64>, host: u64) -> ui.Cmds<Msg> needs { ui.WindowHost } {
+    let light = s.prefs.light
+    update(mut s, move msg, mut cmds)
+    if light != s.prefs.light {
+        let _ = ui.WindowHost.set_theme(host, if s.prefs.light { 1 } else { 0 })
+    }
+    epoch.store(s.epoch, .Release)
+    if outbox.try_recv() is .Ok(result) {
+        s.running = false
+        complete(mut s, move result, mut cmds)
+    }
+    if !s.running && std.mem.take(mut s.pending) is .Some(request) {
+        if inbox.try_send(move request).is_ok() { s.running = true }
+    }
+    if s.running && !s.pumping {
+        s.pumping = true
+        cmds.after(std.time.millis(24), .Pump)
     }
     move cmds
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+priv fn run_desktop(mut s: State) -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let sh = ui.Window.open(1120.0, 780.0, "Artery", .Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let _ = sh.set_min_size(820.0, 640.0)
+    if sh.font(ui.FACE_USER, "Bahnschrift", ui.FACE_SEMIBOLD) { s.display_face = ui.FACE_USER }
+    let host = sh.host_handle()
+    let inbox = std.sync.Channel.new<Request>(1)
+    defer std.sync.Channel.release(move inbox)
+    let outbox = std.sync.Channel.new<Completion>(1)
+    defer std.sync.Channel.release(move outbox)
+    let epoch = std.sync.Atomic.new<u64>(0)
+    let scene = ui.Scene.new<Msg>(1120.0, 780.0)
+    scope {
+        let task = fork { worker(inbox, outbox, epoch) }
+        ui.dispatch_with(mut scene, mut s, .Start, draw) { mut s, move msg, move cmds =>
+            drive(mut s, move msg, move cmds, inbox, outbox, epoch, host)
+        }
+        sh.run_with(mut scene, mut s, 16, draw) { mut s, move msg, move cmds =>
+            drive(mut s, move msg, move cmds, inbox, outbox, epoch, host)
+        }
+        epoch.store(std.u64.MAX, .Release)
+        std.sync.Channel.close(inbox)
+        std.sync.Channel.close(outbox)
+        std.tasks.Task.join_ok(move task)
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
     let s = State {}
     let args = std.os.args()
-    if args.len() == 2 && args[0] == "queue" {
-        s.queue.root = args[1].clone()
-        reload(mut s.queue) catch {
-            artery.Invalid {} => s.queue.note = "Invalid queue."
-            std.sys.IoError { kind, .. } => s.queue.note = kind.message()
-        }
-    } else if args.len() > 0 {
-        s.transfers = false
+    if args.len() == 2 && args[0] == "queue" { s.queue.root = args[1].clone() }
+    else if !args.is_empty() {
+        s.screen = .Inspector
         s.path = args[0].clone()
         if args.len() > 1 { s.file = args[1].clone() }
-        refresh(mut s)
     }
-    provide { ui.WindowHost } {
-        ui.run("Artery", 980.0, 700.0, move s, draw) { mut state, move msg, move cmds =>
-            provide { std.sys.SystemFs, std.sys.Clock.Live } { on(mut state, move msg, move cmds) }
-        }
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        run_desktop(mut s)
     }
 }

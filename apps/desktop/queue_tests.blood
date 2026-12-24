@@ -1,6 +1,13 @@
 namespace desktop
 
-test "file editor saves ranks, leaves padding skipped and rejects an empty selection" {
+priv fn finish_request(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if std.mem.take(mut s.pending) is .Some(request) {
+        let epoch = std.sync.Atomic.new<u64>(s.epoch)
+        complete(mut s, process(request, epoch), mut cmds)
+    }
+}
+
+test "desktop file editor saves ranks, leaves padding skipped and rejects an empty selection" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("details")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -9,96 +16,122 @@ test "file editor saves ranks, leaves padding skipped and rejects an empty selec
         let files = "d6:lengthi3e4:pathl1:aeed4:attr1:p6:lengthi1e4:pathl1:beed6:lengthi2e4:pathl1:cee"
         let t = artery.parse("d4:infod5:filesl${files}e4:name1:x12:piece lengthi4e6:pieces40:0123456789012345678901234567890123456789ee")?
         let id = artery.enqueue(root, t, "51401")?
-        let s = State { queue: QueueView { root: root.clone() } }
-        queue_action(mut s, "files", id)?
-        let _ = on(mut s, .CycleRank(0), ui.Cmds.new<Msg>())
-        let _ = on(mut s, .CycleRank(1), ui.Cmds.new<Msg>())
-        let _ = on(mut s, .SaveFiles, ui.Cmds.new<Msg>())
+        let s = State { queue: QueueView { root: root.clone(), active: id.clone() } }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Action("files"), mut cmds)
+        finish_request(mut s, mut cmds)
+        update(mut s, .CycleRank(0), mut cmds)
+        update(mut s, .CycleRank(1), mut cmds)
+        update(mut s, .SaveFiles, mut cmds)
+        finish_request(mut s, mut cmds)
         assert artery.priorities(root, id)? == "201"
-        let view1 = ui.View.new<Msg>(128, 980.0, 700.0)
-        draw(s, mut view1)
-        for i in [0u64, 2u64, 2u64] { let _ = on(mut s, .CycleRank(i), ui.Cmds.new<Msg>()) }
-        let _ = on(mut s, .SaveFiles, ui.Cmds.new<Msg>())
+        let v = ui.View.new<Msg>(128, 980.0, 700.0)
+        draw(s, mut v)
+        let focus = ui.Cmds.new<Msg>()
+        update(mut s, .MoveFile(.Down, 120.0, 0), mut focus)
+        assert focus.pop() is .Some(ui.Effect.Focus { key }) && key == rank_key(2)
+        for i in [0u64, 2u64, 2u64] { update(mut s, .CycleRank(i), mut cmds) }
+        update(mut s, .SaveFiles, mut cmds)
+        finish_request(mut s, mut cmds)
         assert s.queue.details.note.contains("at least one")
         assert artery.priorities(root, id)? == "201"
-        let _ = on(mut s, .CloseFiles, ui.Cmds.new<Msg>())
+        update(mut s, .CloseFiles, mut cmds)
         assert s.queue.details.id.is_empty()
     }
 }
 
-test "desktop dispatches a real queue command, samples uploads, filters rows and cancels stale refresh" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Test } {
-        let dir = std.r#test.TempDir.with_prefix("desktop")?
+test "desktop worker opens a real queue and rejects obsolete commands before writes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-worker")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.join("jobs")?
         let source = dir.join("example")?
         let path = dir.join("meta")?
         std.sys.write_text(source, "hello")?
         artery.create(source, path)?
-        let s = State { path: move path, queue: QueueView { root: root.clone(), peers: "51500" } }
-        let init = on(mut s, .Action("init", ""), ui.Cmds.new<Msg>())
-        assert init.len() == 1
-        let _ = on(mut s, .Action("settings", ""), ui.Cmds.new<Msg>())
-        assert s.queue.settings && s.queue.limit == "0"
-        let _ = on(mut s, .Limit("131072"), ui.Cmds.new<Msg>())
-        let _ = on(mut s, .Action("limit", ""), ui.Cmds.new<Msg>())
-        assert !s.queue.settings && artery.download_limit(root)? == 131072
-        let _ = on(mut s, .Action("add", ""), ui.Cmds.new<Msg>())
-        assert s.queue.visible.len() == 1
-        let id = s.queue.jobs[0].id.clone()
-        assert upload_text(s.queue.uploads[0], 0) == "Uploaded 0 bytes    ·    Ratio —"
-        std.sys.Clock.sleep(std.time.millis(1500))
-        let _ = on(mut s, .Tick(s.queue.generation), ui.Cmds.new<Msg>())
-        let upload_path = std.path.join(std.path.join(root, id), "uploaded")
-        std.sys.Fs.write_atomic(upload_path, "7")?
-        std.sys.Clock.sleep(std.time.millis(2000))
-        let _ = on(mut s, .Tick(s.queue.generation), ui.Cmds.new<Msg>())
-        assert upload_text(s.queue.uploads[0], 5) == "Uploaded 7 bytes    ·    Ratio 1.40"
-        assert s.queue.bandwidth.history[1].up == .Some(3.5)
-        std.sys.Fs.write_atomic(upload_path, "invalid")?
-        std.sys.Clock.sleep(std.time.millis(1500))
-        let _ = on(mut s, .Tick(s.queue.generation), ui.Cmds.new<Msg>())
-        assert s.queue.watching && s.queue.visible.len() == 1
-        assert upload_text(s.queue.uploads[0], 5) == "Upload data unavailable"
-        assert s.queue.bandwidth.history[2].up.is_none()
-        let _ = on(mut s, .EditLabels(0), ui.Cmds.new<Msg>())
-        let _ = on(mut s, .Tags("jazz,live"), ui.Cmds.new<Msg>())
-        let _ = on(mut s, .Action("label", id.clone()), ui.Cmds.new<Msg>())
-        let _ = on(mut s, .Search("JAZZ"), ui.Cmds.new<Msg>())
-        assert s.queue.visible.len() == 1 && s.queue.editing.is_empty()
-        let _ = on(mut s, .Action("pause", move id), ui.Cmds.new<Msg>())
-        artery.queue_tick(root)?
-        let current = s.queue.generation
-        let _ = on(mut s, .Tick(current), ui.Cmds.new<Msg>())
-        assert s.queue.jobs[0].phase == "paused"
-        let _ = on(mut s, .Filter("complete"), ui.Cmds.new<Msg>())
-        assert s.queue.visible.is_empty()
-        let _ = on(mut s, .Filter("paused"), ui.Cmds.new<Msg>())
-        let _ = on(mut s, .Search("PAYLOAD"), ui.Cmds.new<Msg>())
-        assert s.queue.visible.len() == 1
-        let view1 = ui.View.new<Msg>(128, 980.0, 700.0)
-        draw(s, mut view1)
-        let gen = s.queue.generation
-        let _ = on(mut s, .Root("another"), ui.Cmds.new<Msg>())
-        let stale = on(mut s, .Tick(gen), ui.Cmds.new<Msg>())
-        assert stale.is_empty() && s.queue.jobs.is_empty()
+        artery.queue_init(root)?
+        let inbox = std.sync.Channel.new<Request>(1)
+        defer std.sync.Channel.release(move inbox)
+        let outbox = std.sync.Channel.new<Completion>(1)
+        defer std.sync.Channel.release(move outbox)
+        let epoch = std.sync.Atomic.new<u64>(2)
+        scope {
+            let task = fork { worker(inbox, outbox, epoch) }
+            defer {
+                std.sync.Channel.close(inbox)
+                std.sync.Channel.close(outbox)
+                std.tasks.Task.join_ok(move task)
+            }
+            assert inbox.send(Request { epoch: 1, kind: .Add, root: root.clone(), path: path.clone(), value: "51500" }).is_ok()
+            let stale = outbox.recv()?
+            assert stale.epoch == 1 && stale.outcome is .Cancelled
+            assert artery.queue_list(root)?.is_empty()
+            assert inbox.send(Request { epoch: 2, kind: .Add, root: root.clone(), path: path.clone(), value: "51500" }).is_ok()
+            let result = outbox.recv()?
+            let s = State { epoch: 2, queue: QueueView { root: root.clone() } }
+            let cmds = ui.Cmds.new<Msg>()
+            complete(mut s, move result, mut cmds)
+            assert s.queue.watching && s.queue.opened
+            assert s.queue.visible.len() == 1
+            assert cmds.len() == 1
+            let id = s.queue.jobs[0].id.clone()
+            assert upload_text(s.queue.uploads[0], 0) == "Uploaded 0 bytes  ·  Ratio —"
+            update(mut s, .Select(id.clone()), mut cmds)
+            update(mut s, .EditLabels, mut cmds)
+            update(mut s, .Tags("jazz,live"), mut cmds)
+            update(mut s, .SaveLabels, mut cmds)
+            finish_request(mut s, mut cmds)
+            update(mut s, .Search("JAZZ"), mut cmds)
+            assert s.queue.visible.len() == 1 && s.queue.editing.is_empty()
+            let uploaded = std.path.join(std.path.join(root, id), "uploaded")
+            std.sys.Fs.write_atomic(uploaded, "invalid")?
+            update(mut s, .Tick(s.epoch), mut cmds)
+            finish_request(mut s, mut cmds)
+            assert upload_text(s.queue.uploads[0], 5) == "Upload data unavailable"
+            assert s.queue.visible.len() == 1
+            update(mut s, .Navigate(.Preferences), mut cmds)
+            update(mut s, .Limit("131072"), mut cmds)
+            update(mut s, .SaveLimit, mut cmds)
+            finish_request(mut s, mut cmds)
+            assert artery.download_limit(root)? == 131072
+            assert !s.queue.limit_dirty
+            let before = s.epoch
+            update(mut s, .Root("another"), mut cmds)
+            update(mut s, .Tick(before), mut cmds)
+            assert s.pending.is_none() && s.queue.jobs.is_empty()
+        }
     }
 }
 
-test "desktop filters retrying and selected transfers by phase" {
+test "desktop sorts on visible columns and selection targets only matching transfer IDs" {
     let s = State { queue: QueueView {
         jobs: [
-            artery.Status { id: "first", name: "first", phase: "retrying", revision: 0, bytes: 0, total: 5, verified: 0, pieces: 1 },
-            artery.Status { id: "second", name: "second", phase: "selected", revision: 0, bytes: 5, total: 10, verified: 1, pieces: 2 }
+            artery.Status { id: "a", name: "Zulu", phase: "retrying", revision: 0, bytes: 0, total: 5, verified: 0, pieces: 1 },
+            artery.Status { id: "b", name: "Alpha", phase: "selected", revision: 0, bytes: 5, total: 10, verified: 1, pieces: 2 },
+            artery.Status { id: "c", name: "Alpha", phase: "selected", revision: 0, bytes: 2, total: 10, verified: 0, pieces: 2 }
         ],
-        uploads: [.Some(0), .Some(5)],
-        labels: [artery.Labels {}, artery.Labels {}]
+        uploads: [.Some(0), .Some(5), .None],
+        labels: [artery.Labels {}, artery.Labels {}, artery.Labels {}]
     } }
-    provide { std.sys.Host } {
-        let _ = on(mut s, .Filter("retrying"), ui.Cmds.new<Msg>())
-        assert s.queue.visible.len() == 1 && s.queue.visible[0] == 0
-        let _ = on(mut s, .Filter("selected"), ui.Cmds.new<Msg>())
-        assert s.queue.visible.len() == 1 && s.queue.visible[0] == 1
-    }
+    let cmds = ui.Cmds.new<Msg>()
+    filter_jobs(mut s.queue)
+    assert s.queue.visible == [1u64, 2u64, 0u64]
+    update(mut s, .Sort(.Progress), mut cmds)
+    assert s.queue.visible == [0u64, 2u64, 1u64]
+    update(mut s, .Sort(.Progress), mut cmds)
+    assert s.queue.visible == [1u64, 2u64, 0u64]
+    update(mut s, .ShowColumn(.Progress, false), mut cmds)
+    assert s.queue.sort == .Name && !s.prefs.progress
+    update(mut s, .Filter("selected"), mut cmds)
+    update(mut s, .SelectAll, mut cmds)
+    assert target_ids(s.queue) == ["b", "c"]
+    update(mut s, .Move(.Last, 80.0, "b"), mut cmds)
+    assert s.queue.active == "c" && s.queue.selected.len() == 2
+    update(mut s, .Select("c"), mut cmds)
+    assert target_ids(s.queue) == ["b"]
+    update(mut s, .Filter("retrying"), mut cmds)
+    assert s.queue.visible == [0u64] && target_ids(s.queue).is_empty()
+    let v = ui.View.new<Msg>(128, 820.0, 640.0)
+    draw(s, mut v)
     assert upload_text(.Some(std.u64.MAX - 1), std.u64.MAX).ends_with("0.99")
 }

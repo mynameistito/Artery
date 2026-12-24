@@ -1,14 +1,51 @@
 namespace desktop
 
+@derive(Copy, Eq)
+priv enum Column { Name, State, Progress, Size, Category }
+
+priv fn column_title(c: Column) -> str {
+    match c {
+        .Name => "Name"
+        .State => "State"
+        .Progress => "Verified"
+        .Size => "Size"
+        .Category => "Category"
+    }
+}
+
+@derive(Copy)
+priv struct Preferences {
+    light: bool = false
+    compact: bool = false
+    phase: bool = true
+    progress: bool = true
+    size: bool = true
+    category: bool = false
+}
+
+priv fn shows(p: Preferences, c: Column) -> bool {
+    match c {
+        .Name => true
+        .State => p.phase
+        .Progress => p.progress
+        .Size => p.size
+        .Category => p.category
+    }
+}
+
+priv fn row_height(p: Preferences) -> f32 { if p.compact { 32.0 } else { 42.0 } }
+
 priv struct QueueView {
     root: str = ""
     details: Details = Details {}
     peers: str = ""
     limit: str = ""
-    settings: bool = false
+    limit_dirty: bool = false
+    limit_note: str = ""
     search: str = ""
     filter: str = ""
-    note: str = "Open a private queue directory or create a new one."
+    note: str = ""
+    read_error: str = ""
     jobs: Vec<artery.Status> = []
     labels: Vec<artery.Labels> = []
     uploads: Vec<Option<u64>> = []
@@ -17,49 +54,124 @@ priv struct QueueView {
     category: str = ""
     tags: str = ""
     visible: Vec<u64> = []
-    page: u64 = 0
+    sort: Column = .Name
+    descending: bool = false
+    offset: f32 = 0.0
+    active: str = ""
+    selecting: bool = false
+    selected: Set<str> = Set.new()
+    confirm: str = ""
     watching: bool = false
     online: bool = false
     opened: bool = false
-    generation: u64 = 0
+    show_graph: bool = true
+}
+
+priv fn find_job(q: QueueView, id: str) -> Option<u64> {
+    // Queue snapshots are ordered by identifier and never sort their records in place.
+    let low: u64 = 0
+    let high = q.jobs.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        match q.jobs[mid].id.cmp(id) {
+            .Less => low = mid + 1
+            .Greater => high = mid
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}
+
+priv fn job_match(q: QueueView, i: u64, query: str) -> bool {
+    let job = q.jobs[i]
+    if !q.filter.is_empty() && q.filter != job.phase { return false }
+    if query.is_empty() || job.id.contains(query) || std.text.ascii_lower_str(job.name).contains(query) { return true }
+    let labels = q.labels[i]
+    if std.text.ascii_lower_str(labels.category).contains(query) { return true }
+    for tag in labels.tags {
+        if std.text.ascii_lower_str(tag).contains(query) { return true }
+    }
+    false
+}
+
+priv fn fraction(job: artery.Status) -> f64 {
+    if job.total == 0 { 0.0 } else { job.bytes.to_f64() / job.total.to_f64() }
+}
+
+priv fn compare_rows(q: QueueView, a: u64, b: u64) -> Ordering {
+    let left = q.jobs[a]
+    let right = q.jobs[b]
+    let order = match q.sort {
+        .Name => left.name.cmp(right.name)
+        .State => left.phase.cmp(right.phase)
+        .Progress => {
+            let x = fraction(left)
+            let y = fraction(right)
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        .Size => left.total.cmp(right.total)
+        .Category => q.labels[a].category.cmp(q.labels[b].category)
+    }
+    if order is .Equal { return left.id.cmp(right.id) }
+    if q.descending {
+        return if order is .Less { .Greater } else { .Less }
+    }
+    order
 }
 
 priv fn filter_jobs(mut q: QueueView) {
-    q.visible.clear()
-    let query = std.text.ascii_lower_str(q.search)
+    let query = std.text.ascii_lower_str(q.search.trim())
+    let rows: Vec<u64> = []
+    let had_active = false
+    let selected = Set.new<str>()
     for i in 0..q.jobs.len() {
-        let job = q.jobs[i]
-        if !q.filter.is_empty() && q.filter != job.phase { continue }
-        if !query.is_empty() && !std.text.ascii_lower_str(job.name).contains(query) && !job.id.contains(query) {
-            let labels = q.labels[i]
-            if !std.text.ascii_lower_str(labels.category).contains(query) && !std.text.ascii_lower_str(std.text.join(labels.tags, ", ")).contains(query) { continue }
-        }
-        q.visible.push(i)
+        if !job_match(q, i, query) { continue }
+        rows.push(i)
+        let id = q.jobs[i].id
+        if id == q.active { had_active = true }
+        if q.selected.contains(id) { let _ = selected.insert(id.clone()) }
     }
-    if q.page * 12 >= q.visible.len() { q.page = 0 }
+    rows.sort_by { a, b => compare_rows(q, a, b) }
+    q.visible = move rows
+    q.selected = move selected
+    if !had_active { q.active = "" }
 }
 
-priv fn reload(mut q: QueueView) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
-    artery.check_root(q.root)?
-    let jobs = artery.queue_list(q.root)?
-    q.online = artery.running(q.root)?
+priv fn display_order(mut q: QueueView, c: Column) {
+    q.descending = q.sort == c && !q.descending
+    q.sort = c
+    q.offset = 0.0
+    filter_jobs(mut q)
+}
+
+priv fn filter_changed(mut q: QueueView) {
+    q.offset = 0.0
+    q.active = ""
+    q.selected.clear()
+    q.editing = ""
+    q.confirm = ""
+    filter_jobs(mut q)
+}
+
+priv fn apply_snapshot(mut q: QueueView, move snapshot: Snapshot) {
+    sample_bandwidth(mut q.bandwidth, snapshot.jobs, snapshot.uploads, snapshot.at)
+    q.jobs = move snapshot.jobs
+    q.labels = move snapshot.labels
+    q.uploads = move snapshot.uploads
+    q.online = snapshot.online
     q.opened = true
-    let labels: Vec<artery.Labels> = []
-    let uploads: Vec<Option<u64>> = []
-    for job in jobs {
-        labels.push(artery.labels(q.root, job.id)?)
-        let uploaded: Option<u64> = try artery.uploaded(q.root, job.id)
-        uploads.push(move uploaded)
+    q.read_error = ""
+    if !q.limit_dirty {
+        q.limit = if snapshot.limit is .Some(limit) { "$limit" } else { "" }
     }
-    q.labels = move labels
-    q.uploads = move uploads
-    q.jobs = move jobs
+    if find_job(q, q.editing).is_none() { q.editing = "" }
+    if find_job(q, q.confirm).is_none() { q.confirm = "" }
     filter_jobs(mut q)
 }
 
 priv fn upload_text(uploaded: Option<u64>, downloaded: u64) -> str {
     let .Some(bytes) = uploaded else { return "Upload data unavailable" }
-    let prefix = "Uploaded $bytes bytes    ·    Ratio"
+    let prefix = "Uploaded $bytes bytes  ·  Ratio"
     if downloaded == 0 { return "$prefix —" }
     let whole = bytes / downloaded
     let remainder = bytes % downloaded
@@ -72,140 +184,4 @@ priv fn upload_text(uploaded: Option<u64>, downloaded: u64) -> str {
     }
     let padding = if fraction < 10 { "0" } else { "" }
     "$prefix $whole.$padding$fraction"
-}
-
-priv fn queue_action(mut s: State, action: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
-    if action == "files" {
-        s.queue.details = open_details(s.queue.root, id)?
-        return
-    }
-    if action == "init" { artery.queue_init(s.queue.root)? }
-    if action == "settings" {
-        artery.check_root(s.queue.root)?
-        s.queue.limit = "${artery.download_limit(s.queue.root)?}"
-        s.queue.settings = !s.queue.settings
-        return
-    }
-    if action == "limit" {
-        if (try artery.rate_limit(s.queue.limit)).is_err() {
-            s.queue.note = "Enter 0 for unlimited or 32,768 to 1,099,511,627,776 bytes/s without commas."
-            return
-        }
-        artery.set_download_limit(s.queue.root, s.queue.limit)?
-        s.queue.settings = false
-        s.queue.note = "Download limit saved. It applies on the next start or resume."
-        return
-    }
-    if action == "add" {
-        let t = artery.load(s.path)?
-        let _ = artery.enqueue(s.queue.root, t, s.queue.peers)?
-    }
-    if action == "label" {
-        artery.set_labels(s.queue.root, id, artery.LabelInput { category: s.queue.category.clone(), tags: s.queue.tags.clone() })?
-        s.queue.editing = ""
-    } else if !id.is_empty() { artery.control(s.queue.root, id, action)? }
-    reload(mut s.queue)?
-    if action == "tick" || !s.queue.watching {
-        sample_bandwidth(mut s.queue.bandwidth, s.queue.jobs, s.queue.uploads, std.sys.Clock.now())
-    }
-    if action == "label" { s.queue.note = "Category and tags saved." }
-    else if action != "tick" {
-        s.queue.note = if id.is_empty() { "Showing saved progress. Run arteryd queue with this directory to process jobs." } else { "Request saved. The daemon will apply it at the next checkpoint." }
-    }
-}
-
-priv fn dispatch_queue(mut s: State, action: str, id: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
-    queue_action(mut s, action, id) catch {
-        artery.Invalid {} => { s.queue.note = "Check the queue, torrent and peer addresses."; s.queue.watching = false; s.queue.bandwidth = Bandwidth {}; return }
-        std.sys.IoError { kind, .. } => { s.queue.note = kind.message(); s.queue.watching = false; s.queue.bandwidth = Bandwidth {}; return }
-    }
-    if !s.queue.watching || action == "tick" {
-        s.queue.watching = true
-        s.queue.generation += 1
-        cmds.after(std.time.millis(1500), .Tick(s.queue.generation))
-    }
-}
-
-priv fn draw_queue(s: State, mut v: ui.View<Msg>, t: ui.Theme, input: ui.StyleId, body: ui.StyleId, label: ui.StyleId) {
-    let q = s.queue
-    let action = v.style(ui.Style { bg: .Some(t.accent), radius: 6.0, color: .Some(t.bg), pad: ui.Insets.all(9.0) })
-    if !q.details.id.is_empty() {
-        draw_details(q.details, mut v, body, label, action)
-        return
-    }
-    let line = v.style(ui.Style { bg: .Some(t.border) })
-    let field = ui.FieldSpec { w: .Fill, h: .Fixed(40.0), style: input }
-    v.row("queue-controls", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        v.field("root-dir", "Queue directory", q.root, field) { move value => .Root(move value) }
-        if q.opened { v.text("daemon-state", if q.online { "Daemon running" } else { "Daemon stopped" }, label) }
-        v.button("init", "New queue", .Action("init", ""))
-        v.button("open", "Open", .Action("open", ""))
-        v.button("settings", if q.settings { "Cancel" } else { "Bandwidth" }, .Action("settings", ""))
-    }
-    if q.settings {
-        v.row("speed", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            v.text("speed-label", "Download bytes/s    ·    0 for unlimited", body)
-            v.field("speed-limit", "Bytes per second", q.limit, field) { move value => .Limit(move value) }
-            v.button("speed-save", "Save limit", .Action("limit", ""))
-        }
-    }
-    v.row("add-row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        v.field("metadata", "Torrent path", s.path, field) { move value => .Path(move value) }
-        v.field("peers", "Peer IP:port or local port", q.peers, field) { move value => .Peers(move value) }
-        v.button_styled("add", "Add transfer", action, .Action("add", ""))
-    }
-    v.text("note", q.note, label)
-    if q.opened { draw_bandwidth(q.bandwidth, mut v, t, body) }
-    v.rect("separator", ui.Box { h: .Fixed(1.0), style: line })
-    v.row("filters", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        for name in ["", "downloading", "retrying", "paused", "selected", "complete", "error"] {
-            let title = if name.is_empty() { "All" } else { name.clone() }
-            if name == q.filter { v.button_styled("filter-$name", title, action, .Filter(name.clone())) }
-            else { v.button("filter-$name", title, .Filter(name.clone())) }
-        }
-        v.field("search", "Name, hash, category or tag", q.search, field) { move value => .Search(move value) }
-    }
-    let end = std.num.min(q.page * 12 + 12, q.visible.len())
-    v.scroll("transfers", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
-        if q.visible.is_empty() { v.text("empty", "No matching transfers", label) }
-        for i in (q.page * 12)..end {
-            let job = q.jobs[q.visible[i]]
-            let percent = if job.total == 0 { 0 } else { job.bytes * 100 / job.total }
-            v.col("job-${job.id}", ui.Box { gap: 6.0 }) { mut v =>
-                v.row("job-head-$i", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    v.text_box("name-$i", job.name, .Fill, .Hug, body)
-                    v.text("phase-$i", "${job.phase}   $percent%", body)
-                    if job.phase == "downloading" || job.phase == "queued" || job.phase == "checking" || job.phase == "retrying" {
-                        v.button("pause-$i", "Pause", .Action("pause", job.id.clone()))
-                    } else if job.phase != "complete" {
-                        v.button("resume-$i", "Resume", .Action("resume", job.id.clone()))
-                    }
-                    v.button("files-$i", "Files", .Action("files", job.id.clone()))
-                    v.button("labels-$i", "Labels", .EditLabels(q.visible[i]))
-                    v.button("check-$i", "Recheck", .Action("recheck", job.id.clone()))
-                    v.button("remove-$i", "Remove", .Action("remove", job.id.clone()))
-                }
-                v.text("progress-$i", "${job.bytes} / ${job.total} bytes    ·    ${job.verified} / ${job.pieces} pieces    ·    ${job.id}", label)
-                v.text("upload-$i", upload_text(q.uploads[q.visible[i]], job.bytes), label)
-                let labels = q.labels[q.visible[i]]
-                if q.editing == job.id {
-                    v.row("edit-$i", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                        v.field("category", "Category", q.category, field) { move value => .Category(move value) }
-                        v.field("tags", "Comma-separated tags", q.tags, field) { move value => .Tags(move value) }
-                        v.button("save-labels", "Save", .Action("label", job.id.clone()))
-                        v.button("cancel-labels", "Cancel", .CancelLabels)
-                    }
-                } else if !labels.category.is_empty() || !labels.tags.is_empty() {
-                    v.text("labels-text-$i", "${labels.category}   ${std.text.join(labels.tags, ", ")}", label)
-                }
-                v.rect("line-$i", ui.Box { h: .Fixed(1.0), style: line })
-            }
-        }
-    }
-    v.row("pages", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        v.text("total", "${q.visible.len()} matches   /   ${q.jobs.len()} transfers", label)
-        v.space()
-        if q.page > 0 { v.button("prev", "Previous", .Previous) }
-        if end < q.visible.len() { v.button("next", "Next", .Next) }
-    }
 }
