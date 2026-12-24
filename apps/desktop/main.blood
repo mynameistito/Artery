@@ -1,20 +1,22 @@
 namespace desktop
 
 @derive(Copy, Eq)
-priv enum Screen { Transfers, Inspector, Preferences }
+priv enum Screen { Transfers, Inspector, Preferences, Activity }
 
 priv enum Msg {
     Start, Pump, Tick(u64), Navigate(Screen), Theme(bool), Density(bool), ShowColumn(Column, bool), Graph(bool),
     BackFromPreferences, ResetPreferences, RetryPreferences, Notify(bool),
     Path(str), File(str), Inspect, CancelInspect, Root(str), Peers(str), Search(str), Filter(str), Limit(str),
-    Open, Create, Add, Action(str), SaveLimit, NetworkTab, CloseFiles, SaveFiles, CycleRank(u64), Sort(Column), Select(str),
+    Open, Create, Add, Action(str), SaveLimit, DetailsTab(DetailTab), CloseFiles, SaveFiles, CycleRank(u64), Sort(Column), Select(str),
     SelectMode, SelectAll, ClearSelection, Move(MoveRow, f32, str), MoveFile(MoveRow, f32, u64),
-    ScrollRows(bool, f32, f32), ScrollTo(bool, f32, f32),
+    ScrollRows(ScrollList, f32, f32), ScrollTo(ScrollList, f32, f32),
+    RefreshHistory, SelectEvent(u64), MoveEvent(MoveRow, f32, u64),
     EditLabels, Category(str), Tags(str), SaveLabels, CancelLabels, Remove, ConfirmRemove, CancelRemove, FocusSearch
 }
 
 priv struct State {
     queue: QueueView = QueueView {}
+    history: History = History {}
     prefs: Preferences = Preferences {}
     pref_dir: str = ""
     pref_write: PreferenceWrite = PreferenceWrite {}
@@ -61,8 +63,13 @@ priv fn request_inspection(mut s: State) {
     submit(mut s, Request { epoch: 0, kind: .Inspect, path: s.path.clone(), value: s.file.clone() })
 }
 
+priv fn request_history(mut s: State) {
+    if s.screen != .Activity || !s.queue.opened || busy(s) { return }
+    submit(mut s, Request { epoch: 0, kind: .History, root: s.queue.root.clone(), after: s.history.cursor })
+}
+
 priv fn schedule_refresh(s: State, mut cmds: ui.Cmds<Msg>) {
-    if s.queue.watching && s.screen == .Transfers {
+    if (s.queue.watching && s.screen == .Transfers) || (s.queue.opened && s.screen == .Activity) {
         cmds.after(std.time.millis(1500), .Tick(s.epoch))
     }
 }
@@ -90,6 +97,7 @@ priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) 
         }
         .Inspect(report) => s.inspection = move report
         .Files(details) => s.queue.details = move details
+        .History(page) => apply_history(mut s.history, move page, history_row(s.prefs))
         .Saved(note) => {
             if result.kind == .Limit {
                 s.queue.limit_dirty = false
@@ -98,6 +106,7 @@ priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) 
         }
         .Error(note) => {
             if result.kind == .Priorities { s.queue.details.note = move note }
+            else if result.kind == .History { s.history.error = move note }
             else if result.kind == .Limit { s.queue.limit_note = move note }
             else if result.kind == .Refresh || result.kind == .Open { s.queue.read_error = move note }
             else { s.queue.note = move note }
@@ -117,16 +126,24 @@ priv fn navigate(mut s: State, screen: Screen, mut cmds: ui.Cmds<Msg>) {
     if s.active_work is .Some(kind) && kind == .Inspect {
         s.inspection = Inspection { status: "Verification cancelled." }
         cancel(mut s)
-    } else if s.active_work is .Some(kind) && kind == .Refresh {
+    } else if s.active_work is .Some(kind) && (kind == .Refresh || kind == .History) {
         cancel(mut s)
     }
     s.screen = screen
     if screen == .Preferences {
         s.prefs_back = previous
         cmds.focus(ui.key("app").child("preferences").child("appearance").child("theme").child(if s.prefs.light { "light" } else { "dark" }))
-    } else if previous == .Preferences {
+    } else if screen == .Activity {
+        request_history(mut s)
+        cmds.focus(ui.key("app").child("nav").child("activity"))
+    } else if previous == .Preferences || previous == .Activity {
         if screen == .Transfers && !s.queue.details.id.is_empty() {
-            cmds.focus(ui.key("app").child("details").child("heading").child("tab"))
+            let key = match s.queue.details.tab {
+                .Files => "files"
+                .Network => "network"
+                .Trackers => "trackers"
+            }
+            cmds.focus(ui.key("app").child("details").child("tabs").child(key))
         } else { cmds.focus(ui.key("app").child("nav").child(if screen == .Transfers { "transfers" } else { "inspector" })) }
     }
     if screen == .Transfers && s.queue.watching { queue_request(mut s, .Refresh) }
@@ -191,7 +208,10 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Pump => s.pumping = false
         .Tick(epoch) => {
-            if epoch == s.epoch && s.queue.watching && s.screen == .Transfers { queue_request(mut s, .Refresh) }
+            if epoch == s.epoch {
+                if s.screen == .Activity { request_history(mut s) }
+                if s.queue.watching && s.screen == .Transfers { queue_request(mut s, .Refresh) }
+            }
         }
         .Navigate(screen) => navigate(mut s, screen, mut cmds)
         .BackFromPreferences => {
@@ -208,6 +228,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Density(compact) => {
             s.prefs.compact = compact
             s.queue.offset = 0.0
+            s.history.offset = 0.0
         }
         .ShowColumn(column, show) => {
             match column {
@@ -248,6 +269,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.queue.root == path { return }
             cancel(mut s)
             s.queue = QueueView { root: move path, show_graph: s.prefs.show_graph, sort: s.prefs.sort, descending: s.prefs.descending }
+            s.history = History {}
         }
         .Peers(value) => s.queue.peers = move value
         .Search(value) => { s.queue.search = move value; filter_changed(mut s.queue) }
@@ -274,7 +296,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 submit(mut s, Request { epoch: 0, kind: .Limit, root: s.queue.root.clone(), value: s.queue.limit.clone() })
             }
         }
-        .NetworkTab => s.queue.details.network = !s.queue.details.network
+        .DetailsTab(tab) => s.queue.details.tab = tab
         .CloseFiles => {
             if s.active_work is .Some(kind) && kind == .Priorities {
                 cancel(mut s)
@@ -319,19 +341,25 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ClearSelection => s.queue.selected.clear()
         .Move(direction, height, from) => keyboard_move(mut s.queue, direction, height, row_height(s.prefs), from, mut cmds)
         .MoveFile(direction, height, from) => move_file_focus(mut s.queue.details, direction, height, from, mut cmds)
-        .ScrollRows(files, dy, height) => {
-            if files {
-                let start = clamp_offset(s.queue.details.offset, s.queue.details.files.len(), FILE_ROW, height)
-                s.queue.details.offset = clamp_offset(start + dy, s.queue.details.files.len(), FILE_ROW, height)
-            } else {
-                let row = row_height(s.prefs)
-                let start = clamp_offset(s.queue.offset, s.queue.visible.len(), row, height)
-                s.queue.offset = clamp_offset(start + dy, s.queue.visible.len(), row, height)
+        .RefreshHistory => request_history(mut s)
+        .SelectEvent(sequence) => {
+            s.history.selected = sequence
+            cmds.focus(event_key(sequence))
+        }
+        .MoveEvent(direction, height, from) => move_event(mut s.history, direction, height, history_row(s.prefs), from, mut cmds)
+        .ScrollRows(list, dy, height) => {
+            match list {
+                .Files => s.queue.details.offset = scroll_by(s.queue.details.offset, dy, s.queue.details.files.len(), FILE_ROW, height)
+                .Transfers => s.queue.offset = scroll_by(s.queue.offset, dy, s.queue.visible.len(), row_height(s.prefs), height)
+                .Activity => s.history.offset = scroll_by(s.history.offset, dy, s.history.events.len(), history_row(s.prefs), height)
             }
         }
-        .ScrollTo(files, ratio, height) => {
-            if files { s.queue.details.offset = ratio * scroll_end(s.queue.details.files.len(), FILE_ROW, height) }
-            else { s.queue.offset = ratio * scroll_end(s.queue.visible.len(), row_height(s.prefs), height) }
+        .ScrollTo(list, ratio, height) => {
+            match list {
+                .Files => s.queue.details.offset = ratio * scroll_end(s.queue.details.files.len(), FILE_ROW, height)
+                .Transfers => s.queue.offset = ratio * scroll_end(s.queue.visible.len(), row_height(s.prefs), height)
+                .Activity => s.history.offset = ratio * scroll_end(s.history.events.len(), history_row(s.prefs), height)
+            }
         }
         .EditLabels => {
             if !busy(s) && find_job(s.queue, s.queue.active) is .Some(i) {

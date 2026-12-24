@@ -16,6 +16,10 @@ Click a column heading to sort and click again to reverse the order. The name co
 
 Open **Files** and select **Peers and pieces** for current download inventories and availability across up to 16 ranges. The tab keeps pending priority edits. Configured endpoints are shown separately. Changing views or closing the desktop leaves the daemon running.
 
+Select **Trackers** in the transfer details to see the torrent’s saved tracker tiers. The standalone **Inspector** also shows tiers from the selected torrent file, including the private flag. Tracker addresses show the scheme, host and explicit port. Announce activity is unavailable in these views. [Tracker inspection](protocol/inspection.md)
+
+Open **Activity** after opening a queue. The newest events appear first, and up to 128 events are kept in the view. Select an event for its timestamp, transfer ID, revision and verified bytes. Use the wheel or scrollbar, or focus an event and use the arrow keys, Page Up, Page Down, Home and End. Activity refreshes while open. Use **Refresh history** to retry a failed read. The view keeps its last readable entries during an error and reports when the queue replaces or drops history.
+
 **Preferences** saves the theme, row density, visible columns, sort order and bandwidth graph setting for the current user. Changes apply immediately across queues. **Restore defaults** returns to dark mode, comfortable rows, name order and the default columns. Short windows give the transfer list priority over the graph. The queue bandwidth limit stays with the queue and applies on the next start or resume. **Show transfer completion notices** reports new completions in the Transfers status line and sends an accessibility announcement where supported.
 
 Preferences live in `Artery/desktop-preferences` under `%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS, and `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file contains display choices and the notification toggle. Queue paths, torrent paths, peer addresses, transfer labels, search text and credentials are never saved in it. A missing file uses defaults. An unreadable file also uses defaults and reports the issue in Preferences. Saving replaces the file atomically, with the last save taking precedence when multiple windows use the same profile.
@@ -24,11 +28,11 @@ Enter or paste paths into the queue and inspector fields. The pinned Blood compi
 
 | Shortcut on Windows | Action |
 | --- | --- |
-| Ctrl+1 / Ctrl+2 / Ctrl+, | Transfers / Inspector / Preferences |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+, | Transfers / Inspector / Activity / Preferences |
 | Ctrl+F | Focus transfer search |
-| Ctrl+R | Refresh the queue |
+| Ctrl+R | Refresh the queue or activity history |
 | Ctrl+A with a transfer row focused | Select all matching transfers |
-| Escape in Preferences or the file view | Return to the previous view |
+| Escape in Preferences, Activity or transfer details | Return to the previous view |
 
 On macOS, use Command in place of Ctrl.
 
@@ -38,7 +42,7 @@ On macOS, use Command in place of Ctrl.
 
 Build `blood build frames.main --dev -o frames.exe` separately from the application. Run `./frames.exe` for an isolated temporary queue, or run `./frames.exe QUEUE ID` against a synthetic queue with that ID in the initial viewport. Pass a new, empty directory as a third argument to retain the three queue BMP frames. These capture file names, paths and peer information. Keep captures private.
 
-The checker uses Blood's native offscreen window, host text and GPU readback. It checks pixel variation, activates a row and peer tab with keyboard events, and requires different frames for the overview, files and peer views. It exercises Tab, Enter and Escape in Preferences, clicks the bandwidth graph toggle, reloads preferences from an isolated file and checks that a file priority control fits at 760 × 580. It exits nonzero if the graphics host is unavailable. An earlier run on Windows 11 during an authenticated daemon transfer showed one peer advertising all 17 pieces. The 4,194,317-byte payload matched its source after completion.
+The checker uses Blood's native offscreen window, host text and GPU readback. It checks pixel variation, activates the peer and tracker tabs, and compares the resulting frames. It opens Activity with the keyboard, checks its loaded frame and exercises refresh and keyboard jumps using an isolated journal. It exercises Tab, Enter and Escape in Preferences, clicks the bandwidth graph toggle, reloads preferences from an isolated file and checks that a file priority control fits at 760 × 580. It exits nonzero if the graphics host is unavailable. An earlier run on Windows 11 during an authenticated daemon transfer showed one peer advertising all 17 pieces. The 4,194,317-byte payload matched its source after completion.
 
 ## Verification
 
