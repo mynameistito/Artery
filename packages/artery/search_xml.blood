@@ -1,0 +1,135 @@
+namespace artery
+
+priv const TORZNAB_NS: str = "http://torznab.com/schemas/2015/feed"
+
+priv struct SearchTopics {
+    v1: str = ""
+    v2: str = ""
+}
+
+priv struct SearchItem {
+    text: str = ""
+    hashes: SearchTopics = SearchTopics {}
+    conflict: bool = false
+    restricted: bool = false
+    size_bytes: Option<u64> = .None
+    seeders: Option<u64> = .None
+}
+
+priv struct SearchHit {
+    hashes: SearchTopics
+    result: SearchResult
+}
+
+priv fn search_overlap(first: SearchTopics, next: SearchTopics) -> bool {
+    (!first.v1.is_empty() && first.v1 == next.v1) || (!first.v2.is_empty() && first.v2 == next.v2)
+}
+
+priv fn search_candidate(mut item: SearchItem, uri: str) {
+    let candidate: Option<(str, str)> = try topics(uri.trim())
+    let .Some((v1, v2)) = candidate else { return }
+    let next = SearchTopics { v1: move v1, v2: move v2 }
+    let known = item.hashes
+    if (!known.v1.is_empty() || !known.v2.is_empty()) && (
+        !search_overlap(known, next) ||
+        (!known.v1.is_empty() && !next.v1.is_empty() && known.v1 != next.v1) ||
+        (!known.v2.is_empty() && !next.v2.is_empty() && known.v2 != next.v2)
+    ) {
+        item.conflict = true
+        return
+    }
+    if item.hashes.v1.is_empty() { item.hashes.v1 = next.v1.clone() }
+    if item.hashes.v2.is_empty() { item.hashes.v2 = next.v2.clone() }
+}
+
+priv fn search_number(value: str) -> Option<u64> {
+    if value.is_empty() || value.len() > 20 { return .None }
+    for b in std.bytes.of_str(value) { if !feed_ascii_digit(b) { return .None } }
+    try std.num.parse_u64(value)
+}
+
+priv fn search_torznab_attr(state: FeedXml, tag: FeedTag) -> bool {
+    let colon = tag.name.find(":") ?? tag.name.len()
+    if colon == tag.name.len() || tag.name[colon + 1..tag.name.len()] != "attr" { return false }
+    let key = "xmlns:${tag.name[0..colon]}"
+    if feed_attr(tag, key) is .Some(uri) { return uri == TORZNAB_NS }
+    let index = state.stack.len()
+    while index > 0 {
+        index -= 1
+        for attr in state.stack[index].namespaces {
+            if attr.name == key { return attr.value == TORZNAB_NS }
+        }
+    }
+    false
+}
+
+priv fn search_child(mut state: FeedXml, name: str, tag: FeedTag) -> FeedElement {
+    if name == "link" { return .SearchLink }
+    if name == "size" { return .SearchSize }
+    if name == "enclosure" {
+        search_candidate(mut state.search_item, feed_attr(tag, "url") ?? "")
+    } else if search_torznab_attr(state, tag) {
+        let field = feed_attr(tag, "name") ?? ""
+        let value = feed_attr(tag, "value") ?? ""
+        if field == "magneturl" { search_candidate(mut state.search_item, value) }
+        if field == "seeders" { state.search_item.seeders = search_number(value) }
+        if field == "size" { state.search_item.size_bytes = search_number(value) }
+        if field == "private" && value != "0" && !std.text.eq_ignore_ascii_case(value, "false") {
+            state.search_item.restricted = true
+        }
+    }
+    .Other
+}
+
+priv fn search_finish_text(mut state: FeedXml, kind: FeedElement) {
+    let text = state.search_item.text.trim()
+    state.search_item.text = ""
+    if kind is .SearchLink { search_candidate(mut state.search_item, text) }
+    else if state.search_item.size_bytes.is_none() { state.search_item.size_bytes = search_number(text) }
+}
+
+priv fn search_magnet(hashes: SearchTopics) -> str {
+    let uri = "magnet:?"
+    if !hashes.v1.is_empty() { uri.push("xt=urn:btih:${hashes.v1}") }
+    if !hashes.v2.is_empty() {
+        if !hashes.v1.is_empty() { uri.push("&") }
+        uri.push("xt=urn:btmh:1220${hashes.v2}")
+    }
+    uri
+}
+
+priv fn search_finish_item(mut state: FeedXml) {
+    let item = std.mem.replace(mut state.search_item, SearchItem {})
+    if item.conflict || item.restricted || (item.hashes.v1.is_empty() && item.hashes.v2.is_empty()) ||
+        state.item.title.is_empty() || !search_display_safe(state.item.title) { return }
+    let result = SearchResult {
+        title: state.item.title.clone(),
+        magnet: search_magnet(item.hashes),
+        size_bytes: item.size_bytes,
+        seeders: item.seeders,
+    }
+    state.search_hits.push(SearchHit { hashes: move item.hashes, result: move result })
+}
+
+pub fn parse_search_results(body: [u8]) -> Vec<SearchResult> fails { Invalid } {
+    let parsed = parse_feed_xml(body, true)?
+    let hits = parsed.search_hits
+    let groups: Vec<u64> = []
+    for i in 0..hits.len() { groups.push(i) }
+    // A hybrid can connect two earlier rows that each carried only one identity.
+    for i in 0..hits.len() {
+        for j in 0..i {
+            if !search_overlap(hits[i].hashes, hits[j].hashes) || groups[i] == groups[j] { continue }
+            let first = std.num.min(groups[i], groups[j])
+            let other = std.num.max(groups[i], groups[j])
+            for group in mut groups {
+                if group == other { group = first }
+            }
+        }
+    }
+    let results: Vec<SearchResult> = []
+    for i in 0..hits.len() {
+        if groups[i] == i { results.push(hits[i].result.clone()) }
+    }
+    results
+}
