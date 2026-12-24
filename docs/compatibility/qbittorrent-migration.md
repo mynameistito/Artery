@@ -1,0 +1,105 @@
+# qBittorrent backup migration on WSL2
+
+Use the [offline migration instructions](../../tools/migrate/README.md) for
+operator steps. This run used qBittorrent-nox 5.1.4 (`5.1.4-dmo1`) with
+libtorrent 2.0.12.0, Ubuntu 26.04.1 LTS x86_64 and WSL2 kernel
+`6.18.58.1-microsoft-standard-WSL2`. The compiler was Blood 0.0.22
+(`#22a8a91f`), store `#97d9c993`, with Clang 21.1.8. The peer and Linux
+runtime libraries came from the existing
+[performance cache](../performance/wsl2-x86_64.md). The SHA-256 of
+`qbittorrent-nox_5.1.4-dmo1_amd64.deb` was
+`2fabda27ab42ad61c8064c923c59d702a4178165973e384a789ffe59ea0a8541`.
+
+The driver launches qBittorrent only after checking that it is PID 1 in
+a root-mapped user namespace, that `lo` is the only interface and that the
+IPv4 and IPv6 main routing tables are empty. Each storage format uses
+its own temporary HOME and XDG directories. Both use the same synthetic
+torrents. The clients bind to loopback and have DHT, PeX, local discovery
+and UPnP disabled.
+
+## Reproduce
+
+Run these commands from a Linux checkout. Set `qbit` to the absolute path
+of the cached qBittorrent-nox binary and export the corresponding
+`LD_LIBRARY_PATH` and `QT_PLUGIN_PATH` from the performance run. The driver
+uses the existing system `curl` as its WebUI HTTP transport.
+
+```sh
+export BLOOD_JOBS=2 BLOOD_THREADS=1
+out=$(mktemp -d)
+mkdir "$out/source"
+git archive HEAD | tar -x -C "$out/source"
+cd "$out/source"
+blood pkg fetch
+blood build bt.main --dev -o "$out/bt"
+blood build migrate.main --dev -o "$out/artery-migrate"
+sed -i 's|"tools/migrate",|"tools/migrate", "tools/migrate/verify",|' workspace.blood
+blood build migration_verify.main --dev -o "$out/verify"
+trial=$(mktemp -d "$out/trial.XXXXXX")
+timeout 140s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
+  "$out/verify" "$out/bt" "$out/artery-migrate" "$qbit" "$trial"
+```
+
+The fixture package is registered only in the scratch workspace. This
+keeps its process-launch capability outside the importer package.
+
+## Coverage
+
+- A clean WebUI shutdown and process exit precede copying both backups.
+  qBittorrent writes schema v8 to `torrents.db` at the root of its XDG data
+  profile and writes legacy files under `BT_backup`. The original importer
+  refused the v8 database before adding any jobs. Version 8 has the same
+  fields used by migration, with the v10 `comment` and `share_limits_mode`
+  columns absent.
+- Each backup contains a complete v1 torrent, a stopped two-file v1
+  torrent, an incomplete v1 torrent and a complete hybrid torrent. The
+  selected-files job uses category `Local/Fixture`, tags `one` and `two`,
+  sequential selection and Artery ranks `20` from source ranks 7 and 0.
+- The driver checks that both formats start paused with empty payloads,
+  that a second import leaves the same records in place, and that the
+  original and cold backup files retain identical bytes. It prints
+  SHA-256 digests for the copied inputs.
+- The INI run exercises primary and explicitly selected alternate rates
+  of 65,536 and 131,072 bytes/s. The source also has a 98,304 bytes/s upload
+  setting. Artery's INI command applies a single static download cap.
+- The driver adopts complete v1 and hybrid payloads, compares queue bytes,
+  and independently rechecks the queue metainfo and payload with the CLI.
+  It submits a damaged two-piece image for the incomplete job and checks
+  that only the intact piece is adopted. The driver waits for a separate
+  Artery seed session to report readiness, then resumes the job over
+  loopback TCP. It checks the seeder's byte count, compares the received
+  payload and runs another CLI recheck.
+
+## Results
+
+Two consecutive runs completed in separate namespaces. In each run, both
+imports reported `{"added":4,"existing":0,"rejected":0}` and their repeats
+reported `{"added":0,"existing":4,"rejected":0}`. qBittorrent reported
+`stalledUP`, `stoppedDL`, `stalledDL`, and `stalledUP` for the four
+fixtures in each profile. The independent rechecks matched these payloads
+in both Artery queues.
+
+| Payload | Verified bytes | SHA-256 |
+| --- | ---: | --- |
+| Complete v1 | 262,152 | `0ea00c1d8decbfda937403aa6b1fd318a2ea645d8b7d0ea81bf4ab873bfda80d` |
+| Complete hybrid | 262,150 | `0c4e996a6209782eb702a3069794dc19f2de0323a1777984f9b2cc187611dda3` |
+| Completed over loopback | 262,151 | `0d51d2161eee1025e5c228e3490e801323754f5e3d7f83fdc2822977eebac78a` |
+
+For each loopback completion, adoption verified the first 262,144 bytes
+and the peer supplied the final 7 bytes. The queue runner and seeder both
+exited successfully. A pilot using a one-shot seeder stalled after
+adoption. The two reported runs used a seed session and waited for its
+listener before starting the runner.
+
+The SQLite database and all nine legacy backup entries, including the
+queue order file, matched their original and pre-import copies byte for
+byte. Both configuration files passed the same check. The final trial's
+database SHA-256 was
+`d7751d9ebe67e071357548a06ebcfd017609545deb81e0ab57e6e58fd5f166d4`.
+The legacy queue order file's SHA-256 was
+`472c82d570b23005eaf6ccf521edf4640e636b043f070f09488c305a7214780e`.
+The database and resume file digests vary with profile paths and timestamps.
+
+The real-client run covers one qBittorrent build, schema v8 and trackerless
+v1 and hybrid torrents. Schema v10 is covered by Blood-generated database
+tests. Magnet-only and v2-only backups remain unverified against a real client.

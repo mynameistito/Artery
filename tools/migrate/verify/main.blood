@@ -1,0 +1,357 @@
+namespace migration_verify
+
+priv const WEB: str = "http://127.0.0.1:49372"
+priv const PEER: str = "49371"
+priv const SEED: u16 = 49370
+priv struct Failed { message: str }
+
+priv fn require(ok: bool, message: str) fails { Failed } {
+    if !ok { fail Failed { message: message.clone() } }
+}
+
+priv fn output(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn command(program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 30_000_000_000
+    cmd
+}
+
+priv fn run(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail Failed { message: "${cmd.program} ${cmd.args}: ${output.stdout} ${output.stderr}" }
+        _ => ?
+    }
+    result.stdout
+}
+
+priv fn isolated() needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError, std.Malformed } {
+    require(std.os.linux() && std.sys.Fs.read_text("/proc/self/stat")?.starts_with("1 ("), "Requires Linux PID 1 in a fresh namespace")?
+    let map = std.sys.Fs.read_text("/proc/self/uid_map")?.trim()
+    require(map.starts_with("0 ") && map.ends_with(" 1") && map.lines().len() == 1, "Requires a root-mapped user namespace")?
+    let _ = run(command("/usr/sbin/ip", ["link", "set", "lo", "up"]))?
+    let links = run(command("/usr/sbin/ip", ["-o", "link", "show"]))?.trim().lines()
+    require(links.len() == 1 && links[0].starts_with("1: lo: <LOOPBACK,UP,"), "Expected only an active loopback interface")?
+    for family in ["-4", "-6"] {
+        let routes = run(command("/usr/sbin/ip", [family.clone(), "route", "show", "table", "main"]))?
+        require(routes.trim().is_empty(), "Unexpected main route")?
+    }
+}
+
+priv fn launch(cmd: std.sys.Command, capture: bool = false) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: if capture { .Capture } else { .Null },
+        stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+priv fn api(action: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = command("/usr/bin/curl", ["--disable", "--noproxy", "*", "--silent", "--fail", "--max-time", "2",
+        "--referer", "$WEB/", "$WEB/api/v2/$action"])
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd
+}
+
+priv fn wait_api() -> str needs { std.sys.Host } fails { Failed } {
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 15_000_000_000 {
+        let result: Option<str> = try run(api("app/version", []))
+        if result is .Some(version) { return version }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail Failed { message: "qBittorrent WebUI did not start" }
+}
+
+priv struct Fixture {
+    torrent: str,
+    id: str,
+    qbit_id: str,
+    image: str,
+    dir: str,
+}
+
+@derive(Copy)
+priv enum FixtureKind { Single, Tree, Hybrid }
+
+priv fn fixture(bt: str, root: str, name: str, kind: FixtureKind) -> Fixture needs { std.sys.Host } fails { Failed, std.sys.IoError, artery.Invalid } {
+    let dir = "$root/$name"
+    std.sys.Fs.make_dir_all(dir)?
+    let torrent = "$dir/sample.torrent"
+    let image = if kind is .Tree {
+        let source = "$dir/payload"
+        let target = "$dir/payload.image"
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.Fs.write("$source/first", std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(262144)))?
+        std.sys.write_text("$source/second", "separate file")?
+        let _ = run(command(bt, ["create-tree", source, torrent.clone(), target.clone()]))?
+        move target
+    } else {
+        let source = "$dir/payload.bin"
+        let data = std.bytes.Bytes.zeroed(262144)
+        data.push_str(name)
+        std.sys.Fs.write(source, std.bytes.Bytes.into_vec(move data))?
+        let create = if kind is .Hybrid { "create-hybrid" } else { "create" }
+        let _ = run(command(bt, [create, source.clone(), torrent.clone()]))?
+        move source
+    }
+    let t = artery.load(torrent)?
+    let id = artery.identifier(t)
+    let qbit_id = if kind is .Hybrid { std.enc.hex_str(std.crypto.sha256(t.info)[0..20]) } else { id.clone() }
+    Fixture { id: move id, qbit_id: move qbit_id, torrent: move torrent, image: move image, dir: move dir }
+}
+
+priv fn add(f: Fixture, dir: str, stopped: bool) needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let result = run(api("torrents/add", ["--form", "torrents=@${f.torrent}", "--form-string", "savepath=$dir",
+        "--form-string", "autoTMM=false", "--form-string", "stopped=$stopped"]))?
+    require(result.trim() == "Ok.", "qBittorrent refused synthetic torrent")?
+}
+
+priv fn wait_torrent(f: Fixture, states: Vec<str>) -> str needs { std.sys.Host } fails { Failed, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let state = ""
+    while std.perf.now_ns() - start < 15_000_000_000 {
+        let result = run(api("torrents/info?hashes=${f.qbit_id}", []))?
+        let row: Option<std.json.Cursor> = try std.json.Cursor.new(result).index(0)
+        if row is .Some(job) {
+            state = job.str_or("state", "") ?? ""
+            if states.contains(state) { return state }
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail Failed { message: "Unexpected qBittorrent state '$state' for ${f.id}" }
+}
+
+priv fn profile(qbit: str, root: str, fixtures: Vec<Fixture>, storage: str) needs { std.sys.Host } fails { Failed, std.sys.IoError } {
+    let dir = "$root/$storage"
+    let config = "$dir/config/qBittorrent"
+    for path in [config.clone(), "$dir/data", "$dir/cache", "$dir/runtime", "$dir/empty"] { std.sys.Fs.make_dir_all(path)? }
+    let _ = run(command("/usr/bin/chmod", ["700", "$dir/runtime"]))?
+    let ini = "[BitTorrent]\nSession\\ResumeDataStorageType=$storage\nSession\\Port=$PEER\nSession\\Interface=lo\nSession\\InterfaceAddress=127.0.0.1\nSession\\DHTEnabled=false\nSession\\PeXEnabled=false\nSession\\LSDEnabled=false\nSession\\BTProtocol=1\nSession\\Encryption=2\n"
+    ini.push("[Preferences]\nConnection\\UPnP=false\nConnection\\ResolvePeerCountries=false\nWebUI\\Address=127.0.0.1\nWebUI\\LocalHostAuth=false\nWebUI\\UPnP=false\n")
+    std.sys.write_text("$config/qBittorrent.conf", ini)?
+    let env: Vec<str> = ["HOME=$dir", "XDG_CONFIG_HOME=$dir/config", "XDG_DATA_HOME=$dir/data", "XDG_CACHE_HOME=$dir/cache",
+        "XDG_RUNTIME_DIR=$dir/runtime", "LC_ALL=C", "TZ=UTC", "PATH=/usr/bin:/bin"]
+    for key in ["LD_LIBRARY_PATH", "QT_PLUGIN_PATH"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    let cmd = command(qbit, ["--confirm-legal-notice", "--webui-port=49372"])
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(move env)
+    let child = launch(cmd)?
+    {
+        errdefer child.abort()
+        let version = wait_api()?
+        let build = run(api("app/buildInfo", []))?
+        let _ = run(api("app/setPreferences", ["--data-urlencode", "json={\"dl_limit\":65536,\"up_limit\":98304,\"alt_dl_limit\":131072}"]))?
+        let _ = run(api("torrents/createCategory", ["--data-urlencode", "category=Local/Fixture"]))?
+        for i in 0..fixtures.len() {
+            let save = if i == 1 || i == 2 { "$dir/empty" } else { fixtures[i].dir.clone() }
+            add(fixtures[i], save, i == 1)?
+        }
+        let complete = wait_torrent(fixtures[0], ["stalledUP", "uploading"])?
+        let stopped = wait_torrent(fixtures[1], ["stoppedDL", "pausedDL"])?
+        let incomplete = wait_torrent(fixtures[2], ["stalledDL", "downloading"])?
+        let hybrid = wait_torrent(fixtures[3], ["stalledUP", "uploading"])?
+        let hash = "hashes=${fixtures[1].id}"
+        let _ = run(api("torrents/setCategory", ["--data", hash.clone(), "--data-urlencode", "category=Local/Fixture"]))?
+        let _ = run(api("torrents/addTags", ["--data", hash.clone(), "--data-urlencode", "tags=one,two"]))?
+        let _ = run(api("torrents/toggleSequentialDownload", ["--data", hash]))?
+        for i in 0..2u64 {
+            let priority: u64 = if i == 0 { 7 } else { 0 }
+            let _ = run(api("torrents/filePrio", ["--data", "hash=${fixtures[1].id}&id=$i&priority=$priority"]))?
+        }
+        output("$storage $version ${build.trim()} states=$complete,$stopped,$incomplete,$hybrid")?
+        let _ = run(api("app/shutdown", ["--data", ""]))?
+    }
+    let exit = child.wait()?
+    require(exit == .Code { code: 0 }, "qBittorrent did not stop cleanly")?
+}
+
+priv struct BackupFile {
+    name: str,
+    bytes: Vec<u8>,
+}
+
+priv fn copy_backup(root: str, storage: str) -> Vec<BackupFile> needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let source = backup_directory(root, storage)
+    let dest = "$root/offline-$storage"
+    std.sys.Fs.make_dir_all(dest)?
+    let names: Vec<str> = []
+    if storage == "SQLite" {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            require(!std.sys.Fs.exists("$source/torrents.db$suffix")?, "SQLite backup still has a sidecar after shutdown")?
+        }
+        names.push("torrents.db")
+    } else {
+        for entry in std.sys.Fs.list(source)? {
+            require(entry.kind is .File && artery.safe_component(entry.name), "Unexpected legacy backup entry")?
+            names.push(entry.name.clone())
+        }
+        names.sort()
+    }
+    let files: Vec<BackupFile> = []
+    for name in names {
+        let bytes = std.sys.Fs.read("$source/$name")?
+        std.sys.Fs.write("$dest/$name", bytes)?
+        files.push(BackupFile { name: name.clone(), bytes: move bytes })
+    }
+    let ini = std.sys.Fs.read("$root/$storage/config/qBittorrent/qBittorrent.conf")?
+    std.sys.Fs.write("$dest/qBittorrent.conf", ini)?
+    files.push(BackupFile { name: "qBittorrent.conf", bytes: move ini })
+    files
+}
+
+priv fn backup_directory(root: str, storage: str) -> str {
+    let profile = "$root/$storage/data/qBittorrent"
+    if storage == "SQLite" { move profile } else { "$profile/BT_backup" }
+}
+
+priv fn verify_backups(root: str, storage: str, files: Vec<BackupFile>) needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let dest = "$root/offline-$storage"
+    require(std.sys.Fs.list(dest)?.len() == files.len(), "$storage importer changed the backup directory contents")?
+    for f in files {
+        let leaf = f.name
+        let original = if leaf == "qBittorrent.conf" { "$root/$storage/config/qBittorrent/$leaf" }
+            else { "${backup_directory(root, storage)}/$leaf" }
+        require(std.sys.Fs.read(original)? == f.bytes && std.sys.Fs.read("$dest/$leaf")? == f.bytes, "$storage/$leaf changed")?
+        output("$storage sha256 ${std.enc.hex_str(std.crypto.sha256(f.bytes))} $leaf")?
+    }
+}
+
+priv fn verify_jobs(bt: str, queue: str, fixtures: Vec<Fixture>) needs { std.sys.Host } fails { Failed, std.sys.IoError, artery.Invalid } {
+    for f in fixtures {
+        let state = artery.status(queue, f.id)?
+        require(state.phase == "paused" && state.bytes == 0 && state.verified == 0 &&
+            std.sys.Fs.stat("$queue/${f.id}/payload")?.len == 0 && artery.configured_peers(queue, f.id)? == "$SEED",
+            "Imported job was not paused and empty with the explicit loopback peer")?
+    }
+    let selected = fixtures[1].id
+    let labels = artery.labels(queue, selected)?
+    let tags = labels.tags
+    require(labels.category == "Local/Fixture" && tags.len() == 2 && tags.contains("one") && tags.contains("two"),
+        "Imported labels differ from qBittorrent")?
+    require(artery.selection(queue, selected)? == "sequential" && artery.priorities(queue, selected)? == "20",
+        "Imported file priorities or sequential selection differ from qBittorrent")?
+    for i in [0u64, 3u64] {
+        let f = fixtures[i]
+        let _ = run(command(bt, ["queue", queue.clone(), "adopt", f.id.clone(), f.image.clone()]))?
+        let actual = "$queue/${f.id}/payload"
+        let state = artery.status(queue, f.id)?
+        let bytes = std.sys.Fs.read(f.image)?
+        require(state.phase == "paused" && state.verified == state.pieces && state.bytes == bytes.len() &&
+            std.sys.Fs.read(actual)? == bytes, "Adoption failed byte or piece verification")?
+        let checked = run(command(bt, ["recheck", "$queue/${f.id}/meta.torrent", actual]))?
+        output("${f.id} ${checked.trim()} sha256=${std.enc.hex_str(std.crypto.sha256(bytes))}")?
+    }
+}
+
+priv fn verify_transfer(bt: str, queue: str, f: Fixture) needs { std.sys.Host } fails { Failed, std.sys.IoError, artery.Invalid } {
+    let partial = "$queue/partial.input"
+    let want = std.sys.Fs.read(f.image)?
+    let damaged = want.clone()
+    let last = damaged.len() - 1
+    let tail = damaged[last] ^ 255
+    let _ = damaged.replace(last, tail) catch { std.NotFound {} => fail Failed { message: "Missing fixture tail" } }
+    std.sys.Fs.write(partial, damaged)?
+    let _ = run(command(bt, ["queue", queue.clone(), "adopt", f.id.clone(), partial]))?
+    let start = artery.status(queue, f.id)?
+    require(start.phase == "paused" && start.verified == 1 && start.bytes < want.len(), "Adopt must reject the damaged piece")?
+    let session = "$queue.seed.json"
+    let settings = artery.Session { torrent: f.torrent.clone(), source: f.image.clone(), port: SEED }
+    std.sys.write_text(session, std.json.encode(settings))?
+    let seed = launch(command(bt, ["daemon", "start", session.clone()]), true)?
+    {
+        errdefer seed.abort()
+        let ready = std.bytes.Bytes.new()
+        let start_ns = std.perf.now_ns()
+        while std.perf.now_ns() - start_ns < 5_000_000_000 {
+            if seed.read_stdout_within(mut ready, 5_000_000_000)? == 0 { break }
+            if (ready.to_str() ?? "").contains("\n") { break }
+        }
+        require((ready.to_str() ?? "").contains("{\"event\":\"listening\",\"port\":$SEED}\n"), "Loopback seed did not start")?
+        let queue_runner = launch(command(bt, ["queue", queue.clone(), "run"]))?
+        {
+            errdefer queue_runner.abort()
+            let _ = run(command(bt, ["queue", queue.clone(), "resume", f.id.clone()]))?
+            let deadline = std.perf.now_ns() + 20_000_000_000
+            while std.perf.now_ns() < deadline && artery.status(queue, f.id)?.phase != "complete" {
+                std.time.sleep(std.time.millis(100))
+            }
+            let actual = "$queue/${f.id}/payload"
+            let done = artery.status(queue, f.id)?
+            require(done.phase == "complete" && done.bytes == want.len() && done.verified == 2 && std.sys.Fs.read(actual)? == want,
+                "Migrated job did not complete with matching bytes: ${done.phase} ${done.bytes}/${want.len()}")?
+            let checked = run(command(bt, ["recheck", "$queue/${f.id}/meta.torrent", actual]))?
+            output("${f.id} adopted=${start.bytes} fetched=${done.bytes - start.bytes} ${checked.trim()} sha256=${std.enc.hex_str(std.crypto.sha256(want))}")?
+            let _ = run(command(bt, ["queue", queue.clone(), "stop"]))?
+        }
+        require(queue_runner.wait()? == .Code { code: 0 }, "Queue runner did not stop cleanly")?
+        let _ = run(command(bt, ["daemon", "stop", session]))?
+    }
+    let result = seed.close()?
+    require(result.status == .Code { code: 0 } && result.stdout.contains("\"bytes\":${want.len() - start.bytes}}"),
+        "Loopback seeder did not report the missing payload bytes and stop cleanly")?
+}
+
+priv struct Programs {
+    bt: str,
+    migrate: str,
+    qbit: str,
+}
+
+priv fn migrate_copy(programs: Programs, root: str, storage: str, fixtures: Vec<Fixture>) needs { std.sys.Host } fails { Failed, std.sys.IoError, artery.Invalid } {
+    let files = copy_backup(root, storage)?
+    let queue = "$root/queue-$storage"
+    let backup = "$root/offline-$storage"
+    let _ = run(command(programs.bt, ["queue", queue.clone(), "init"]))?
+    let cmd = if storage == "SQLite" { command(programs.migrate, ["sqlite", queue.clone(), "$backup/torrents.db", "$SEED"]) }
+        else { command(programs.bt, ["queue", queue.clone(), "migrate", backup.clone(), "$SEED"]) }
+    let first = run(cmd)?
+    require(first.trim() == "{\"added\":4,\"existing\":0,\"rejected\":0}", "$storage migration report: $first")?
+    let second = run(cmd)?
+    require(second.trim() == "{\"added\":0,\"existing\":4,\"rejected\":0}", "$storage repeated migration report: $second")?
+    output("$storage import=${first.trim()} repeat=${second.trim()}")?
+    let limit = run(command(programs.migrate, ["ini", queue.clone(), "$backup/qBittorrent.conf"]))?
+    require(limit.trim() == "65536" && artery.download_limit(queue)? == 65536, "Primary download limit differs from qBittorrent")?
+    let alternate = run(command(programs.migrate, ["ini", queue.clone(), "$backup/qBittorrent.conf", "--alternate"]))?
+    require(alternate.trim() == "131072" && artery.download_limit(queue)? == 131072, "Alternate download limit differs from qBittorrent")?
+    output("$storage download limits=${limit.trim()},${alternate.trim()} bytes/s")?
+    verify_jobs(programs.bt, queue, fixtures)?
+    verify_transfer(programs.bt, queue, fixtures[2])?
+    verify_backups(root, storage, files)?
+}
+
+priv fn verify() needs { std.sys.Host } fails { Failed, std.sys.IoError, std.Malformed, artery.Invalid } {
+    isolated()?
+    let args = std.os.args()
+    require(args.len() == 4, "Usage: migration_verify /absolute/bt /absolute/artery-migrate /absolute/qbittorrent-nox /absolute/private-empty-dir")?
+    let programs = Programs { bt: args[0].clone(), migrate: args[1].clone(), qbit: args[2].clone() }
+    let root = args[3]
+    require(programs.bt.starts_with("/") && programs.migrate.starts_with("/") && programs.qbit.starts_with("/") &&
+        root.starts_with("/") && std.sys.Fs.list(root)?.is_empty(),
+        "Expected absolute paths and an empty private output directory")?
+    std.sys.Fs.make_dir_all("$root/payloads")?
+    let fixtures: Vec<Fixture> = [
+        fixture(programs.bt, "$root/payloads", "complete", .Single)?,
+        fixture(programs.bt, "$root/payloads", "selected", .Tree)?,
+        fixture(programs.bt, "$root/payloads", "missing", .Single)?,
+        fixture(programs.bt, "$root/payloads", "hybrid", .Hybrid)?
+    ]
+    for f in fixtures { output("${f.id} ${f.torrent} ${f.image}")? }
+    for storage in ["Legacy", "SQLite"] { profile(programs.qbit, root, fixtures, storage)? }
+    for storage in ["Legacy", "SQLite"] { migrate_copy(programs, root, storage, fixtures)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            verify()?
+            0
+        } catch {
+            Failed { message } => { std.sys.Stdio.eprintln(message); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Fixture I/O failed: $path"); 1 }
+            _ => { std.sys.Stdio.eprintln("Fixture generation failed"); 1 }
+        }
+    }
+}

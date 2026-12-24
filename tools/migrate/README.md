@@ -28,8 +28,9 @@ On Windows, use `artery-migrate.exe` and `bt.exe` for the build outputs.
 ./bt queue jobs list
 ```
 
-The importer accepts up to 10,000 rows from schema v10 at the qBittorrent
-revision in [the migration decision](../../docs/adr/0016-qbittorrent-sqlite-import.md).
+The importer accepts up to 10,000 rows from the SQLite schema v8 written by
+qBittorrent 5.1.4 and schema v10 at the qBittorrent revision in
+[the migration decision](../../docs/adr/0016-qbittorrent-sqlite-import.md).
 Each valid row becomes a paused job with an empty payload and zero verified
 bytes. The importer uses the metainfo identity, validates the database ID and
 full resume hashes, and imports valid categories, tags, sequential selection
@@ -56,8 +57,13 @@ apply its primary download limit to the queue.
 ./bt queue jobs limit
 ```
 
-Only `Session\GlobalDLSpeedLimit` under `[BitTorrent]` is applied. The tool
-converts a supported positive KiB/s value to bytes per second and prints that
-value. A missing, duplicate, zero or unsupported value leaves the queue limit
-untouched. The INI must be UTF-8 and at most 1 MiB. For bencoded backups, use
-the [existing `bt queue migrate` command](../../README.md#migrate-a-local-qbittorrent-backup).
+The command uses `Session\GlobalDLSpeedLimit` under `[BitTorrent]`. Pass
+`--alternate` after the input file to use `Session\AlternativeGlobalDLSpeedLimit`
+as the queue's static download limit. The tool converts a supported positive
+KiB/s value to bytes per second and prints that value. A missing, duplicate,
+zero or unsupported value leaves the queue limit untouched. The INI must be
+UTF-8 and at most 1 MiB.
+
+For legacy backups, see the [`bt queue migrate` command](../../README.md#migrate-a-local-qbittorrent-backup).
+The [WSL2 compatibility run](../../docs/compatibility/qbittorrent-migration.md)
+covers both formats.
