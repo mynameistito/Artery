@@ -23,14 +23,36 @@ priv struct QueueBackup {
     pub jobs: Vec<BackupJob>
 }
 
-priv fn backup_limit() -> u64 { 134217728 }
+@derive(std.Json)
+priv struct SettingsJob {
+    pub job: BackupJob
+    pub selection: str
+    pub rates: JobRates
+}
 
-priv fn offline_backup_lock(root: str) -> std.os.Fd needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    check_root(root)?
-    let fd = std.sys.Fs.open(std.path.join(root, "daemon.lock"), .ReadWriteCreateNoFollow)?
-    errdefer std.sys.close_quiet(move fd)
-    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
-    move fd
+@derive(std.Json)
+priv struct SettingsBackup {
+    pub version: u64
+    pub download_limit: u64
+    pub schedule: Option<SpeedSchedule>
+    pub storage: StoragePolicy
+    pub jobs: Vec<SettingsJob>
+}
+
+priv const BACKUP_MAX_BYTES: u64 = 134217728
+priv const BACKUP_MAX_JOBS: u64 = 10032
+
+priv fn pending_restore(root: str) -> str { std.path.join(root, "settings-restore.pending") }
+
+priv fn require_no_pending_restore(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = pending_restore(root)
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        _ => ?
+    }
+    fail std.sys.io(.WouldBlock, path)
 }
 
 priv fn backup_revision(dir: str, id: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -50,11 +72,14 @@ priv fn validate_backup_job(root: str, job: BackupJob) needs { std.sys.Fs } fail
 }
 
 pub fn backup_queue(root: str, target: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    let daemon = offline_backup_lock(root)?
-    defer std.sys.close_quiet(move daemon)
+    let lease = acquire_queue(root)?
+    defer release_queue(move lease)
     let commands = command_lock(root)?
     defer std.sys.close_quiet(move commands)
-    let backup = QueueBackup { version: 2, download_limit: download_limit(root)?, jobs: [] }
+    let backup = SettingsBackup {
+        version: 3, download_limit: download_limit(root)?, schedule: queue_schedule(root)?,
+        storage: queue_storage(root)?, jobs: []
+    }
     for item in queue_list(root)? {
         let id = item.id
         let job = BackupJob {
@@ -62,56 +87,132 @@ pub fn backup_queue(root: str, target: str) needs { std.sys.Fs } fails { Invalid
             labels: labels(root, id)?, priorities: priorities(root, id)?
         }
         validate_backup_job(root, job)?
-        backup.modes.push(selection(root, id)?)
-        backup.jobs.push(move job)
+        backup.jobs.push(SettingsJob { job: move job, selection: selection(root, id)?, rates: job_rates(root, id)? })
     }
     let encoded = std.json.encode(backup)
-    if encoded.len() > backup_limit() { fail Invalid {} }
+    if encoded.len() > BACKUP_MAX_BYTES { fail Invalid {} }
     let fd = std.sys.Fs.open(target, .CreateNew)?
     defer std.sys.close_quiet(move fd)
     store(fd, 0, std.bytes.of_str(encoded))?
 }
 
-priv fn read_backup(source: str) -> QueueBackup needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn backup_text(source: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let fd = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
     defer std.sys.close_quiet(move fd)
     let stat = std.sys.Fs.stat_fd(fd)?
-    if !(stat.kind is .File) || stat.len > backup_limit() { fail Invalid {} }
+    if !(stat.kind is .File) || stat.len > BACKUP_MAX_BYTES { fail Invalid {} }
     let bytes = read_range(fd, 0, stat.len)?
-    let text = bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+    bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+}
+
+priv fn decode_backup<T: std.Json>(text: str) -> T fails { Invalid } {
+    let value = std.json.decode<T>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if std.json.encode(value) != text { fail Invalid {} }
+    move value
+}
+
+priv fn legacy_settings(legacy: QueueBackup) -> SettingsBackup {
+    let jobs: Vec<SettingsJob> = []
+    for i in 0..legacy.jobs.len() {
+        let mode = if legacy.version == 2 { legacy.modes[i].clone() } else { "" }
+        jobs.push(SettingsJob { job: legacy.jobs[i].clone(), selection: move mode, rates: JobRates {} })
+    }
+    SettingsBackup {
+        version: legacy.version, download_limit: legacy.download_limit, schedule: .None,
+        storage: StoragePolicy { allocation: "sparse", max_image_bytes: 0 }, jobs: move jobs
+    }
+}
+
+priv fn parse_backup(text: str) -> SettingsBackup fails { Invalid } {
+    // Bound the job array before the typed decoder allocates entries.
+    try {
+        let jobs = std.json.Cursor.new(text).field("jobs")?
+        let count: u64 = 0
+        while jobs.next_elem()? is .Some(_) {
+            count += 1
+            if count > BACKUP_MAX_JOBS { fail Invalid {} }
+        }
+        if text.starts_with("{\"modes\":") {
+            let modes = std.json.Cursor.new(text).field("modes")?
+            for _ in 0..count {
+                if modes.next_elem()?.is_none() { fail Invalid {} }
+            }
+            if modes.next_elem()?.is_some() { fail Invalid {} }
+        }
+    } catch {
+        std.json.Bad { .. } => fail Invalid {}
+        _ => ?
+    }
     // Preserve legacy snapshots without changing settings they did not capture.
     let backup = if text.starts_with("{\"version\":1,") {
-        let old = std.json.decode<OriginalBackup>(text) catch { std.json.Bad { .. } => fail Invalid {} }
-        if old.version != 1 || std.json.encode(old) != text { fail Invalid {} }
-        QueueBackup { version: 1, download_limit: old.download_limit, jobs: move old.jobs }
+        let old = decode_backup<OriginalBackup>(text)?
+        legacy_settings(QueueBackup { version: 1, download_limit: old.download_limit, jobs: move old.jobs })
+    } else if text.starts_with("{\"version\":3,") {
+        let saved = decode_backup<SettingsBackup>(text)?
+        if saved.schedule is .Some(rule) { check_schedule(rule)? }
+        let _ = storage_policy(saved.storage.allocation, saved.storage.max_image_bytes)?
+        saved
+    } else if text.starts_with("{\"modes\":") {
+        let old = decode_backup<QueueBackup>(text)?
+        if old.version != 2 || old.modes.len() != old.jobs.len() { fail Invalid {} }
+        legacy_settings(old)
     } else {
-        let current = std.json.decode<QueueBackup>(text) catch { std.json.Bad { .. } => fail Invalid {} }
-        if current.version != 2 || current.modes.len() != current.jobs.len() || std.json.encode(current) != text { fail Invalid {} }
-        for mode in current.modes { check_selection(mode)? }
-        current
+        fail Invalid {}
     }
-    if backup.jobs.len() > 10032 { fail Invalid {} }
-    let _ = rate_limit("${backup.download_limit}")?
+    if !valid_rate(backup.download_limit) { fail Invalid {} }
+    for entry in backup.jobs {
+        if backup.version >= 2 { check_selection(entry.selection)? }
+        if backup.version == 3 { check_rates(entry.rates)? }
+    }
     backup
 }
 
 pub fn restore_queue(root: str, source: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    let backup = read_backup(source)?
-    let daemon = offline_backup_lock(root)?
+    let text = backup_text(source)?
+    let backup = parse_backup(text)?
+    let daemon = queue_lease_lock(root)?
     defer std.sys.close_quiet(move daemon)
-    let commands = command_lock(root)?
+    let commands = queue_command_lock(root)?
     defer std.sys.close_quiet(move commands)
-    let seen = Set.new<str>()
-    for job in backup.jobs {
-        if !seen.insert(job.id.clone()) { fail Invalid {} }
-        validate_backup_job(root, job)?
+    let ids: Vec<str> = []
+    for entry in backup.jobs {
+        validate_backup_job(root, entry.job)?
+        ids.push(entry.job.id.clone())
     }
-    for i in 0..backup.jobs.len() {
-        let job = backup.jobs[i]
+    ids.sort()
+    for i in 0..ids.len() {
+        if i > 0 && ids[i - 1] == ids[i] { fail Invalid {} }
+    }
+
+    let pending = pending_restore(root)
+    let present = try {
+        let stat = std.sys.Fs.lstat(pending)?
+        if !(stat.kind is .File) || stat.nlink != 1 { fail Invalid {} }
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        _ => ?
+    }
+    if present {
+        if backup_text(pending)? != text { fail std.sys.io(.WouldBlock, pending) }
+    } else {
+        std.sys.Fs.write_atomic(pending, text)?
+    }
+    // A process exit can leave some files updated. Replay the same validated
+    // input under both locks until every atomic replacement succeeds.
+    for entry in backup.jobs {
+        let job = entry.job
         let dir = std.path.join(root, job.id)
-        if backup.version == 2 { std.sys.Fs.write_atomic(std.path.join(dir, "selection"), backup.modes[i])? }
+        if backup.version >= 2 { std.sys.Fs.write_atomic(std.path.join(dir, "selection"), entry.selection)? }
         std.sys.Fs.write_atomic(std.path.join(dir, "labels.json"), std.json.encode(job.labels))?
         std.sys.Fs.write_atomic(std.path.join(dir, "priorities"), job.priorities)?
+        if backup.version == 3 { std.sys.Fs.write_atomic(std.path.join(dir, "bandwidth.json"), std.json.encode(entry.rates))? }
+    }
+    if backup.version == 3 {
+        let schedule = if backup.schedule is .Some(rule) { std.json.encode(rule) } else { "off" }
+        std.sys.Fs.write_atomic(std.path.join(root, "speed-schedule"), schedule)?
+        std.sys.Fs.write_atomic(std.path.join(root, "storage.json"), std.json.encode(backup.storage))?
     }
     std.sys.Fs.write_atomic(std.path.join(root, "download-limit"), "${backup.download_limit}")?
+    std.sys.Fs.remove(pending)?
 }
