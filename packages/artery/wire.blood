@@ -1,14 +1,47 @@
 namespace artery
 
-priv fn receive(fd: std.os.Fd, count: u64) -> std.bytes.Bytes needs { std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
+priv fn remaining_time(start: u64) -> u64 needs { std.sys.Clock } fails { Invalid } {
+    let now = std.sys.Clock.now()
+    if now < start || now - start >= 10000000000 { fail Invalid {} }
+    10000000000 - (now - start)
+}
+
+priv fn send_peer(fd: std.os.Fd, frame: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let offset: u64 = 0
+    while offset < frame.len() {
+        let sent = std.sys.Net.send_from(fd, frame, offset) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0u64
+            _ => ?
+        }
+        offset += sent
+        if offset == frame.len() { return }
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        let events: Vec<std.sys.PollEvent> = []
+        if std.sys.Poll.wait(mut poller, mut events, .Some(remaining_time(start)?))? == 0 { fail Invalid {} }
+    }
+}
+
+pub fn finish_peer(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    send_peer(fd, packet(3, 1))?
+}
+
+priv fn receive_by(fd: std.os.Fd, count: u64, start: u64) -> std.bytes.Bytes needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let data = std.bytes.Bytes.new()
+    if count == 0 { return data }
     let poller = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poller) }
     std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
     while data.len() < count {
-        if std.sys.Poll.wait(mut poller, mut events, .Some(10000000000))? == 0 { fail Invalid {} }
-        if std.sys.Net.recv_upto(fd, mut data, count - data.len())? == 0 { fail Invalid {} }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(remaining_time(start)?))? == 0 { fail Invalid {} }
+        let received = std.sys.Net.recv_upto(fd, mut data, count - data.len()) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            _ => ?
+        }
+        if received == 0 { fail Invalid {} }
     }
     data
 }
@@ -19,8 +52,9 @@ priv struct Negotiated {
     fast: bool
 }
 
-priv fn handshake(fd: std.os.Fd, hash: [u8], outgoing: bool, extensions: bool, id: [u8]) -> Negotiated needs { std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
+priv fn handshake(fd: std.os.Fd, hash: [u8], outgoing: bool, extensions: bool, id: [u8]) -> Negotiated needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
     if hash.len() != 20 { fail Invalid {} }
+    std.sys.Net.set_nonblocking(fd, true)?
     let hello = std.bytes.Bytes.new()
     hello.push_byte(19)
     hello.push_str("BitTorrent protocol")
@@ -32,22 +66,23 @@ priv fn handshake(fd: std.os.Fd, hash: [u8], outgoing: bool, extensions: bool, i
     hello.push_bytes(hash)
     if id.len() != 20 { fail Invalid {} }
     hello.push_bytes(id)
-    if outgoing { std.sys.Net.send(fd, hello)? }
-    let other = receive(fd, 68)?
+    if outgoing { send_peer(fd, hello)? }
+    let other = receive_by(fd, 68, std.sys.Clock.now())?
     if !other.view_range(0, 20).eq(hello.view_range(0, 20)) || !other.view_range(28, 48).eq(hash) { fail Invalid {} }
-    if !outgoing { std.sys.Net.send(fd, hello)? }
+    if !outgoing { send_peer(fd, hello)? }
     Negotiated { extended: extensions && (other.view_of()[25] & 16) != 0, fast: offer_fast && (other.view_of()[27] & 4) != 0 }
 }
 
-priv fn message(fd: std.os.Fd, t: Torrent) -> std.bytes.Bytes needs { std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
+priv fn message(fd: std.os.Fd, t: Torrent) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
     read_frame(fd, std.num.max(17408, 1 + (t.count + 7) / 8))?
 }
 
-priv fn read_frame(fd: std.os.Fd, limit: u64) -> std.bytes.Bytes needs { std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
-    let header = receive(fd, 4)?
+priv fn read_frame(fd: std.os.Fd, limit: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let header = receive_by(fd, 4, start)?
     let n = std.bytes.load_u32_be(header, 0).to_u64()
     if n > limit { fail Invalid {} }
-    receive(fd, n)?
+    receive_by(fd, n, start)?
 }
 
 priv fn packet(id: u8, length: u64) -> std.bytes.Bytes {
@@ -85,12 +120,12 @@ pub fn serve_as(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], limit: u64
     let budget = 2 * ((t.info.len() + 16383) / 16384)
     let count = t.count
     if negotiated.fast {
-        std.sys.Net.send(fd, packet(14, 1))?
+        send_peer(fd, packet(14, 1))?
     } else {
         let bits = packet(5, 1 + (count + 7) / 8)
         for _ in 0..(count / 8) { bits.push_byte(255) }
         if count % 8 != 0 { bits.push_byte(255u8 << (8 - count % 8).to_u8()) }
-        std.sys.Net.send(fd, bits)?
+        send_peer(fd, bits)?
     }
     if extended { send_extension(fd, 0, "d1:md11:ut_metadatai1ee13:metadata_sizei${t.info.len()}ee", b"")? }
     let ready = false
@@ -118,12 +153,12 @@ pub fn serve_as(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], limit: u64
         if m[0] == 21 {
             if hash_budget == 0 { fail Invalid {} }
             hash_budget -= 1
-            std.sys.Net.send(fd, layer_reply(t, m)?)?
+            send_peer(fd, layer_reply(t, m)?)?
         } else if m[0] == 20 && extended {
             metadata_request(fd, t, m, mut remote, mut budget)?
         } else if m[0] == 2 && m.len() == 1 {
             ready = true
-            std.sys.Net.send(fd, packet(1, 1))?
+            send_peer(fd, packet(1, 1))?
         } else if m[0] == 3 && m.len() == 1 {
             return Upload { bytes: sent, reset: false }
         } else if m[0] == 6 {
@@ -132,7 +167,7 @@ pub fn serve_as(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], limit: u64
                 if !negotiated.fast { fail Invalid {} }
                 let rejected = packet(16, 13)
                 rejected.push_bytes(m[1..13])
-                std.sys.Net.send(fd, rejected)?
+                send_peer(fd, rejected)?
                 continue
             }
             let i = std.bytes.load_u32_be(m, 1).to_u64()
@@ -148,7 +183,7 @@ pub fn serve_as(fd: std.os.Fd, t: Torrent, file: std.os.Fd, id: [u8], limit: u64
             reply.push_bytes(m[1..9])
             reply.push_bytes(piece.view_range(start, start + size))
             if limit != 0 { wait_until(reserve_block(std.sys.Clock.now(), 0, size, limit)) }
-            std.sys.Net.send(fd, reply)?
+            send_peer(fd, reply)?
             sent += size
             if sent > 2 * t.length { fail Invalid {} }
         }
@@ -249,11 +284,12 @@ priv fn fetch_piece(fd: std.os.Fd, t: Torrent, index: u64, mut peer: Availabilit
     let limited = progress.with { mut state => state.limit != 0 }
     let a = assembly(index, piece_size(t, index)?)
     for _ in 0..(128 + a.received.len()) {
+        if progress.with({ mut state => state.stopping }) { fail Invalid {} }
         if peer.ready && available(peer, index) {
             let batch = requests(mut a, if limited { 1 } else { 8 })
             if !batch.is_empty() {
                 if limited { pace_download(progress, std.bytes.load_u32_be(batch, 13).to_u64())? }
-                std.sys.Net.send(fd, batch)?
+                send_peer(fd, batch)?
             }
         }
         let frame = message(fd, t)?
