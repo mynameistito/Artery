@@ -1,0 +1,97 @@
+namespace artery
+
+@derive(std.Json)
+priv struct BackupJob {
+    pub id: str
+    pub revision: u64
+    pub labels: Labels
+    pub priorities: str
+}
+
+@derive(std.Json)
+priv struct QueueBackup {
+    pub version: u64
+    pub download_limit: u64
+    pub jobs: Vec<BackupJob>
+}
+
+priv fn backup_limit() -> u64 { 134217728 }
+
+priv fn offline_backup_lock(root: str) -> std.os.Fd needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let fd = std.sys.Fs.open(std.path.join(root, "daemon.lock"), .ReadWriteCreateNoFollow)?
+    errdefer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    move fd
+}
+
+priv fn backup_revision(dir: str, id: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let job = job_at(dir)?
+    if job.id != id || job.action == "remove" || job.revision == 0 { fail Invalid {} }
+    job.revision
+}
+
+priv fn validate_backup_job(root: str, job: BackupJob) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    validate_labels(job.labels)?
+    if job.priorities.len() > 10000 || std.json.encode(job.labels).len() > 4096 { fail Invalid {} }
+    let dir = folder(root, job.id)?
+    if backup_revision(dir, job.id)? != job.revision || status(root, job.id)?.phase == "removed" { fail Invalid {} }
+    let t = load(std.path.join(dir, "meta.torrent"))?
+    if t.restricted || identifier(t) != job.id { fail Invalid {} }
+    let _ = pick_order(t, job.priorities)?
+}
+
+pub fn backup_queue(root: str, target: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let daemon = offline_backup_lock(root)?
+    defer std.sys.close_quiet(move daemon)
+    let commands = command_lock(root)?
+    defer std.sys.close_quiet(move commands)
+    let backup = QueueBackup { version: 1, download_limit: download_limit(root)?, jobs: [] }
+    for item in queue_list(root)? {
+        let id = item.id
+        let job = BackupJob {
+            id: id.clone(), revision: backup_revision(folder(root, id)?, id)?,
+            labels: labels(root, id)?, priorities: priorities(root, id)?
+        }
+        validate_backup_job(root, job)?
+        backup.jobs.push(move job)
+    }
+    let encoded = std.json.encode(backup)
+    if encoded.len() > backup_limit() { fail Invalid {} }
+    let fd = std.sys.Fs.open(target, .CreateNew)?
+    defer std.sys.close_quiet(move fd)
+    store(fd, 0, std.bytes.of_str(encoded))?
+}
+
+priv fn read_backup(source: str) -> QueueBackup needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.len > backup_limit() { fail Invalid {} }
+    let bytes = read_range(fd, 0, stat.len)?
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+    let backup = std.json.decode<QueueBackup>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    // Accept only the emitted schema, including no unknown or duplicate keys.
+    if backup.version != 1 || backup.jobs.len() > 10032 || std.json.encode(backup) != text { fail Invalid {} }
+    let _ = rate_limit("${backup.download_limit}")?
+    backup
+}
+
+pub fn restore_queue(root: str, source: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let backup = read_backup(source)?
+    let daemon = offline_backup_lock(root)?
+    defer std.sys.close_quiet(move daemon)
+    let commands = command_lock(root)?
+    defer std.sys.close_quiet(move commands)
+    let seen = Set.new<str>()
+    for job in backup.jobs {
+        if !seen.insert(job.id.clone()) { fail Invalid {} }
+        validate_backup_job(root, job)?
+    }
+    for job in backup.jobs {
+        let dir = std.path.join(root, job.id)
+        std.sys.Fs.write_atomic(std.path.join(dir, "labels.json"), std.json.encode(job.labels))?
+        std.sys.Fs.write_atomic(std.path.join(dir, "priorities"), job.priorities)?
+    }
+    std.sys.Fs.write_atomic(std.path.join(root, "download-limit"), "${backup.download_limit}")?
+}
