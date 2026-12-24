@@ -30,10 +30,12 @@ Paths below start with `/api/v2/`. The wire family is 2.0, with `X-Artery-Compat
 | GET transfer/info | Download limit and, when a sharing sample is available, session payload sent and current upload speed |
 | GET torrents/info | Optional hashes separated by pipes, category, tag, nonnegative offset, limit and filter. Filters include all, downloading, seeding, completed, stopped, paused, checking, errored, stalled_uploading and stalled_downloading |
 | GET torrents/trackers | One hash. Returns [redacted tracker origins](protocol/inspection.md) |
+| GET torrents/downloadLimit, torrents/uploadLimit | Up to 32 distinct public hashes separated by pipes in `hashes`. Returns a hash-to-bytes-per-second map. Unlimited is zero |
 | GET torrents/files, torrents/properties | One hash. File results skip padding indices |
 | GET sync/maindata | Poll with rid=0, then the last rid. Returns a full queue and limit snapshot when changed, otherwise just the ID. The content-derived 30-bit ID can collide. Refresh with zero periodically |
 | GET sync/torrentPeers | hash and optional rid. Returns observed download peers, with progress only for known, full-selection inventories |
 | POST transfer/setDownloadLimit | limit in bytes per second |
+| POST torrents/setDownloadLimit, torrents/setUploadLimit | Exactly one `hashes` value and a `limit`. Zero and −1 clear that direction |
 | POST torrents/add | urls must be a magnet matching the single pre-approved identifier. Tracker and peer hints are ignored |
 | POST torrents/start, resume, stop, pause, recheck | hashes must name exactly one job |
 | POST torrents/delete | Requires one hashes value and explicit deleteFiles=false. Retains the entire job directory |
@@ -41,6 +43,8 @@ Paths below start with `/api/v2/`. The wire family is 2.0, with `X-Artery-Compat
 | POST torrents/filePrio | hash, pipe-separated id indices and priority. Values 0 and 1 are skip and normal. Both 6 and 7 map to high, reported as 6 |
 
 POST requires control permission and `application/x-www-form-urlencoded` with up to 16 fields and 16 KiB of body. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
+
+The [pinned qBittorrent controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1574-L1633) accepts bulk writes. Artery requires one ID per write. It rejects an entire limit query if any ID is unknown, private or pending removal. `info` and `sync/maindata` include the saved `seq_dl`, `dl_limit` and `up_limit` values. Unlimited caps are zero in those views and −1 in `properties`. A committed removal hides the row immediately. The worker still announces the final removal in the event stream.
 
 ## Live events
 
@@ -60,7 +64,7 @@ Run `management api QUEUE` in a trusted local child process with a private pipe.
 {"jsonrpc":"2.0","id":1,"method":"v1.list","params":{}}
 ```
 
-Use a returned lowercase id for per-job calls.
+Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.artery-key set_job_limits '{"id":"<id>","download":1048576}'` saves a one MiB/s download cap while preserving the upload cap. The daemon applies the saved caps at transfer start or resume, subject to the queue schedule and shared limits.
 
 | Method after v1. | Parameters | Result |
 | --- | --- | --- |
@@ -74,6 +78,11 @@ Use a returned lowercase id for per-job calls.
 | uploaded | id | Persisted upload bytes as an integer. Defaults to zero for jobs without a saved counter |
 | uploads | id | Up to four sampled TCP connections serving this job, or an empty array |
 | trackers | id | Redacted metadata tracker tiers and private flag |
+| tracker_status | id | For approved public tracker jobs, the revision, approval count and latest announce counters without addresses or URLs |
+| transport | id | Configured peer download transport |
+| set_transport | id, transport | Saves `tcp` or `utp` and wakes the worker. Tracker and SOCKS5 jobs require TCP |
+| job_limits | id | Saved `download` and `upload` caps in bytes per second |
+| set_job_limits | id, download and/or upload | Returns both saved caps. Omitted directions are preserved under the command lock. Use integer zero for unlimited or 32768 through 1099511627776 |
 | labels, priorities | id | Category and tags or rank string |
 | limit | none | Queue download payload limit in bytes per second |
 | set_limit | bytesPerSecond | Authorized update effective at next start or resume. Use integer 0 for unlimited or 32768 through 1099511627776 |

@@ -1,0 +1,84 @@
+namespace interop
+
+priv fn compat_exchange(port: u16, key: str, route: str, form: str, status: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let method = if form.is_empty() { "GET" } else { "POST" }
+    let head = "$method /api/v2/torrents/$route HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-API-Key: $key\r\nConnection: close\r\n"
+    if !form.is_empty() { head.push("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${form.len()}\r\n") }
+    std.sys.Net.send(fd, "$head\r\n$form")?
+    let data = std.bytes.Bytes.new()
+    while data.len() < 16384 {
+        ready_socket(fd)?
+        if std.sys.Net.recv_upto(fd, mut data, 16384 - data.len())? == 0 { break }
+    }
+    let reply = data.to_str() catch { std.Malformed { .. } => fail artery.Invalid {} }
+    if data.len() == 16384 || !reply.starts_with("HTTP/1.1 $status ") || reply.contains(key) { fail artery.Invalid {} }
+    let parts = reply.split_once("\r\n\r\n") catch { std.NotFound { .. } => fail artery.Invalid {} }
+    parts.after.clone()
+}
+
+priv fn mcp_limits(program: str, root: str, id: str, dir: str, control: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let log = std.path.join(dir, "mcp-$control.log")
+    let cmd = std.sys.command(program)
+    cmd.args = ["mcp", root.clone()]
+    if control { cmd.args.push("--control") }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .File { path: log.clone() }, stderr: .Inherit,
+        own_group: true, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move child)
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_job_limits\",\"arguments\":{\"id\":\"$id\",\"upload\":131072}}}\n")?
+    child.close_stdin()
+    if !(child.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let reply = private_read_text(log)?
+    if !reply.contains("\"protocolVersion\"") || !reply.contains("\"id\":2") { fail artery.Invalid {} }
+    if control {
+        if reply.contains("\"error\"") || !reply.contains("131072") || !reply.contains("65536") { fail artery.Invalid {} }
+    } else if !reply.contains("-32602") { fail artery.Invalid {} }
+}
+
+priv fn management_fixture(bt: str, daemon: str, program: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "jobs")
+    let key_path = std.path.join(dir, "test.artery-key")
+    let _ = storage_command(bt, ["keygen", key_path.clone()])?
+    let key = private_read_text(key_path)?
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let t = artery.parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+    let id = artery.enqueue(root, t, "51416")?
+    artery.control(root, id, "pause")?
+    let params = "{\"id\":\"$id\"}"
+    let wrong = "0000000000000000000000000000000000000000000000000000000000000000"
+    for control in [true, false] {
+        let port = storage_port()?
+        let args: Vec<str> = ["queue", root.clone(), "1", "--api", "$port", key_path.clone(), "--compat"]
+        if control { args.push("--control") }
+        let worker = storage_child(daemon, move args, std.path.join(dir, "worker-$control.log"))?
+        defer std.sys.IoChild.abort(move worker)
+        private_wait_listener(port)?
+        storage_phase(root, id, "paused")?
+        let _ = compat_exchange(port, wrong, "setDownloadLimit", "hashes=$id&limit=65536", 401)?
+        if control {
+            let _ = compat_exchange(port, key, "setDownloadLimit", "hashes=$id&limit=65536", 200)?
+            let _ = compat_exchange(port, key, "setDownloadLimit", "hashes=$id&limit=100", 400)?
+            mcp_limits(program, root, id, dir, false)?
+            if artery.job_rates(root, id)?.upload != 0 { fail artery.Invalid {} }
+            mcp_limits(program, root, id, dir, true)?
+            let change = "{\"id\":\"$id\",\"transport\":\"utp\"}"
+            let _ = storage_command(bt, ["rpc", "$port", key_path.clone(), "set_transport", change.clone()])?
+        } else {
+            let _ = compat_exchange(port, key, "setDownloadLimit", "hashes=$id&limit=0", 403)?
+            private_rejected(bt, ["rpc", "$port", key_path.clone(), "set_job_limits", "{\"id\":\"$id\",\"upload\":0}"], key, id)?
+        }
+        let limits = storage_command(bt, ["rpc", "$port", key_path.clone(), "job_limits", params.clone()])?
+        let transport = storage_command(bt, ["rpc", "$port", key_path.clone(), "transport", params.clone()])?
+        let upload = compat_exchange(port, key, "uploadLimit?hashes=$id", "", 200)?
+        if !limits.contains("\"result\":{\"download\":65536,\"upload\":131072}") || !transport.contains("\"result\":\"utp\"") || upload != "{\"$id\":131072}" { fail artery.Invalid {} }
+        if std.sys.Fs.list(std.path.join(root, "audit"))?.len() != 3 { fail artery.Invalid {} }
+        private_stop(mut worker, root)?
+    }
+    std.sys.Stdio.write_out("CLI, Web API and MCP shared one paused job across restart. Three authorized requests logged, invalid key and read-only writes rejected.\n")?
+}

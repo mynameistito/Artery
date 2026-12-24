@@ -1,0 +1,67 @@
+namespace admin
+
+test "job controls preserve unedited limits and require explicit capability in v1 and MCP" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("admin-job-controls")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let torrent = artery.parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let id = artery.enqueue(root, torrent, "51401")?
+        let api = Server { root: root.clone(), api: true, listener: true }
+        let mcp = Server { root: root.clone(), initialized: true, ready: true }
+        let list = catalogue(mcp)
+        assert list.contains("\"name\":\"job_limits\"") && list.contains("\"name\":\"transport\"")
+        assert !list.contains("\"name\":\"set_job_limits\"") && !list.contains("\"name\":\"set_transport\"")
+        let read = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"v1.job_limits\",\"params\":{\"id\":\"$id\"}}"
+        assert network_request(api, read).contains("\"result\":{\"download\":0,\"upload\":0}")
+        let set = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"v1.set_job_limits\",\"params\":{\"id\":\"$id\",\"download\":32768,\"upload\":65536}}"
+        let tool = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_job_limits\",\"arguments\":{\"id\":\"$id\",\"download\":131072}}}"
+        assert network_request(api, set).contains("-32602")
+        assert handle(mut mcp, tool).contains("-32602")
+        let change = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"set_transport\",\"arguments\":{\"id\":\"$id\",\"transport\":\"utp\"}}}"
+        assert handle(mut mcp, change).contains("-32602")
+        api.control = true
+        mcp.control = true
+        let schema = catalogue(mcp)
+        assert schema.contains("\"name\":\"set_job_limits\"") && schema.contains("\"name\":\"set_transport\"")
+        let _ = std.json.Cursor.new(schema).field("tools")?.raw()?
+        for fields in ["", ",\"upload\":null", ",\"upload\":-1", ",\"upload\":1", ",\"upload\":1099511627777", ",\"download\":0,\"down\\u006coad\":65536", ",\"download\":32768,\"other\":0"] {
+            let invalid = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"v1.set_job_limits\",\"params\":{\"id\":\"$id\"$fields}}"
+            assert network_request(api, invalid).contains("-32602")
+        }
+        assert handle(mut mcp, change.replace("utp", "udp")).contains("-32602")
+        let audit_path = std.path.join(root, "audit")
+        assert !std.sys.Fs.exists(audit_path)?
+        assert network_request(api, set).contains("\"result\":{\"download\":32768,\"upload\":65536}")
+        assert !handle(mut mcp, tool).contains("\"error\"")
+        assert network_request(api, read).contains("\"result\":{\"download\":131072,\"upload\":65536}")
+        assert !handle(mut mcp, change).contains("\"error\"")
+        assert network_request(api, read.replace("job_limits", "transport")).contains("\"result\":\"utp\"")
+        assert std.sys.Fs.list(audit_path)?.len() == 3
+        artery.control(root, id, "remove")?
+        assert artery.public_queue_list(root)?.is_empty()
+        assert network_request(api, read).contains("-32602")
+        assert network_request(api, set).contains("-32602")
+        assert handle(mut mcp, change).contains("-32602")
+        assert std.sys.Fs.list(audit_path)?.len() == 3
+    }
+}
+
+test "tracker status omits approved URLs and tracker jobs stay on TCP" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("admin-tracker-status")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let source = dir.join("test.torrent")?
+        let url = "http://127.0.0.1:52000/announce?key=secret"
+        std.sys.write_text(source, "d8:announce${url.len()}:${url}4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let id = artery.enqueue_tracked(root, source, [url.clone()])?
+        let server = Server { root: root.clone(), api: true, listener: true, control: true }
+        let reply = from_listener(server, "tracker_status", "{\"id\":\"$id\"}")?
+        assert reply.contains("\"approved\":1") && !reply.contains("127.0.0.1") && !reply.contains("secret")
+        let denied: Option<str> = try from_listener(server, "set_transport", "{\"id\":\"$id\",\"transport\":\"utp\"}")
+        assert denied.is_none() && artery.queue_transport(root, id)? == "tcp"
+    }
+}
