@@ -1,0 +1,91 @@
+namespace artery
+
+priv const PROXY_DEADLINE_NS: u64 = 5000000000
+priv const PROXY_PREFIX: str = "socks5="
+
+pub struct ProxyPeers {
+    priv listener: std.sys.SocketAddr
+    priv peers: Vec<std.sys.SocketAddr>
+}
+
+priv fn proxy_loopback(address: std.sys.SocketAddr) -> bool {
+    address == std.sys.SocketAddr.localhost(address.port()) || address == std.sys.SocketAddr.localhost_v6(address.port())
+}
+
+priv fn parse_proxy_peers(listener: str, peers: str) -> ProxyPeers fails { Invalid } {
+    let proxy = endpoint(listener)?
+    if !proxy_loopback(proxy) { fail Invalid {} }
+    let targets = endpoints(peers)?
+    for target in targets {
+        if !proxy_loopback(target) || target == proxy { fail Invalid {} }
+    }
+    ProxyPeers { listener: proxy, peers: move targets }
+}
+
+priv fn allowed_proxy_peers(route: ProxyPeers, filter: IpFilter) -> Vec<std.sys.SocketAddr> {
+    if !allowed_dial(filter, route.listener) { return [] }
+    allowed_peers(filter, route.peers)
+}
+
+pub fn proxy_peers(listener: str, peers: str, filter: IpFilter) -> ProxyPeers fails { Invalid } {
+    let route = parse_proxy_peers(listener, peers)?
+    let allowed = allowed_proxy_peers(route, filter)
+    if allowed.is_empty() { fail Invalid {} }
+    ProxyPeers { listener: route.listener, peers: move allowed }
+}
+
+priv fn queued_proxy(value: str) -> Option<ProxyPeers> fails { Invalid } {
+    if !value.starts_with(PROXY_PREFIX) { return .None }
+    let end = value.find(";") catch { std.NotFound { .. } => fail Invalid {} }
+    let listener = value[PROXY_PREFIX.len()..end].clone()
+    let peers = value[end + 1..value.len()].clone()
+    .Some(parse_proxy_peers(listener, peers)?)
+}
+
+priv fn proxy_request(peer: std.sys.SocketAddr) -> std.bytes.Bytes {
+    let request = std.bytes.Bytes.with_capacity(22)
+    request.push_bytes([5u8, 1, 0])
+    match peer {
+        .V4 { ip, .. } => {
+            request.push_byte(1)
+            request.push_u32_be(ip.bits())
+        }
+        .V6 { ip, .. } => {
+            request.push_byte(4)
+            request.push_u64_be(ip.hi)
+            request.push_u64_be(ip.lo)
+        }
+    }
+    request.push_u16_be(peer.port())
+    request
+}
+
+priv fn proxy_connect(listener: std.sys.SocketAddr, peer: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Net.connect(listener, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let start = std.sys.Clock.now()
+    std.sys.Net.set_nonblocking(fd, true)?
+    let hello = std.bytes.Bytes.with_capacity(3)
+    hello.push_bytes([5u8, 1, 0])
+    send_peer_by(fd, hello, start, PROXY_DEADLINE_NS)?
+    let method = receive_by(fd, 2, start, PROXY_DEADLINE_NS)?
+    if !method.view_of().eq([5u8, 0]) { fail Invalid {} }
+    send_peer_by(fd, proxy_request(peer), start, PROXY_DEADLINE_NS)?
+    let header = receive_by(fd, 4, start, PROXY_DEADLINE_NS)?
+    let bytes = header.view_of()
+    if !bytes[0..3].eq([5u8, 0, 0]) { fail Invalid {} }
+    let address_bytes: u64 = match bytes[3] {
+        1 => 4
+        4 => 16
+        3 => {
+            let len = receive_by(fd, 1, start, PROXY_DEADLINE_NS)?
+            if len.view_of()[0] == 0 { fail Invalid {} }
+            len.view_of()[0].to_u64()
+        }
+        _ => fail Invalid {}
+    }
+    // The bound address is informational. Consume it without resolving or dialing it.
+    let _ = receive_by(fd, address_bytes + 2, start, PROXY_DEADLINE_NS)?
+    let _ = remaining_time(start, PROXY_DEADLINE_NS)?
+    move fd
+}
