@@ -5,6 +5,9 @@ permissions:
 concurrency:
   group: verify-${{ github.ref }}
   cancel-in-progress: true
+env:
+  BLOOD_JOBS: '2'
+  BLOOD_TOOLCHAIN_AUTO: '0'
 jobs:
   linux:
     runs-on: ubuntu-24.04
@@ -13,6 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Verify and unpack Blood 0.0.22
         run: |
           cd "$RUNNER_TEMP"
@@ -21,6 +25,15 @@ jobs:
           mkdir toolchain
           tar -xzf blood.tar.gz -C toolchain
           echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - name: Scan tracked files and verify reviewed security inputs
+        shell: bash
+        run: |
+          gate=$(mktemp -d "$RUNNER_TEMP/artery-quality.XXXXXX")
+          cp tools/distribution/{quality,benchmark_check}.blood "$gate/"
+          printf '%s\n' 'Package { name: "quality" }' > "$gate/package.blood"
+          (cd "$gate" && blood build quality.main -o "$RUNNER_TEMP/artery-quality")
+          git ls-files --stage -z > "$gate/tracked"
+          "$RUNNER_TEMP/artery-quality" "$PWD" "$gate/tracked"
       - name: Verify workspace
         run: |
           blood --version
@@ -30,6 +43,42 @@ jobs:
           blood lint
           blood test --timeout 30
           blood test -k "binary strings retain" --engine vm --fuzz 256
+      - name: Compare v1 metadata parsing against the pinned reference
+        shell: bash
+        env:
+          BLOOD_CPU: generic
+          BLOOD_OFFLINE: '1'
+          BLOOD_THREADS: '1'
+        run: |
+          reference=8df1be71cb247b7c049c421377d39f956dc2c7dc
+          benchmark=benchmarks/quality_fixture.blood
+          trial=$(mktemp -d "$RUNNER_TEMP/artery-bench.XXXXXX")
+          mkdir "$trial/base"
+          git archive "$reference" | tar -x -C "$trial/base"
+          cp "$trial/base/package.lock" "$trial/reference.lock"
+          cp "$benchmark" "$trial/base/$benchmark"
+          cpu=$(awk '/^Cpus_allowed_list:/ { split($2, cpus, /[-,]/); print cpus[1] }' /proc/self/status)
+          options=(-k quality_parse_v1 --samples 15 --warmup-ms 300 --min-ms 100 --hw "$benchmark")
+          printf 'Candidate %s, reference %s, CPU %s\n' "$(git rev-parse HEAD)" "$reference" "$cpu"
+          clang --version
+          (
+            cd "$trial/base"
+            blood pkg fetch --offline
+            cmp package.lock "$trial/reference.lock"
+            taskset --cpu-list "$cpu" blood bench "${options[@]}" --save "$trial/reference.json"
+          )
+          taskset --cpu-list "$cpu" blood bench "${options[@]}" --compare "$trial/reference.json" --save "$trial/candidate.json"
+          result=0
+          "$RUNNER_TEMP/artery-quality" compare "$trial/reference.json" "$trial/candidate.json" || result=$?
+          if [ "$result" = 0 ]; then exit 0; fi
+          if [ "$result" != 5 ]; then exit "$result"; fi
+          printf '%s\n' 'Timing exceeded the limit. Repeat with candidate first to confirm.'
+          taskset --cpu-list "$cpu" blood bench "${options[@]}" --save "$trial/recheck-candidate.json"
+          (
+            cd "$trial/base"
+            taskset --cpu-list "$cpu" blood bench "${options[@]}" --save "$trial/recheck-reference.json"
+          )
+          "$RUNNER_TEMP/artery-quality" compare "$trial/recheck-reference.json" "$trial/recheck-candidate.json"
       - name: Build headless executables
         run: |
           blood build bt.main -o bt
@@ -350,6 +399,19 @@ jobs:
       - name: Verify mixed sources, failure recovery and dual-stack peer exchange
         run: |
           timeout 120 ./interop sources "$PWD/bt" "$PWD/interop" "$RUNNER_TEMP/sources"
+      - name: Verify authorized discovery, proxy routing, bandwidth and search
+        run: |
+          for protocol in http udp; do
+            timeout 90 ./interop queue-tracker "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/tracked-$protocol" "$protocol"
+          done
+          timeout 120 ./interop peer-proxy "$PWD/bt" "$PWD/interop" "$RUNNER_TEMP/peer-proxy"
+          timeout 120 ./interop queue-bandwidth "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/queue-bandwidth"
+          timeout 120 ./interop private-queue "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/private-trial"
+          timeout 120 ./interop utp-metadata "$PWD/bt" "$RUNNER_TEMP/utp-metadata"
+          timeout 60 ./interop search "$PWD/bt"
+          for family in 4 6; do
+            timeout 90 ./interop routed-magnet "$PWD/bt" "$RUNNER_TEMP/routed-$family" "$family"
+          done
   windows:
     runs-on: windows-2022
     timeout-minutes: 40
@@ -386,6 +448,21 @@ jobs:
           blood build desktop.main -o Artery.exe
           blood build interop.main -o interop.exe
           blood build migrate.main -o artery-migrate.exe
-          ./interop.exe queue-sharing (Resolve-Path bt.exe).Path (Resolve-Path arteryd.exe).Path (Join-Path $env:RUNNER_TEMP share-trial)
-          ./interop.exe sources (Resolve-Path bt.exe).Path (Resolve-Path interop.exe).Path (Join-Path $env:RUNNER_TEMP sources)
+          $bt = (Resolve-Path bt.exe).Path
+          $daemon = (Resolve-Path arteryd.exe).Path
+          $fixtures = (Resolve-Path interop.exe).Path
+          ./interop.exe queue-sharing $bt $daemon (Join-Path $env:RUNNER_TEMP share-trial)
+          ./interop.exe sources $bt $fixtures (Join-Path $env:RUNNER_TEMP sources)
+          ./interop.exe peer-proxy $bt $fixtures (Join-Path $env:RUNNER_TEMP peer-proxy)
+          ./interop.exe search $bt
+          ./interop.exe queue-storage $bt $daemon (Join-Path $env:RUNNER_TEMP storage-trial)
+          ./interop.exe private-queue $bt $daemon (Join-Path $env:RUNNER_TEMP private-trial)
+          ./interop.exe utp-metadata $bt (Join-Path $env:RUNNER_TEMP utp-metadata)
+          ./interop.exe queue-bandwidth $bt $daemon (Join-Path $env:RUNNER_TEMP queue-bandwidth)
+          foreach ($protocol in 'http', 'udp') {
+            ./interop.exe queue-tracker $bt $daemon (Join-Path $env:RUNNER_TEMP "tracked-$protocol") $protocol
+          }
+          foreach ($family in '4', '6') {
+            ./interop.exe routed-magnet $bt (Join-Path $env:RUNNER_TEMP "routed-$family") $family
+          }
           Get-FileHash bt.exe,arteryd.exe,management.exe,Artery.exe,artery-migrate.exe
