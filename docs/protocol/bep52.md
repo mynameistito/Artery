@@ -1,6 +1,6 @@
 # BitTorrent v2 hash exchange and hybrid trees
 
-`bt resolve MAGNET NEW_TORRENT ENDPOINT` and `bt get MAGNET NEW_IMAGE ENDPOINT` use the v2 magnet topic to open a TCP session. Artery verifies the downloaded info dictionary against the magnet and requests missing piece layers in aligned batches. Each reply must echo the outstanding request. Artery checks its exact size, padding and Merkle path back to the file root in the info dictionary before saving the hashes. A rejection fails resolution. A hybrid magnet that needs piece layers must include `urn:btmh:1220` followed by its full SHA-256 info hash.
+`bt resolve MAGNET NEW_TORRENT ENDPOINT` and `bt get MAGNET NEW_IMAGE ENDPOINT` connect over TCP. A v2-only magnet uses the truncated SHA-256 wire key. When the client knows both hashes it sets bit 0x10 in the last reserved octet of a v1 greeting. The response must contain the original v1 key or the exact expected v2 key. A multi-piece hybrid needs a v2 response for piece layers. A peer may stay on v1 when full metainfo is already present. Artery verifies the downloaded info dictionary against the magnet and requests missing piece layers in aligned batches. Each reply must echo the outstanding request. Artery checks its exact size, padding and Merkle path back to the file root in the info dictionary before saving the hashes. A rejection fails resolution. A hybrid magnet that needs piece layers must include `urn:btmh:1220` followed by its full SHA-256 info hash.
 
 `bt seed TORRENT IMAGE ENDPOINT` accepts direct v2 handshakes for v2 and hybrid torrents. The seed handles hash requests (21), replies with hashes (22) or sends a matching hash reject (23). It serves leaf and piece-layer requests with up to 512 hashes and the requested ancestor siblings. An unknown root, invalid range, unsupported layer or unavailable leaf data gets a reject. The seed derives upper hashes from validated metainfo and checks the local bytes against that metainfo before returning leaf hashes. Private torrents remain blocked from network sessions.
 
@@ -17,7 +17,7 @@ Artery requests at least two hashes as specified by BEP 52. When serving, it als
 
 Creation uses 256 KiB pieces, bencoded path order and BEP 47 zero padding to align the v1 files with the v2 file tree. The multi-file image includes tail padding to match the v1 layout. Empty files remain entries with no v2 pieces root. `extract` recreates real files and omits virtual padding files. Use a trusted source directory and new output paths.
 
-TCP magnet resolution and complete TCP seeds exercise the hash exchange. Partial peers, uTP and automatic hybrid handshake upgrades remain outside this path.
+TCP magnet resolution and complete TCP seeds exercise the hash exchange. Partial seeds and uTP remain outside this path.
 
 ## Interoperability checks
 

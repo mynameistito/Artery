@@ -35,7 +35,7 @@ bt get "magnet:?xt=urn:btih:HASH" copy.bin --dht 51490
 bt recheck sample.torrent copy.bin
 ```
 
-For a v2-only torrent, use `create-v2` and `magnet:?xt=urn:btmh:1220HASH` with the full `sha256` digest. With a hybrid torrent, use both exact topics and the corresponding digests. The lookup and handshake use BTIH when present and the first 20 bytes of BTMH for v2-only magnets. Resolution checks every supplied full topic and validates fetched v2 piece layers before transfer or queue insertion.
+For a v2-only torrent, use `create-v2` and `magnet:?xt=urn:btmh:1220HASH` with the full `sha256` digest. With a hybrid torrent, use both exact topics and the corresponding digests. Discovery and the initial handshake use BTIH when present and the first 20 bytes of BTMH for v2-only magnets. A mixed magnet offers the [BEP 52 upgrade](bep52.md) on the v1 wire key. Resolution checks every supplied full topic and validates fetched v2 piece layers before transfer or queue insertion.
 
 The one-shot seed serves one connection. For a queued transfer use a persistent seed such as `bt daemon start seed.json` and publish its loopback port with `bt dht-announce sample.torrent 51492 51490`. Initialize the queue with `bt queue jobs init`, add the magnet with `bt queue jobs add MAGNET --dht 51490`, then start `arteryd queue jobs`. The queue stores validated metainfo and numeric peer addresses. The daemon can transfer the job after the DHT node exits.
 
