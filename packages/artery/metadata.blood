@@ -1,0 +1,98 @@
+namespace artery
+
+priv fn send_extension(fd: std.os.Fd, id: u8, header: str, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame = packet(20, 2 + header.len() + payload.len())
+    frame.push_byte(id)
+    frame.push_str(header)
+    frame.push_bytes(payload)
+    std.sys.Net.send(fd, frame)?
+}
+
+priv fn metadata_id(header: [u8]) -> u8 fails { Invalid } {
+    validate(header)?
+    let .Some(map) = field(header, "m")? else { return 0 }
+    let codes = header[map.start..map.end]
+    if field(codes, "ut_metadata")?.is_none() { return 0 }
+    let id = natural(codes, "ut_metadata")?
+    if id > 255 { fail Invalid {} }
+    id.to_u8()
+}
+
+priv fn metadata_request(fd: std.os.Fd, t: Torrent, frame: [u8], mut remote: u8, mut budget: u64) needs { std.sys.Net } fails { Invalid, std.sys.IoError } {
+    if frame.len() < 3 { fail Invalid {} }
+    let header = frame[2..frame.len()]
+    if frame[1] == 0 {
+        remote = metadata_id(header)?
+        return
+    }
+    if frame[1] != 1 { return }
+    if remote == 0 || budget == 0 { fail Invalid {} }
+    budget -= 1
+    validate(header)?
+    if natural(header, "msg_type")? != 0 { fail Invalid {} }
+    let i = natural(header, "piece")?
+    if i >= (t.info.len() + 16383) / 16384 {
+        send_extension(fd, remote, "d8:msg_typei2e5:piecei${i}ee", b"")?
+        return
+    }
+    let start = i * 16384
+    let end = std.num.min(start + 16384, t.info.len())
+    send_extension(fd, remote, "d8:msg_typei1e5:piecei${i}e10:total_sizei${t.info.len()}ee", t.info.view_range(start, end))?
+}
+
+priv fn metadata_block(frame: [u8], index: u64, size: u64, mut out: std.bytes.Bytes) fails { Invalid } {
+    let pos: u64 = 0
+    let nodes: u64 = 32
+    scan(frame, mut pos, 0, mut nodes)?
+    let header = frame[0..pos]
+    if natural(header, "msg_type")? != 1 || natural(header, "piece")? != index || natural(header, "total_size")? != size { fail Invalid {} }
+    if out.len() >= size || frame.len() - pos != std.num.min(16384, size - out.len()) { fail Invalid {} }
+    out.push_bytes(frame[pos..frame.len()])
+}
+
+pub fn envelope(info: [u8]) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_str("d4:info")
+    data.push_bytes(info)
+    data.push_byte(101)
+    data
+}
+
+pub fn resolve(fd: std.os.Fd, uri: str) -> Torrent needs { std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let expected = magnet(uri)?
+    let hash = std.enc.hex_decode_vec(expected) catch { std.Malformed { .. } => fail Invalid {} }
+    if !handshake(fd, hash, true, true)? { fail Invalid {} }
+    send_extension(fd, 0, "d1:md11:ut_metadatai1eee", b"")?
+    let remote: u8 = 0
+    let size: u64 = 0
+    let index: u64 = 0
+    let info = std.bytes.Bytes.new()
+    let ignored: u64 = 0
+    while ignored < 64 {
+        let frame = read_frame(fd, 50001)?
+        let m = frame.view_of()
+        if m.len() < 2 || m[0] != 20 || m[1] > 1 {
+            ignored += 1
+            continue
+        }
+        let payload = m[2..m.len()]
+        if m[1] == 0 {
+            if remote != 0 { fail Invalid {} }
+            remote = metadata_id(payload)?
+            size = natural(payload, "metadata_size")?
+            if remote == 0 || size == 0 || size > 8388600 { fail Invalid {} }
+        } else {
+            if remote == 0 { fail Invalid {} }
+            metadata_block(payload, index, size, mut info)?
+            if info.len() == size {
+                if !std.enc.hex_str(std.crypto.sha1(info)).eq(expected) { fail Invalid {} }
+                let t = parse(envelope(info))?
+                if t.restricted { fail Invalid {} }
+                return t
+            }
+            index += 1
+        }
+        send_extension(fd, remote, "d8:msg_typei0e5:piecei${index}ee", b"")?
+    }
+    fail Invalid {}
+}
