@@ -1,0 +1,50 @@
+namespace bt
+
+priv fn dht_scope(addr: std.sys.SocketAddr, local: bool) -> bool {
+    let .V4 { ip, port } = addr else { return false }
+    if port < 1024 { return false }
+    if local { return ip == std.sys.Ipv4Addr.LOCALHOST }
+    !http.is_private(ip.text())
+}
+
+priv fn lookup(t: artery.Torrent, bootstrap: std.sys.SocketAddr, own: std.sys.Ipv4Addr) -> Vec<std.sys.SocketAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { artery.Invalid, std.sys.IoError } {
+    let local = own == std.sys.Ipv4Addr.LOCALHOST
+    if t.restricted || (!local && http.is_private(own.text())) || !dht_scope(bootstrap, local) { fail artery.Invalid {} }
+    let fd = std.sys.bind_udp(if local { std.sys.SocketAddr.localhost(0) } else { std.sys.SocketAddr.unspecified(0) })?
+    defer std.sys.Net.close_quiet(move fd)
+    let identity = artery.node_id(own)?
+    let seen: Vec<std.sys.SocketAddr> = [bootstrap]
+    let pending: Vec<artery.Referrer> = [artery.Referrer { address: bootstrap, identity: "", distance: "" }]
+    let peers: Vec<std.sys.SocketAddr> = []
+    for _ in 0..12u64 {
+        if pending.is_empty() { break }
+        pending.sort_by { a, b => b.distance.cmp(a.distance) }
+        let node = pending.pop() catch { std.NotFound { .. } => break }
+        let result: Option<artery.Lookup> = try artery.get_peers(fd, node, identity, t)
+        let .Some(reply) = result else { continue }
+        for address in reply.peers {
+            if dht_scope(address, local) && !peers.contains(address) { peers.push(address) }
+            if peers.len() == 8 { break }
+        }
+        if !peers.is_empty() { return peers }
+        for next in reply.nodes {
+            if seen.len() == 64 { break }
+            if !dht_scope(next.address, local) || seen.contains(next.address) { continue }
+            seen.push(next.address)
+            pending.push(next.clone())
+        }
+    }
+    fail artery.Invalid {}
+}
+
+priv fn dht(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
+    let t = artery.load(args[1])?
+    let own = if args.len() == 5 {
+        std.sys.Ipv4Addr.parse(args[4]) catch { std.Malformed { .. } => fail artery.Invalid {} }
+    } else { std.sys.Ipv4Addr.LOCALHOST }
+    let peers = lookup(t, artery.endpoint(args[3])?, own)?
+    let dest = std.sys.Fs.open(args[2], .ReadWriteCreateNew)?
+    defer std.sys.close_quiet(move dest)
+    let sessions = artery.swarm(peers, t, dest, artery.empty_progress(t))?
+    std.sys.Stdio.write_out("Verified ${t.length} bytes ($sessions clean peer sessions)\n")?
+}

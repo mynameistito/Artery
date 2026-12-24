@@ -1,0 +1,104 @@
+namespace artery
+
+// BEP 42 binds the high 21 bits to an IPv4 address and the low three salt bits.
+priv fn node_prefix(ip: std.sys.Ipv4Addr, salt: u8) -> u32 {
+    let data = ip.octets()
+    data[0] = (data[0] & 3) | ((salt & 7) << 5)
+    data[1] &= 15
+    data[2] &= 63
+    std.hash.crc32c(data) >> 11
+}
+
+pub fn node_id(ip: std.sys.Ipv4Addr) -> Vec<u8> needs { std.sys.Random } fails { Invalid } {
+    let bytes = std.sys.Random.bytes(20) catch { std.os.Errno { .. } => fail Invalid {} }
+    let prefix = node_prefix(ip, bytes[19])
+    let result: Vec<u8> = []
+    result.push((prefix >> 13).to_u8())
+    result.push(((prefix >> 5) & 255).to_u8())
+    result.push(((prefix & 31) << 3).to_u8() | (bytes[2] & 7))
+    result.push_bytes(bytes.view_range(3, 20))
+    result
+}
+
+pub fn node_matches(ip: std.sys.Ipv4Addr, id: [u8]) -> bool {
+    id.len() == 20 && (std.bytes.load_u32_be(id, 0) >> 11) == node_prefix(ip, id[19])
+}
+
+pub struct Referrer {
+    pub address: std.sys.SocketAddr
+    pub identity: str
+    pub distance: str
+}
+
+pub struct Lookup {
+    pub nodes: Vec<Referrer> = []
+    pub peers: Vec<std.sys.SocketAddr> = []
+}
+
+priv fn read_nodes(data: [u8], target: [u8], mut reply: Lookup) fails { Invalid } {
+    if data.len() % 26 != 0 || data.len() > 26 * 32 { fail Invalid {} }
+    for n in 0..(data.len() / 26) {
+        let pos = n * 26
+        let id = data[pos..pos + 20]
+        let ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(data, pos + 20))
+        let port = std.bytes.load_u16_be(data, pos + 24)
+        if port < 1024 || !node_matches(ip, id) { continue }
+        let distance = Vec.zeroed_u8(20)
+        for i in 0..20u64 { distance[i] = id[i] ^ target[i] }
+        reply.nodes.push(Referrer { address: std.sys.SocketAddr.v4(ip, port), identity: std.enc.hex_str(id), distance: std.enc.hex_str(distance) })
+    }
+}
+
+priv fn decode_lookup(data: [u8], source: Referrer, tx: [u8], target: [u8]) -> Lookup fails { Invalid } {
+    if data.len() > 1200 || target.len() != 20 { fail Invalid {} }
+    validate(data)?
+    let tag = string_field(data, "t")?
+    let kind = string_field(data, "y")?
+    if !data[tag.start..tag.end].eq(tx) || !data[kind.start..kind.end].eq("r") { fail Invalid {} }
+    let r = required(data, "r")?
+    let body = data[r.start..r.end]
+    let field_id = string_field(body, "id")?
+    let id = body[field_id.start..field_id.end]
+    let .V4 { ip, .. } = source.address else { fail Invalid {} }
+    if !node_matches(ip, id) || (!source.identity.is_empty() && source.identity != std.enc.hex_str(id)) { fail Invalid {} }
+    let reply = Lookup {}
+    if field(body, "nodes")?.is_some() {
+        let nodes = string_field(body, "nodes")?
+        read_nodes(body[nodes.start..nodes.end], target, mut reply)?
+    }
+    if field(body, "values")? is .Some(values) {
+        if body[values.start] != 108 { fail Invalid {} }
+        let pos = values.start + 1
+        while pos < values.end - 1 {
+            let peer = blob(body, mut pos)?
+            if peer.end - peer.start != 6 { fail Invalid {} }
+            let addr = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(body, peer.start))
+            let port = std.bytes.load_u16_be(body, peer.start + 4)
+            if port >= 1024 { reply.peers.push(std.sys.SocketAddr.v4(addr, port)) }
+        }
+    }
+    reply
+}
+
+pub fn get_peers(fd: std.os.Fd, node: Referrer, identity: [u8], t: Torrent) -> Lookup needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    if t.restricted || identity.len() != 20 { fail Invalid {} }
+    let tx = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail Invalid {} }
+    let request = std.bytes.Bytes.new()
+    request.push_str("d1:ad2:id20:")
+    request.push_bytes(identity)
+    request.push_str("9:info_hash20:")
+    request.push_bytes(t.hash)
+    request.push_str("e1:q9:get_peers2:roi1e1:t8:")
+    request.push_bytes(tx)
+    request.push_str("1:y1:qe")
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    if std.sys.Net.send_to(fd, node.address, request)? != request.len() { fail Invalid {} }
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(2000000000))? == 0 { fail Invalid {} }
+    let response = std.bytes.Bytes.new()
+    let sender = std.sys.Net.recv_from(fd, mut response, 1201)?
+    if sender.addr != node.address { fail Invalid {} }
+    decode_lookup(response, node, tx, t.hash)?
+}
