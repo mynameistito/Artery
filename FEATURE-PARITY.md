@@ -11,7 +11,7 @@
 | BEP 47, 52 | Padding layouts, v2 tree and hybrid single-file creation, multi-file reading, Merkle roots and piece layers, v2 magnet resolution | Full hash proofs, leaf requests, broader hybrid interoperability |
 | BEP 5, 42, 43 | Read-only IPv4 get_peers, XOR-ordered referrals, CRC32C node checks and two-node loopback fixture | Persistent K-buckets, refresh, announce_peer, IPv6, public interoperability |
 | BEP 11, 14 | Initial inbound PEX and one-shot IPv4 multicast discovery | Periodic exchange, dropped peers, IPv6 multicast |
-| BEP 29 | Pending | uTP |
+| BEP 29 | Explicit single-peer uTP get and seed, v1/v2/hybrid loopback transfers, v1 transfers with Transmission in both directions, loss recovery and ordered delivery | Adaptive MTU, zero-window probing, discovery and queue integration, WAN validation |
 | Storage | Exclusive outputs, directory-relative tree operations, offset I/O over 4 GiB, verified noncontiguous recovery, atomic JSON, crash restart | Fast resume, allocation and cache settings, automatic moves, free-space and power-loss handling |
 | Desktop | Windows native queue, upload totals, ratios and sampled rate graph, search, paging, filters, controls, file ranks, configured peers, labels, inspector and light/dark themes | Live peers, tracker details, system theme, tray, keyboard and accessibility testing, background inspection and virtualization |
 | Headless | Up to four downloads, retry backoff, optional loopback sharing and ratio caps, cooperative stop, shared local control, lock health, optional authenticated loopback RPC | Concurrent upload peers, service setup, logs and events |

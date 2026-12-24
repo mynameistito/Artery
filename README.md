@@ -41,6 +41,8 @@ The seed handles one peer. Start it again for the next transfer. Use `resume sam
 
 A port means IPv4 loopback. Explicit numeric IP endpoints such as `[::1]:51378` are also supported. For a torrent file, get and resume accept up to eight comma-separated endpoints. For a quoted magnet, get uses one peer. Use `resolve MAGNET NEW_TORRENT ENDPOINT` to save metadata separately. Use `tracked TORRENT NEW_IMAGE TRACKER_URL` for one explicit tracker announce. Numeric UDP URLs accept either IP family, including `udp://[::1]:51383/announce`. See [interoperability](docs/INTEROPERABILITY.md) for a controlled tracker.
 
+Use `bt utp-seed TORRENT IMAGE BIND_ADDRESS` and `bt utp-get TORRENT NEW_IMAGE PEER` for a direct UDP transfer with a single peer. See [uTP transfers](docs/protocol/utp.md) for supported endpoints, verification and transport limits.
+
 ## Tracker tiers and web seeds
 
 Run `bt trackers TORRENT` to inspect tiers as JSON. This may print sensitive tracker URLs. Use `bt tiers TORRENT NEW_IMAGE APPROVED_URL...` to try at most eight exact approved URLs in torrent tier order. The client shuffles within tiers and stops at the first usable peer list. A private flag blocks discovery.
