@@ -11,6 +11,7 @@
 - Plain peer traffic and tracker requests disclose identifiers. Bare ports use IPv4 loopback. A numeric bind address can expose the seeder externally. Anyone who reaches it and knows the hash can request data. Local discovery broadcasts the hash via IPv4 multicast. Peer exchange can lead to additional connections within the permitted address scope. Enable these only on trusted networks. No analytics or mandatory telemetry.
 - [Tracker inspection](docs/protocol/inspection.md) exposes origins by default. `bt trackers TORRENT --show-urls` deliberately returns all embedded URLs. Keep the result off shared terminals. [Search](docs/protocol/search.md) sends queries to the operator-selected provider and returns untrusted titles and identity-only magnets. Search never authorizes a download.
 - [SOCKS5](docs/protocol/peer-proxy.md) is limited to numeric loopback proxies and targets. There is no fallback to direct connections in this mode. A proxy sees the destination and peer traffic. It does not protect trackers, DHT or other commands.
+- [Interface binding](docs/protocol/interface-binding.md) applies to prefixed CLI and daemon invocations. It uses an explicit source address, checks the OS interface setting and disables DNS. Other processes do not inherit it. The operating system can reassign interface indices. No VPN failover guarantee has been verified.
 
 ## Administration
 

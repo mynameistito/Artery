@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added explicit CLI and daemon interface selection on Windows and Linux, bounded uTP zero-window recovery, Windows NTFS completion export, and opt-in Windows tray and completion notifications.
+
 - Added persistent approvals for tracker discovery, explicit private downloads, queue uTP selection, scoped SOCKS5, and standalone uTP magnet resolution with hash proofs.
 - Added v1, v2 and hybrid desktop creation, magnet intake, Windows file selection, system appearance, Activity and Trackers views, and current upload samples.
 - Added UTC speed schedules, per-job rates, queue-wide payload budgets, Linux completion export and recoverable version 4 settings backups.

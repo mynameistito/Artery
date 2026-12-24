@@ -26,6 +26,10 @@ bt --queue /home/operator/private/jobs status FULL_JOB_ID --json
 
 Use `--json` for one JSON value on stdout. Errors go to stderr. A successful mutation records a request and the saved phase may lag until a runner applies it. List, status and stats omit configured peers and credentials. Keep credentials in private files. Supply public magnet links without credentials or private tracker tokens. Put `--` before a positional filename beginning with a dash, after all options.
 
+## Outgoing network interface
+
+Put `--interface INDEX LOCAL_IP` before any other option. Use it on the metadata command and on the daemon separately. [Interface selection](protocol/interface-binding.md) constrains TCP and UDP, disallows host lookups and limits each process to one address family. A generated systemd service includes the prefix when provided.
+
 ## Foreground daemon
 
 ```text
