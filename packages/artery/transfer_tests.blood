@@ -1,0 +1,61 @@
+namespace artery
+
+priv fn seed_once(listener: std.os.Fd, source: str, t: Torrent) needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(source, .Read)?
+    defer std.sys.close_quiet(move fd)
+    let socket = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move socket)
+    serve(socket, t, fd)?
+}
+
+test "resume across a partial block and verify the short final piece over TCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("original")?
+        let path = dir.join("sample.torrent")?
+        let partial = dir.join("partial")?
+        let target = dir.join("finished")?
+        let data: Vec<u8> = []
+        for i in 0..540013u64 { data.push((i % 251).to_u8()) }
+        std.sys.Fs.write(source, data)?
+        std.sys.Fs.write(partial, data.slice(0, 300000))?
+        create(source, path)?
+        let t = load(path)?
+        let dest = std.sys.Fs.open(target, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move dest)
+        let old = std.sys.Fs.open(partial, .Read)?
+        defer std.sys.close_quiet(move old)
+        let first = copy_prefix(t, old, dest)?
+        assert first == 1
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        scope {
+            let task = fork { try { seed_once(listener, source, t)?; true } catch { Invalid {} => false, std.sys.IoError { .. } => false } }
+            let result: Option<()> = try download(client, t, dest, first)
+            std.sys.Net.shutdown_write(client) ?? ()
+            assert std.tasks.Task.join_ok(move task)
+            assert result.is_some()
+        }
+        recheck(t, dest)?
+        assert read_range(dest, 0, t.length)?.view_of().eq(data)
+    }
+}
+
+test "refuse oversized frame before reading body" {
+    provide { std.sys.Net.Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move l)
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+        defer std.sys.Net.close_quiet(move c)
+        let s = std.sys.Net.accept(l)?
+        defer std.sys.Net.close_quiet(move s)
+        std.sys.Net.send(c, [255, 255, 255, 255])?
+        let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let refused = try { let _ = message(s, t)?; false } catch { Invalid {} => true, _ => ? }
+        assert refused
+    }
+}
