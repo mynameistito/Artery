@@ -41,7 +41,7 @@ Run the receiver from a second console in the same directory.
 ./Artery.exe sample.torrent copy.bin
 ```
 
-The seed handles one peer. Start it again for the next transfer. Use `resume sample.torrent recovered.bin 51378 copy.bin` to reuse every intact piece in a new output. Creation defaults to the name payload.bin. Use `create-v2` or `create-hybrid` in place of `create` for BEP 52.
+The seed handles one peer. Start it again for the next transfer. Use `resume sample.torrent recovered.bin 51378 copy.bin` to reuse every intact piece in a new output. [Torrent creation](docs/protocol/creation.md) defaults to the name `payload.bin`. Use `--name`, `--tracker`, `--trackers-file` and `--private` after the paths to customize it. Use `create-v2` or `create-hybrid` in place of `create` for BEP 52.
 
 A port means IPv4 loopback. Explicit numeric IP endpoints such as `[::1]:51378` are also supported. For a torrent file, get and resume accept up to eight comma-separated endpoints. For a quoted magnet, `get`, `resolve` and `queue ROOT add` can try up to eight peers in order or use `--dht BOOTSTRAP` for [loopback discovery](docs/protocol/magnet-discovery.md). Use `resolve MAGNET NEW_TORRENT PEERS` to save metadata separately. Use `tracked TORRENT NEW_IMAGE TRACKER_URL` for a download with one explicitly approved tracker. Numeric UDP URLs accept either IP family, including `udp://[::1]:51383/announce`. See [interoperability](docs/INTEROPERABILITY.md) for a controlled tracker.
 

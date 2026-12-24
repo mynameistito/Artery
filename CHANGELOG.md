@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Unified file and folder creation across the CLI and desktop. Added custom names, tracker lists, private torrents, exclusive metadata publication and single-pass hybrid hashing.
+
 - Added scoped IPv6 reception for explicit local discovery and a dual-stack Linux transfer test with isolated multicast routes.
 
 - Added native per-transfer rate, piece order and transport controls and aggregate tracker announce results. The desktop preserves pending limit edits during refresh and closes details when a job leaves the queue.
