@@ -34,55 +34,116 @@ priv fn peer_work(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress: std.sync
     if fast { send_peer(fd, packet(15, 1))? }
     send_peer(fd, packet(2, 1))?
     let peer = Availability { fast }
-    let count = t.count
+    let assigned: Option<Flight> = .None
+    let ledger: Vec<BlockRequest> = []
+    for _ in 0..32u64 { ledger.push(BlockRequest {}) }
+    let reader = PeerReader {}
     progress.with { mut state => init_rarity(mut state, width) }
-    defer { progress.with { mut state => record_inventory(mut state, lane, peer, false) } }
-    for _ in 0..128u64 {
-        let frame = message(fd, t)?
-        observe_peer(mut peer, count, frame, progress, lane)?
-        if peer.ready { break }
-    }
-    if !peer.ready { fail Invalid {} }
-    let idle_frames: u64 = 0
-    while true {
-        let (picked, waiting) = progress.with { mut state =>
-            (claim_rarest(mut state, peer, lane), !state.stopping && state.rarity.in_flight != 0)
+    defer {
+        progress.with { mut state =>
+            record_inventory(mut state, lane, peer, false)
+            if assigned is .Some(f) { leave_flight(mut state, f, lane) }
         }
-        let .Some(i) = picked else {
-            if !waiting { break }
-            if peer_readable(fd)? {
-                if idle_frames == 128 { fail Invalid {} }
-                idle_frames += 1
-                let frame = message(fd, t)?
-                observe_peer(mut peer, count, frame, progress, lane)?
+    }
+    let limited = progress.with { mut state => state.limit != 0 }
+    let idle = std.sys.Clock.now()
+    let junk: u64 = 0
+    let rejects: u64 = 0
+    let seen: u64 = 0
+    while true {
+        let (cancels, done, stopping, busy, verified) = progress.with { mut state =>
+            if assigned is .Some(f) && (!current_flight(state, f) || !dispatchable(peer, f.index) || state.stopping) {
+                leave_flight(mut state, f, lane)
+                assigned = .None
+            }
+            (cancel_requests(mut ledger, state, assigned), state.rarity.remaining == 0, state.stopping, state.rarity.in_flight != 0, state.verified)
+        }
+        if !cancels.is_empty() { send_peer(fd, cancels)? }
+        if stopping { fail Invalid {} }
+        if done {
+            if fast { drain_cancelled(fd, t.count, mut reader, mut ledger, progress)? }
+            break
+        }
+        if verified != seen {
+            seen = verified
+            junk = 0
+            idle = std.sys.Clock.now()
+        }
+        if assigned.is_none() && (peer.known || peer.ready) {
+            assigned = progress.with { mut state => pick_flight(mut state, t, peer, lane)? }
+        }
+        if assigned is .Some(f) {
+            let now = std.sys.Clock.now()
+            let batch = progress.with { mut state => request_batch(mut state, f, lane, fast, mut ledger, now) }
+            if !batch.is_empty() {
+                if limited { pace_download(progress, std.bytes.load_u32_be(batch, 13).to_u64())? }
+                send_peer(fd, batch)?
+                let sent = std.sys.Clock.now()
+                for request in mut ledger {
+                    if request.size != 0 && !request.cancelled && request.sent == now { request.sent = sent }
+                }
+                idle = sent
+            }
+        }
+        for request in ledger {
+            if request.size != 0 && (fast || !request.cancelled) { let _ = remaining_time(request.sent)? }
+        }
+        if assigned.is_some() || !busy { let _ = remaining_time(idle)? }
+        let .Some(frame) = peer_frame(fd, t.count, mut reader)? else { continue }
+        let m = frame.view_of()
+        if m.len() != 0 && (m[0] == 7 || m[0] == 16) {
+            let request = received_response(mut ledger, m, fast, progress)?
+            if request.cancelled { continue }
+            let .Some(f) = assigned else { fail Invalid {} }
+            if request.serial != f.serial { fail Invalid {} }
+            if m[0] == 16 {
+                rejects += 1
+                if rejects > 8 { fail Invalid {} }
+                progress.with { mut state =>
+                    if current_flight(state, f) { release_block(mut state.rarity.flights[f.slot], request.block, lane) }
+                }
+                if !peer.ready { forget_allowed(mut peer, f.index) }
+                continue
+            }
+            rejects = 0
+            idle = std.sys.Clock.now()
+            if progress.with({ mut state => assemble_block(mut state, f, request, lane, m) }) {
+                verify_flight(t, file, progress, f)?
             }
             continue
         }
-        idle_frames = 0
-        errdefer {
-            progress.with { mut state =>
-                record_inventory(mut state, lane, peer, false)
-                release_rarest(mut state, i)
-            }
-        }
-        let bytes = fetch_piece(fd, t, i, mut peer, progress, lane)?
-        store(file, i * t.piece, bytes) catch {
-            std.sys.IoError { kind, path } => {
-                if storage_full(kind) {
-                    progress.with { mut state => state.disk_full = true; state.stopping = true }
-                }
-                fail std.sys.io(kind, path)
-            }
-            Invalid {} => fail Invalid {}
-        }
+        junk += 1
+        if junk > 128 { fail Invalid {} }
+        observe_peer(mut peer, t.count, m, progress, lane)?
+    }
+    finish_peer(fd)?
+}
+
+priv fn received_response(mut ledger: Vec<BlockRequest>, m: [u8], fast: bool, progress: std.sync.Mutex<Progress>) -> BlockRequest fails { Invalid } {
+    let request = take_response(mut ledger, m, fast)?
+    if m[0] == 7 {
+        // Trackers count received payload, including duplicate or corrupt blocks.
         progress.with { mut state =>
-            state.pieces[i] = 2
-            state.rarity.in_flight -= 1
-            state.verified += 1
-            state.bytes += bytes.len()
+            state.downloaded += std.num.min(request.size, std.u64.MAX - state.downloaded)
         }
     }
-    send_peer(fd, packet(3, 1))?
+    request
+}
+
+priv fn drain_cancelled(fd: std.os.Fd, count: u64, mut reader: PeerReader, mut ledger: Vec<BlockRequest>, progress: std.sync.Mutex<Progress>) needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    // Fast peers owe terminal replies even after a Cancel. Give them a short drain
+    // before closing the socket, including for a reply already being read.
+    for _ in 0..64u64 {
+        if std.sys.Clock.now() - start >= 300000000 { return }
+        let pending = for request in ledger {
+            if request.size != 0 { break true }
+        } else { false }
+        if !pending { return }
+        let .Some(frame) = peer_frame(fd, count, mut reader)? else { continue }
+        let m = frame.view_of()
+        if m.len() != 0 && (m[0] == 7 || m[0] == 16) { let _ = received_response(mut ledger, m, true, progress)? }
+    }
 }
 
 priv fn worker(peers: Vec<std.sys.SocketAddr>, lane: u64, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } fails { Invalid, std.sys.IoError } {

@@ -1,0 +1,96 @@
+namespace artery
+
+priv fn one_piece_torrent(payload: [u8]) -> Torrent fails { Invalid } {
+    let info = std.bytes.Bytes.new()
+    info.push_str("d6:lengthi${payload.len()}e4:name1:x12:piece lengthi${payload.len()}e6:pieces20:")
+    info.push_bytes(std.crypto.sha1(payload))
+    info.push_byte(101)
+    parse(envelope(info))?
+}
+
+test "endgame duplicates only pending missing blocks and retires the losing request once" {
+    let data = std.bytes.Bytes.zeroed(16385)
+    let t = one_piece_torrent(data)?
+    let state = empty_progress(t)
+    let peer = Availability { ready: true }
+    init_rarity(mut state, 2)
+    for lane in 0..2u64 { record_inventory(mut state, lane, peer, true) }
+    let .Some(first) = pick_flight(mut state, t, peer, 0)? else { fail Invalid {} }
+    assert pick_flight(mut state, t, peer, 1)?.is_none()
+    let a: Vec<BlockRequest> = [BlockRequest {}, BlockRequest {}]
+    let b: Vec<BlockRequest> = [BlockRequest {}, BlockRequest {}]
+    assert request_batch(mut state, first, 0, true, mut a, 0).len() == 34
+    let front = test_block(0, 0, 16384)
+    assert !assemble_block(mut state, first, take_response(mut a, front, true)?, 0, front)
+    let .Some(second) = pick_flight(mut state, t, peer, 1)? else { fail Invalid {} }
+    assert request_batch(mut state, second, 1, true, mut b, 0).len() == 17
+    assert b[0].block == 1 && b[0].size == 1
+    let tail = test_block(0, 16384, 1)
+    assert assemble_block(mut state, second, take_response(mut b, tail, true)?, 1, tail)
+    assert !assemble_block(mut state, first, a[1], 0, tail)
+    let cancels = cancel_requests(mut a, state, .Some(first))
+    assert cancels.len() == 17 && cancels.view_of()[4] == 8
+    assert cancel_requests(mut a, state, .Some(first)).is_empty()
+    assert take_response(mut a, tail, true)?.cancelled
+    assert (try take_response(mut a, tail, true)).is_err()
+    leave_flight(mut state, first, 0)
+    leave_flight(mut state, second, 1)
+    assert current_flight(state, first)
+    assert state.pieces[0] == 1 && state.rarity.in_flight == 1
+}
+
+priv fn reply_to(fd: std.os.Fd, kind: u8, request: [u8], data: [u8]) needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
+    let reply = if kind == 16 { packet(16, 13) } else { packet(7, 9 + data.len()) }
+    if kind == 16 { reply.push_bytes(request[1..13]) }
+    else { reply.push_bytes(request[1..9]); reply.push_bytes(data) }
+    send_peer(fd, reply)?
+}
+
+priv fn fast_retry_peer(listener: std.os.Fd, t: Torrent) needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let negotiated = handshake(fd, t.hash, false, false, "-FT0001-000000000000")?
+    assert negotiated.fast
+    assert message(fd, t)?.view_of().eq([15])
+    assert message(fd, t)?.view_of().eq([2])
+    send_peer(fd, packet(14, 1))?
+    let offer = packet(17, 5)
+    offer.push_u32_be(0)
+    send_peer(fd, offer)?
+    let request = message(fd, t)?
+    assert request.view_of().eq([6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3])
+    reply_to(fd, 16, request, b"")?
+    send_peer(fd, packet(1, 1))?
+    assert message(fd, t)?.view_of().eq(request)
+    send_peer(fd, packet(0, 1))?
+    let cancel = message(fd, t)?
+    assert cancel.len() == 13 && cancel.view_of()[0] == 8
+    assert cancel.view_range(1, 13).eq(request.view_range(1, 13))
+    reply_to(fd, 7, request, b"bad")?
+    send_peer(fd, packet(1, 1))?
+    assert message(fd, t)?.view_of().eq(request)
+    reply_to(fd, 16, request, b"")?
+    assert message(fd, t)?.view_of().eq(request)
+    reply_to(fd, 7, request, b"abc")?
+    assert message(fd, t)?.view_of().eq([3])
+}
+
+test "native downloader retries allowed, rejected and choked blocks and ignores late data" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("fast-retry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dest = std.sys.Fs.open(dir.join("payload")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move dest)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let t = one_piece_torrent(b"abc")?
+        let peers: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)]
+        scope {
+            let seed = fork { try { fast_retry_peer(listener, t)?; true } catch { Invalid {} => false, std.sys.IoError { .. } => false } }
+            let sessions: Option<u64> = try swarm(peers, t, dest, empty_progress(t))
+            assert std.tasks.Task.join_ok(move seed)
+            assert sessions == .Some(1)
+        }
+        assert read_range(dest, 0, 3)?.view_of().eq(b"abc")
+    }
+}

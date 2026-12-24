@@ -1,0 +1,247 @@
+namespace artery
+
+@derive(Copy)
+priv struct Flight {
+    slot: u64
+    serial: u64
+    index: u64
+}
+
+priv struct FlightPiece {
+    serial: u64 = 0
+    index: u64 = 0
+    lanes: u8 = 0
+    contributors: u8 = 0
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    received: Vec<u8> = []
+    pending: Vec<u8> = []
+    missing: u64 = 0
+    unassigned: u64 = 0
+    next: u64 = 0
+}
+
+priv fn current_flight(state: Progress, f: Flight) -> bool {
+    state.rarity.flights[f.slot].serial == f.serial
+}
+
+priv fn endgame(state: Progress) -> bool {
+    if state.rarity.solo || state.rarity.remaining != state.rarity.in_flight { return false }
+    let missing: u64 = 0
+    for piece in state.rarity.flights {
+        if piece.unassigned != 0 { return false }
+        missing += piece.missing
+    }
+    missing != 0 && missing <= 32
+}
+
+priv fn pick_flight(mut state: Progress, t: Torrent, peer: Availability, lane: u64) -> Option<Flight> fails { Invalid } {
+    if state.stopping { return .None }
+    if claim_dispatchable(mut state, peer, lane) is .Some(index) {
+        errdefer release_rarest(mut state, index)
+        let size = piece_size(t, index)?
+        for slot in 0..state.rarity.flights.len() {
+            if state.rarity.flights[slot].serial != 0 { continue }
+            state.rarity.serial += 1
+            let serial = state.rarity.serial
+            let blocks = (size + 16383) / 16384
+            state.rarity.flights[slot] = FlightPiece {
+                serial, index, lanes: lane_bit(lane), data: std.bytes.Bytes.zeroed(size),
+                received: Vec.zeroed_u8(blocks), pending: Vec.zeroed_u8(blocks), missing: blocks, unassigned: blocks
+            }
+            return .Some(Flight { slot, serial, index })
+        }
+        fail Invalid {}
+    }
+    if !endgame(state) { return .None }
+    let best: Option<Flight> = .None
+    for slot in 0..state.rarity.flights.len() {
+        let .Some(piece) = state.rarity.flights.get_view(slot) else { continue }
+        if piece.missing == 0 || !dispatchable(peer, piece.index) { continue }
+        let eligible = for mask in piece.pending {
+            if mask != 0 && mask & (mask - 1) == 0 { break true }
+        } else { false }
+        if !eligible { continue }
+        if best is .Some(other) && !earlier_piece(state, piece.index, other.index) { continue }
+        best = .Some(Flight { slot, serial: piece.serial, index: piece.index })
+    }
+    if best is .Some(f) { state.rarity.flights[f.slot].lanes |= lane_bit(lane) }
+    best
+}
+
+priv fn release_block(mut piece: FlightPiece, block: u64, lane: u64) {
+    let pending = piece.pending[block]
+    let after = pending & ~lane_bit(lane)
+    if pending != 0 && after == 0 && piece.received[block] == 0 {
+        piece.unassigned += 1
+        piece.next = std.num.min(piece.next, block)
+    }
+    piece.pending[block] = after
+}
+
+priv fn leave_flight(mut state: Progress, f: Flight, lane: u64) {
+    if !current_flight(state, f) { return }
+    for block in 0..state.rarity.flights[f.slot].pending.len() {
+        release_block(mut state.rarity.flights[f.slot], block, lane)
+    }
+    state.rarity.flights[f.slot].lanes &= ~lane_bit(lane)
+    // An assembly with no missing blocks has already handed off to its writer.
+    if state.rarity.flights[f.slot].lanes == 0 && state.rarity.flights[f.slot].missing != 0 {
+        state.rarity.flights[f.slot] = FlightPiece {}
+        release_rarest(mut state, f.index)
+    }
+}
+
+@derive(Copy)
+priv struct BlockRequest {
+    index: u64 = 0
+    block: u64 = 0
+    size: u64 = 0
+    serial: u64 = 0
+    sent: u64 = 0
+    cancelled: bool = false
+}
+
+priv fn block_packet(mut batch: std.bytes.Bytes, kind: u8, request: BlockRequest) {
+    batch.push_u32_be(13)
+    batch.push_byte(kind)
+    batch.push_u32_be(request.index.to_u32())
+    batch.push_u32_be((request.block * 16384).to_u32())
+    batch.push_u32_be(request.size.to_u32())
+}
+
+priv fn vacant_request(ledger: Vec<BlockRequest>) -> Option<u64> {
+    for i in 0..ledger.len() { if ledger[i].size == 0 { return .Some(i) } }
+    .None
+}
+
+priv fn live_requests(ledger: Vec<BlockRequest>) -> u64 {
+    let count: u64 = 0
+    for request in ledger { if request.size != 0 && !request.cancelled { count += 1 } }
+    count
+}
+
+priv fn awaiting_reply(ledger: Vec<BlockRequest>, index: u64, block: u64) -> bool {
+    for request in ledger {
+        if request.size != 0 && request.index == index && request.block == block { return true }
+    }
+    false
+}
+
+priv fn request_batch(mut state: Progress, f: Flight, lane: u64, fast: bool, mut ledger: Vec<BlockRequest>, now: u64) -> std.bytes.Bytes {
+    if state.stopping || !current_flight(state, f) { return std.bytes.Bytes.new() }
+    let duplicate = endgame(state)
+    let window = if state.limit == 0 { 8 } else { 1 }
+    requests_for(mut state.rarity.flights[f.slot], lane, fast, duplicate, window, mut ledger, now)
+}
+
+priv fn requests_for(mut piece: FlightPiece, lane: u64, fast: bool, duplicate: bool, window: u64, mut ledger: Vec<BlockRequest>, now: u64) -> std.bytes.Bytes {
+    let batch = std.bytes.Bytes.new()
+    let bit = lane_bit(lane)
+    let live = live_requests(ledger)
+    // Prefer lost requests over a duplicate whenever both are possible.
+    let passes: u64 = if duplicate { 2 } else { 1 }
+    for copies in 0..passes {
+        let start = if copies == 0 { piece.next } else { 0 }
+        for block in start..piece.pending.len() {
+            if live >= window { return batch }
+            let mask = piece.pending[block]
+            if piece.received[block] != 0 || mask & bit != 0 { continue }
+            if copies == 0 && mask != 0 { continue }
+            if copies == 1 && (mask == 0 || mask & (mask - 1) != 0) { continue }
+            if fast && awaiting_reply(ledger, piece.index, block) { continue }
+            let .Some(i) = vacant_request(ledger) else { return batch }
+            let size = std.num.min(16384, piece.data.len() - block * 16384)
+            let request = BlockRequest { index: piece.index, block, size, serial: piece.serial, sent: now }
+            ledger[i] = request
+            if mask == 0 { piece.unassigned -= 1 }
+            piece.pending[block] = mask | bit
+            while piece.next < piece.pending.len() && (piece.received[piece.next] != 0 || piece.pending[piece.next] != 0) {
+                piece.next += 1
+            }
+            block_packet(mut batch, 6, request)
+            live += 1
+        }
+    }
+    batch
+}
+
+priv fn cancel_requests(mut ledger: Vec<BlockRequest>, state: Progress, assigned: Option<Flight>) -> std.bytes.Bytes {
+    let batch = std.bytes.Bytes.new()
+    for request in mut ledger {
+        if request.size == 0 || request.cancelled { continue }
+        if !state.stopping && assigned is .Some(f) && f.serial == request.serial && current_flight(state, f) && state.rarity.flights[f.slot].received[request.block] == 0 { continue }
+        request.cancelled = true
+        block_packet(mut batch, 8, request)
+    }
+    batch
+}
+
+priv fn take_response(mut ledger: Vec<BlockRequest>, m: [u8], fast: bool) -> BlockRequest fails { Invalid } {
+    if m.len() < 10 || (m[0] == 16 && (!fast || m.len() != 13)) { fail Invalid {} }
+    let index = std.bytes.load_u32_be(m, 1).to_u64()
+    let offset = std.bytes.load_u32_be(m, 5).to_u64()
+    if offset % 16384 != 0 { fail Invalid {} }
+    let block = offset / 16384
+    let size = if m[0] == 16 { std.bytes.load_u32_be(m, 9).to_u64() } else { m.len() - 9 }
+    if size == 0 || size > 16384 { fail Invalid {} }
+    let found: Option<u64> = .None
+    for i in 0..ledger.len() {
+        let request = ledger[i]
+        if request.size != size || request.index != index || request.block != block { continue }
+        found = .Some(i)
+        if !request.cancelled { break }
+    }
+    let .Some(i) = found else { fail Invalid {} }
+    let request = ledger[i]
+    ledger[i] = BlockRequest {}
+    request
+}
+
+priv fn assemble_block(mut state: Progress, f: Flight, request: BlockRequest, lane: u64, data: [u8]) -> bool {
+    if state.stopping || !current_flight(state, f) { return false }
+    fill_block(mut state.rarity.flights[f.slot], request, lane, data)
+}
+
+priv fn fill_block(mut piece: FlightPiece, request: BlockRequest, lane: u64, data: [u8]) -> bool {
+    let block = request.block
+    if piece.received[block] != 0 { return false }
+    piece.data.copy_from_slice(block * 16384, data, 9, request.size)
+    piece.received[block] = 1
+    piece.pending[block] = 0
+    piece.contributors |= lane_bit(lane)
+    piece.missing -= 1
+    piece.missing == 0
+}
+
+priv fn verify_flight(t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, f: Flight) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (bytes, contributors) = progress.with { mut state =>
+        let contributors = state.rarity.flights[f.slot].contributors
+        (std.mem.replace(mut state.rarity.flights[f.slot].data, std.bytes.Bytes.new()), contributors)
+    }
+    if (try verify(t, f.index, bytes)).is_err() {
+        let mixed = contributors != 0 && contributors & (contributors - 1) != 0
+        progress.with { mut state =>
+            if mixed { state.rarity.solo = true }
+            state.rarity.flights[f.slot] = FlightPiece {}
+            release_rarest(mut state, f.index)
+        }
+        if mixed { return }
+        fail Invalid {}
+    }
+    errdefer { progress.with { mut state => state.stopping = true } }
+    store(file, f.index * t.piece, bytes) catch {
+        std.sys.IoError { kind, path } => {
+            if storage_full(kind) { progress.with { mut state => state.disk_full = true } }
+            fail std.sys.io(kind, path)
+        }
+        Invalid {} => fail Invalid {}
+    }
+    progress.with { mut state =>
+        state.rarity.flights[f.slot] = FlightPiece {}
+        state.pieces[f.index] = 2
+        state.rarity.in_flight -= 1
+        state.rarity.remaining -= 1
+        state.verified += 1
+        state.bytes += bytes.len()
+    }
+}
