@@ -1,5 +1,7 @@
 # Measurements
 
+The [queue scheduler comparison](docs/performance/dispatch.md) covers 30 isolated samples from one through 10,000 paused jobs. At 10,000 jobs median process CPU time in three idle seconds fell from 7.05 to 0.02 seconds. The short sample excludes the recovery scan.
+
 Windows CLI profiling with `blood profile bt.main --runs 3 --warmup 1 -- inspect sample.torrent` at b4a17f0 reported median wall time 33.02 ms for the three-piece fixture. RSS and hardware counters were unavailable. The profiler flagged bounds checks in dependencies. This includes process startup and inspection.
 
 At 7ffea3a, separate 700,013-byte Windows loopback queue transfers with 262,144 B/s download and upload limits respectively took 2.97 and 2.98 seconds from daemon launch until observed completion. Status was polled every 100 ms. The payload-only lower bound is 2.67 seconds. Both copies matched. This is a pacing check, not a throughput baseline.
