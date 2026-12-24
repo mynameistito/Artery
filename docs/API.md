@@ -13,6 +13,8 @@ Use a returned lowercase id for per-job calls.
 | list, stats | none | Saved rows or totals in bytes |
 | status, files, peers | id | Saved row, file layout or configured endpoints |
 | labels, priorities | id | Category and tags or rank string |
+| limit | none | Queue download payload limit in bytes per second |
+| set_limit | bytesPerSecond | Authorized update effective at next start or resume. Use integer 0 for unlimited or 32768 through 1099511627776 |
 | pause, resume, recheck | id | Accepted command, applied asynchronously |
 | label | id, category, tags | Replaces both fields. Tags are comma-separated, at most 16. Each label is at most 64 UTF-8 bytes |
 | priority | id, ranks | Stores ranks for next resume, in files order |

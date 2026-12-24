@@ -2,8 +2,8 @@
 
 | Platform | Compiler | Engine and networking | Native UI | Packaging and tests |
 | --- | --- | --- | --- | --- |
-| Windows 11 Pro x64, Ryzen 7 7700 | 0.0.22 executed | TCP v4/v6, HTTP and UDP tracker, SHA-1/256, local queue | D3D12 host opened and closed, queue actions tested | Five development executables, 37 passing tests, no installer |
-| Ubuntu 26.04 x64 under WSL2 | 0.0.22 executed with Clang 21.1.8 | TCP transfer with Transmission, local hybrid transfer, offset I/O | Headerless build exits 2, GPU unverified | Headless binaries, 37 passing tests |
+| Windows 11 Pro x64, Ryzen 7 7700 | 0.0.22 executed | TCP v4/v6, HTTP and UDP tracker, SHA-1/256, local queue | D3D12 host opened and closed, queue actions tested | Five development executables, 46 passing tests, no installer |
+| Ubuntu 26.04 x64 under WSL2 | 0.0.22 executed with Clang 21.1.8 | TCP transfer with Transmission, local hybrid transfer, offset I/O | Headerless build exits 2, GPU unverified | Headless binaries, 46 passing tests |
 | macOS ARM64 | Release available | Unverified | Unverified | Unverified |
 | Linux ARM64 | Release available | Unverified | Unverified | Unverified |
 | Windows ARM64 | Experimental cross target | Unverified | Unverified | Unverified |
@@ -16,4 +16,4 @@ At 4279ebc with Blood 0.0.22, a checkout without Wayland, XCB and xkbcommon head
 
 ## Tooling
 
-The parser owns its query string before splitting a borrowed slice. Tape properties take a leading seed. No compiler defect was established for those diagnostics. Check, lint, build, test, VM fuzz, bench and package fetch ran. Profiling and model checking remain unverified. No standalone formatting command was established. UI accessibility, high DPI, long-run stability and large-queue response time are unmeasured.
+The parser owns its query string before splitting a borrowed slice. Tape properties take a leading seed. No compiler defect was established for those diagnostics. Check, lint, build, test, VM fuzz, bench and package fetch ran. The Windows CLI profiler reported wall time. First-party verify proved ownership and completion checks over 16 states and 128 transitions for two workers and two pieces. This bounded model uses the real claim and selection predicates and abstracts disk writes and failure handling. No standalone formatting command was established. UI accessibility, high DPI, long-run stability and large-queue response time are unmeasured.

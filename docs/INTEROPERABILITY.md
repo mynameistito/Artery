@@ -17,6 +17,10 @@ Build interop.main. Use unused ports, a private directory and one fresh seed per
 - For the reverse test, add local.torrent to an isolated empty qBittorrent download directory while the UDP fixture and Artery seed are running. Both v1 and v2 completed with matching content. A reset after sending all payload bytes was observed. Check the receiving file independently.
 - On Ubuntu 26.04 WSL2, create a new payload.bin of 700,013 random bytes and its v1 torrent. Use a fresh Transmission 4.1.1 configuration with IPv4/IPv6 loopback binds and DHT, PEX, LPD and port mapping disabled. Run `transmission-cli -g CFG -p 53171 -M -et -w DIR demo.torrent` with DIR containing payload.bin. After verification, `bt get demo.torrent output 53171` passed cmp. Matching SHA-256 was 16136ffbb4b322611b4378e895291af26e7dfc8ce25d4a2a10204967300e7a94. An initial test with a differently named source failed because Transmission could not locate the seed.
 
+- Exercise tier fallback using a torrent with one unavailable local HTTP tracker followed by the HTTP fixture in the next tier. Pass both exact URLs to `bt tiers`. The second tier yielded the seed and the data matched.
+- Start `interop webseed sample.torrent payload.bin 51506` and run `bt webseed sample.torrent web.bin http://127.0.0.1:51506/data`. Three 206 responses produced a byte-identical file. The fixture requires single-file v1 metadata.
+- With Fast negotiated, qBittorrent sent the extension handshake before announcing availability. The original strict ordering failed. After accommodating that order the reverse download matched byte-for-byte. A regression test also exercises choked request rejection and subsequent unchoke.
+
 ## Recovery and storage
 
 - A 4,200,103-byte v1 image transferred with two local seeders, IPv6 loopback and an unavailable endpoint in separate trials. Corrupting a middle piece allowed 16 of 17 pieces to be reused.

@@ -41,6 +41,12 @@ The seed handles one peer. Start it again for the next transfer. Use `resume sam
 
 A port means IPv4 loopback. Explicit numeric IP endpoints such as `[::1]:51378` are also supported. For a torrent file, get and resume accept up to eight comma-separated endpoints. For a quoted magnet, get uses one peer. Use `resolve MAGNET NEW_TORRENT ENDPOINT` to save metadata separately. Use `tracked TORRENT NEW_IMAGE TRACKER_URL` for one explicit tracker announce. See [interoperability](docs/INTEROPERABILITY.md) for a controlled tracker.
 
+## Tracker tiers and web seeds
+
+Run `bt trackers TORRENT` to inspect tiers as JSON. This may print sensitive tracker URLs. Use `bt tiers TORRENT NEW_IMAGE APPROVED_URL...` to try at most eight exact approved URLs in torrent tier order. The client shuffles within tiers and stops at the first usable peer list. A private flag blocks discovery.
+
+Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a directory URL ending in a slash. Multi-file torrents require a directory URL. The client appends encoded torrent paths, requests matching byte ranges and verifies shared pieces. Only HTTP has been exercised. Never supply URLs from untrusted sources without inspection.
+
 ## Queue a download
 
 Start a fresh seed in another console. In a private workspace run
@@ -54,7 +60,11 @@ $id = ./bt.exe queue jobs add sample.torrent 51378
 
 In another console open `./Artery.exe queue jobs` and click Open to enable polling. Or use `./bt.exe queue jobs list`, `stats`, `status $id`, `pause $id`, `resume $id`, `recheck $id`, `labels $id` or `remove $id`. The daemon processes one job at a time. Failed jobs need an explicit resume. Removal retains the image in `jobs/ID/payload` and adding the same torrent again rechecks that image. Use `./bt.exe queue jobs stop` for graceful shutdown. Start the daemon again to continue interrupted jobs. Closing the desktop does not stop the daemon.
 
+Choose **Bandwidth** in the desktop or run `bt queue jobs limit 262144` to cap aggregate requested payload bytes per second across the next download's workers. Omit the value to read the setting. Use 0 for unlimited or a value from 32,768 to 1,099,511,627,776. The setting applies on start or resume. `arteryd session.json 262144` caps uploads in a seed service. Limits exclude protocol overhead and standalone get or seed commands.
+
 ## File trees and priorities
+
+In the desktop, open **Files** and click each rank to cycle through Normal, High and Skipped. Save before resuming. The view also lists configured peers.
 
 - `create-tree DIR NEW_TORRENT NEW_IMAGE` creates a v1 torrent and a contiguous seed image. `pack TORRENT NEW_IMAGE DIR` reconstructs an image. `extract TORRENT IMAGE NEW_DIR` verifies the entire image and creates a new tree.
 - `files TORRENT` prints file order. Before the daemon starts or while paused, run `queue jobs priority ID 201` for three entries. Each digit means skipped (0), normal (1) or high (2). Use 0 for padding. At least one nonempty file must be selected. An empty string restores full download. Changes take effect on resume.
