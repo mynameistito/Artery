@@ -4,8 +4,24 @@ Tested on Windows 11 Pro x64. The deterministic 700,013-byte fixture was filled 
 
 1. Generate the fixture as payload.bin in a new test directory and run the README create command.
 2. Start a separate qBittorrent 5.3.0 profile. Disable DHT, LSD, PeX and port forwarding. Set the interface address to 127.0.0.1 and the peer port to 51379. Load sample.torrent with its save path set to the test directory. Confirm the loopback listener and completed recheck in the log. qBittorrent can still contact its own update or geolocation services.
-3. Run `bt get sample.torrent qget.bin 51379`. Compare every byte against payload.bin and stop the isolated process. Both direct comparison and SHA-256 matched. qBittorrent was the seeder only.
+3. Run `bt get sample.torrent qget.bin 51379`. Compare every byte against payload.bin and stop the isolated process. Both direct comparison and SHA-256 matched. Repeat with create-v2 and create-hybrid. All three downloads matched. A pure v2 magnet also resolved from qBittorrent and transferred correctly.
 4. Repeat with separate Artery seed and get processes. Truncate a separate copy to 300,000 bytes and use it as the resume input. One verified piece was reused. Both complete outputs matched the original hash.
 5. Run the README daemon with the same input and two successive get processes using distinct filenames. Both matched by byte comparison. The stop command drained the service with exit code 0.
 
-For automated coverage run `blood test --timeout 20`. The transfer test uses two TCP endpoints, a scoped worker and synthetic 540,013-byte data. The UDP test runs a local tracker and filters an off-host compact peer. Neither test launches a third-party application. Process-kill recovery, external tracker compatibility, simultaneous peers and Transmission are unverified.
+## Independent peers and trackers
+
+Build interop.main. Use unused ports, a private directory and one fresh seed per run. The fixture exits after answering one announce.
+
+- Start `bt seed sample.torrent payload.bin 51498` and `interop sample.torrent local.torrent 51499 51498` in separate consoles. Run `bt tracked sample.torrent udp.bin udp://127.0.0.1:51499/announce`. The fixture writes local.torrent with the same info and a local announce URL.
+- Repeat with `interop http sample.torrent 51499 51498` and `bt tracked sample.torrent http.bin http://127.0.0.1:51499/announce`. Both outputs matched.
+- For the reverse test, add local.torrent to an isolated empty qBittorrent download directory while the UDP fixture and Artery seed are running. Both v1 and v2 completed with matching content. A reset after sending all payload bytes was observed. Check the receiving file independently.
+- On Ubuntu 26.04 WSL2, create a new payload.bin of 700,013 random bytes and its v1 torrent. Use a fresh Transmission 4.1.1 configuration with IPv4/IPv6 loopback binds and DHT, PEX, LPD and port mapping disabled. Run `transmission-cli -g CFG -p 53171 -M -et -w DIR demo.torrent` with DIR containing payload.bin. After verification, `bt get demo.torrent output 53171` passed cmp. Matching SHA-256 was 16136ffbb4b322611b4378e895291af26e7dfc8ce25d4a2a10204967300e7a94. An initial test with a differently named source failed because Transmission could not locate the seed.
+
+## Recovery and storage
+
+- A 4,200,103-byte v1 image transferred with two local seeders, IPv6 loopback and an unavailable endpoint in separate trials. Corrupting a middle piece allowed 16 of 17 pieces to be reused.
+- A three-file v1 tree with an empty file and nested UTF-8 path transferred via magnet and extracted byte-for-byte. Selecting only its first 19,031-byte file fetched one 262,144-byte piece out of three. Export matched the original.
+- With a 33,554,439-byte payload, terminate the test daemon after the status shows 4,194,304 verified bytes. Restart the seeder on the same port and restart the queue. In the observed run only 29,360,135 bytes were sent after restart, and the output matched.
+- `interop large-file NEW_FILE` verifies distinct writes across the 4 GiB boundary. Allow space for 4,294,967,301 bytes. It leaves the test image for inspection.
+
+Run `blood test --timeout 30` for in-process checks. CI also defines a Linux hybrid transfer between independent binaries. Third-party tests remain separate from CI. Public trackers and swarms were not tested.

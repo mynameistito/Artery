@@ -1,15 +1,15 @@
 # Functional parity
 
-| Area | Exercised | Remaining |
+| Area | Implemented or exercised | Remaining |
 | --- | --- | --- |
-| BEP 3 | Single-file v1 create, inspect, exact info hash, sequential TCP get, seed, recheck | Multi-file, swarm scheduling, bitfield-aware selection, pipelining, choking policy, queue and rate management |
-| BEP 9 and 10 | Hex and base32 BTIH extraction | Extension handshake, fetching metadata, btmh |
-| BEP 15 and 23 | Loopback connect, started seed announce, compact v4 filtering | Retries, recurring and stopped announces, stable peer identity across announce and wire, discovery integration |
-| BEP 27 | Refuse private networking | Authorized private tracker sessions |
-| BEP 5, 6, 7, 11, 12, 14, 19, 29, 42, 47, 52 | None | DHT, fast, IPv6, PEX, tiers, LSD, web seeds, uTP, secure node IDs, padding, v2 and hybrid |
-| Storage | Exclusive files, sync, cold recheck, verified prefix reuse into a new output | Large-file evidence, sparse allocation, fast resume, atomic state, cache and disk policy |
-| Desktop | Local metadata, recheck results, light and dark controls | Responsive background work, transfer management, system theme, tray, graphs, accessibility and virtualization |
-| Headless | Foreground single-seed service, JSON session, structured events and graceful idle stop | Concurrent queues, persistent downloads, authenticated IPC, health and installation |
-| CLI | create, inspect, get, resume, seed, recheck, daemon start and stop | Shared management, complete JSON output, completion |
-| Integration | Local qBittorrent seed to Artery | Reverse direction, Transmission, API, MCP, RSS, migration, watch folders, plugins, proxy and VPN policies |
-| Delivery | Windows development binaries, Linux CI definition | Multi-OS test evidence, security scanning, regression baselines, SBOM, provenance, installers and signing |
+| BEP 3 | v1 creation including file trees, TCP get and seed, pipelined blocks, bitfield and HAVE, eight-peer limit, ranked selection | Choking policy, endgame, rate limits, rarest-first, ratio management |
+| BEP 9, 10 | Metadata exchange, hex and base32 BTIH, SHA-256 BTMH, mixed magnets | Bootstrap without an explicit peer, extension negotiation breadth |
+| BEP 7, 15, 23 | One HTTP or UDP started announce, compact IPv4, HTTP peers6 parsing, numeric IPv6 peer transport | HTTPS verification, UDP IPv6, recurring, completed and stopped events, retries and tiers |
+| BEP 27 | Refuse private networking after metadata is known | Authorized private tracker sessions |
+| BEP 47, 52 | Padding layouts, v2 and hybrid single-file creation, multi-file reading, Merkle roots and piece layers, v2 magnet resolution | Full hash proofs, leaf requests, v2 tree creation, broader hybrid interoperability |
+| BEP 5, 6, 11, 12, 14, 19, 29, 42 | Pending | DHT, fast extension, PEX, tiers, LSD, web seeds, uTP and secure node IDs |
+| Storage | Exclusive outputs, directory-relative tree operations, offset I/O over 4 GiB, verified noncontiguous recovery, atomic JSON, crash restart | Fast resume, allocation and cache settings, automatic moves, free-space and power-loss handling |
+| Desktop | Windows native queue, search, paging, filters, controls, labels, inspector and light/dark themes | File management, live peers, tracker details, graphs, system theme, tray, keyboard and accessibility testing, background inspection and virtualization |
+| Headless | Persistent serial downloads, separate seed service, cooperative stop, shared local control | Concurrent jobs, automatic seeding, authenticated IPC, service setup, health, logs and events |
+| Integrations | JSON-RPC v1 and MCP over stdio, CLI, labels, file ranks, audit requests | Remote management, qBittorrent Web API, RSS, migration, watch folders, automation, proxy, VPN and IP filters, backup, completion |
+| Delivery | Windows binaries, Linux headless, CI definitions | Hosted runs, security scans, comparative benchmarks, SBOM, provenance, installers, licensing and signing |

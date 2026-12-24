@@ -1,15 +1,18 @@
 # Architecture
 
-The CLI, daemon and desktop are separate entry points. Each links the Blood engine directly. Closing the inspector cannot interrupt a daemon transfer. No RPC connection exists between them.
+Artery is one Blood workspace. packages/artery owns wire formats, integrity, storage, session policy and queue transitions. apps/cli handles paths, file trees, explicit tracker requests and process arguments. apps/daemon runs either the persistent download scheduler or a seed service. apps/desktop uses Blood UI and apps/mcp supplies two stdio protocols. Only tests/interop runs a tracker fixture.
 
-## Data flow
+## Transfer path
 
-1. The operator supplies filesystem paths. The reader checks the open descriptor size before allocating. The scanner checks dictionary ordering, depth, node budget, decimal encoding and bounds. Span offsets retain exact encoded bytes.
-2. The v1 decoder rejects mixed layouts and derives the swarm identifier from the original info slice. Torrent owns its hashes. The name never becomes a filesystem path.
-3. The receiver connects to one loopback port, validates the handshake and requests one block at a time. The piece buffer becomes eligible for disk only after digest verification. Each completed piece is synced. A second read verifies the destination.
-4. Recovery treats the previous file as read-only. Reuse stops at the first missing or corrupt piece. Exclusive creation keeps prior data intact. Recovery costs another file and a linear read.
-5. The headless service reads a trusted JSON Session and rechecks before listening. Its poll loop owns the listener. Each accepted connection owns one cached verified piece, and failure ends that peer session. The desktop runs local inspection and rechecking synchronously.
+1. Validate canonical bencode with bounded depth, values and length. Hash the original info bytes. Verify v2 layer roots and hybrid consistency. Magnet resolution verifies the requested identity before using metadata.
+2. Connect to explicitly chosen endpoints or peers returned by a single opt-in announce. Scoped tasks claim disjoint stripes under a mutex and then search for missed pieces. File ranks promote whole shared pieces. One peer can have eight 16 KiB requests outstanding. The owner checks block offsets and digests before writing at the piece offset and syncing.
+3. A standalone resume scans all available pieces in a read-only image and copies verified pieces into a new file. The queue instead rechecks its own payload in place. Full downloads receive a final recheck. Selection completion uses verified piece state. Extracted bytes come from verified data.
+4. Seeding first verifies the entire source and verifies pieces again when filling the upload cache. The persistent service accepts one peer at a time. It is separate from the download scheduler.
 
-## Boundaries
+## Durable state
 
-Bencode, metainfo decoding and magnet parsing use no host services. Disk functions request Fs. Peer and tracker I/O request Net, Poll and Random. The entry points supply host services and map expected failures to exit codes or UI messages. The first-party UI dependency is isolated to desktop. See [ADR 1](docs/adr/0001-blood.md).
+A private root contains artery.queue, daemon.lock, optional audit records and hash directories. Each job has meta.torrent, payload, job.json and status.json. Commands atomically replace a revisioned job. Only the daemon processes it. It publishes status snapshots, polls for interruption and resumes checking or downloading after a crash. Pause and stop are cooperative. A removed job retains data and can be reactivated with identical info bytes. Labels and priorities live in separate atomic files. Concurrent controllers can overwrite one another's last command.
+
+Desktop state is a snapshot. Clicking Open starts polling every 1.5 seconds. A generation number rejects stale refreshes when switching queues. Rendering is paged, but snapshot collection reads every job synchronously. A desktop crash does not terminate an independently launched daemon.
+
+Pure parsers require no host capabilities. The runtime provides Fs, Net, Poll, Random and scoped tasks to effectful code. See [native bindings](docs/adr/0001-blood.md) and [local control](docs/adr/0002-local-control.md).

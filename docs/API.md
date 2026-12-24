@@ -1,0 +1,23 @@
+# Management over stdio
+
+Run `management api QUEUE` in a trusted local child process with a private pipe. Each line contains one UTF-8 JSON-RPC 2.0 request, at most 64 KiB. No batch, network listener or HTTP compatibility mode. The default capability is read-only.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"v1.list","params":{}}
+```
+
+Use a returned lowercase id for per-job calls.
+
+| Method after v1. | Parameters | Result |
+| --- | --- | --- |
+| list, stats | none | Saved rows or totals in bytes |
+| status, files, peers | id | Saved row, file layout or configured endpoints |
+| labels, priorities | id | Category and tags or rank string |
+| pause, resume, recheck | id | Accepted command, applied asynchronously |
+| label | id, category, tags | Replaces both fields. Tags are comma-separated, at most 16. Each label is at most 64 UTF-8 bytes |
+| priority | id, ranks | Stores ranks for next resume, in files order |
+| add | id | Enqueues startup-approved metadata and peers |
+
+Launch with `--control` to enable mutations. Only `--control TORRENT PEERS` permits add, and only for that exact ID. Mutations record a request under QUEUE/audit before acting. A log entry does not establish success. No removal or payload deletion tool exists.
+
+For MCP use `management mcp QUEUE` with the same optional arguments. Send initialize, notifications/initialized, tools/list and tools/call using [MCP stdio 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports). Tool names omit v1. Results are JSON in text content. The launching process and directory ACLs establish trust. Never forward the pipe to a network socket.

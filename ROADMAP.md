@@ -1,10 +1,10 @@
 # Roadmap
 
-No milestone is complete. See FEATURE-PARITY.md for the observed subset.
+See [parity](FEATURE-PARITY.md) for the tested subset. All milestones remain open.
 
-1. Finish capability validation with platform runs, crash injection, large files and UI interaction tests.
-2. Extend the v1 path to multi-file layouts, safe rooted storage, peer availability, multiple peers and bidirectional cross-client tests. Require byte comparisons after interruption.
-3. Add tracker lifecycles, HTTP and HTTPS after crypto review, authenticated private policy, metadata exchange, DHT, PEX, uTP, IPv6 and BEP 52. Gate each with isolated interoperability fixtures.
-4. Move transfers into a persistent scheduler with deadlines, bandwidth policy and an authenticated control channel. Drive desktop and CLI from the same session state.
-5. Add versioned management and event APIs, optional compatibility and MCP, migration and automation with permission tests.
-6. Require security review, accessibility checks, platform benchmarks, license review, signed packages, SBOMs and provenance before release.
+1. Extend platform evidence to native Linux GPU rendering, ARM and macOS. Reproduce compiler restrictions in minimal workspaces. Add deterministic effect models for scheduler safety and crash recovery.
+2. Complete tracker lifecycle, secure private-session policy, cancellation and retry. Add DHT, PEX, uTP, verified web seeds and more BEP 52 proof cases against isolated clients.
+3. Add bandwidth, queue and seeding policy, disk budgets and fast restart. Exercise concurrent mutations, stalled peers, disk failures and multi-gigabyte transfers.
+4. Serialize management through authenticated local IPC. Move blocking desktop operations off the UI thread and add file priorities, peer inspection, live rates, shortcuts and accessibility coverage.
+5. Gate optional remote management, compatibility, migration and automation behind scoped permissions and interoperability tests.
+6. Require security and licensing review, measured performance, regression gates, signed packages, SBOMs and provenance before release.

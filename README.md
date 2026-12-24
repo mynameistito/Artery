@@ -1,6 +1,6 @@
 # Artery
 
-Experimental native Blood BitTorrent client for controlled local transfers. The Windows CLI can create, inspect, recheck, seed and retrieve single-file v1 torrents. The desktop inspector and headless seed service share the engine. Only use synthetic data on a trusted machine. Read [SECURITY.md](SECURITY.md) before running.
+Experimental native Blood BitTorrent client for controlled transfers. Artery handles v1, v2 and hybrid torrents, magnet metadata, multi-peer transfers and persistent download queues. The Windows desktop, CLI, stdio management server and headless daemon share the same on-disk queue. Use synthetic data in a private directory. Read [SECURITY.md](SECURITY.md) and [current limitations](FEATURE-PARITY.md) first.
 
 ## Build
 
@@ -10,11 +10,13 @@ Install the [Blood 0.0.22 release](https://github.com/anomalyco/blood/releases/t
 blood --version
 blood pkg fetch
 blood check
-blood test --timeout 20
+blood test --timeout 30
 blood lint
 blood build bt.main -o bt.exe
 blood build daemon.main -o arteryd.exe
 blood build desktop.main -o Artery.exe
+blood build management.main -o management.exe
+blood build interop.main -o interop.exe
 ```
 
 ## Transfer a file
@@ -35,9 +37,30 @@ Run the receiver from a second console in the same directory.
 ./Artery.exe sample.torrent copy.bin
 ```
 
-The seed exits after the session. Restart it for another transfer. After an interruption, run `./bt.exe resume sample.torrent recovered.bin 51378 copy.bin`. The receiver copies consecutive complete verified pieces from copy.bin into a new file and fetches the rest. All outputs require unused paths. The generated torrent names the file payload.bin regardless of input name. The client never chooses a destination from metadata.
+The seed handles one peer. Start it again for the next transfer. Use `resume sample.torrent recovered.bin 51378 copy.bin` to reuse every intact piece in a new output. Creation defaults to the name payload.bin. Use `create-v2` or `create-hybrid` in place of `create` for BEP 52.
 
-An optional final UDP port on `seed` sends one started announce to a controlled loopback tracker. `inspect` also accepts a quoted v1 magnet and prints its normalized BTIH. It never fetches magnet metadata. Exit codes are 0 for success, 2 for usage or refused mode, 3 for invalid input or protocol failure and 4 for I/O errors.
+A port means IPv4 loopback. Explicit numeric IP endpoints such as `[::1]:51378` are also supported. For a torrent file, get and resume accept up to eight comma-separated endpoints. For a quoted magnet, get uses one peer. Use `resolve MAGNET NEW_TORRENT ENDPOINT` to save metadata separately. Use `tracked TORRENT NEW_IMAGE TRACKER_URL` for one explicit tracker announce. See [interoperability](docs/INTEROPERABILITY.md) for a controlled tracker.
+
+## Queue a download
+
+Start a fresh seed in another console. In a private workspace run
+
+```powershell
+./bt.exe queue jobs init
+$id = ./bt.exe queue jobs add sample.torrent 51378
+./bt.exe queue jobs label $id Music "live,archive"
+./arteryd.exe queue jobs
+```
+
+In another console open `./Artery.exe queue jobs` and click Open to enable polling. Or use `./bt.exe queue jobs list`, `stats`, `status $id`, `pause $id`, `resume $id`, `recheck $id`, `labels $id` or `remove $id`. The daemon processes one job at a time. Failed jobs need an explicit resume. Removal retains the image in `jobs/ID/payload` and adding the same torrent again rechecks that image. Use `./bt.exe queue jobs stop` for graceful shutdown. Start the daemon again to continue interrupted jobs. Closing the desktop does not stop the daemon.
+
+## File trees and priorities
+
+- `create-tree DIR NEW_TORRENT NEW_IMAGE` creates a v1 torrent and a contiguous seed image. `pack TORRENT NEW_IMAGE DIR` reconstructs an image. `extract TORRENT IMAGE NEW_DIR` verifies the entire image and creates a new tree.
+- `files TORRENT` prints file order. Before the daemon starts or while paused, run `queue jobs priority ID 201` for three entries. Each digit means skipped (0), normal (1) or high (2). Use 0 for padding. At least one nonempty file must be selected. An empty string restores full download. Changes take effect on resume.
+- `queue jobs priorities ID` shows the saved ranks. A selected file shares boundary pieces with adjacent files. The queue counts all verified bytes. Phase `selected` means the selection is verified and the full image is incomplete. Use `export-file TORRENT IMAGE INDEX NEW_FILE` with a zero-based index. Each contributing piece is verified before its bytes are exported.
+
+See [local JSON-RPC and MCP](docs/API.md) for management permissions. CLI exit codes are 0 for success, 2 for usage or refused mode, 3 for invalid input or protocol failure and 4 for I/O errors.
 
 ## Persistent seeding
 
