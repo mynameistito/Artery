@@ -36,35 +36,44 @@ priv fn peer_work(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress: std.sync
     send_peer(fd, packet(2, 1))?
     let peer = Availability { fast }
     let count = t.count
+    progress.with { mut state => init_rarity(mut state, width) }
+    defer { progress.with { mut state => record_inventory(mut state, lane, peer, false) } }
     for _ in 0..128u64 {
         let frame = message(fd, t)?
-        update_peer(mut peer, count, frame)?
+        observe_peer(mut peer, count, frame, progress, lane)?
         if peer.ready { break }
     }
     if !peer.ready { fail Invalid {} }
-    let wanted = progress.with { mut state => if state.order.is_empty() { count } else { state.order.len() } }
-    // Prefer disjoint stripes, then pick up pieces missed by other peers.
-    for pass in 0..2u64 {
-        let step = if pass == 0 { width } else { 1 }
-        let cursor = if pass == 0 { lane } else { 0 }
-        while cursor < wanted {
-            let (i, owned, stopping) = progress.with { mut state =>
-                let index = if state.order.is_empty() { cursor } else { state.order[cursor] }
-                (index, !state.stopping && claim(mut state, peer, index), state.stopping)
+    let idle_frames: u64 = 0
+    while true {
+        let (picked, waiting) = progress.with { mut state =>
+            (claim_rarest(mut state, peer, lane), !state.stopping && state.rarity.in_flight != 0)
+        }
+        let .Some(i) = picked else {
+            if !waiting { break }
+            if peer_readable(fd)? {
+                if idle_frames == 128 { fail Invalid {} }
+                idle_frames += 1
+                let frame = message(fd, t)?
+                observe_peer(mut peer, count, frame, progress, lane)?
             }
-            cursor += step
-            if stopping { break }
-            if !owned { continue }
-            errdefer { progress.with { mut state => state.pieces[i] = 0 } }
-            let bytes = fetch_piece(fd, t, i, mut peer, progress)?
-            store(file, i * t.piece, bytes)?
+            continue
+        }
+        idle_frames = 0
+        errdefer {
             progress.with { mut state =>
-                state.pieces[i] = 2
-                state.verified += 1
-                state.bytes += bytes.len()
+                record_inventory(mut state, lane, peer, false)
+                release_rarest(mut state, i)
             }
         }
-        if width == 1 { break }
+        let bytes = fetch_piece(fd, t, i, mut peer, progress, lane)?
+        store(file, i * t.piece, bytes)?
+        progress.with { mut state =>
+            state.pieces[i] = 2
+            state.rarity.in_flight -= 1
+            state.verified += 1
+            state.bytes += bytes.len()
+        }
     }
     send_peer(fd, packet(3, 1))?
 }
