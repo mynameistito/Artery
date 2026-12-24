@@ -49,9 +49,11 @@ Run `bt trackers TORRENT` to inspect tiers as JSON. This may print sensitive tra
 
 Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a directory URL ending in a slash. Multi-file torrents require a directory URL. The client appends encoded torrent paths, requests matching byte ranges and verifies shared pieces. Only HTTP has been exercised. Never supply URLs from untrusted sources without inspection.
 
-## Read-only DHT
+## DHT discovery
 
-Use `bt dht TORRENT NEW_IMAGE BOOTSTRAP_PORT` with a controlled local node. A numeric external bootstrap requires an additional explicit public IPv4 address for BEP 42 identity generation. External discovery is unverified. No node publication or persistent routing table is enabled.
+Use `bt dht TORRENT NEW_IMAGE BOOTSTRAP_PORT` for a read-only IPv4 lookup. See the [persistent DHT guide](docs/protocol/dht.md) for `dht-node`, `dht-fetch`, `dht-seed`, `dht-announce` and restart testing over IPv4 or IPv6. Serving and publication are limited to loopback. External lookup requires an operator-supplied public address for BEP 42 and remains unverified.
+
+See the [desktop guide](docs/desktop.md) for virtual scrolling, keyboard commands and bulk selection.
 
 ## Queue a download
 
@@ -68,7 +70,7 @@ In another console open `./Artery.exe queue jobs` and click Open to enable polli
 
 The default picker takes the rarest available piece within each priority tier. To prefer earlier pieces instead, use `bt queue jobs selection ID sequential` before starting or resuming. Use `rarest` to switch back or omit the mode to inspect it. Concurrent peers can still finish pieces out of order.
 
-Choose **Bandwidth** in the desktop or run `bt queue jobs limit 262144` to cap aggregate requested payload bytes per second across configured slots. Each slot gets an equal share, even when another is idle. Omit the value to read the setting. Use 0 for unlimited or a value from 32,768 to 1,099,511,627,776. The setting applies on start or resume. `arteryd session.json 262144` caps uploads in a seed service. Limits exclude protocol overhead and standalone get or seed commands.
+Choose **Preferences** in the desktop or run `bt queue jobs limit 262144` to cap aggregate requested payload bytes per second across configured slots. Each slot gets an equal share, even when another is idle. Omit the value to read the setting. Use 0 for unlimited or a value from 32,768 to 1,099,511,627,776. The setting applies on start or resume. `arteryd session.json 262144` caps uploads in a seed service. Limits exclude protocol overhead and standalone get or seed commands.
 
 ## File trees and priorities
 

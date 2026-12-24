@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added persistent loopback DHT nodes, explicit uTP transfers and a virtualized Windows desktop with a scoped queue worker, keyboard selection and configurable columns.
+
 - Added optional qBittorrent-compatible HTTP routes, snapshot polling, and atomic partial updates for labels and priorities. Single-file v1 torrents now report their logical file in management clients.
 
 - Added an opt-in authenticated loopback API, `bt keygen` and `bt rpc`, with read-only defaults, per-request control checks and data-preserving removal.

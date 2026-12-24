@@ -1,4 +1,4 @@
-# 0004. Explicit uTP transfers
+# 0005. Explicit uTP transfers
 
 Add a BEP 29 version 1 UDP transport for the standalone `utp-get` and `utp-seed` commands. Use one operator-supplied numeric peer for downloads and one explicitly bound address for a single upload session. Pin the UDP endpoint and connection IDs after the handshake. A bare port binds or connects on IPv4 loopback. Reject private metainfo before opening sockets or output images.
 
