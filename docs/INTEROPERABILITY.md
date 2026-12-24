@@ -27,7 +27,7 @@ Build interop.main. Use unused ports, a private directory and one fresh seed per
 
 - A 4,200,103-byte v1 image transferred with two local seeders, IPv6 loopback and an unavailable endpoint in separate trials. Corrupting a middle piece allowed 16 of 17 pieces to be reused.
 - A three-file v1 tree with an empty file and nested UTF-8 path transferred via magnet and extracted byte-for-byte. Selecting only its first 19,031-byte file fetched one 262,144-byte piece out of three. Export matched the original.
-- With a 33,554,439-byte payload, terminate the test daemon after the status shows 4,194,304 verified bytes. Restart the seeder on the same port and restart the queue. In the observed run only 29,360,135 bytes were sent after restart, and the output matched.
+- With a 33,554,439-byte payload, terminate the test daemon when the payload image reaches 4,194,304 bytes. Restart the seeder on the same port and restart the queue. The saved status lagged at 2,621,440 bytes in the repeat run. After rehashing the image, only 29,360,135 bytes were sent after restart, and the output matched.
 - `interop large-file NEW_FILE` verifies distinct writes across the 4 GiB boundary. Allow space for 4,294,967,301 bytes. It leaves the test image for inspection.
 
 Run `blood test --timeout 30` for in-process checks. CI also defines a Linux hybrid transfer between independent binaries. Third-party tests remain separate from CI. Public trackers and swarms were not tested.
