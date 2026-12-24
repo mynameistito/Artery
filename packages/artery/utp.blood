@@ -331,7 +331,15 @@ priv fn utp_state_packet(fd: std.os.Fd, peer: std.sys.SocketAddr, s: UtpState, n
     utp_emit(fd, peer, utp_header(s, UTP_STATE, s.next, now), b"")?
 }
 
-priv fn utp_connect(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, id: u16) -> UtpState needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+priv service UtpWait {
+    fn until(now: u64, deadline: u64) -> u64 fails { Invalid }
+}
+
+priv layer StandaloneUtpWait: UtpWait {
+    fn until(_now: u64, deadline: u64) -> u64 { deadline }
+}
+
+priv fn utp_connect(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, id: u16) -> UtpState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
     let data = std.bytes.Bytes.new()
     let start = std.sys.Clock.now()
     let until = start + UTP_DEADLINE
@@ -340,13 +348,14 @@ priv fn utp_connect(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.P
     while std.sys.Clock.now() < until {
         let now = std.sys.Clock.now()
         if now >= until { fail Invalid {} }
+        let wake = UtpWait.until(now, until)?
         if now >= next_send {
             utp_emit(fd, peer, UtpHeader { kind: UTP_SYN, id, timestamp: utp_stamp(now), window: UTP_BUFFER.to_u32(), seq: 1 }, b"")?
             next_send = now + interval
             interval *= 2
         }
         data.clear()
-        let .Some(from) = utp_recv(fd, mut poll, mut data, std.num.min(until, next_send))? else { continue }
+        let .Some(from) = utp_recv(fd, mut poll, mut data, std.num.min(wake, next_send))? else { continue }
         if from != peer { continue }
         let h = utp_decode(data) catch { Invalid {} => continue }
         if h.id != id { continue }
@@ -361,14 +370,14 @@ priv fn utp_connect(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.P
     fail Invalid {}
 }
 
-priv fn utp_accept(fd: std.os.Fd, mut poll: std.sys.Poller, seq: u16) -> (std.sys.SocketAddr, UtpState) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+priv fn utp_accept(fd: std.os.Fd, mut poll: std.sys.Poller, seq: u16, filter: IpFilter, until: u64) -> (std.sys.SocketAddr, UtpState) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let data = std.bytes.Bytes.new()
-    let until = std.sys.Clock.now() + 30 * UTP_SECOND
     while std.sys.Clock.now() < until {
         data.clear()
         let .Some(peer) = utp_recv(fd, mut poll, mut data, until)? else { continue }
+        if peer.port() == 0 || !allowed_dial(filter, peer) { continue }
         let h = utp_decode(data) catch { Invalid {} => continue }
-        if h.kind != UTP_SYN || peer.port() == 0 { continue }
+        if h.kind != UTP_SYN { continue }
         let now = std.sys.Clock.now()
         let s = UtpState {
             send_id: h.id, recv_id: utp_next(h.id), next: seq, ack: h.seq, remote_ack: utp_previous(seq)
@@ -433,13 +442,17 @@ priv fn utp_enqueue(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, ki
     s.next = utp_next(seq)
 }
 
-priv fn utp_write(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, payload: [u8], fin: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+priv fn utp_write(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, payload: [u8], fin: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
     let offset: u64 = 0
     let until = std.sys.Clock.now() + UTP_DEADLINE
-    if fin { utp_enqueue(fd, peer, mut s, UTP_FIN, b"", std.sys.Clock.now())? }
+    if fin {
+        let _ = UtpWait.until(std.sys.Clock.now(), until)?
+        utp_enqueue(fd, peer, mut s, UTP_FIN, b"", std.sys.Clock.now())?
+    }
     while offset < payload.len() || !s.send.is_empty() {
         let now = std.sys.Clock.now()
         if now >= until || (s.eof && !fin) { fail Invalid {} }
+        let poll_by = UtpWait.until(now, until)?
         let limit = std.num.min(s.congestion, s.remote_window)
         let size = std.num.min(UTP_PAYLOAD, std.num.min(limit, payload.len() - offset))
         if size != 0 && s.send.len() < UTP_WINDOW && s.flight + size <= limit {
@@ -448,21 +461,22 @@ priv fn utp_write(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Pol
             continue
         }
         let wake = utp_retransmit(fd, peer, mut s, now, until)?
-        utp_pump(fd, peer, mut poll, mut s, wake)?
+        utp_pump(fd, peer, mut poll, mut s, std.num.min(wake, poll_by))?
     }
 }
 
-priv fn utp_read(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, count: u64, until: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+priv fn utp_read(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, count: u64, until: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
     let out = std.bytes.Bytes.with_capacity(count)
     while out.len() < count {
         let now = std.sys.Clock.now()
         if now >= until { fail Invalid {} }
+        let wake = UtpWait.until(now, until)?
         if utp_unread(s) == 0 {
             if s.eof {
                 if out.len() != 0 { fail Invalid {} }
                 return .None
             }
-            utp_pump(fd, peer, mut poll, mut s, until)?
+            utp_pump(fd, peer, mut poll, mut s, wake)?
             continue
         }
         let window = utp_window(s)

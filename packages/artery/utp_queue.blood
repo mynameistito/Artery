@@ -1,0 +1,95 @@
+namespace artery
+
+priv layer QueueUtpWait(progress: view std.sync.Mutex<Progress>): UtpWait {
+    fn until(now: u64, deadline: u64) -> u64 fails { Invalid } {
+        if progress.with({ mut state => state.stopping }) { fail Invalid {} }
+        std.num.min(deadline, now + 100000000)
+    }
+}
+
+priv fn utp_queue_piece(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, mut inventory: Availability, index: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    errdefer { progress.with { mut state => release_rarest(mut state, index) } }
+    let piece = assembly(index, piece_size(t, index)?)
+    for _ in 0..(128 + piece.received.len()) {
+        let batch = requests(mut piece, 1)
+        if !batch.is_empty() {
+            pace_download(progress, lane, std.bytes.load_u32_be(batch, 13).to_u64())?
+            utp_write(fd, peer, mut poll, mut s, batch, false)?
+        }
+        let .Some(frame) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+        if !frame.is_empty() && frame.view_of()[0] == 7 {
+            accept_block(mut piece, frame)?
+            if piece.complete == piece.received.len() { break }
+        } else {
+            observe_peer(mut inventory, t.count, frame, progress, lane)?
+            if !inventory.ready { fail Invalid {} }
+        }
+    }
+    if piece.complete != piece.received.len() { fail Invalid {} }
+    verify(t, index, piece.data)?
+    let _ = UtpWait.until(std.sys.Clock.now(), std.u64.MAX)?
+    store(file, index * t.piece, piece.data) catch {
+        std.sys.IoError { kind, path } => {
+            progress.with { mut state =>
+                state.stopping = true
+                if storage_full(kind) { state.disk_full = true }
+            }
+            fail std.sys.io(kind, path)
+        }
+        Invalid {} => {
+            progress.with { mut state => state.stopping = true }
+            fail Invalid {}
+        }
+    }
+    progress.with { mut state => complete_rarest(mut state, index, piece.data.len()) }
+}
+
+priv fn utp_queue_session(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    let inventory = Availability {}
+    defer { progress.with { mut state => record_inventory(mut state, lane, inventory, false) } }
+    utp_write(fd, peer, mut poll, mut s, packet(2, 1), false)?
+    let idle_frames: u64 = 0
+    while true {
+        let (done, index) = progress.with { mut state =>
+            let index: Option<u64> = if inventory.ready { claim_rarest(mut state, inventory, lane) } else { .None }
+            (state.rarity.remaining == 0, index)
+        }
+        if done {
+            utp_finish(fd, peer, mut poll, mut s)?
+            return
+        }
+        if index is .Some(next) {
+            utp_queue_piece(fd, peer, mut poll, mut s, t, file, progress, lane, mut inventory, next)?
+            idle_frames = 0
+        } else {
+            if idle_frames == 128 { fail Invalid {} }
+            let .Some(frame) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+            observe_peer(mut inventory, t.count, frame, progress, lane)?
+            idle_frames += 1
+        }
+    }
+}
+
+priv fn utp_queue_worker(peer: std.sys.SocketAddr, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let fd = utp_bind(peer)?
+    defer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    provide { QueueUtpWait(progress) } {
+        let s = utp_connect(fd, peer, mut poll, utp_nonce()?)?
+        errdefer utp_abort(fd, peer, s)
+        utp_handshake(fd, peer, mut poll, mut s, t, true)?
+        utp_queue_session(fd, peer, mut poll, mut s, t, file, progress, lane)?
+    }
+}
+
+priv fn utp_workers(peers: Vec<std.sys.SocketAddr>, lane: u64, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } {
+    if t.restricted { return }
+    progress.with { mut state => init_rarity(mut state, peers.len()) }
+    scope {
+        let child = fork { let _outcome: Option<()> = try utp_queue_worker(peers[lane], t, file, progress, lane) }
+        if lane + 1 < peers.len() { utp_workers(peers, lane + 1, t, file, progress) }
+        let _ = std.tasks.Task.join_ok(move child)
+    }
+}

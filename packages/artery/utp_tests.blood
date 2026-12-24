@@ -117,7 +117,7 @@ priv fn utp_seed_test(listener: std.os.Fd, t: Torrent, source: str) -> u64 needs
     utp_seed(listener, t, file)?
 }
 
-priv fn utp_receive_then_stop(peer: std.sys.SocketAddr, t: Torrent, last: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+priv fn utp_receive_then_stop(peer: std.sys.SocketAddr, t: Torrent, last: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
     let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
     defer std.sys.Net.close_quiet(move fd)
     let poll = std.sys.Poll.open()?
@@ -157,7 +157,7 @@ test "uTP seed closes after the final HAVE or withdrawal of interest" {
             let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
             scope {
                 let seeder = fork { utp_seed_test(listener, t, source) ?? 0 }
-                let result: Option<()> = try utp_receive_then_stop(address, t, last)
+                let result: Option<()> = provide { StandaloneUtpWait } { try utp_receive_then_stop(address, t, last) }
                 assert std.tasks.Task.join_ok(move seeder) == 3
                 assert result.is_some()
             }
@@ -230,11 +230,11 @@ priv fn utp_relay(fd: std.os.Fd, seed: std.sys.SocketAddr) -> bool needs { std.s
     false
 }
 
-priv fn utp_bad_seed(fd: std.os.Fd, t: Torrent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+priv fn utp_bad_seed(fd: std.os.Fd, t: Torrent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poll) }
     utp_setup(fd, mut poll)?
-    let (peer, s) = utp_accept(fd, mut poll, 65535)?
+    let (peer, s) = utp_accept(fd, mut poll, 65535, IpFilter.disabled(), std.sys.Clock.now() + UTP_DEADLINE)?
     utp_handshake(fd, peer, mut poll, mut s, t, false)?
     let .Some(interested) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
     assert interested.view_of().eq([2])
@@ -263,12 +263,52 @@ test "uTP refuses a corrupt piece on IPv6 loopback before writing payload bytes"
         let dest = std.sys.Fs.open(image, .ReadWriteCreateNew)?
         defer std.sys.close_quiet(move dest)
         scope {
-            let seeder = fork { try { utp_bad_seed(listener, t)?; true } catch { Invalid {} => false, std.sys.IoError { .. } => false } }
+            let seeder = fork {
+                provide { StandaloneUtpWait } {
+                    try { utp_bad_seed(listener, t)?; true } catch { Invalid {} => false, std.sys.IoError { .. } => false }
+                }
+            }
             let refused = try { utp_get(address, t, dest)?; false } catch { Invalid {} => true, std.sys.IoError { .. } => false }
             assert std.tasks.Task.join_ok(move seeder)
             assert refused
         }
         assert std.sys.Fs.size(dest)? == 0
+    }
+}
+
+test "uTP seed ignores a blocked IPv6 SYN before replying and accepts an allowed SYN" {
+    provide { std.sys.Host } {
+        let loopback = std.sys.SocketAddr.localhost_v6(0)
+        let seed = std.sys.bind_udp(loopback)?
+        defer std.sys.Net.close_quiet(move seed)
+        let client = std.sys.bind_udp(loopback)?
+        defer std.sys.Net.close_quiet(move client)
+        let peer = std.sys.SocketAddr.localhost_v6(std.sys.Net.local_port(seed)?)
+        let source = std.sys.SocketAddr.localhost_v6(std.sys.Net.local_port(client)?)
+        let denied = parse_filter("::1/128\n")?
+        let allowed = parse_filter("127.0.0.1/32\n")?
+        let blocked: Option<()> = try check_utp_peer(denied, peer)
+        assert blocked.is_none()
+        check_utp_peer(allowed, peer)?
+        let seed_poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut seed_poll) }
+        utp_setup(seed, mut seed_poll)?
+        let client_poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut client_poll) }
+        utp_setup(client, mut client_poll)?
+        let syn = UtpHeader { kind: UTP_SYN, id: 13, seq: 1, window: 65536 }
+        utp_emit(client, peer, syn, b"")?
+        let accepted: Option<(std.sys.SocketAddr, UtpState)> = try utp_accept(seed, mut seed_poll, 7, denied, std.sys.Clock.now() + 100000000)
+        assert accepted.is_none()
+        let reply = std.bytes.Bytes.new()
+        assert utp_recv(client, mut client_poll, mut reply, std.sys.Clock.now() + 100000000)?.is_none()
+
+        utp_emit(client, peer, syn, b"")?
+        let (selected, _) = utp_accept(seed, mut seed_poll, 7, allowed, std.sys.Clock.now() + UTP_SECOND)?
+        assert selected == source
+        assert utp_recv(client, mut client_poll, mut reply, std.sys.Clock.now() + UTP_SECOND)? == .Some(peer)
+        let ack = utp_decode(reply)?
+        assert ack.kind == UTP_STATE && ack.id == syn.id && ack.ack == syn.seq
     }
 }
 

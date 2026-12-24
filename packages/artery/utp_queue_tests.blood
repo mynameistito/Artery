@@ -1,0 +1,80 @@
+namespace artery
+
+test "queued uTP filters numeric IPv6 peers and resumes verified bytes on the same transport" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queued-utp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let rules = dir.join("rules")?
+        let bytes: Vec<u8> = []
+        for i in 0..540013u64 { bytes.push((i % 251).to_u8()) }
+        std.sys.Fs.write(source, bytes)?
+        create(source, meta)?
+        let t = load(meta)?
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost_v6(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost_v6(std.sys.Net.local_port(listener)?)
+        queue_init(root)?
+        let id = enqueue(root, t, address.text())?
+        let dest = std.path.join(folder(root, id)?, "payload")
+        std.sys.Fs.write(dest, bytes.slice(0, t.piece))?
+        set_queue_transport(root, id, "utp")?
+        set_selection(root, id, "sequential")?
+        std.sys.write_text(rules, "::1/128\n")?
+        import_queue_filter(root, rules)?
+        queue_tick(root)?
+        let blocked = status(root, id)?
+        assert blocked.phase == "retrying" && blocked.verified == 1
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        utp_setup(listener, mut poll)?
+        let datagram = std.bytes.Bytes.new()
+        assert utp_recv(listener, mut poll, mut datagram, std.sys.Clock.now() + 100000000)?.is_none()
+
+        clear_queue_filter(root)?
+        control(root, id, "resume")?
+        scope {
+            let seeder = fork { utp_seed_test(listener, t, source) ?? 0 }
+            let checked: Option<()> = try queue_tick(root)
+            assert std.tasks.Task.join_ok(move seeder) == t.length - t.piece
+            assert checked.is_some()
+        }
+        let complete = status(root, id)?
+        assert complete.phase == "complete" && complete.verified == t.count && complete.bytes == t.length
+        assert std.sys.Fs.read(dest)? == bytes
+    }
+}
+
+test "queued uTP rejects corrupt blocks without marking or writing a piece" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queued-utp-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let t = load(meta)?
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        queue_init(root)?
+        let id = enqueue(root, t, "$port")?
+        set_queue_transport(root, id, "utp")?
+        scope {
+            let seeder = fork {
+                provide { StandaloneUtpWait } {
+                    try { utp_bad_seed(listener, t)?; true } catch { Invalid {} => false, std.sys.IoError { .. } => false }
+                }
+            }
+            let checked: Option<()> = try queue_tick(root)
+            assert std.tasks.Task.join_ok(move seeder)
+            assert checked.is_some()
+        }
+        let row = status(root, id)?
+        assert row.phase == "retrying" && row.verified == 0 && row.bytes == 0
+        assert std.sys.Fs.read(std.path.join(folder(root, id)?, "payload"))?.is_empty()
+    }
+}
