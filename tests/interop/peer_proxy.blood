@@ -1,0 +1,225 @@
+namespace interop
+
+priv fn proxy_readable(fd: std.os.Fd, timeout: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut events, .Some(timeout))? != 0
+}
+
+priv fn proxy_fixture_closed(fd: std.os.Fd, timeout: u64) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    if !proxy_readable(fd, timeout)? { fail artery.Invalid {} }
+    let bytes = std.bytes.Bytes.new()
+    let received = std.sys.Net.recv_upto(fd, mut bytes, 1) catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNRESET => return
+        _ => ?
+    }
+    if received != 0 { fail artery.Invalid {} }
+}
+
+priv fn proxy_target(value: str) -> std.sys.SocketAddr fails { artery.Invalid } {
+    let peer = artery.endpoint(value)?
+    if peer != std.sys.SocketAddr.localhost(peer.port()) && peer != std.sys.SocketAddr.localhost_v6(peer.port()) { fail artery.Invalid {} }
+    peer
+}
+
+priv fn proxy_relay(client: std.os.Fd, seed: std.os.Fd) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(client, true)?
+    std.sys.Net.set_nonblocking(seed, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poller, seed.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let start = std.sys.Clock.now()
+    // The fixture forwards one small synthetic torrent to a fixed loopback target.
+    for _ in 0..1024u64 {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= 5000000000 || std.sys.Poll.wait(mut poller, mut events, .Some(5000000000 - elapsed))? == 0 { fail artery.Invalid {} }
+        for event in events {
+            let from_client = event.token.raw == 1
+            chunk.clear()
+            if from_client {
+                if std.sys.Net.recv_upto(client, mut chunk, 4096)? == 0 { return }
+                std.sys.Net.send(seed, chunk)?
+            } else {
+                if std.sys.Net.recv_upto(seed, mut chunk, 4096)? == 0 { return }
+                std.sys.Net.send(client, chunk)?
+            }
+        }
+    }
+    fail artery.Invalid {}
+}
+
+priv fn proxy_fixture_request(fd: std.os.Fd, ipv6: bool) -> u16 needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let header = endgame_read(fd, 4, std.sys.Clock.now())?
+    let atyp: u8 = if ipv6 { 4 } else { 1 }
+    if !header.view_of().eq([5u8, 1, 0, atyp]) { fail artery.Invalid {} }
+    let length: u64 = if ipv6 { 16 } else { 4 }
+    let address = endgame_read(fd, length + 2, std.sys.Clock.now())?
+    if ipv6 {
+        if std.bytes.load_u64_be(address, 0) != 0 || std.bytes.load_u64_be(address, 8) != 1 { fail artery.Invalid {} }
+    } else if std.bytes.load_u32_be(address, 0) != 0x7f000001 { fail artery.Invalid {} }
+    std.bytes.load_u16_be(address, length)
+}
+
+priv fn proxy_fixture_connection(fd: std.os.Fd, target: std.sys.SocketAddr, refused: u16, mode: str) -> bool needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if !endgame_read(fd, 3, std.sys.Clock.now())?.view_of().eq([5u8, 1, 0]) { fail artery.Invalid {} }
+    if mode == "method" {
+        std.sys.Net.send(fd, [5u8, 2])?
+        proxy_fixture_closed(fd, 5000000000)?
+        return false
+    }
+    if mode == "deadline" { std.sys.Clock.sleep(std.time.millis(3000)) }
+    std.sys.Net.send(fd, [5u8])?
+    std.sys.Net.send(fd, [0u8])?
+    let port = proxy_fixture_request(fd, target.is_v6())?
+    if port != target.port() && port != refused { fail artery.Invalid {} }
+    if port == refused || mode == "refused" {
+        std.sys.Net.send(fd, [5u8, 5, 0, 1, 0, 0, 0, 0, 0, 0])?
+        proxy_fixture_closed(fd, 5000000000)?
+        return false
+    }
+    if mode == "malformed" {
+        std.sys.Net.send(fd, [5u8, 0, 1, 1, 0, 0, 0, 0, 0, 0])?
+        proxy_fixture_closed(fd, 5000000000)?
+        return false
+    }
+    if mode == "deadline" || mode == "truncated" {
+        std.sys.Net.send(fd, [5u8, 0, 0, 4, 0])?
+        if mode == "truncated" { std.sys.Net.shutdown_write(fd)? }
+        proxy_fixture_closed(fd, 3500000000)?
+        return false
+    }
+    let seed = std.sys.Net.connect(target, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move seed)
+    if target.is_v6() {
+        let reply = std.bytes.Bytes.zeroed(22)
+        reply.copy_from_slice(0, [5u8, 0, 0, 4], 0, 4)
+        std.sys.Net.send(fd, reply)?
+    } else {
+        let reply = std.bytes.Bytes.with_capacity(262)
+        reply.push_bytes([5u8, 0, 0, 3, 255])
+        for _ in 0..255u64 { reply.push_byte(97) }
+        reply.push_u16_be(0)
+        std.sys.Net.send(fd, reply)?
+    }
+    proxy_relay(fd, seed)?
+    true
+}
+
+priv fn proxy_fixture(dir: str, mode: str, peer: str, rejected_peer: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let modes: Vec<str> = ["failover", "queue", "method", "refused", "malformed", "truncated", "deadline"]
+    if !modes.contains(mode) { fail artery.Invalid {} }
+    let target = proxy_target(peer)?
+    let rejected: u16 = if rejected_peer == "-" { 0 } else { proxy_target(rejected_peer)?.port() }
+    let bind = if mode == "failover" { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.localhost(0) }
+    let listener = std.sys.Net.listen(bind, std.sys.ListenOptions { backlog: 2 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let address = bind.with_port(std.sys.Net.local_port(listener)?)
+    std.sys.Fs.write_atomic(std.path.join(dir, "proxy.port"), address.text())?
+    let count: u64 = if mode == "failover" || mode == "queue" { 2 } else { 1 }
+    let relayed: u64 = 0
+    for n in 0..count {
+        let client = mixed_accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        if mode == "queue" && n == 0 {
+            let _ = proxy_fixture_connection(client, target, rejected, "refused")?
+        } else if proxy_fixture_connection(client, target, rejected, mode)? { relayed += 1 }
+    }
+    let expected: u64 = if mode == "failover" || mode == "queue" { 1 } else { 0 }
+    if relayed != expected { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("SOCKS5 fixture $mode completed\n")?
+}
+
+priv fn proxy_expect_failure(bt: str, move args: Vec<str>) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let cmd = std.sys.command(bt)
+    cmd.args = move args
+    std.sys.timeout(mut cmd, 10000000000)
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 3 }) {
+        std.sys.Stdio.eprintln(result.stderr)
+        fail artery.Invalid {}
+    }
+}
+
+priv fn proxy_failures(bt: str, interop: str, dir: str, meta: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let target = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move target)
+    let peer = "[::1]:${std.sys.Net.local_port(target)?}"
+    for mode in ["method", "refused", "malformed", "truncated", "deadline"] {
+        let run = std.path.join(dir, mode)
+        std.sys.Fs.create_dir_mode(run, 448)?
+        let fixture = storage_child(interop, ["peer-proxy-fixture", run.clone(), mode.clone(), peer.clone(), "-"], std.path.join(run, "proxy.log"))?
+        defer std.sys.IoChild.abort(move fixture)
+        let proxy = source_ready(std.path.join(run, "proxy.port"), "")?
+        proxy_expect_failure(bt, ["proxy-get", meta.clone(), std.path.join(run, "output"), peer.clone(), move proxy])?
+        if !(fixture.wait_within(5000000000)? is .Some(.Code { code: 0 })) || proxy_readable(target, 0)? { fail artery.Invalid {} }
+    }
+    let offline = storage_port()?
+    proxy_expect_failure(bt, ["proxy-get", meta.clone(), std.path.join(dir, "unavailable"), peer.clone(), "$offline"])?
+    if proxy_readable(target, 0)? { fail artery.Invalid {} }
+    let detector = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move detector)
+    let port = std.sys.Net.local_port(detector)?
+    let filter = std.path.join(dir, "filter")
+    let output = std.path.join(dir, "filtered")
+    for ip in ["127.0.0.1", "::1"] {
+        std.sys.Fs.write_atomic(filter, "$ip\n")?
+        proxy_expect_failure(bt, ["--ip-filter", filter.clone(), "proxy-get", meta.clone(), output.clone(), peer.clone(), "$port"])?
+        if std.sys.Fs.exists(output)? || proxy_readable(detector, 0)? || proxy_readable(target, 0)? { fail artery.Invalid {} }
+    }
+    std.sys.Stdio.write_out("SOCKS5 failures and IP filters made no direct connections\n")?
+}
+
+priv fn proxy_transfer(bt: str, interop: str, dir: str, mode: str, meta: str, source: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let run = std.path.join(dir, mode)
+    std.sys.Fs.create_dir_mode(run, 448)?
+    let queued = mode == "queue"
+    let seed_port = if queued { source_port_v6()? } else { storage_port()? }
+    let peer = if queued { "[::1]:$seed_port" } else { "$seed_port" }
+    let seed_log = std.path.join(run, "seed.log")
+    let seed = storage_child(bt, ["seed", meta.clone(), source.clone(), peer.clone()], seed_log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(seed_log, "Listening on")?
+    let detector = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move detector)
+    let rejected = std.sys.Net.local_port(detector)?
+    let fixture = storage_child(interop, ["peer-proxy-fixture", run.clone(), mode.clone(), peer.clone(), if queued { "-" } else { "$rejected" }], std.path.join(run, "proxy.log"))?
+    defer std.sys.IoChild.abort(move fixture)
+    let proxy = source_ready(std.path.join(run, "proxy.port"), "")?
+    if queued {
+        let root = std.path.join(run, "jobs")
+        let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+        let added = storage_command(bt, ["queue", root.clone(), "add-proxy", meta.clone(), peer.clone(), move proxy])?
+        let id = added.trim()
+        let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+        let runner = storage_child(bt, ["queue", root.clone(), "run"], std.path.join(run, "queue.log"))?
+        defer std.sys.IoChild.abort(move runner)
+        storage_phase(root, id, "paused")?
+        let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
+        storage_phase(root, id, "complete")?
+        source_matches(std.path.join(std.path.join(root, id), "payload"), source)?
+        let _ = storage_command(bt, ["queue", root.clone(), "stop"])?
+        if !(runner.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    } else {
+        let output = std.path.join(run, "output")
+        let _ = storage_command(bt, ["proxy-get", meta.clone(), output.clone(), "$rejected,$peer", move proxy])?
+        source_matches(output, source)?
+    }
+    if !(fixture.wait_within(5000000000)? is .Some(.Code { code: 0 })) || proxy_readable(detector, 0)? { fail artery.Invalid {} }
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("SOCKS5 $mode payload matched byte for byte\n")?
+}
+
+priv fn proxy_matrix(bt: str, interop: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    make_mixed_fixture(dir)?
+    let meta = std.path.join(dir, "sample.torrent")
+    let original = std.path.join(dir, "payload")
+    proxy_transfer(bt, interop, dir, "failover", meta, original)?
+    proxy_transfer(bt, interop, dir, "queue", meta, original)?
+    proxy_failures(bt, interop, dir, meta)?
+}
