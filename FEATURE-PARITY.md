@@ -2,10 +2,10 @@
 
 | Area | Implemented or exercised | Remaining |
 | --- | --- | --- |
-| BEP 3 | v1 creation including file trees, TCP get and seed, pipelined blocks, bitfield and HAVE, eight-peer limit, priority-aware rarest-first and sequential selection, queue download and seed upload limits | Choking policy, endgame, alternate speed schedules, swarm-wide share policy |
+| BEP 3 | v1 creation including file trees, TCP get and seed, pipelined blocks, bitfield and HAVE, eight-peer limit, priority-aware rarest-first and sequential selection, two-peer duplicate requests and cancellation, queue download and seed upload limits | Choking policy, alternate speed schedules, swarm-wide share policy |
 | BEP 9, 10 | Metadata exchange, hex and base32 BTIH, SHA-256 BTMH, mixed magnets | Bootstrap without an explicit peer, extension negotiation breadth |
 | BEP 7, 12, 15, 23 | One HTTP or UDP started announce, compact IPv4 and IPv6 UDP, HTTP peers6 parsing, numeric IPv6 peer transport, approved tier fallback | HTTPS and public tracker verification, daemon integration and persistent tier preference |
-| BEP 6 | Fast negotiation, Have All/None, hint validation, choked request rejection | Allowed Fast set generation and scheduling, rejection retries |
+| BEP 6 | Fast negotiation, Have All/None, hint validation, choked request rejection, IPv4 Allowed Fast offers, rejection retries and late-block handling | Cross-client Fast validation and adaptive scheduling |
 | BEP 19 | Explicit HTTP ranges, cross-file assembly and padding | Automatic source selection, concurrent peer and web-seed scheduling |
 | BEP 27 | Single approved embedded tracker for private downloads, no DHT, PEX or LSD | Authenticated private tracker seeding and persistent private sessions |
 | BEP 47, 52 | Padding layouts, v2 tree and hybrid single-file creation, multi-file reading, Merkle roots and piece layers, v2 magnet resolution | Full hash proofs, leaf requests, broader hybrid interoperability |
