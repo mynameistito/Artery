@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added public and explicitly approved private tracker seeding with periodic upload reports, graceful shutdown and optional rate limits. Private downloads now accept approval files.
+
 - Unified file and folder creation across the CLI and desktop. Added custom names, tracker lists, private torrents, exclusive metadata publication and single-pass hybrid hashing.
 
 - Added scoped IPv6 reception for explicit local discovery and a dual-stack Linux transfer test with isolated multicast routes.

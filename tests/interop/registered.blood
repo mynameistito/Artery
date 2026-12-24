@@ -1,0 +1,149 @@
+namespace interop
+
+priv fn seed_http_reply(fd: std.os.Fd, interval: u64, seed: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let body = if seed == 0 { "d8:intervali${interval}e5:peers0:e" }
+        else { "d8:intervali${interval}e5:peersld2:ip9:127.0.0.14:porti${seed}eeee" }
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+}
+
+priv fn registered_probe(port: u16, hash: [u8], registration: FixtureIdentity) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, artery.Invalid } {
+    let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move peer)
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(19)
+    hello.push_str("BitTorrent protocol")
+    hello.push_u64_be(0x100011)
+    hello.push_bytes(hash)
+    hello.push_str("-ARTEST-fixture-peer")
+    std.sys.Net.send(peer, hello)?
+    let reply = fixture_recv(peer, 68)?
+    let escaped = ""
+    std.enc.push_percent_bytes(mut escaped, reply.view_range(48, 68), .Component)
+    if !reply.view_range(0, 20).eq(hello.view_range(0, 20)) || !reply.view_range(28, 48).eq(hash)
+        || !registration.peer.view_of().eq(escaped) || std.bytes.load_u64_be(reply, 20) != 4 { fail artery.Invalid {} }
+    let available = fixture_recv(peer, 6)?
+    if !available.view_of().eq(b"\x00\x00\x00\x02\x05\xe0") { fail artery.Invalid {} }
+    std.sys.Net.send(peer, b"\x00\x00\x00\x01\x03")?
+}
+
+priv fn registered_events(tracker: std.os.Fd, hash: [u8], registration: FixtureIdentity, size: u64, stop: str, paced: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let requester: Option<FixtureIdentity> = .None
+    let completed = false
+    let seed_done = false
+    let client_done = false
+    let uploaded: u64 = 0
+    let observed = false
+    for _ in 0..32u64 {
+        ready_socket(tracker)?
+        let fd = std.sys.Net.accept(tracker)?
+        defer std.sys.Net.close_quiet(move fd)
+        let event = read_http_announce(fd, hash)?
+        let serving = event.port == registration.port
+        if serving {
+            same_private_identity(registration, announce_identity(event))?
+            if seed_done || event.left != 0 || event.downloaded != 0 || event.uploaded < uploaded || event.uploaded > size { fail artery.Invalid {} }
+            uploaded = event.uploaded
+            if event.event == 3 {
+                if uploaded != size || event.want != 0 { fail artery.Invalid {} }
+                seed_done = true
+            } else {
+                if event.event != 0 || !paced { fail artery.Invalid {} }
+                if uploaded > 0 && uploaded < size { observed = true }
+            }
+            seed_http_reply(fd, 1, 0)?
+        } else {
+            if client_done || event.uploaded != 0 { fail artery.Invalid {} }
+            if requester is .Some(first) {
+                same_private_identity(first, announce_identity(event))?
+                if event.downloaded != size || event.left != 0 || event.want != 0 { fail artery.Invalid {} }
+                if !completed && event.event == 1 { completed = true }
+                else if completed && event.event == 3 { client_done = true }
+                else { fail artery.Invalid {} }
+                seed_http_reply(fd, 300, 0)?
+            } else {
+                if event.event != 2 || event.left != size || event.downloaded != 0 || event.want != 8 || event.peer.view_of().eq(registration.peer) { fail artery.Invalid {} }
+                requester = .Some(announce_identity(event))
+                seed_http_reply(fd, 300, registration.port)?
+            }
+            if client_done && !stop.is_empty() { std.sys.write_text(stop, "stop")? }
+        }
+        if seed_done && client_done {
+            if paced && !observed { fail artery.Invalid {} }
+            return
+        }
+    }
+    fail artery.Invalid {}
+}
+
+priv fn registered_pair(bt: str, dir: str, source: str, original: [u8], kind: str, restricted: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let tracker = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move tracker)
+    let port = storage_port()?
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(tracker)?}/announce"
+    let base = std.path.join(dir, "$kind-$restricted")
+    let approval = "$base.list"
+    std.sys.write_text(approval, "$url\n")?
+    let meta = "$base.torrent"
+    let command: Vec<str> = [kind.clone(), source.clone(), meta.clone(), "--name", "registered.bin", "--trackers-file", approval.clone()]
+    if restricted { command.push("--private") }
+    let _ = storage_command(bt, move command)?
+    let torrent = artery.load(meta)?
+    if torrent.restricted != restricted || torrent.count != 3 { fail artery.Invalid {} }
+    let id = artery.identifier(torrent)
+    let seed = if restricted { "tracked-seed-private" } else { "tracked-seed" }
+    let wrong = if restricted { "tracked-seed" } else { "tracked-seed-private" }
+    private_rejected(bt, [wrong, meta.clone(), source.clone(), "$port", approval.clone()], url, id)?
+    let paced = restricted && kind == "create-hybrid"
+    let stop = if restricted { "$base.stop" } else { "" }
+    if paced {
+        let other = "$base.other"
+        std.sys.write_text(other, "$url/other\n")?
+        private_rejected(bt, [seed.clone(), meta.clone(), source.clone(), "$port", other], url, id)?
+        private_rejected(bt, ["seed", meta.clone(), source.clone(), "$port"], url, id)?
+        private_rejected(bt, [seed.clone(), meta.clone(), meta.clone(), "$port", approval.clone()], url, id)?
+        private_rejected(bt, [seed.clone(), meta.clone(), source.clone(), "$port", approval.clone(), "--until", source.clone()], url, id)?
+    }
+    require_quiet(tracker)?
+    let args: Vec<str> = [seed, meta.clone(), source.clone(), "$port", approval.clone()]
+    if restricted { args.push("--until"); args.push(stop.clone()) }
+    if paced { args.push("--limit"); args.push("131072") }
+    let log = "$base.seed"
+    let server = storage_child(bt, move args, log)?
+    defer std.sys.IoChild.abort(move server)
+    let registration = {
+        ready_socket(tracker)?
+        let fd = std.sys.Net.accept(tracker)?
+        defer std.sys.Net.close_quiet(move fd)
+        let first = read_http_announce(fd, torrent.hash)?
+        if first.event != 2 || first.left != 0 || first.downloaded != 0 || first.uploaded != 0 || first.port != port { fail artery.Invalid {} }
+        seed_http_reply(fd, if paced { 1 } else { 300 }, 0)?
+        announce_identity(first)
+    }
+    if restricted { registered_probe(port, torrent.hash, registration)? }
+    let output = "$base.download"
+    let get: Vec<str> = if restricted { ["tracked-private-file", meta.clone(), output.clone(), approval.clone()] }
+        else { ["tiers", meta.clone(), output.clone(), url.clone()] }
+    let client = storage_child(bt, move get, "$base.client")?
+    defer std.sys.IoChild.abort(move client)
+    registered_events(tracker, torrent.hash, registration, original.len(), stop, paced)?
+    if !(client.wait_within(5000000000)? is .Some(.Code { code: 0 })) || !(server.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let report = private_read_text(log)?
+    if report.contains(id) || report.contains(url) || !report.contains("Sent ${original.len()} bytes across 1 sessions") || !report.contains("true") { fail artery.Invalid {} }
+    if !original.eq(std.sys.Fs.read(output)?) { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["recheck", meta.clone(), output.clone()])?
+    require_quiet(tracker)?
+    std.sys.Stdio.write_out("$kind private=$restricted transferred and verified ${original.len()} bytes through an approved tracker.\n")?
+}
+
+priv fn registered_fixture(bt: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let data = Vec.zeroed_u8(540013)
+    for i in 0..data.len() { data[i] = ((i * 97 + i / 77) % 251).to_u8() }
+    let source = std.path.join(dir, "source")
+    std.sys.Fs.write(source, data)?
+    for restricted in [false, true] {
+        for kind in ["create", "create-v2", "create-hybrid"] {
+            registered_pair(bt, dir, source, data, kind, restricted)?
+        }
+    }
+}

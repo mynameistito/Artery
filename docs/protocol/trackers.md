@@ -7,6 +7,9 @@ Run these commands with synthetic data on a controlled network.
 | `bt tracked TORRENT NEW_IMAGE URL` | One URL supplied by the operator for a public torrent. |
 | `bt tiers TORRENT NEW_IMAGE URL...` | Up to eight URLs supplied by the operator and matched exactly against effective embedded tiers. |
 | `bt tracked-private TORRENT NEW_IMAGE URL` | Exactly one operator-supplied URL that matches an effective embedded URL in a `private=1` torrent. |
+| `bt tracked-private-file TORRENT NEW_IMAGE FILE` | One exact approved private tracker read from the specified local text file. |
+
+For uploads, see [seeding with an approved tracker](tracked-seeding.md).
 
 `bt trackers TORRENT` prints the effective embedded tiers as arrays of origins. Unrecognized origins appear as empty strings. `announce-list` takes precedence over `announce`. Use `bt trackers TORRENT --show-urls` only at a trusted terminal when the full URL is required for an approval. It can reveal passkeys, user information, paths and query strings. Keep this output and the approval command out of logs and shell history. For a private download, Artery only initiates BitTorrent connections to addresses returned by the approved tracker. The download advertises no extension protocol or DHT support, and it accepts no inbound peer connections. For a persistent private download use [one approved tracker in the queue](private-queue.md). Direct peers, magnets with known private metadata, web seeds, other discovery modes and seeding remain disabled for private torrents. [BEP 12](https://www.bittorrent.org/beps/bep_0012.html), [BEP 27](https://www.bittorrent.org/beps/bep_0027.html)
 

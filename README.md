@@ -51,6 +51,8 @@ Use `bt utp-seed TORRENT IMAGE BIND_ADDRESS` and `bt utp-get TORRENT NEW_IMAGE P
 
 Run `bt trackers TORRENT` to inspect redacted tier origins as JSON. Only `bt trackers TORRENT --show-urls` prints full URLs, which can contain private credentials. Use `bt tiers TORRENT NEW_IMAGE APPROVED_URL...` to try at most eight exact approved URLs in torrent tier order. The client shuffles within tiers and records successful trackers for the session. `bt tracked-private TORRENT NEW_IMAGE APPROVED_URL` requires the exact embedded URL. See [tracker events and private policy](docs/protocol/trackers.md).
 
+[Tracker-backed seeds](docs/protocol/tracked-seeding.md) can serve public or explicitly approved private jobs. Use `tracked-seed` or `tracked-seed-private` with a one-URL approval file. Add `--until PATH` for continued seeding and `--limit BPS` for a per-process cap. Use `tracked-private-file` or `queue ROOT add-private-file` to keep download approvals out of command arguments.
+
 Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a directory URL ending in a slash. Multi-file torrents require a directory URL. The client appends encoded torrent paths, requests matching byte ranges and verifies shared pieces. Only HTTP has been exercised. Never supply URLs from untrusted sources without inspection. [Mixed sources](docs/protocol/web-seeds.md) allow TCP and explicit web seeds to supply distinct verified pieces.
 
 ## DHT discovery
