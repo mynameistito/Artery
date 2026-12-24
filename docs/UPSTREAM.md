@@ -14,6 +14,7 @@ Shallow clones were inspected outside the application repository. Reproduce each
 
 - Windows x64 ZIP `52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff`. The existing installation manifest matched. Compiler banner #bf91a928, store vintage #97d9c993.
 - Linux x64 tar.gz `f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b`. Verified with sha256sum. Compiler banner #22a8a91f, store vintage #97d9c993.
+- Linux ARM64 tar.gz `2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468`. Compiler banner #8172ba85, store vintage #97d9c993. The [QEMU verification guide](compatibility/linux-arm64.md) pins the emulation and sysroot inputs.
 
 Ubuntu 26.04 WSL2 tests used Clang 21.1.8 and Transmission CLI 4.1.1 (56442e2929) from Ubuntu packages, extracted in a user cache. The Linux UI experiment used [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1), Linux x86_64 release ZIP SHA-256 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a. Neither Transmission nor wgpu-native is bundled in this repository.
 

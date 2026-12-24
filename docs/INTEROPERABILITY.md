@@ -46,4 +46,4 @@ Build interop.main. Use unused ports, a private directory and one fresh seed per
 - With a 33,554,439-byte payload, terminate the test daemon when the payload image reaches 4,194,304 bytes. Restart the seeder on the same port and restart the queue. The saved status lagged at 2,621,440 bytes in the repeat run. After rehashing the image, only 29,360,135 bytes were sent after restart, and the output matched.
 - `interop large-file NEW_FILE` verifies distinct writes across the 4 GiB boundary. Allow space for 4,294,967,301 bytes. It leaves the test image for inspection.
 
-Run `blood test --timeout 30` for in-process checks. CI also defines a Linux hybrid transfer between independent binaries. Third-party tests remain separate from CI. Public trackers and swarms were not tested.
+Run `blood test --timeout 30` for in-process checks. The [verification workflow](../.github/workflows/verify.yml) includes independent Windows and Linux binaries, approved tracker attempts, TCP and uTP transfers, private queue isolation, search, SOCKS5 and recovery. Real client experiments run separately in isolated network namespaces. Public trackers and swarms remain unverified.

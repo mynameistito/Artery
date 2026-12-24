@@ -10,7 +10,7 @@ The schedule command returns `null` when disabled. An enabled schedule reports m
 
 Downloads divide the selected queue cap across configured slots and apply the job cap to that slot. Downloads count requested blocks, including retries and duplicate requests. The four queue upload workers share one queue cap and one cap per job. A transfer can have previously requested blocks in flight at a boundary. Upload payload still counts toward the daemon's persistent ratio quota. Standalone transfers use their own settings.
 
-Downloads load policy when starting an attempt. The sharing daemon loads the schedule on startup, and loads a job's upload limits when the first connection starts sharing that job. Restart the daemon to reload all settings immediately. Once loaded, scheduled transitions take effect during transfers without a restart. Queue backups omit the schedule and job limits.
+Downloads load policy when starting an attempt. The sharing daemon loads the schedule on startup, and loads a job's upload limits when the first connection starts sharing that job. Restart the daemon to reload all settings immediately. Once loaded, scheduled transitions take effect during transfers without a restart. [Settings backups](settings-backup.md) from version 3 onward include the schedule and job limits.
 
 Run `interop queue-bandwidth BT DAEMON NEW_DIRECTORY` to measure the transition on IPv4 loopback. It waits for a UTC minute boundary, samples verified bytes during a queue download and four simultaneous uploads, compares all five images byte for byte, and checks that an additional upload is refused at the ratio cap.
 

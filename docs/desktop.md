@@ -30,7 +30,7 @@ Open **Activity** after opening a queue. The newest events appear first, and up 
 
 Preferences live in `Artery/desktop-preferences` under `%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS, and `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file contains display choices and the notification toggle. Queue paths, torrent paths, peer addresses, transfer labels, search text and credentials are never saved in it. A missing file uses defaults. An unreadable file also uses defaults and reports the issue in Preferences. Saving replaces the file atomically, with the last save taking precedence when multiple windows use the same profile.
 
-Enter or paste paths into the queue and inspector fields. The pinned Blood compiler rejects the optional Windows dialog package at link time, and the Linux picker host reports it as unsupported. macOS dialogs and OS notifications are outside the current desktop build. Native window chrome follows the selected theme when the host supports it. Blood 0.0.22 has no public system appearance or tray API.
+On Windows x64, **Browse…** selects a single torrent in **Add transfer** or **Inspector**. [Windows appearance and picker support](compatibility/native-windows.md) explains the system theme and dialog limits. Enter paths manually on other platforms. Native window chrome follows the selected theme when the host supports it.
 
 | Shortcut on Windows | Action |
 | --- | --- |
@@ -65,4 +65,4 @@ Independent Windows CLI processes transferred a 700,013-byte fixture over IPv4 l
 
 On Windows 11 x64 build 26300 with Blood 0.0.22, the offscreen add form resolved a v1 magnet through a direct peer and a hybrid magnet through a separate Artery DHT fixture. The seeder and queue runner were separate Artery CLI processes from the same checkout. Both loopback transfers matched all 700,013 source bytes and passed recheck using the queued metainfo. Desktop tests created and verified v1, v2 and hybrid torrents from both file and directory sources, preserved existing output, and cancelled a stalled metadata handshake before it could try the next peer.
 
-macOS and Linux native hosts, trackpad momentum and screen-reader narration remain unverified. A window close joins its worker and may wait for an outstanding filesystem call.
+Linux X11 was exercised under [Xvfb with software Vulkan](compatibility/linux-ui.md). Native Wayland, macOS, trackpad momentum and screen-reader narration remain unverified. Closing the window joins its worker and may wait for a filesystem call.

@@ -11,7 +11,7 @@ Use a new output file outside the queue directory and protect it as private data
 
 Version 1 restores labels, file priorities and the queue download limit. Version 2 also restores piece selection. Both preserve the saved schedule, job caps and storage policy. Version 3 adds schedule, job caps, allocation and per-image limit. Versions 1 through 3 preserve the current queue payload budget. All versions leave the machine-specific completion directory and receipts unchanged.
 
-Restore accepts the compact JSON emitted by Artery, up to 128 MiB and 10,032 jobs. It checks the complete document, including record counts, allowed fields, setting values and duplicate jobs, before starting to apply it. Each job must already exist with matching non-private metainfo and the same command revision. Restore applies settings to the listed jobs and leaves other jobs alone. The file contains no payloads, metainfo, filesystem paths, credentials, peer addresses, tracker approvals or transfer state.
+Restore accepts the compact JSON emitted by Artery, up to 128 MiB and 10,032 jobs. It checks the complete document, including record counts, allowed fields, setting values and duplicate jobs, before starting to apply it. Each job must already exist with matching non-private metainfo and the same command revision. Restore applies settings to the listed jobs and leaves other jobs alone. Private jobs are excluded. The file contains no payloads, metainfo, filesystem paths, credentials, peer addresses, tracker approvals or transfer state.
 
 ## Recovering an interrupted restore
 

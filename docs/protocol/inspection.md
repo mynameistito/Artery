@@ -8,7 +8,7 @@ The inspector reads the effective tiers from local metainfo. The `announce-list`
 
 HTTP, HTTPS and UDP origins can display an ASCII host or bracketed IPv6 address and an optional numeric port. User information, paths, queries and fragments are discarded. An empty origin in a tier represents an address that could not be displayed safely. Origins serve as labels. Inspecting them performs no DNS lookup, authorization, announce or scrape.
 
-New queue jobs persist only this display inventory in `trackers.json` alongside their normalized metainfo. Older jobs whose tracker fields were discarded report unavailable inventory. The queue uses configured peer endpoints and has no saved per-tracker announce result. Standalone tracker transfers do not publish their session state to the queue. The existing private-torrent admission policy applies. [BEP 27](https://www.bittorrent.org/beps/bep_0027.html)
+Public jobs store this display inventory in `trackers.json`. Older jobs whose tracker fields were discarded report unavailable inventory. Approved tracker jobs store their private approvals and [announce results](queue-trackers.md) separately. Standalone sessions do not update the queue. For [private jobs](private-queue.md) the local CLI reports a restricted torrent with no origins. The desktop and management services omit these jobs.
 
 | Read surface | Request |
 | --- | --- |
@@ -20,4 +20,4 @@ New queue jobs persist only this display inventory in `trackers.json` alongside 
 
 The native JSON result contains `metadata`, `restricted` and `tiers`. The `available` state includes a possibly empty array of tiers. The `unavailable` state means there is no saved inventory. The `invalid` state means the metainfo’s tracker fields could not be parsed. A corrupted queue inventory fails the read.
 
-The compatibility response contains one row per entry, with a zero-based `tier` and the redacted origin in `url`. Status is `1` for a metadata entry the queue has not contacted, and peer, seed, leech and download counts are `-1`. Empty, unavailable and invalid inventories return an empty array. The compatibility listener requires its existing explicit opt-in and API authentication.
+The compatibility response contains one row per entry, with a zero-based `tier` and the redacted origin in `url`. The display inventory has no per-origin session state. Its compatibility status is `1` and its peer, seed, leech and download counts are `-1`. Read `bt queue ROOT tracker-status ID` for actual announce counters. Empty, unavailable and invalid inventories return an empty array. The compatibility listener requires its existing explicit opt-in and API authentication.

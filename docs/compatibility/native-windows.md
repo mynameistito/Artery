@@ -16,4 +16,6 @@ Blood 0.0.22 resolved `blood pkg add ui.desktop --allow-ffi` to the expected rel
 
 On Windows, `blood check`, `blood lint` and all 21 desktop tests passed. The workspace-wide `blood test --timeout 30` reported 134 passes and 79 `native test did not start` refusals in `packages/artery`. The loopback TCP test passed when rerun by itself with cohorting disabled.
 
+A subsequent clean Windows checkout at bb86edc passed all 254 workspace tests with Blood 0.0.22. No tests were skipped or refused. The cause of the earlier launch refusals remains unknown.
+
 Actual OS dialog interaction, changing the Windows theme during a running window, and screen-reader narration still require interactive verification.

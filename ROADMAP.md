@@ -1,10 +1,10 @@
 # Roadmap
 
-See [parity](FEATURE-PARITY.md) for the tested subset. All milestones remain open.
+Use the [feature matrix](FEATURE-PARITY.md) for implemented behavior and the [compatibility matrix](COMPATIBILITY.md) for platform evidence. Release approval remains open.
 
-1. Extend platform evidence to native Linux GPU rendering, ARM and macOS. Reproduce compiler restrictions in minimal workspaces. Expand deterministic effect models for scheduler safety and crash recovery.
-2. Complete tracker lifecycle, secure private-session policy, cancellation and retry. Extend the DHT routing table and add ongoing PEX and IPv6 local discovery, uTP, combined peer and web-seed transfers and more BEP 52 proof cases against isolated clients.
-3. Extend bandwidth, queue and seeding policy, disk budgets and fast restart. Exercise concurrent mutations, stalled peers, disk failures and multi-gigabyte transfers.
-4. Serialize management through authenticated local IPC. Move blocking desktop operations off the UI thread and add peer inspection, live socket counters, shortcuts and accessibility coverage.
-5. Gate optional remote management, compatibility, expanded migration and automation behind scoped permissions and interoperability tests.
-6. Require security and licensing review, measured performance, regression gates, signed packages, SBOMs and provenance before release.
+1. Test restart, cancellation and interrupted publication with active queues, disk pressure and concurrent control changes. Extend bounded state models and crash injection.
+2. Extend private transfer interoperability and public seeding lifecycle. Exercise stalled peers, zero windows, partial v2 proof exchange, larger peer groups, and long mixed-source runs.
+3. Verify Windows path and sharing semantics, isolated desktop integration and accessibility. Reproduce graphics on hardware and validate each target on its own OS.
+4. Harden authenticated local management, DNS and outbound policy, interface binding, request budgets and audit retention. Review secret handling and unaudited first-party security components before any production exposure.
+5. Expand managed tracker and file operations, migration fixtures, desktop automation, search and subscription controls. Match published qBittorrent behavior with independent client tests.
+6. Measure scalability from one through 10,000 jobs, including mixed uploads and downloads, multi-gigabyte data, DHT latency and frame time. Require licensing review, security gates, reproducible package verification and signing before release.

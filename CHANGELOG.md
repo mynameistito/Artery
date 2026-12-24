@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added persistent approvals for tracker discovery, explicit private downloads, queue uTP selection, scoped SOCKS5, and standalone uTP magnet resolution with hash proofs.
+- Added v1, v2 and hybrid desktop creation, magnet intake, Windows file selection, system appearance, Activity and Trackers views, and current upload samples.
+- Added UTC speed schedules, per-job rates, queue-wide payload budgets, Linux completion export and recoverable version 4 settings backups.
+- Added controlled HTTPS, short CLI commands, Torznab provider search and an offline SQLite importer. Tracker lists now hide credentials unless the local CLI receives `--show-urls`.
+- Verified migration from qBittorrent 5.1.4 using first-party Blood HTTP in an isolated test driver. The importer keeps its offline grants.
+
 - Added queue phase history and authenticated event streaming, including restart replay through the CLI, API and MCP.
 - Added TCP endgame cancellation, IPv4 Allowed Fast offers, per-image storage limits, file reservation where available, and opt-in authenticated Linux fast resume.
 

@@ -1,6 +1,6 @@
 # Queue completion exports
 
-Completion exports copy fully verified queue payloads to a separate private directory. The queue keeps its original packed image for seeding, recheck and resume. A selected subset of files does not trigger export. There is no automatic move or delete operation.
+Completion exports copy fully verified public queue payloads to a separate private directory. The queue keeps its original packed image for seeding, recheck and resume. Private jobs stay in the queue and report exports disabled. A selected subset of files does not trigger export. There is no automatic move or delete operation.
 
 On Linux, create an output directory with mode `0700`, owned by the account that runs the queue. Configure it while the queue is stopped. Keep the directory and its ancestors under trusted control on a local filesystem that supports atomic `RENAME_NOREPLACE`. Use a symlink-free queue path with no `..` components. The output path has the same restrictions and must be absolute, at most 512 bytes, and outside the queue.
 

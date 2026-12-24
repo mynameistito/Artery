@@ -14,7 +14,7 @@ The peer-wire stream uses BEP 10 to negotiate the metadata extension ID. BEP 9 c
 
 For v2 and upgraded hybrid sessions, BEP 52 hash replies must match the outstanding request and prove the returned hashes against the file root from the verified info dictionary. The seeder answers bounded leaf and piece-layer requests and can reject an unknown root or unsupported window. Leaf proofs use locally verified bytes. The metadata and hash exchange shares the 8 MiB metainfo ceiling, the frame-length checks and the ten-second uTP read and write deadlines. A magnet payload download continues on the same session and verifies each piece before writing.
 
-The Blood fixture starts fresh `bt` seeder and client processes on IPv4 loopback. It compares both resolved metainfo and payload bytes and checks that no datagrams reach the filtered endpoint or the endpoint in the magnet hints. With Blood 0.0.22 on Windows x64, each of the v1, v2 and hybrid magnet cases transferred three pieces totaling 700,013 bytes and passed `bt recheck`.
+The Blood fixture starts fresh `bt` seeder and client processes on IPv4 loopback. It compares both resolved metainfo and payload bytes and checks that no datagrams reach the filtered endpoint or the endpoint in the magnet hints. With Blood 0.0.22 on Windows 11 x64 and Ubuntu x64 under WSL2 at `bb86edc`, each of the v1, v2 and hybrid magnet cases transferred three pieces totaling 700,013 bytes and passed `bt recheck`.
 
 ```powershell
 $env:BLOOD_JOBS = "2"

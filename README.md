@@ -19,6 +19,8 @@ blood build daemon.main -o arteryd.exe
 blood build desktop.main -o Artery.exe
 blood build management.main -o management.exe
 blood build interop.main -o interop.exe
+blood build migrate.main -o artery-migrate.exe
+blood build frames.main -o frames.exe
 ```
 
 ## Transfer a file
@@ -43,23 +45,23 @@ The seed handles one peer. Start it again for the next transfer. Use `resume sam
 
 A port means IPv4 loopback. Explicit numeric IP endpoints such as `[::1]:51378` are also supported. For a torrent file, get and resume accept up to eight comma-separated endpoints. For a quoted magnet, `get`, `resolve` and `queue ROOT add` can try up to eight peers in order or use `--dht BOOTSTRAP` for [loopback discovery](docs/protocol/magnet-discovery.md). Use `resolve MAGNET NEW_TORRENT PEERS` to save metadata separately. Use `tracked TORRENT NEW_IMAGE TRACKER_URL` for a download with one explicitly approved tracker. Numeric UDP URLs accept either IP family, including `udp://[::1]:51383/announce`. See [interoperability](docs/INTEROPERABILITY.md) for a controlled tracker.
 
-Use `bt utp-seed TORRENT IMAGE BIND_ADDRESS` and `bt utp-get TORRENT NEW_IMAGE PEER` for a direct UDP transfer with a single peer. See [uTP transfers](docs/protocol/utp.md) for supported endpoints, verification and transport limits.
+Use `bt utp-seed TORRENT IMAGE BIND_ADDRESS` and `bt utp-get TORRENT NEW_IMAGE PEER` for a direct UDP transfer with a single peer. See [uTP transfers](docs/protocol/utp.md) for supported endpoints, verification and transport limits. Use `bt utp-resolve MAGNET NEW_TORRENT PEER` or `bt utp-get MAGNET NEW_IMAGE PEER` for [metadata exchange over uTP](docs/protocol/utp-metadata.md).
 
 ## Tracker tiers and web seeds
 
 Run `bt trackers TORRENT` to inspect redacted tier origins as JSON. Only `bt trackers TORRENT --show-urls` prints full URLs, which can contain private credentials. Use `bt tiers TORRENT NEW_IMAGE APPROVED_URL...` to try at most eight exact approved URLs in torrent tier order. The client shuffles within tiers and records successful trackers for the session. `bt tracked-private TORRENT NEW_IMAGE APPROVED_URL` requires the exact embedded URL. See [tracker events and private policy](docs/protocol/trackers.md).
 
-Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a directory URL ending in a slash. Multi-file torrents require a directory URL. The client appends encoded torrent paths, requests matching byte ranges and verifies shared pieces. Only HTTP has been exercised. Never supply URLs from untrusted sources without inspection.
+Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a directory URL ending in a slash. Multi-file torrents require a directory URL. The client appends encoded torrent paths, requests matching byte ranges and verifies shared pieces. Only HTTP has been exercised. Never supply URLs from untrusted sources without inspection. [Mixed sources](docs/protocol/web-seeds.md) allow TCP and explicit web seeds to supply distinct verified pieces.
 
 ## DHT discovery
 
 Use `bt dht TORRENT NEW_IMAGE BOOTSTRAP_PORT` for a read-only IPv4 lookup. See the [persistent DHT guide](docs/protocol/dht.md) for `dht-node`, `dht-fetch`, `dht-seed`, `dht-announce` and restart testing over IPv4 or IPv6. Serving and publication are limited to loopback. External lookup requires an operator-supplied public address for BEP 42 and remains unverified.
 
-See the [desktop guide](docs/desktop.md) for virtual scrolling, keyboard commands and bulk selection.
+The [desktop](docs/desktop.md) supports creating v1, v2 and hybrid torrents from a file or directory, adding public magnets, editing file priorities and viewing peers, tracker origins and events. Windows x64 has a [file picker and a system theme setting](docs/compatibility/native-windows.md).
 
 ## Queue a download
 
-The optional [RSS and Atom watcher](docs/protocol/feeds.md) can enqueue public releases from explicitly approved feed and torrent URLs.
+The optional [RSS and Atom watcher](docs/protocol/feeds.md) can enqueue public releases from explicitly approved feed and torrent URLs. [Search](docs/protocol/search.md) queries an approved Torznab provider without following result links. Adding a result is a separate action.
 
 Start a fresh seed in another console. In a private workspace run
 
@@ -72,9 +74,13 @@ $id = ./bt.exe queue jobs add sample.torrent 51378
 
 In another console open `./Artery.exe queue jobs` and click Open to enable polling. Or use `./bt.exe queue jobs list`, `stats`, `health`, `status $id`, `live $id`, `pause $id`, `resume $id`, `recheck $id`, `labels $id` or `remove $id`. Use `arteryd queue jobs 2` for two concurrent downloads (default 1, maximum 4). Incomplete peer transfers retry after 2, 8 and 32 seconds. Restarting resets the retry timer. Resume jobs in the error state explicitly. Removal retains the image in `jobs/ID/payload` and adding the same torrent again rechecks that image. Use `./bt.exe queue jobs stop` for graceful shutdown. Start the daemon again to continue interrupted jobs. Closing the desktop does not stop the daemon.
 
+The [short commands](docs/cli.md) take `--queue ABSOLUTE_PATH` or `ARTERY_QUEUE`. Use `bt --queue PATH --json list`, `bt --queue PATH status ID` or `bt --queue PATH daemon start --slots 2`. See the CLI guide for exit codes, completions and local service setup.
+
 The default picker takes the rarest available piece within each priority tier. To prefer earlier pieces instead, use `bt queue jobs selection ID sequential` before starting or resuming. Use `rarest` to switch back or omit the mode to inspect it. Concurrent peers can still finish pieces out of order.
 
-Choose **Preferences** in the desktop or run `bt queue jobs limit 262144` to cap aggregate requested payload bytes per second across configured slots. Each slot gets an equal share, even when another is idle. Omit the value to read the setting. Use 0 for unlimited or a value from 32,768 to 1,099,511,627,776. The setting applies on start or resume. `arteryd session.json 262144` caps uploads in a seed service. Limits exclude protocol overhead and standalone get or seed commands.
+Choose the job's source at admission. [Public tracked jobs](docs/protocol/queue-trackers.md) require one to eight approved URLs. [Private jobs](docs/protocol/private-queue.md) require `bt queue jobs add-private TORRENT APPROVED_URL` with one exact embedded tracker. They remain local to CLI control. Direct public jobs can use [queued uTP](docs/protocol/utp-queue.md) or, for a controlled TCP route, a [loopback SOCKS5 proxy](docs/protocol/peer-proxy.md).
+
+Choose **Preferences** in the desktop or run `bt queue jobs limit 262144` to cap aggregate requested payload bytes per second across configured slots. Each slot gets an equal share, even when another is idle. Omit the value to read the setting. Use 0 for unlimited or a value from 32,768 to 1,099,511,627,776. The setting applies on start or resume. `arteryd session.json 262144` caps uploads in a seed service. Limits exclude protocol overhead and standalone get or seed commands. [Per-job limits and UTC schedules](docs/protocol/bandwidth.md) can reduce or replace active rates at a time boundary. Configure [storage limits](docs/protocol/storage.md), [budget and completion export](docs/protocol/completion.md) before starting the daemon.
 
 ## File trees and priorities
 
@@ -84,7 +90,7 @@ In the desktop, open **Files** and click each rank to cycle through Normal, High
 - `files TORRENT` prints file order. Before the daemon starts or while paused, run `queue jobs priority ID 201` for three entries. Each digit means skipped (0), normal (1) or high (2). Use 0 for padding. At least one nonempty file must be selected. An empty string restores full download. Changes take effect on resume.
 - `queue jobs priorities ID` shows the saved ranks. A selected file shares boundary pieces with adjacent files. The queue counts all verified bytes. Phase `selected` means the selection is verified and the full image is incomplete. Use `export-file TORRENT IMAGE INDEX NEW_FILE` with a zero-based index. Each contributing piece is verified before its bytes are exported.
 
-See [loopback HTTP, stdio JSON-RPC and MCP](docs/API.md) for `bt keygen`, `arteryd queue … --api`, `bt rpc` and management permissions. CLI exit codes are 0 for success, 2 for usage or refused mode, 3 for invalid input or protocol failure and 4 for I/O errors.
+See [loopback HTTP, stdio JSON-RPC and MCP](docs/API.md) for `bt keygen`, `arteryd queue … --api`, `bt rpc` and management permissions. CLI exit codes are 0 for success, 2 for usage or refused mode, 3 for invalid input or protocol failure and 4 for I/O errors. The [controlled HTTPS listener](docs/API-HTTPS.md) requires explicit setup. Use a private test network.
 
 ## Migrate a local qBittorrent backup
 
@@ -97,20 +103,20 @@ Use a private, offline Artery queue and a read-only copy of a bencoded qBittorre
 ./bt.exe queue jobs resume ID
 ```
 
-Replace ID with a returned job hash. Migration scans the top level for lowercase `.torrent` files. New jobs start paused. Matching `.fastresume` data supplies categories, tags, sequential preferences and supported file priorities. Files marked skipped stay skipped. Values 1–4 become normal and 5–7 become high. Unsupported or malformed pairs count as rejected. Existing and removed jobs are untouched. Missing v2 layers require enough hash data to reconstruct and validate each root. SQLite profiles, arbitrary save layouts and application preferences are unsupported.
+Replace ID with a returned job hash. Migration scans the top level for lowercase `.torrent` files. New jobs start paused. Matching `.fastresume` data supplies categories, tags, sequential preferences and supported file priorities. Files marked skipped stay skipped. Values 1–4 become normal and 5–7 become high. Unsupported or malformed pairs count as rejected. Existing and removed jobs are untouched. Missing v2 layers require enough hash data to reconstruct and validate each root. The separate [offline importer](tools/migrate/README.md) handles supported SQLite backups and selected INI limits. See [verification against qBittorrent 5.1.4](docs/compatibility/qbittorrent-migration.md).
 
 Adoption is optional. It copies only verified pieces from an explicit single-file or packed image into an empty paused job. Resume rechecks the copy. A saved completion flag never authorizes seeding. Retry the same command after interruption. A forced shutdown may leave a `.pending-N` sibling. These files consume space and are never reused as verified payload.
 
 ## Automation and settings
 
 - With the daemon running, start `bt queue jobs watch incoming 51378` in another console. It scans every two seconds, requires two matching file observations and processes up to eight new torrents per pass. Keep the directory private with at most 1,024 entries. The watcher leaves files in place and exits when the daemon stops. It ignores resume sidecars.
-- Stop the daemon before `bt queue jobs backup settings.json` or `bt queue jobs restore settings.json`. Use a new output file. Restore checks job identities and revisions before writing labels, file priorities, piece selection modes and the download limit. Backups exclude payloads and peer addresses. An I/O error during restore may leave a subset applied.
-- The desktop graph shows 60 seconds of verified download progress and settled uploads. Short transfers can fall between samples. Uploads appear when a session ends.
+- Stop the daemon to [back up and recover settings](docs/protocol/settings-backup.md) with `bt queue jobs backup settings.json` and `bt queue jobs restore settings.json`. The backup includes selection, labels, priorities, bandwidth, schedule and storage limits. It omits private jobs, peer routes, tracker approvals, payloads and the completion destination.
+- The desktop graph samples verified downloads and outgoing peer traffic. Short transfers can fall between samples. `bt queue jobs uploads ID` reports current connections. Saved upload totals settle after disconnect.
 
 ## Optional peer discovery
 
-- Start `bt local-get sample.torrent copy.bin 127.0.0.1` before running `bt local-seed sample.torrent payload.bin 127.0.0.1:51378` in another terminal. The seed announces once. The receiver listens for up to 30 seconds.
-- `bt pex-get sample.torrent copy.bin 51378` requests an initial peer list from a peer supporting the exchange extension. Use a controlled peer. Both modes reject private torrents.
+- [Local service discovery](docs/protocol/discovery.md) is explicit. It announces torrent identifiers via multicast. Use an isolated network namespace with no external routes for testing.
+- `bt pex-get sample.torrent copy.bin 51378` handles peer additions and withdrawals from eligible peers. `bt pex-seed` advertises confirmed outbound contacts on loopback. Both discovery modes reject private torrents.
 
 ## Persistent seeding
 

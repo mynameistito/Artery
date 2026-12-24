@@ -2,10 +2,10 @@
 
 | Platform | Compiler | Engine and networking | Native UI | Packaging and tests |
 | --- | --- | --- | --- | --- |
-| Windows 11 Pro x64, Ryzen 7 7700 | 0.0.22 executed | TCP and UDP tracker v4/v6, HTTP tracker, SHA-1/256, local queue | D3D12 host, queue controls and offscreen GPU readback verified | Five development executables, 105 passing tests at f7eee21, no installer |
-| Ubuntu 26.04 x64 under WSL2 | 0.0.22 executed with Clang 21.1.8 | TCP and uTP with Transmission, DHT, IPv6 tracking, local hybrid transfers | X11 and offscreen views verified with Mesa software Vulkan | Headless binaries, 105 passing tests at f7eee21 |
+| Windows 11 Pro x64, Ryzen 7 7700 | 0.0.22 executed | TCP, uTP, IPv4/IPv6 discovery, HTTP and UDP trackers, SHA-1/256, local queue | D3D12 host, queue controls and offscreen readback. See [Windows picker evidence](docs/compatibility/native-windows.md) | Seven development executables at c904949 and 254 tests passed at bb86edc. Portable test package, no installer |
+| Ubuntu 26.04 x64 under WSL2 | 0.0.22 executed with Clang 21.1.8 | TCP and uTP with Transmission, DHT, IPv6 tracking, local hybrid transfers | X11 and offscreen views verified with Mesa software Vulkan | Headless builds and [migration fixture](docs/compatibility/qbittorrent-migration.md). 254 tests passed at bb86edc |
 | macOS ARM64 | Release available | Unverified | Unverified | Unverified |
-| Linux ARM64 | Release available | Unverified | Unverified | Unverified |
+| [Linux ARM64](docs/compatibility/linux-arm64.md) | 0.0.22 compiled on x86-64 and under QEMU | Emulated TCP CLI transfers and queued hybrid download | Cross-build blocked on a header | 14 focused native tests passed under QEMU. Full suite timed out after 900 seconds. No hardware or installer verification |
 | Windows ARM64 | Experimental cross target | Unverified | Unverified | Unverified |
 
 Scoped tasks, VM property tests, MemFs, temporary files, offset I/O, exclusive creation, sync and polling ran. A 4,294,967,301-byte boundary probe verified separate writes at zero and 4 GiB minus three bytes on both hosts. The Linux file used 12 KiB on disk. This does not measure sustained large-file throughput. The upstream C callback example passed on Windows. The CLI uses first-party directory handles and the UI uses Blood's native platform bindings.
