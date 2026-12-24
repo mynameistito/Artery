@@ -7,6 +7,7 @@ test "resolve v2 magnet with a padded four-node hash request" {
         let src = dir.join("source")?
         let path = dir.join("test.torrent")?
         let data = Vec.zeroed_u8(524289)
+        data[524288] = 17
         std.sys.Fs.write(src, data)?
         create_v2(src, path, false)?
         let t = load(path)?
@@ -22,8 +23,20 @@ test "resolve v2 magnet with a padded four-node hash request" {
         defer std.sys.Net.close_quiet(move client)
         scope {
             let task = fork { try { seed_once(l, src, t)?; true } catch { Invalid {} => false, std.sys.IoError { .. } => false } }
-            let result: Option<Torrent> = try resolve(client, uri)
-            std.sys.Net.send(client, packet(3, 1)) ?? ()
+            let result: Option<Torrent> = try {
+                let resolved = resolve(client, uri)?
+                send_peer(client, packet(2, 1))?
+                assert read_frame(client, 64)?.view_of().eq([1])
+                let request = packet(6, 13)
+                request.push_u32_be(2)
+                request.push_u32_be(0)
+                request.push_u32_be(16384)
+                send_peer(client, request)?
+                let reply = read_frame(client, 16393)?
+                assert reply.len() == 16393 && reply.view_of()[0] == 7 && reply.view_of()[9] == 17
+                assert reply.view_range(10, reply.len()).eq(std.bytes.Bytes.zeroed(16383))
+                resolved
+            }
             std.sys.Net.shutdown_write(client) ?? ()
             assert std.tasks.Task.join_ok(move task)
             assert result.is_some()
@@ -32,5 +45,113 @@ test "resolve v2 magnet with a padded four-node hash request" {
                 assert metainfo(resolved).view_of().eq(metainfo(t))
             }
         }
+    }
+}
+
+test "BEP 52 proves each half of a v2 file and matches rejects to the request" {
+    let hashes = hash_blocks(std.bytes.Bytes.zeroed(2 * 16384 + 1))
+    let levels = hash_levels(hashes, 0)
+    let root = levels[2]
+    let size: u64 = 2 * 16384 + 1
+    let w = HashWindow { base: 0, index: 2, count: 2, proof: 1 }
+    let request = hash_request(root, w)
+    assert valid_window(w, size, 0)
+    let reply = packet(22, HASH_HEADER + 96)
+    reply.push_bytes(request.view_range(5, 4 + HASH_HEADER))
+    reply.push_bytes(hashes.view_range(64, 96))
+    reply.push_bytes(hash_padding(0))
+    reply.push_bytes(levels[1].view_range(0, 32))
+    assert hash_response(reply.view_range(4, reply.len()), request, w, size)?
+    for i in [5u64, 53, 85, 117] {
+        let copy = reply.clone()
+        let damaged = std.bytes.Bytes.into_vec(move copy)
+        damaged[i] ^= 1
+        assert (try hash_response(damaged[4..damaged.len()], request, w, size)).is_err()
+    }
+    assert (try hash_response(reply.view_range(4, reply.len() - 1), request, w, size)).is_err()
+
+    let rejected = hash_reject(request.view_range(4, request.len()))?
+    assert !hash_response(rejected.view_range(4, rejected.len()), request, w, size)?
+    let unrelated = hash_request(root, HashWindow { base: 0, index: 0, count: 2, proof: 1 })
+    assert (try hash_response(rejected.view_range(4, rejected.len()), unrelated, w, size)).is_err()
+    rejected.push_byte(0)
+    assert (try hash_response(rejected.view_range(4, rejected.len()), request, w, size)).is_err()
+    assert !valid_window(HashWindow { base: 0, index: 0, count: 0, proof: 0 }, size, 0)
+    assert !valid_window(HashWindow { base: 0, index: 1, count: 2, proof: 0 }, size, 0)
+    assert !valid_window(HashWindow { base: 0, index: 0, count: 1024, proof: 0 }, size, 0)
+    assert !valid_window(HashWindow { base: 0, index: 0, count: 2, proof: 4294967295 }, size, 0)
+    assert !valid_window(HashWindow { base: 0, index: 4294967294, count: 2, proof: 0 }, size, 0)
+    assert !valid_window(HashWindow { base: 0, index: 2, count: 1, proof: 1 }, size, 0)
+    let tail = HashWindow { base: 0, index: 512, count: 1, proof: 9 }
+    assert valid_window(tail, 513 * 16384 - 11, 0) && proof_count(tail) == 10
+}
+
+test "BEP 52 seed serves leaf proofs from local bytes while choked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("hash-leaf")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let src = dir.join("source")?
+        let path = dir.join("test.torrent")?
+        let size: u64 = 2 * 262144 + 1
+        std.sys.Fs.write(src, Vec.zeroed_u8(size))?
+        create_v2(src, path, true)?
+        let t = load(path)?
+        let .Some(tree) = t.merkle else { fail Invalid {} }
+        let root = reduce_tree(tree.hashes, 16)?
+        let id = std.enc.hex_decode_vec(tree.digest) catch { std.Malformed { .. } => fail Invalid {} }
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move l)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        scope {
+            let task = fork { try { seed_once(l, src, t)?; true } catch { Invalid {} => false, std.sys.IoError { .. } => false } }
+            let checked = try {
+                let hello = greeting(id[0..20], peer_id()?, true, true)?
+                send_peer(client, hello)?
+                let other = receive_by(client, 68, std.sys.Clock.now())?
+                assert negotiate(hello, other).fast
+                let bits = read_frame(client, 50)?
+                assert bits.view_of()[0] == 14
+                let greeting = read_frame(client, 1024)?
+                assert greeting.view_of()[0] == 20
+                send_extension(client, 0, "d1:md11:ut_metadatai2eee", b"")?
+                send_extension(client, 1, "d8:msg_typei0e5:piecei0ee", b"")?
+                let metadata = read_frame(client, 1024)?
+                assert metadata.view_range(0, 2).eq([20, 2])
+                let info = std.bytes.Bytes.new()
+                metadata_block(metadata.view_range(2, metadata.len()), 0, t.info.len(), mut info)?
+                assert t.info.view_of().eq(info)
+                for w in [HashWindow { base: 0, index: 32, count: 2, proof: 5 }, HashWindow { base: 4, index: 0, count: 2, proof: 1 }] {
+                    let request = hash_request(root, w)
+                    send_peer(client, request)?
+                    let reply = read_frame(client, 1024)?
+                    assert reply.view_of()[0] == 22
+                    assert hash_response(reply, request, w, size)?
+                }
+                let w = HashWindow { base: 0, index: 0, count: 2, proof: 5 }
+                let request = hash_request(hash_padding(0), w)
+                send_peer(client, request)?
+                let reply = read_frame(client, 1024)?
+                assert reply.view_of()[0] == 23
+                assert !hash_response(reply, request, w, size)?
+                send_peer(client, packet(15, 1))?
+                finish_peer(client)?
+                true
+            } catch { Invalid {} => false, std.sys.IoError { .. } => false }
+            std.sys.Net.shutdown_write(client) ?? ()
+            assert std.tasks.Task.join_ok(move task)
+            assert checked
+        }
+        let fd = std.sys.Fs.open(src, .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        store(fd, 0, "x")?
+        let cache = HashServing { read_budget: size }
+        let leaves = hash_request(root, HashWindow { base: 0, index: 0, count: 2, proof: 5 })
+        let damaged = layer_reply(t, fd, leaves.view_range(4, leaves.len()), mut cache)?
+        assert damaged.view_of()[4] == 23
+        t.restricted = true
+        let pieces = hash_request(root, HashWindow { base: 4, index: 0, count: 2, proof: 1 })
+        let restricted = layer_reply(t, fd, pieces.view_range(4, pieces.len()), mut cache)?
+        assert restricted.view_of()[4] == 23
     }
 }
