@@ -131,25 +131,67 @@ priv fn private_upload(p: SeedPrograms, t: PrivateTrial) needs { std.sys.Host } 
     if private_record(t, "seed_sent")? < PROBE_SIZE { fail rejection("Missing private upload accounting") }
 }
 
+priv fn private_daemon_upload(p: SeedPrograms, t: PrivateTrial) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let bind = if t.transmission { "192.0.2.20:$ARTERY_PORT" } else { "127.0.0.1:$ARTERY_PORT" }
+    let root = "${t.dir}/jobs"
+    if artery.uploaded(root, t.id)? != 0 { fail rejection("Private seed has prior upload accounting") }
+    let daemon = launch(quiet(command(p.daemon, ["queue", root.clone(), "1", bind, "2000", "--private-seed", t.meta.clone()]), t.dir))?
+    defer daemon.abort()
+    private_expect(t, "registered")?
+    let client = private_client(p, t)?
+    defer client.abort()
+    private_verify(p, t)?
+    private_client_stop(mut client, t.transmission)?
+    std.sys.write_text("$root/stop", "")?
+    if !(daemon.wait_within(15000000000)? is .Some(.Code { code: 0 })) { fail rejection("Private seed daemon did not stop") }
+    private_expect(t, "seed_stopped")?
+    let sent = artery.uploaded(root, t.id)?
+    if sent < PROBE_SIZE || sent > 2 * PROBE_SIZE || sent != private_record(t, "seed_sent")? {
+        fail rejection("Private tracker and durable upload counters disagree or exceed the configured budget")
+    }
+    let .Some(last) = artery.queue_tracker_status(root, t.id)?.last else { fail rejection("No private seed announce counters") }
+    if last.started != 1 || last.stopped != 1 || last.phase != "closed" {
+        fail rejection("Missing private daemon seed lifecycle events")
+    }
+    if !artery.public_queue_list(root)?.is_empty() { fail rejection("Private seed was visible") }
+}
+
+priv fn private_stage(p: SeedPrograms, t: PrivateTrial, kind: str, direction: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let peer = if t.transmission { "transmission" } else { "qbittorrent" }
+    output("testing,$direction,$peer,$kind")?
+    let endpoint = if t.from_artery { ARTERY_PORT } else { PEER_PORT }
+    let scope_name = if t.from_artery && t.transmission { "alias" } else { "local" }
+    let tracker = launch(quiet(command(p.interop, ["private-swarm", t.meta.clone(), t.tracker.clone(), "$endpoint", scope_name]), t.dir))?
+    defer tracker.abort()
+    private_expect(t, "ready")?
+    match direction {
+        "daemon-upload" => private_daemon_upload(p, t)?,
+        "upload" => private_upload(p, t)?,
+        _ => private_download(p, t)?
+    }
+    std.sys.write_text("${t.tracker}/stop", "")?
+    if !(tracker.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("Private tracker shutdown failed") }
+    let sent = private_record(t, if t.from_artery { "seed_sent" } else { "received" })?
+    let digest = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(t.target)?))
+    output("private,$direction,$peer,$kind,$PROBE_SIZE,$sent,$digest")?
+}
+
 priv fn private_case(p: SeedPrograms, format: artery.TorrentFormat, transmission: bool, from_artery: bool) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
     let temp = std.r#test.TempDir.with_prefix("private-interop")?
     defer std.r#test.TempDir.close_quiet(move temp)
     let t = private_trial(temp.path(), format, transmission, from_artery)?
     let kind = match format { .V1 => "v1", .V2 => "v2", .Hybrid => "hybrid" }
-    let direction = if from_artery { "upload" } else { "download" }
-    let peer = if transmission { "transmission" } else { "qbittorrent" }
-    output("testing,$direction,$peer,$kind")?
-    let endpoint = if from_artery { ARTERY_PORT } else { PEER_PORT }
-    let scope_name = if from_artery && transmission { "alias" } else { "local" }
-    let tracker = launch(quiet(command(p.interop, ["private-swarm", t.meta.clone(), t.tracker.clone(), "$endpoint", scope_name]), t.dir))?
-    defer tracker.abort()
-    private_expect(t, "ready")?
-    if from_artery { private_upload(p, t)? } else { private_download(p, t)? }
-    std.sys.write_text("${t.tracker}/stop", "")?
-    if !(tracker.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("Private tracker shutdown failed") }
-    let sent = private_record(t, if from_artery { "seed_sent" } else { "received" })?
-    let digest = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(t.target)?))
-    output("private,$direction,$peer,$kind,$PROBE_SIZE,$sent,$digest")?
+    if from_artery {
+        private_stage(p, t, kind, "upload")?
+        return
+    }
+    private_stage(p, t, kind, "download")?
+    // Keep the verified queue image. Start a fresh receiver and tracker report for cold registration.
+    t.peer_dir = "${t.dir}/receiving"
+    t.target = "${t.peer_dir}/payload.bin"
+    t.tracker = "${t.dir}/seed-tracker"
+    t.from_artery = true
+    private_stage(p, t, kind, "daemon-upload")?
 }
 
 priv fn private_interop(p: SeedPrograms) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
