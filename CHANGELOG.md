@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added local discovery for torrent files in the desktop. Waiting transfers appear as Finding peers and the Network tab identifies the selected interface.
+
 - Added `add-local` for persistent TCP downloads discovered by IPv4 or scoped IPv6 multicast. Waiting jobs share listeners and release download slots. WebUI clients see a stalled download while the job waits for a seed.
 
 - Added peer exchange to the native Add transfer form for public torrents and magnets. The Network tab shows this source and Options hides unsupported transport changes.
