@@ -35,8 +35,11 @@ To submit the job through the native desktop, build `frames.main` and append its
 ./interop.exe queue-tracker ./bt.exe ./arteryd.exe ./queue-http http
 ./interop.exe queue-tracker ./bt.exe ./arteryd.exe ./queue-udp udp
 ./interop.exe tracked-queue ./bt.exe ./arteryd.exe ./tracked
+./interop.exe tracked-queue-scale ./bt.exe ./arteryd.exe ./tracked-scale
 ```
 
 On Windows x64, the native Blood 0.0.22 fixture (compiler `bf91a928`, store `97d9c993`) checks `started`, regular, `completed`, and `stopped`, including the announced sharing port, verified accounting and an independent byte comparison. Each completed transfer uses one allowed peer and verifies all six fixture bytes. In the HTTP case an approved first tier redirects to an unapproved embedded tracker, which receives no connection. The approved fallback serves the tracker replies. The first daemon process filters the only returned peer and stops gracefully. Its replacement downloads against the same persisted approvals. The UDP fixture also sends replies with the wrong source and transaction. Public endpoints and TLS interoperability are outside this verification.
 
 The `tracked-queue` HTTP test checks identity continuity from download through seeding, the incoming peer handshake, a second 540,013-byte transfer, pause and shutdown. It also checks recovery with a fresh peer ID, a second full upload reaching the persisted ratio cap, and rejection of a damaged image after restart.
+
+The `tracked-queue-scale` fixture queues five distinct public v1 torrents through one download slot. The first four keep their tracker registrations and the fifth sends `stopped` after completion. Pausing the first seed frees a slot. The waiting seed announces a fresh peer ID with zero bytes left and no repeat `completed` event. The fixture compares each 540,013-byte download and upload with its own synthetic source, checks the registered IDs against TCP handshakes and checks the persisted upload totals against the final tracker announces. This passed on Windows 11 x64 with Blood 0.0.22 (compiler `bf91a928`, store `97d9c993`) using Artery CLI and daemon peers at revision `623787b` on IPv4 loopback.
