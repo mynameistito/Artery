@@ -43,7 +43,24 @@ bt --queue /home/operator/private/jobs daemon stop --wait
 
 Start stays in the foreground and runs the queue without an administrative HTTP listener or an upload listener. Run health and stop from another terminal. The queue has one runner and supports one to four download slots. Health reports whether the queue lock is held, which can briefly include offline maintenance. Stop requests cooperative shutdown. `--wait` waits up to 30 seconds for the lock to be released. Stop on an offline queue succeeds without creating a marker. The runner consumes its stop marker during normal shutdown. After a crash during shutdown, starting once may consume the pending marker and exit. Start again after it exits to run the queue.
 
-For an account-level Linux systemd service, `bt --queue /home/operator/private/jobs daemon service systemd /opt/artery/bt` prints a user unit for review. Use absolute Linux paths consisting of ASCII letters, digits, spaces, underscores, periods, hyphens and slashes. Review the saved unit with `systemd-analyze --user verify`. The command itself writes only to stdout. Use `bt daemon stop --wait` with the same queue for a cooperative shutdown. A systemd stop signals the service's own process directly. On Windows and macOS, use the foreground command with an operator-managed supervisor.
+### Install a Linux user service
+
+Initialize the private queue first. From a temporary directory, generate and inspect a unit for your executable and queue. Both paths must be absolute Linux paths containing only ASCII letters, digits, spaces, underscores, periods, hyphens and slashes.
+
+```sh
+/opt/artery/bt --queue /home/operator/private/jobs daemon service systemd /opt/artery/bt > artery.service
+systemd-analyze --user verify ./artery.service
+install -Dm600 artery.service "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/artery.service"
+systemctl --user daemon-reload
+systemctl --user enable --now artery.service
+systemctl --user status artery.service
+```
+
+The service retries after a crash or I/O failure, waiting five seconds between attempts and allowing at most three starts in one minute. A clean shutdown, invalid command or queue, or occupied queue lock ends the run. After fixing a persistent problem, run `systemctl --user reset-failed artery.service` and `systemctl --user start artery.service`. Files created by the service use an owner-only umask. The user manager starts enabled units when the user session starts. [systemd service restart settings](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Restart=) and [unit start limits](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=).
+
+For a cooperative shutdown, use `bt --queue /home/operator/private/jobs daemon stop --wait`. A systemd stop signals the service's own process directly. To uninstall, run `systemctl --user disable --now artery.service`, remove the installed unit and run `systemctl --user daemon-reload`. On Windows and macOS, use the foreground command with an operator-managed supervisor.
+
+The generated unit passed `systemd-analyze --user verify` with systemd 259 on WSL. A transient user service with the generated restart settings ran the native Linux CLI against an empty private queue in its own loopback-only network namespace. After SIGKILL, the manager started a new process that reacquired the queue lease. A competing service exited with code 5. Cooperative shutdown released the lease, removed the stop marker and kept the service offline past the restart delay. The test used a temporary service and queue; persistence across login and boot remains unverified.
 
 ## Compatibility and scripting
 
