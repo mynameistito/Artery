@@ -31,6 +31,7 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 | GET app/version, app/webapiVersion, app/preferences, transfer/downloadLimit | Product identifier, protocol family and configured download limit |
 | GET transfer/info | Download limit and, when a sharing sample is available, session payload sent and current upload speed |
 | GET torrents/info | Optional `hashes` separated by pipes, `category`, `tag`, `filter`, `private`, `sort`, `reverse`, signed `offset`, `limit`, `includeFiles` and `includeTrackers` |
+| GET torrents/tags | No parameters. Returns a sorted JSON array of distinct saved tag names on visible torrents |
 | GET torrents/trackers | One hash. Returns [redacted tracker origins](protocol/inspection.md) |
 | GET torrents/downloadLimit, torrents/uploadLimit | Up to 32 distinct public hashes separated by pipes in `hashes`. Returns a hash-to-bytes-per-second map. Unlimited is zero |
 | GET torrents/files, torrents/properties | One hash. File results skip padding indices |
@@ -54,6 +55,8 @@ Following the [pinned controller](https://github.com/qbittorrent/qBittorrent/blo
 POST requires control permission and `application/x-www-form-urlencoded` with up to 16 fields and 16 KiB of body. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
 
 The [pinned qBittorrent controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1574-L1633) accepts bulk writes. Artery requires one ID per write. It rejects an entire limit query if any ID is unknown, private or pending removal. `info` and `sync/maindata` include the saved `seq_dl`, `dl_limit` and `up_limit` values. Unlimited caps are zero in those views and −1 in `properties`. A committed removal hides the row immediately. The worker still announces the final removal in the event stream.
+
+Tag names retain their saved spelling. A tag disappears when its last visible torrent loses it or is removed. The [pinned qBittorrent endpoint](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1992-L1998) reads a session-wide registry that can also contain unassigned tags.
 
 ### Piece observations
 
