@@ -55,6 +55,12 @@ priv fn supervisor_active(root: str) -> bool needs { std.sys.Fs } fails { artery
     false
 }
 
+priv fn supervisor_running(root: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let gate = supervisor_transition(root)?
+    defer std.sys.close_quiet(move gate)
+    supervisor_active(root)? || artery.running(root)?
+}
+
 priv fn request_supervisor_stop(root: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
     if !std.sys.Fs.exists(supervisor_path(root))? { return false }
     let gate = supervisor_transition(root)?
@@ -73,6 +79,8 @@ priv fn start_supervisor(root: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clo
     }
     errdefer std.sys.close_quiet(move life)
     if artery.running(root)? { fail CommandError { code: 5, message: "Queue already has a runner" } }
+    // Stop writers also hold the gate, so an intent here belongs to an earlier lifetime.
+    clear_supervisor_stop(root)?
     move life
 }
 
@@ -82,19 +90,20 @@ priv fn finish_supervisor(root: str, move life: std.os.Fd) needs { std.sys.Fs, s
     }
     defer std.sys.close_quiet(move gate)
     defer std.sys.close_quiet(move life)
+    clear_supervisor_stop(root)?
+}
+
+priv fn clear_supervisor_stop(root: str) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
     if supervisor_stop_pending(root)? {
-        std.sys.Fs.remove(supervisor_stop_path(root))?
         clear_relayed_stop(root)?
+        std.sys.Fs.remove(supervisor_stop_path(root))?
     }
 }
 
 priv fn clear_relayed_stop(root: str) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
     let marker = std.path.join(root, "stop")
     if !checked_stop_marker(marker)? { return }
-    let lease = artery.acquire_queue(root) catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => return,
-        _ => ?
-    }
+    let lease = artery.acquire_queue(root)?
     defer artery.release_queue(move lease)
     if checked_stop_marker(marker)? { std.sys.Fs.remove(marker)? }
 }
@@ -163,7 +172,7 @@ priv fn run_supervised(root: str, cmd: std.sys.Command) -> u8 needs { std.sys.Cl
         let status = supervised_child(root, cmd)?
         if supervisor_stop_pending(root)? || (status is .Code { code: 0 }) { return 0 }
         if status is .Code { code } {
-            if code >= 2 && code <= 5 { return code }
+            if permanent_runner_exit(code) { return code }
         }
         if attempt == 0 {
             for _ in 0..10 {
@@ -173,6 +182,10 @@ priv fn run_supervised(root: str, cmd: std.sys.Command) -> u8 needs { std.sys.Cl
         }
     }
     5
+}
+
+priv fn permanent_runner_exit(code: u8) -> bool {
+    code == 2 || code == 3 || code == 5
 }
 
 priv fn supervise_queue(root: str, binding: Option<artery.NetworkBinding>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { CommandError, artery.Invalid, std.sys.IoError } {
