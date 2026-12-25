@@ -75,6 +75,33 @@ The isolated run also opens the add-transfer and creation forms at 760 × 580. I
 
 At 760 × 580 the checker also opens the removal prompt with Enter, checks that Tab reaches the fully visible confirmation button, and verifies that Escape restores focus without submitting a command.
 
+### Scaled transfer accessibility
+
+Run `frames --accessibility` to render a synthetic transfer at three effective scales. The fixture keeps the scene at 760 × 580 logical points and verifies the GPU readback dimensions.
+
+| Effective scale | Headless backing | Window UI scale | Readback pixels |
+| --- | --- | --- | --- |
+| 100% | 1× | 100% | 760 × 580 |
+| 150% | 1× | 150% | 1140 × 870 |
+| 200% | 2× | 100% | 1520 × 1160 |
+
+The checker verifies visible keyboard focus, a stable transfer name and unchecked/checked switch states, and the names and roles of the removal prompt and buttons. It checks that selection and confirmation actions fit inside the logical viewport and that clicking the selection indicator toggles the row. The keyboard opens the prompt, tabs from Cancel to Remove transfer, and dismisses it with Escape without submitting a request. A second scene uses the same host text metrics and captures Blood’s committed semantic tree through `ui.engine.Backend.access`. Assertions on that tree cover the labels and roles Blood supplies to adapters. Screen-reader narration requires a separate OS-level test.
+
+For Linux, use the [isolated build setup](compatibility/linux-ui.md) with the current revision, set `BLOOD_JOBS` and `BLOOD_THREADS` to 1 in `blood_env`, and run the following in the same shell.
+
+```bash
+blood_env build frames.main --dev -o "$run/bin/frames"
+mkdir -m 700 "$run"/{home,config,data}
+env -u WAYLAND_DISPLAY HOME="$run/home" XDG_CONFIG_HOME="$run/config" \
+    XDG_DATA_HOME="$run/data" XDG_CACHE_HOME="$run/cache" XDG_RUNTIME_DIR="$run/runtime" \
+    TMPDIR="$run/tmp" BLOOD_THREADS=1 LP_NUM_THREADS=1 \
+    VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+    xvfb-run -a -s "-screen 0 1600x1200x24 -dpi 96 -nolisten tcp" \
+    "$run/bin/frames" --accessibility
+```
+
+The three configurations passed under Ubuntu x86-64 on WSL2 with Mesa Lavapipe and Blood 0.0.22 (`#22a8a91f`, store `#97d9c993`). Xvfb was set to 96 DPI throughout. At [the pinned UI revision](UPSTREAM.md), `pkg/ui/linux/x11_linux.c` initializes X11 backing scale to 1×. The headless branch in `pkg/ui/linux/shell_linux.c` chooses 1× or 2× backing, and `blood_ui_set_ui_scale` clamps independent window zoom to 75%–160%. The checker changes those headless settings without changing desktop DPI. The Linux host compiles with `UI_LINUX_A11Y_ENABLED=0` and omits `CAP_A11Y`, so this run has no Linux AT-SPI tree to query. Windows uses `WM_GETOBJECT` for windowed UI Automation in `pkg/ui/win/shell_win.c`; its headless surface has no HWND. Windows UI Automation at multiple DPI settings and screen-reader narration remain unverified.
+
 For a complete desktop-to-runner restart test, pass the absolute frame checker path to `interop routed-magnet BT NEW_DIRECTORY 4|6 FRAMES`. Use a fresh directory for each address family. Windows 11 x64 and Ubuntu x64 under WSL2 (Xvfb with software Vulkan) both admitted a hybrid magnet through the native form, stopped during a silent lookup, and [recovered data from a different seed](protocol/dht.md#persistent-queue-jobs). Each copy matched all 870,015 bytes.
 
 ## Verification
