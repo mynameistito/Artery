@@ -17,8 +17,11 @@ With a queue open, choose **Add transfer**. Select **Torrent file** and enter th
 - **Explicit peers** accepts up to eight unique numeric IP:port peers separated by commas. Torrent files also accept bare ports for IPv4 loopback.
 - **DHT once** resolves a magnet now and saves the returned peers. Payload downloads can proceed after the node goes offline.
 - **DHT on each attempt** saves a trusted loopback node and [looks up payload peers again](protocol/dht.md#persistent-queue-jobs) on retries and after interrupted downloads. A torrent file can be queued offline. Magnet admission requires a TCP peer for metadata.
+- **Tracker list** is available for a public torrent file. Enter the path to your own text file containing one to eight exact URLs, one per line. Choose **Review trackers** to see the torrent ID, size and approved tracker origins in tier order. Choose **Approve and add** to save the job. **Edit list** or Escape returns to the form without saving. The submit shortcut cannot confirm a review.
 
 For DHT, enter `127.0.0.1:port` or `[::1]:port`. Use brackets for IPv6 and ports 1024–65535. The queue IP filter applies to magnet peers and DHT contacts. The URI supplies only the info hashes. Tracker URLs, web seeds and embedded peers grant no network access.
+
+A tracker review makes no network requests. Check the complete URLs in your trusted file. The review hides paths and queries, which may contain credentials. If either the torrent or selected URLs change, repeat the review. The [tracker rules](protocol/queue-trackers.md) apply when the daemon runs.
 
 Use public torrent identifiers. The metadata request discloses the info hash before Artery can learn whether the torrent is private. Verified private metadata stops resolution. The worker has a 30-second network budget and checks for cancellation during socket waits. **Cancel** is available until the queue write begins. The daemon receives the resolved metainfo and selected peer source through the regular queue.
 

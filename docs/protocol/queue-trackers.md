@@ -2,6 +2,8 @@
 
 Use `bt queue ROOT add-tracked TORRENT APPROVED_URL...` to enqueue a public v1, v2 or hybrid torrent with one to eight distinct tracker URLs. Run `arteryd queue ROOT [SLOTS [SEED_BIND]]` to download. A port alone binds on IPv4 loopback. An explicit numeric endpoint selects the local peer listener. The daemon uses the configured sharing port in tracker requests when the sharing listener is enabled. Otherwise it reserves an ephemeral loopback port for the announce identity. Tracker discovery supplies TCP download peers. Use the separate [private intake](private-queue.md) for private torrents. This intake requires a torrent file. For [BEP 52](https://www.bittorrent.org/beps/bep_0052.html), the queue retains the full SHA-256 identifier for a v2-only torrent and announces its first 20 bytes. Hybrid jobs use their v1 identifier. A direct-peer job cannot be converted into a tracked job.
 
+In the desktop's **Add transfer** form, choose **Torrent file** and **Tracker list**. Use a trusted file containing one exact URL per line and review the displayed origins before approving. The [review](../adr/0035-desktop-tracker-approval.md) binds the torrent and the ordered list to the second read. The worker publishes only the matching snapshot. DNS and reachability are checked by the daemon when contacting a tracker. To keep tracker URLs out of shell history, use this workflow instead of passing literal URLs on the command line.
+
 The initial command groups exact URL matches in the torrent's effective `announce-list` order. When it is absent, `announce` supplies the first tier if approved. Explicit URLs absent from the effective list form one fallback tier. Within each tier the daemon shuffles once per download attempt and promotes a successful URL. Only supplied URLs are eligible for a request. HTTP responses cannot redirect the daemon to another URL. Public HTTP and HTTPS use the shared address-filtered client. The local HTTP exception is exactly `http://127.0.0.1:PORT/announce` for an unprivileged port. UDP trackers require numeric addresses and the UDP client checks both the transaction and reply source.
 
 - `bt queue ROOT tracker-status ID` reports the command revision, approval count and last announce session. The session includes its own revision, acknowledged event counts, failed requests, announced port, latest interval, cumulative peer counts after transport checks and after the queue filter, and clean TCP sessions.
@@ -26,6 +28,8 @@ Four registrations may remain active independently of download and upload slots.
 ## Loopback verification
 
 With Blood 0.0.22, build `bt.main`, `daemon.main` and `interop.main` with `--dev`. Pass a fresh directory to each invocation.
+
+To submit the job through the native desktop, build `frames.main` and append its absolute path to either `queue-tracker` command. This mode requires an empty test queue and loopback tracker origins. The offscreen controls review the list and explicitly approve it. The fixture checks for network silence before daemon startup. On Windows 11 x64 and Ubuntu x64 under WSL2, both HTTP and UDP transfers passed through this route, including the unapproved tracker check.
 
 ```powershell
 ./interop.exe queue-tracker ./bt.exe ./arteryd.exe ./queue-http http
