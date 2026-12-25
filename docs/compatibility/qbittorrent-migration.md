@@ -26,7 +26,7 @@ uses Blood’s first-party HTTP client, with a fixed loopback destination, a
 two-second deadline and a 256 KiB response limit.
 
 ```sh
-export BLOOD_JOBS=2 BLOOD_THREADS=1
+export BLOOD_JOBS=1 BLOOD_THREADS=1
 out=$(mktemp -d)
 mkdir "$out/source"
 git archive HEAD | tar -x -C "$out/source"
@@ -52,8 +52,9 @@ launches qBittorrent and contacts its WebUI. The importer stays offline.
   fields used by migration, with the v10 `comment` and `share_limits_mode`
   columns absent.
 - Each backup contains a complete v1 torrent, a stopped two-file v1
-  torrent, an incomplete v1 torrent and a complete hybrid torrent. The
-  selected-files job uses category `Local/Fixture`, tags `one` and `two`,
+  torrent, an incomplete v1 torrent, a complete hybrid torrent and a
+  complete v2-only torrent with two pieces. The selected-files job uses
+  category `Local/Fixture`, tags `one` and `two`,
   sequential selection and Artery ranks `20` from source ranks 7 and 0.
 - The driver checks that both formats start paused with empty payloads,
   that a second import leaves the same records in place, and that the
@@ -62,8 +63,13 @@ launches qBittorrent and contacts its WebUI. The importer stays offline.
 - The INI run exercises primary and explicitly selected alternate rates
   of 65,536 and 131,072 bytes/s. The source also has a 98,304 bytes/s upload
   setting. Artery's INI command applies a single static download cap.
-- The driver adopts complete v1 and hybrid payloads, compares queue bytes,
-  and independently rechecks the queue metainfo and payload with the CLI.
+- The driver adopts complete v1, hybrid and v2-only payloads, compares queue
+  bytes, and independently rechecks the queue metainfo and payload with the
+  CLI. It looks up the v2-only torrent by its truncated digest in qBittorrent
+  and by its full SHA-256 info hash in Artery. Both backups omitted the
+  v2-only torrent's top-level piece layers and supplied its Merkle tree in
+  the resume record. The CLI verified both pieces against the restored
+  metainfo, and `cmp` confirmed each restored payload matched the fixture.
   It submits a damaged two-piece image for the incomplete job and checks
   that only the intact piece is adopted. The driver waits for a separate
   Artery seed session to report readiness, then resumes the job over
@@ -73,9 +79,9 @@ launches qBittorrent and contacts its WebUI. The importer stays offline.
 ## Results
 
 Two consecutive runs completed in separate namespaces. In each run, both
-imports reported `{"added":4,"existing":0,"rejected":0}` and their repeats
-reported `{"added":0,"existing":4,"rejected":0}`. qBittorrent reported
-`stalledUP`, `stoppedDL`, `stalledDL`, and `stalledUP` for the four
+imports reported `{"added":5,"existing":0,"rejected":0}` and their repeats
+reported `{"added":0,"existing":5,"rejected":0}`. qBittorrent reported
+`stalledUP`, `stoppedDL`, `stalledDL`, `stalledUP`, and `stalledUP` for the five
 fixtures in each profile. The independent rechecks matched these payloads
 in both Artery queues.
 
@@ -83,6 +89,7 @@ in both Artery queues.
 | --- | ---: | --- |
 | Complete v1 | 262,152 | `0ea00c1d8decbfda937403aa6b1fd318a2ea645d8b7d0ea81bf4ab873bfda80d` |
 | Complete hybrid | 262,150 | `0c4e996a6209782eb702a3069794dc19f2de0323a1777984f9b2cc187611dda3` |
+| Complete v2-only | 262,151 | `46a192e27f0d959ef0dade6ecbec6e20b4bca2acbaf05690fea41aeef0e7ef57` |
 | Completed over loopback | 262,151 | `0d51d2161eee1025e5c228e3490e801323754f5e3d7f83fdc2822977eebac78a` |
 
 For each loopback completion, adoption verified the first 262,144 bytes
@@ -91,15 +98,11 @@ exited successfully. A pilot using a one-shot seeder stalled after
 adoption. The two reported runs used a seed session and waited for its
 listener before starting the runner.
 
-The SQLite database and all nine legacy backup entries, including the
+The SQLite database and all eleven legacy backup entries, including the
 queue order file, matched their original and pre-import copies byte for
-byte. Both configuration files passed the same check. The final trial's
-database SHA-256 was
-`d7751d9ebe67e071357548a06ebcfd017609545deb81e0ab57e6e58fd5f166d4`.
-The legacy queue order file's SHA-256 was
-`472c82d570b23005eaf6ccf521edf4640e636b043f070f09488c305a7214780e`.
-The database and resume file digests vary with profile paths and timestamps.
+byte. Both configuration files passed the same check. The database and
+resume file digests vary with profile paths and timestamps.
 
 The real-client run covers one qBittorrent build, schema v8 and trackerless
-v1 and hybrid torrents. Schema v10 is covered by Blood-generated database
-tests. Magnet-only and v2-only backups remain unverified against a real client.
+v1, hybrid and v2-only torrents. Schema v10 is covered by Blood-generated
+database tests. Magnet-only backups remain unverified against a real client.
