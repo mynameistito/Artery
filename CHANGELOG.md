@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Verified private v1, v2 and hybrid queue transfers over a controlled HTTPS tracker in an isolated Linux namespace. Added trust-root and hostname rejection checks.
+
 - Added local discovery for torrent files in the desktop. Waiting transfers appear as Finding peers and the Network tab identifies the selected interface.
 
 - Added `add-local` for persistent TCP downloads discovered by IPv4 or scoped IPv6 multicast. Waiting jobs share listeners and release download slots. WebUI clients see a stalled download while the job waits for a seed.

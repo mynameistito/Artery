@@ -1,0 +1,186 @@
+namespace interop
+
+// The runner assigns this address to lo in an empty network namespace.
+priv const TRACKER_ALIAS: u32 = 0x0b407b01
+
+priv struct SecureTracker {
+    hash: [u8; 20]
+    port: u16
+    size: u64
+    seed: Option<FixtureIdentity> = .None
+    client: Option<FixtureIdentity> = .None
+    step: u64 = 0
+    refused: bool = false
+}
+
+priv fn secure_response(mut tracker: SecureTracker, request: str) -> std.bytes.Bytes fails { artery.Invalid } {
+    let announce = parse_http_announce(request, tracker.hash)?
+    let index = tracker.step
+    let events: [u32; 6] = [2, 2, 0, 1, 3, 3]
+    if index >= events.len() || events[index] != announce.event || announce.peer.is_empty() || announce.port < 1024
+        || announce.want != (if index < 3 { 8u32 } else { 0u32 }) { fail artery.Invalid {} }
+    let size = tracker.size
+    if announce.left != (if index == 1 || index == 2 { size } else { 0 })
+        || announce.downloaded != (if index == 3 || index == 4 { size } else { 0 })
+        || announce.uploaded != (if index == 5 { size } else { 0 }) { fail artery.Invalid {} }
+    if index == 0 {
+        if announce.port != tracker.port { fail artery.Invalid {} }
+        tracker.seed = .Some(announce_identity(announce))
+    } else {
+        let .Some(seed) = tracker.seed else { fail artery.Invalid {} }
+        if index == 5 { same_private_identity(seed, announce_identity(announce))? }
+        else if index == 1 {
+            if announce.peer.view_of().eq(seed.peer) { fail artery.Invalid {} }
+            tracker.client = .Some(announce_identity(announce))
+        } else {
+            let .Some(client) = tracker.client else { fail artery.Invalid {} }
+            same_private_identity(client, announce_identity(announce))?
+        }
+    }
+    let reply = std.bytes.Bytes.new()
+    if index == 2 {
+        reply.push_str("d8:intervali300e5:peers6:")
+        reply.push_u32_be(TRACKER_ALIAS)
+        reply.push_u16_be(tracker.port)
+        reply.push_byte(101)
+    } else {
+        reply.push_str(if index == 1 { "d8:intervali1e5:peers0:e" } else { "d8:intervali300e5:peers0:e" })
+    }
+    tracker.step += 1
+    move reply
+}
+
+impl http.Handler for SecureTracker {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        if rx.len() <= 4096 { return true }
+        h.refused = true
+        http.write_bytes_response(mut tx, 400, "text/plain", b"", date, true)
+        false
+    }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let body: Option<std.bytes.Bytes> = try {
+            let text = std.text.from_utf8_slice(rx)?
+            secure_response(mut h, text)?
+        }
+        if body is .Some(payload) {
+            http.write_bytes_response(mut tx, 200, "application/octet-stream", payload, date, true)
+        } else {
+            h.refused = true
+            http.write_bytes_response(mut tx, 400, "text/plain", b"", date, true)
+        }
+    }
+}
+
+priv fn fixture_pem(path: str, max: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) || info.nlink != 1 || info.len == 0 || info.len > max || info.mode & 63 != 0 { fail artery.Invalid {} }
+    artery.read_range(fd, 0, info.len)?
+}
+
+priv fn fixture_tls(cert_path: str, key_path: str) -> tls.TlsServer needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let cert = fixture_pem(cert_path, 65536)?
+    let key = fixture_pem(key_path, 16384)?
+    defer key.zeroize()
+    try {
+        let identity = tls.ServerIdentity.from_pem(cert, key, ["tracker.artery.test"])?
+        tls.TlsServer.from_config(tls.ServerConfig { identities: [move identity], alpn: ["http/1.1"] })?
+    } catch { _ => fail artery.Invalid {} }
+}
+
+priv fn secure_announce(listener: std.os.Fd, server: tls.TlsServer, mut tracker: SecureTracker, reject: bool = false) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(listener)?
+    let fd = std.sys.Net.accept(listener)?
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let protocol = try {
+        http.accept_tls(move fd, server, http.H2Config.streaming(), deadline)?
+    } catch { _ => { if reject { return }; fail artery.Invalid {} } }
+    let before = tracker.step
+    match protocol {
+        .Http2 { peer } => { peer.close(); fail artery.Invalid {} }
+        .Http1 { peer } => {
+            if reject { peer.close(); fail artery.Invalid {} }
+            peer.serve(mut tracker, http.Config { idle_ms: 3000, write_ms: 3000, linger_ms: 100, max_requests: 1, max_body: 1 }) catch {
+                _ => fail artery.Invalid {}
+            }
+        }
+    }
+    if tracker.refused || tracker.step != before + 1 { fail artery.Invalid {} }
+}
+
+priv fn secure_transfer(bt: str, daemon: str, dir: str, source: str, data: [u8], server: tls.TlsServer, kind: str, reject: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let ip = std.sys.Ipv4Addr.from_bits(TRACKER_ALIAS)
+    let address = std.sys.SocketAddr.v4(ip, 0)
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = {
+        let proof = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move proof)
+        std.sys.Net.local_port(proof)?
+    }
+    let url = "https://tracker.artery.test:${std.sys.Net.local_port(listener)?}/announce"
+    let base = std.path.join(dir, kind)
+    let approval = "$base.list"
+    let meta = "$base.torrent"
+    let stop = "$base.stop"
+    let root = "$base.queue"
+    let log = "$base.seed"
+    std.sys.write_text(approval, "$url\n")?
+    let _ = storage_command(bt, [kind.clone(), source.clone(), meta.clone(), "--trackers-file", approval.clone(), "--private"])?
+    let torrent = artery.load(meta)?
+    if !torrent.restricted || torrent.length != data.len() { fail artery.Invalid {} }
+    let id = artery.identifier(torrent)
+    let tracker = SecureTracker { hash: torrent.hash, size: data.len(), port }
+    let bind = std.sys.SocketAddr.v4(ip, port).text()
+    let seed = storage_child(bt, ["tracked-seed-private", meta.clone(), source.clone(), bind, approval.clone(), "--until", stop.clone()], log)?
+    defer std.sys.IoChild.abort(move seed)
+    secure_announce(listener, server, mut tracker, reject)?
+    if reject {
+        if !(seed.wait_within(5000000000)? is .Some(.Code { code }) && code != 0) || tracker.step != 0 || !private_read_text(log)?.is_empty() { fail artery.Invalid {} }
+        require_quiet(listener)?
+        std.sys.Stdio.write_out("Tracker TLS handshake rejected before the HTTP announce.\n")?
+        return
+    }
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let _ = storage_command(bt, ["queue", root.clone(), "add-private-file", meta.clone(), approval.clone()])?
+    if artery.public_queue_job(root, id) { fail artery.Invalid {} }
+    let client = storage_child(daemon, ["queue", root.clone(), "1"], "$base.client")?
+    defer std.sys.IoChild.abort(move client)
+    for _ in 0..4u64 { secure_announce(listener, server, mut tracker)? }
+    storage_phase(root, id, "complete")?
+    private_stop(mut client, root)?
+    std.sys.write_text(stop, "stop")?
+    secure_announce(listener, server, mut tracker)?
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    require_quiet(listener)?
+    let report = private_read_text(log)?
+    if report.contains(id) || report.contains(url) || !report.contains("Sent ${data.len()} bytes across 1 sessions. Tracker acknowledged stop: true") { fail artery.Invalid {} }
+    let status = artery.queue_tracker_status(root, id)?
+    let .Some(announce) = status.last else { fail artery.Invalid {} }
+    if status.approved != 1 || announce.started != 1 || announce.regular != 1 || announce.completed != 1 || announce.stopped != 1
+        || announce.failures != 0 || !artery.public_queue_list(root)?.is_empty() { fail artery.Invalid {} }
+    let output = std.path.join(std.path.join(root, id), "payload")
+    if !data.eq(std.sys.Fs.read(output)?) { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["recheck", meta.clone(), output.clone()])?
+    std.sys.Stdio.write_out("$kind private HTTPS registration, reannounce, completion and both stops verified with ${data.len()} bytes.\n")?
+}
+
+priv fn private_https_fixture(bt: str, daemon: str, dir: str, cert: str, key: str, mode: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    check_isolation()?
+    if mode != "accept" && mode != "reject" { fail artery.Invalid {} }
+    if private_read_text("/etc/hosts")? != "127.0.0.1 localhost\n11.64.123.1 tracker.artery.test\n"
+        || private_read_text("/proc/net/route")?.trim().split("\n").len() != 1 { fail artery.Invalid {} }
+    let server = fixture_tls(cert, key)?
+    defer server.close()
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source.bin")
+    let data = Vec.zeroed_u8(540013)
+    for i in 0..data.len() { data[i] = ((i * 19 + i / 67) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    for kind in ["create-hybrid", "create", "create-v2"] {
+        secure_transfer(bt, daemon, dir, source, data, server, kind, mode == "reject")?
+        if mode == "reject" { break }
+    }
+}

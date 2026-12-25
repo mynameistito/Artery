@@ -421,6 +421,58 @@ jobs:
           cd "$trial"
           "$interop" multicast "$bt" "$trial/test" "$daemon"
           ISOLATED
+      - name: Verify private tracker TLS in an isolated network and mount namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export bt="$PWD/bt" daemon="$PWD/arteryd" interop="$PWD/interop"
+          trial=$(mktemp -d "$RUNNER_TEMP/https.XXXXXX")
+          export trial
+          export parent_mnt="$(readlink /proc/self/ns/mnt)"
+          timeout 120 unshare --user --map-root-user --net --mount --propagation private --pid --fork --kill-child --mount-proc bash -se <<'NS'
+          set -euo pipefail
+          test "$(readlink /proc/self/ns/mnt)" != "$parent_mnt"
+          test "$(findmnt -no PROPAGATION /)" = private
+          test "$(ip -o link show | wc -l)" = 1
+          ip link set lo up
+          ip addr add 11.64.123.1/32 dev lo
+          test -z "$(ip -4 route show table main)"
+          test -z "$(ip -6 route show table main | grep -v 'dev lo' || true)"
+          ip -4 route get 11.64.123.1 | grep 'local .* dev lo'
+          cd "$trial"
+          mkdir -m 700 material home config cache data runtime
+          mount -t tmpfs -o mode=0700,nodev,nosuid,noexec,size=4m tmpfs "$trial/material"
+          export HOME="$trial/home" XDG_CONFIG_HOME="$trial/config" XDG_CACHE_HOME="$trial/cache" XDG_DATA_HOME="$trial/data" XDG_RUNTIME_DIR="$trial/runtime"
+          cd material
+          printf '127.0.0.1 localhost\n11.64.123.1 tracker.artery.test\n' > hosts
+          for issuer in trusted different; do
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 -keyout "$issuer.key" -out "$issuer.pem" -days 1 -subj "/CN=Test-$issuer" -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
+          done
+          openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -out csr.pem -subj /CN=tracker.artery.test
+          for host in tracker other; do
+            printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:%s.artery.test\n' "$host" > ext
+            openssl x509 -req -in csr.pem -CA trusted.pem -CAkey trusted.key -CAcreateserial -out "$host.pem" -days 1 -sha256 -extfile ext
+            openssl verify -CAfile trusted.pem -verify_hostname "$host.artery.test" "$host.pem"
+          done
+          chmod 600 *.pem
+          cd "$trial"
+          mount --bind "$trial/material/hosts" /etc/hosts
+          for scenario in trusted unknown-issuer wrong-name; do
+            trust=trusted
+            leaf=tracker
+            mode=reject
+            case "$scenario" in
+              trusted) mode=accept ;;
+              unknown-issuer) trust=different ;;
+              wrong-name) leaf=other ;;
+            esac
+            echo "$scenario"
+            mount --bind "$trial/material/$trust.pem" /etc/ssl/certs/ca-certificates.crt
+            "$interop" private-https "$bt" "$daemon" "$trial/$scenario" "$trial/material/$leaf.pem" "$trial/material/key.pem" "$mode"
+          done
+          NS
+          test -z "$(ls -A "$trial/material")"
       - name: Verify authorized discovery, proxy routing, bandwidth and search
         run: |
           for protocol in http udp; do
