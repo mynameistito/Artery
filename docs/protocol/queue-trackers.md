@@ -15,6 +15,14 @@ The first successful request to an endpoint carries `started`. While the downloa
 
 `left` counts bytes still missing from verified storage. `downloaded` counts accepted block payload including blocks in pieces that failed verification. `completed` follows a stable full-image recheck in the session that fetched the remaining data. The daemon makes a best-effort `stopped` announce to each endpoint that acknowledged `started`. Pause, removal and graceful shutdown wait for active requests and workers to drain. A force-kill cannot send `stopped`. The existing sharing listener can continue serving a completed image after this download-scoped tracker session closes. Announce identity and tier preference are per attempt. Restart recovers the exact approved URLs and verified queue data.
 
+## Continued seeding
+
+Run `arteryd queue ROOT SLOTS SEED_BIND [RATIO_MILLI [UPLOAD_BYTES_PER_SECOND]] --announce-seeds` to keep public tracked jobs registered after completion. Place management flags last. Without this option each download closes its tracker session when it exits. Private jobs, direct jobs, proxy routes and jobs with no approved URLs cannot use this mode.
+
+After a full recheck the daemon hands off the peer ID, tracker key, active tiers, interval and transfer totals. A new peer can request the same identity at the advertised port. The daemon ignores returned peers while seeding. `tracker-status` shows `seeding` during registration and `closed` after shutdown. A restarted daemon rechecks each eligible payload before using a fresh peer ID and counters. An already complete image sends `started` with zero bytes left and no duplicate `completed`.
+
+Four registrations may remain active independently of download and upload slots. When all four are busy a finishing download closes its session. Up to 10,000 waiting IDs can register later as slots open. Active seeds have no time limit, so a waiting job might never reach the front. Pause a registered job to free a slot. Revision, approval and payload changes, exhausted ratios, unusable intervals above 24 hours or three consecutive failed refresh rounds end registration. Restarting or resuming can start a new session. Each acknowledged endpoint receives a best-effort `stopped` request.
+
 ## Loopback verification
 
 With Blood 0.0.22, build `bt.main`, `daemon.main` and `interop.main` with `--dev`. Pass a fresh directory to each invocation.
@@ -22,6 +30,9 @@ With Blood 0.0.22, build `bt.main`, `daemon.main` and `interop.main` with `--dev
 ```powershell
 ./interop.exe queue-tracker ./bt.exe ./arteryd.exe ./queue-http http
 ./interop.exe queue-tracker ./bt.exe ./arteryd.exe ./queue-udp udp
+./interop.exe tracked-queue ./bt.exe ./arteryd.exe ./tracked
 ```
 
-On Windows x64, the native Blood 0.0.22 fixture (compiler `bf91a928`, store `97d9c993`) checks `started`, regular, `completed`, and `stopped`, including the announced sharing port, verified accounting and an independent byte comparison. Each completed transfer uses one allowed peer and verifies all six fixture bytes. In the HTTP case an approved first tier redirects to an unapproved embedded tracker, which receives no connection. The approved fallback serves the tracker replies. The first daemon process filters the only returned peer and stops gracefully. Its replacement downloads against the same persisted approvals. The UDP fixture also sends replies with the wrong source and transaction. Public endpoints, TLS interoperability and persistent announce during seeding are outside this verification.
+On Windows x64, the native Blood 0.0.22 fixture (compiler `bf91a928`, store `97d9c993`) checks `started`, regular, `completed`, and `stopped`, including the announced sharing port, verified accounting and an independent byte comparison. Each completed transfer uses one allowed peer and verifies all six fixture bytes. In the HTTP case an approved first tier redirects to an unapproved embedded tracker, which receives no connection. The approved fallback serves the tracker replies. The first daemon process filters the only returned peer and stops gracefully. Its replacement downloads against the same persisted approvals. The UDP fixture also sends replies with the wrong source and transaction. Public endpoints and TLS interoperability are outside this verification.
+
+The `tracked-queue` HTTP test checks identity continuity from download through seeding, the incoming peer handshake, a second 540,013-byte transfer, pause and shutdown. It also checks recovery with a fresh peer ID, a second full upload reaching the persisted ratio cap, and rejection of a damaged image after restart.

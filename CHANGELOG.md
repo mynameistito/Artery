@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added opt-in daemon tracker announcements after verified completion. The peer keeps its identity through handoff and closes the session on pause, quota exhaustion or a clean stop.
+
 - Added explicit IPv4 and IPv6 listener selection for daemon uploads. Ports without an address retain the IPv4 loopback default.
 
 - Added public and private v2 tracker jobs to the daemon. Queued magnet resolution checks truncated v2 and hybrid aliases of known private jobs.

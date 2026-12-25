@@ -126,6 +126,8 @@ Adoption is optional. It copies only verified pieces from an explicit single-fil
 
 To share completed queue jobs on loopback while downloading, run `arteryd queue jobs 2 51381 1000 524288`. This configures two download slots, up to four upload connections on port 51381, a per-job ratio of 1.000 and a shared upload cap of 512 KiB/s. Omit the port and later arguments to disable sharing. Ratio units are thousandths (0 means unlimited, maximum 1000000). The optional upload limit defaults to unlimited. Requests must fit the remaining quota.
 
+Append `--announce-seeds` before any API flags to keep up to four completed [public tracker jobs](docs/protocol/queue-trackers.md) registered. For example, `arteryd queue jobs 2 51381 1000 524288 --announce-seeds` advertises each verified seed until its ratio is reached, the job changes, or the daemon stops. `bt queue jobs tracker-status ID` reports the session phase and acknowledged events.
+
 A bare port binds to IPv4 loopback. You can specify a numeric listener such as `[::1]:51381` instead. An external address can expose all eligible completed public jobs to anyone with the torrent identifier. The management address is independent. IPv6 listeners require the inbound IP filter to be disabled. The outbound `--interface` policy restricts listeners to loopback.
 
 Read saved totals with `bt queue jobs uploaded ID` or `bt queue jobs stats`. The desktop displays the ratio to currently verified bytes. Statistics update after disconnect. After a crash the cap can include reserved bytes absent from the displayed total.

@@ -1,0 +1,103 @@
+namespace artery
+
+priv fn seed_job(id: str) -> Job {
+    Job { id: id.clone(), peers: "", action: "resume", revision: 3,
+          tracker_approvals: .Some(TrackerApprovals { tiers: [["http://localhost/a", "http://localhost/b"], ["http://localhost/c"]] }) }
+}
+
+priv fn seed_session() -> QueueTrackerSession {
+    QueueTrackerSession {
+        root: "root", path: "root/id", id: Vec.zeroed_u8(20),
+        identity: TrackerIdentity { port: 41111, key: 1, bounded: true },
+        tiers: [[TrackerChoice { url: "http://localhost/b", started: true }, TrackerChoice { url: "http://localhost/a" }],
+                [TrackerChoice { url: "http://localhost/c" }]],
+        uploaded_before: 0, report: QueueAnnounceStatus { revision: 3, started: 1, completed: 1, port: 41111 }
+    }
+}
+
+test "seed registration keeps four independent slots and deduplicates pending public jobs" {
+    let state = scheduler(1)
+    let job = seed_job("seed")
+    request_seed(mut state.seeds, job)
+    assert state.seeds.ready.is_empty()
+    state.seeds.enabled = true
+    job.private_tracker = .Some("http://localhost/a")
+    request_seed(mut state.seeds, job)
+    job.private_tracker = .None
+    job.peers = "40123"
+    request_seed(mut state.seeds, job)
+    job.peers = ""
+    job.tracker_approvals = .Some(TrackerApprovals { tiers: [] })
+    request_seed(mut state.seeds, job)
+    job.tracker_approvals = .None
+    request_seed(mut state.seeds, job)
+    assert state.seeds.ready.is_empty()
+    for id in ["a", "b", "c", "d", "e"] {
+        request_seed(mut state.seeds, seed_job(id))
+        request_seed(mut state.seeds, seed_job(id))
+    }
+    for id in ["a", "b", "c", "d"] {
+        let .Some(work) = next_seed(mut state) else { fail Invalid {} }
+        assert work.id == id && work.active.is_none()
+    }
+    assert state.seeds.waiting.len() == 1 && next_seed(mut state).is_none()
+    assert claim_job(mut state, "another-download")
+    release_seed(mut state, "b")
+    let .Some(last) = next_seed(mut state) else { fail Invalid {} }
+    assert last.id == "e" && state.seeds.ready.is_empty() && state.seeds.waiting.is_empty()
+    request_seed(mut state.seeds, seed_job("f"))
+    release_seed(mut state, "a")
+    state.stopping = true
+    assert next_seed(mut state).is_none()
+}
+
+test "seed registration revalidates exact tier membership even after tracker promotion" {
+    let job = seed_job("id")
+    let session = seed_session()
+    assert same_seed_approval(job, session)
+    job.revision += 1
+    assert !same_seed_approval(job, session)
+    job.revision -= 1
+    job.action = "pause"
+    assert !same_seed_approval(job, session)
+    job.action = "recheck"
+    assert same_seed_approval(job, session)
+    job.tracker_approvals = .Some(TrackerApprovals { tiers: [["http://localhost/b", "http://localhost/c"], ["http://localhost/a"]] })
+    assert !same_seed_approval(job, session)
+    job.tracker_approvals = .None
+    assert !same_seed_approval(job, session)
+}
+
+test "seed registration restricts handoff and drains accepted sessions even at shutdown" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("queue-seed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("payload")?
+        std.sys.write_text(path, "abc")?
+        let stamp = std.sys.Fs.lstat(path)?
+        let torrent = one_piece_torrent(b"abc")?
+        let state = scheduler(1)
+        let session = seed_session()
+        let complete = TrackerStats { left: 0, downloaded: 3 }
+        assert !continue_seed(mut state, "id", session, torrent, stamp, complete, 3)
+        state.seeds.enabled = true
+        assert !continue_seed(mut state, "id", session, torrent, stamp, complete, 3)
+        state.announce_port = session.identity.port
+        assert !continue_seed(mut state, "id", session, torrent, stamp, TrackerStats { left: 1 }, 3)
+        torrent.restricted = true
+        assert !continue_seed(mut state, "id", session, torrent, stamp, complete, 3)
+        torrent.restricted = false
+        assert continue_seed(mut state, "id", session, torrent, stamp, complete, 3)
+        assert !continue_seed(mut state, "id", session, torrent, stamp, complete, 3)
+        request_seed(mut state.seeds, seed_job("id"))
+        assert state.seeds.waiting.is_empty()
+        assert registered_peer(state.seeds, "id", 3).is_some() && registered_peer(state.seeds, "id", 4).is_none()
+        state.stopping = true
+        let .Some(work) = next_seed(mut state) else { fail Invalid {} }
+        let .Some(run) = work.active else { fail Invalid {} }
+        assert run.stats.downloaded == 3 && run.hash == torrent.hash && run.session.id == session.id
+        assert next_seed(mut state).is_none()
+        release_seed(mut state, "id")
+        assert registered_peer(state.seeds, "id", 3).is_none()
+    }
+}

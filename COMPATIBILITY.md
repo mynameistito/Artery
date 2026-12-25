@@ -10,6 +10,8 @@
 
 Scoped tasks, VM property tests, MemFs, temporary files, offset I/O, exclusive creation, sync and polling ran. A 4,294,967,301-byte boundary probe verified separate writes at zero and 4 GiB minus three bytes on both hosts. The Linux file used 12 KiB on disk. This does not measure sustained large-file throughput. The upstream C callback example passed on Windows. [Dual-stack multicast discovery](docs/protocol/discovery.md) passed in an isolated Linux namespace. The native Winsock membership adapter builds on Windows x64 and still needs live delivery tests. The CLI uses first-party directory handles and the UI uses Blood's native platform bindings.
 
+[Continued queue seeding](docs/protocol/queue-trackers.md) passed the HTTP loopback process fixture on Windows x64 and Linux x64 under WSL2. Public tracker deployments and continued HTTPS announces remain unverified.
+
 ## Linux desktop
 
 Follow the [native X11 build and verification guide](docs/compatibility/linux-ui.md). A headerless build can exit 2 at launch. The verified build uses system include paths in a private mount and a local Clang wrapper for the pinned UI library. On WSL2 the standalone desktop and the native frame checker compiled at 2aa62ec. Under Xvfb with Lavapipe the checker rendered distinct 1120×780 frames for all three views of a synthetic job. The loader could not open the hardware render nodes. Native Wayland and hardware acceleration remain unverified. Linux CI currently exercises headless tools.
