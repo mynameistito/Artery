@@ -17,7 +17,7 @@ arteryd queue jobs
 
 Run `bt queue jobs transport $id` to see the saved mode. New jobs and older records without a transport field use TCP. `bt queue jobs transport $id tcp` switches back. A change saves the mode and a new revision in one update. A paused job stays paused. An active job stops its current transfer and runs the new revision when scheduled.
 
-The job uses its saved protocol for all configured peers and retries. It does not try TCP if uTP fails or try uTP if TCP fails. A bare port means IPv4 loopback. IPv6 loopback takes the form `[::1]:51378`. A uTP download contacts only its saved numeric peer addresses. Incoming uTP connections require the separate sharing option below.
+The job uses its saved protocol for all configured peers and retries. It does not try TCP if uTP fails or try uTP if TCP fails. A bare port means IPv4 loopback. IPv6 loopback takes the form `[::1]:51378`. A direct job contacts only its saved numeric peer addresses. A [DHT job](dht.md#persistent-queue-jobs) repeats the approved loopback lookup and uses uTP for the returned peers. Magnet admission still needs TCP metadata. Incoming uTP connections require the separate sharing option below.
 
 Use `bt queue jobs pause $id` and `bt queue jobs resume $id` to pause and resume. Use `bt queue jobs stop` for daemon shutdown. Resume verifies existing pieces or uses the queue's authenticated checkpoint when enabled. The normal storage policy, selection, priorities, download limit and `live` sampling apply. Each uTP peer owns at most one piece and requests one block at a time. When the peer disconnects, an incomplete piece is fetched again from an eligible peer or on retry.
 

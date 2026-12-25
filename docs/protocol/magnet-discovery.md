@@ -39,6 +39,8 @@ For a v2-only torrent, use `create-v2` and `magnet:?xt=urn:btmh:1220HASH` with t
 
 The one-shot seed serves one connection. For a queued transfer use a persistent seed such as `bt daemon start seed.json` and publish its loopback port with `bt dht-announce sample.torrent 51492 51490`. Initialize the queue with `bt queue jobs init`, add the magnet with `bt queue jobs add MAGNET --dht 51490`, then start `arteryd queue jobs`. The queue stores validated metainfo and numeric peer addresses. The daemon can transfer the job after the DHT node exits.
 
+To discover peers again for every download attempt, use [`bt queue jobs add-dht MAGNET 51490`](dht.md#persistent-queue-jobs). This command saves only the approved loopback node. Keep a node available at that address. The daemon resolves the payload peers again after a restart.
+
 On Windows x64, independent Artery processes built with Blood 0.0.22 transferred a synthetic 350,000-byte image through an IPv4 routing referral and through an IPv6 bootstrap with a v2-only magnet. The hybrid magnet resolved both full digests. One hybrid queue job ran after DHT shutdown, and a second ran from an explicit list with an unavailable first peer. `fc.exe /b` matched all four completed images to the source.
 
 ## Network and resource limits

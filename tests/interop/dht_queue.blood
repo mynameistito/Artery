@@ -1,0 +1,101 @@
+namespace interop
+
+priv fn dht_admit_magnet(bt: str, dir: str, root: str, bootstrap: std.sys.SocketAddr, uri: str, id: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let node = storage_child(bt, ["dht-node", std.path.join(dir, "admit.snapshot"), bootstrap.text()], std.path.join(dir, "admit.log"))?
+    defer std.sys.IoChild.abort(move node)
+    let _ = route_identity(bootstrap)?
+    let port = route_endpoint(bootstrap.is_v6(), true)?
+    let log = std.path.join(dir, "admit-seed.log")
+    let seed = storage_child(bt, ["dht-seed", std.path.join(dir, "source.torrent"), std.path.join(dir, "source.bin"), port.text(), bootstrap.text()], log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(log, "DHT nodes")?
+    let added = storage_command(bt, ["--queue", root.clone(), "--json", "add-dht", uri.clone(), bootstrap.text()])?
+    if !added.contains("\"accepted\":true") || !added.contains("\"id\":\"$id\"") { fail artery.Invalid {} }
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+}
+
+priv fn interrupt_lookup(bt: str, root: str, bootstrap: std.sys.SocketAddr) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let socket = std.sys.bind_udp(bootstrap)?
+    defer std.sys.Net.close_quiet(move socket)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let runner = storage_child(bt, ["queue", root.clone(), "run"], std.path.join(root, "silent.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poll, mut events, .Some(10000000000))? == 0 { fail std.sys.io(.TimedOut, "queued discovery") }
+    let packet = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_from(socket, mut packet, 1201)?
+    if packet.len() == 0 || packet.len() > 1200 { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["queue", root.clone(), "stop"])?
+    if !(runner.wait_within(1500000000)? is .Some(.Code { code: 0 })) { fail std.sys.io(.TimedOut, "stop during discovery") }
+}
+
+priv fn interrupt_payload(bt: str, dir: str, root: str, id: str, bootstrap: std.sys.SocketAddr, peer: std.sys.SocketAddr) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let node = storage_child(bt, ["dht-node", std.path.join(dir, "part.snapshot"), bootstrap.text()], std.path.join(dir, "part-node.log"))?
+    defer std.sys.IoChild.abort(move node)
+    let _ = route_identity(bootstrap)?
+    let log = std.path.join(dir, "part-seed.log")
+    let seed = storage_child(bt, ["dht-seed", std.path.join(dir, "source.torrent"), std.path.join(dir, "source.bin"), peer.text(), bootstrap.text()], log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(log, "DHT nodes")?
+    let _ = storage_command(bt, ["queue", root.clone(), "job-limit", id.clone(), "196608", "0"])?
+    let runner = storage_child(bt, ["queue", root.clone(), "run"], std.path.join(dir, "part.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    storage_phase(root, id, "downloading")?
+    for _ in 0..1500u64 {
+        let record = artery.status(root, id)?
+        if record.bytes > 0 && record.bytes < record.total { return record.bytes }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, "partial DHT download")
+}
+
+priv fn dht_resume_fixture(bt: str, dir: str, v6: bool, uri: str, id: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let root = std.path.join(dir, "rediscover")
+    let meta = std.path.join(dir, "source.torrent")
+    let source = std.path.join(dir, "source.bin")
+    let bootstrap = route_endpoint(v6)?
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    if v6 { dht_admit_magnet(bt, dir, root, bootstrap, uri, id)? }
+    else {
+        let added = storage_command(bt, ["queue", root.clone(), "add-dht", meta.clone(), bootstrap.text()])?
+        if added.trim() != id { fail artery.Invalid {} }
+    }
+    if artery.configured_peers(root, id)? != "dht=${bootstrap.text()}" { fail artery.Invalid {} }
+    interrupt_lookup(bt, root, bootstrap)?
+    let first = route_endpoint(v6, true)?
+    let partial = interrupt_payload(bt, dir, root, id, bootstrap, first)?
+    // The fresh node has never seen the original peer. Only a new lookup can finish this job.
+    let node = storage_child(bt, ["dht-node", std.path.join(dir, "last.snapshot"), bootstrap.text()], std.path.join(dir, "last-node.log"))?
+    defer std.sys.IoChild.abort(move node)
+    let _ = route_identity(bootstrap)?
+    let replacement = route_endpoint(v6, true)?
+    if replacement == first { fail artery.Invalid {} }
+    let log = std.path.join(dir, "last-seed.log")
+    let command = if v6 { "utp-seed" } else { "seed" }
+    let seed = storage_child(bt, [command, meta.clone(), source.clone(), replacement.text()], log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(log, "Listening")?
+    let _ = storage_command(bt, ["dht-announce", meta.clone(), replacement.text(), bootstrap.text()])?
+    if v6 { let _ = storage_command(bt, ["queue", root.clone(), "transport", id.clone(), "utp"])? }
+    let _ = storage_command(bt, ["queue", root.clone(), "job-limit", id.clone(), "0", "0"])?
+    let runner = storage_child(bt, ["queue", root.clone(), "run"], std.path.join(dir, "last.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    storage_phase(root, id, "complete")?
+    if !(seed.wait_within(10000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let sent = std.sys.Fs.read_text(log) catch { std.Malformed { .. } => fail artery.Invalid {}, _ => ? }
+    let total = artery.status(root, id)?.total
+    let parts = sent.split("Sent ")
+    if parts.len() != 2 { fail artery.Invalid {} }
+    let count = std.num.parse_u64(parts[1].split(" ")[0]) ?? 0
+    // The runner can sync another piece between the status sample and the crash.
+    if count == 0 || count > total - partial { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["queue", root.clone(), "stop"])?
+    if !(runner.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    source_matches(payload, source)?
+    let _ = storage_command(bt, ["recheck", meta, payload])?
+    let transport = if v6 { "uTP" } else { "TCP" }
+    std.sys.Stdio.write_out("Stopped a silent lookup and reused ${total - count} verified bytes with a replacement DHT seed over $transport\n")?
+}

@@ -28,6 +28,24 @@ Stop the entry process and start `bt dht-node entry.snapshot 51491` to exercise 
 
 The Windows x64 verification used Artery peers built from this change with Blood 0.0.22. On both loopback families, independent processes transferred 350,000 bytes across two clean TCP peer sessions. `fc.exe /b` matched the original in both runs. The entry node kept its identity and recovered the route to the storage node after restart without a bootstrap argument. The legacy `bt dht` command also fetched a byte-identical copy through the restarted IPv4 entry node.
 
-### Scope
+## Persistent queue jobs
+
+Use this mode when payload peers can change between attempts. Choose a trusted loopback node and a public torrent. To try it with separate processes, create the torrent, run `bt dht-node storage.snapshot 51490` and start `bt dht-seed sample.torrent payload.bin 51492 51490` as above. In another terminal run the following commands.
+
+```text
+bt queue jobs init
+bt queue jobs add-dht sample.torrent 51490
+arteryd queue jobs
+```
+
+Use `bt queue jobs list` to inspect progress and `bt queue jobs stop` for cooperative shutdown. For IPv6 use `[::1]:PORT` consistently. To download over uTP, run a uTP seed and `bt dht-announce sample.torrent 51492 51490`, then set `bt queue jobs transport ID utp` before starting the daemon.
+
+`bt add-dht SOURCE BOOTSTRAP --queue ABSOLUTE_PATH --json` supports the same route. A local torrent file can be admitted offline. A magnet needs TCP metadata resolution at admission. Supply a seed that stays available or announce another for the payload. The job stores the checked metadata and the bootstrap. For a one-time peer snapshot instead use [`add MAGNET --dht BOOTSTRAP`](magnet-discovery.md).
+
+Each attempt checks the image and selection first. An incomplete download asks for peers using the v1 hash for v1 and hybrid torrents and the first 20 bytes of the v2 digest for v2-only torrents. The lookup uses the queue's IP filter, checks for stop or a changed job revision at most 100 ms apart while polling, and has an eight-second overall budget. A miss follows the normal retry schedule. The job does not publish a peer or contact metadata-supplied trackers. A separately authorized sharing listener can serve public jobs.
+
+The `interop routed-magnet` fixture starts the runner against a silent node and requests shutdown during the wait. It then interrupts a live TCP download, replaces both the node and the seed, and restarts the runner. On Windows 11 x64 and Ubuntu x64 under WSL2 with Blood 0.0.22, the IPv4 TCP and IPv6 uTP cases each recovered 262,144 verified bytes of an 870,015-byte hybrid payload. The new seed sent 607,871 bytes. Direct byte comparison and `bt recheck` passed.
+
+## Scope
 
 The persistent listener, probe and announcement commands accept only `127.0.0.1` and `::1`. `bt dht-fetch TORRENT NEW_IMAGE BOOTSTRAP OWN_PUBLIC_IP` explicitly enables external read-only discovery with numeric endpoints. It reveals the torrent hash to queried nodes. Public swarm interoperability is unverified. The implementation uses separate single-family instances and has no cross-family `want` negotiation, automatic bootstrap, torrent `nodes` import or peer-protocol `PORT` exchange.

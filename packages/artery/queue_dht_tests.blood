@@ -1,0 +1,101 @@
+namespace artery
+
+test "queued DHT accepts one loopback bootstrap and refuses mixed authorities" {
+    for value in ["dht=", "dht=1023", "dht=65536", "dht=127.0.0.2:51234", "dht=0.0.0.0:51001", "dht=192.0.2.1:51001", "dht=[::ffff:127.0.0.1]:51001", "dht=[::1%1]:51001", "dht=51001,51002", "dht=51001;51002", "dht=socks5=1080;51001"] {
+        let malformed: Option<Option<std.sys.SocketAddr>> = try queued_dht(value)
+        assert malformed.is_none()
+    }
+    assert queued_dht("dht=51911")? == .Some(std.sys.SocketAddr.localhost(51911))
+    let route = "dht=[::1]:51912"
+    assert queued_dht(route)? == .Some(std.sys.SocketAddr.localhost_v6(51912))
+    assert queued_dht("51912")?.is_none()
+    assert (try endpoints(route)).is_err()
+    let job = Job { id: "job", peers: route.clone(), action: "resume", revision: 1 }
+    check_job_transport(job, "tcp")?
+    check_job_transport(job, "utp")?
+    job.tracker_approvals = .Some(TrackerApprovals { tiers: [] })
+    assert (try check_job_transport(job, "tcp")).is_err()
+    job.tracker_approvals = .None
+    job.private_tracker = .Some("http://127.0.0.1:51913/announce")
+    assert (try check_job_transport(job, "tcp")).is_err()
+}
+
+priv shareable service QueueDhtProbe {
+    fn count() -> u64
+    fn record()
+}
+
+priv layer QueueDhtProbe.Live(): QueueDhtProbe {
+    let sends: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn count() -> u64 { sends.load(.Relaxed) }
+    fn record() { let _ = sends.fetch_add(1, .Relaxed) }
+}
+
+priv layer ObserveQueueLookup(wire: str): std.sys.Net needs { std.sys.Net, QueueDhtProbe } {
+    fn send_to(_fd: std.os.Fd, address: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        assert address == std.sys.SocketAddr.localhost(51911)
+        let decoded: Option<DhtQuery> = try dht_decode_query(bytes, address)
+        assert decoded.is_some()
+        if decoded is .Some(query) {
+            assert query.method is .Get && query.read_only
+            assert std.enc.hex_str(query.target) == wire
+        }
+        QueueDhtProbe.record()
+        fail std.sys.io(.TimedOut, "synthetic lookup")
+    }
+    ..
+}
+
+test "queued DHT keeps only the bootstrap and rechecks filters, state and v2 wire identity" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queue-dht")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        let source = dir.join("source")?
+        let meta = dir.join("meta")?
+        std.sys.write_text(source, "test data")?
+        create_v2(source, meta, false)?
+        let t = load(meta)?
+        let node = std.sys.SocketAddr.localhost(51911)
+        let filter = dir.join("deny")?
+        std.sys.write_text(filter, "127.0.0.1")?
+        import_queue_filter(root, filter)?
+        let blocked: Option<str> = try enqueue_dht(root, t, node)
+        assert blocked.is_none()
+        clear_queue_filter(root)?
+        let external: Option<str> = try enqueue_dht(root, t, endpoint("192.0.2.5:51911")?)
+        assert external.is_none()
+        let direct: Option<str> = try enqueue(root, t, "dht=51911")
+        assert direct.is_none()
+        t.restricted = true
+        let private_route: Option<str> = try enqueue_dht(root, t, node)
+        assert private_route.is_none()
+        t.restricted = false
+        let id = enqueue_dht(root, t, node)?
+        assert id.len() == 64 && configured_peers(root, id)? == "dht=127.0.0.1:51911"
+        let path = folder(root, id)?
+        provide { QueueDhtProbe.Live(), ObserveQueueLookup(id[0..40].clone()) } {
+            import_queue_filter(root, filter)?
+            queue_tick(root)?
+            assert status(root, id)?.phase == "retrying" && QueueDhtProbe.count() == 0
+            clear_queue_filter(root)?
+            queue_tick(root)?
+            assert status(root, id)?.phase == "retrying" && QueueDhtProbe.count() == 1
+            control(root, id, "pause")?
+            queue_tick(root)?
+            let stale = queue_dht_peers(root, path, 1, t, node, IpFilter.disabled())?
+            assert stale.is_empty() && QueueDhtProbe.count() == 1
+            control(root, id, "recheck")?
+            queue_tick(root)?
+            assert status(root, id)?.phase == "incomplete"
+            std.sys.write_text(std.path.join(path, "payload"), "test data")?
+            control(root, id, "resume")?
+            queue_tick(root)?
+            assert status(root, id)?.phase == "complete" && QueueDhtProbe.count() == 1
+            control(root, id, "remove")?
+            queue_tick(root)?
+            assert enqueue(root, t, "51912")? == id && configured_peers(root, id)? == "51912"
+        }
+    }
+}
