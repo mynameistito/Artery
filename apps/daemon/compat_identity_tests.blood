@@ -1,0 +1,57 @@
+namespace daemon
+
+test "compatibility WebUI uses v2 keys while targeting the native queue job" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-compat-ids")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let source = dir.join("source")?
+        std.sys.write_text(source, "data")?
+        let server = admin.Server { root: root.clone(), api: true, listener: true, control: true }
+        let key = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let headers = "Host: 127.0.0.1:47809\r\nX-API-Key: $key\r\n"
+        let form = "${headers}Content-Type: application/x-www-form-urlencoded\r\n"
+        let config = Policy { port: 47809, key: move key, server: move server, compat: true }
+        provide { Gateway(move config) } {
+            let url = "/api/v2/torrents"
+            for hybrid in [false, true] {
+                let path = dir.join("$hybrid.torrent")?
+                artery.create_v2(source, path, hybrid)?
+                let torrent = artery.load(path)?
+                let id = artery.enqueue(root, torrent, "51482")?
+                let .Some(tree) = torrent.merkle else { fail artery.Invalid {} }
+                let full = tree.digest
+                let short = full[0..40].clone()
+                let v1 = if hybrid { id.clone() } else { "" }
+                assert short != id
+                for alias in [short.clone(), id.clone(), full.clone()] {
+                    let response = http.call(.Get, "$url/info?hashes=$alias", headers)
+                    assert response.status == 200
+                    let row = std.json.Cursor.new(response.body.as_bytes()).index(0)?
+                    assert row.field("hash")?.as_str()? == short
+                    assert row.field("infohash_v1")?.as_str()? == v1 && row.field("infohash_v2")?.as_str()? == full
+                    assert http.call(.Get, "$url/files?hash=$alias", headers).status == 200
+                    assert http.call(.Get, "$url/properties?hash=$alias", headers).status == 200
+                    assert http.call(.Get, "/api/v2/sync/torrentPeers?hash=$alias", headers).status == 200
+                }
+                let summary = http.call(.Get, "/api/v2/sync/maindata", headers)
+                let jobs = std.json.Cursor.new(summary.body.as_bytes()).field("torrents")?
+                assert jobs.field(short)?.field("infohash_v2")?.as_str()? == full
+                assert jobs.get_field(id)?.is_none()
+                assert http.call(.Post, "$url/filePrio", form, "hash=$short&id=0&priority=6").status == 200
+                assert artery.priorities(root, id)? == "2"
+                assert http.call(.Post, "$url/setCategory", form, "hashes=$short&category=Alias").status == 200
+                assert artery.labels(root, id)?.category == "Alias"
+                assert http.call(.Post, "$url/setUploadLimit", form, "hashes=$full&limit=65536").status == 200
+                let limit = http.call(.Get, "$url/uploadLimit?hashes=$short", headers)
+                assert std.json.Cursor.new(limit.body.as_bytes()).field(short)?.as_u64()? == 65536
+                assert http.call(.Get, "$url/uploadLimit?hashes=$short%7C$id", headers).status == 400
+                assert http.call(.Post, "$url/delete", form, "hashes=$short&deleteFiles=true").status == 403
+                assert http.call(.Post, "$url/delete", form, "hashes=$short&deleteFiles=false").status == 200
+                assert http.call(.Post, "$url/stop", form, "hashes=$short").status == 400
+                assert std.sys.Fs.exists(std.path.join(std.path.join(root, id), "payload"))?
+            }
+        }
+    }
+}

@@ -1,0 +1,7 @@
+# 33. Resolve WebUI torrent IDs at the compatibility boundary
+
+In an isolated qBittorrent-nox 5.1.4 download, the WebUI returned the first 40 hexadecimal digits of the v2 hash as the hybrid torrent ID. The [pinned controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L814-L815) also documents the two complete hashes. [qBittorrent's conversion](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/base/bittorrent/infohash.cpp#L83-L90) uses [libtorrent's v2 preference](https://github.com/arvidn/libtorrent/blob/f842b09db3a9720120d9bb7f3c053cdc3bf31939/include/libtorrent/info_hash.hpp#L101-L104) for a libtorrent 2 build.
+
+Keep the existing queue directory, event and native RPC IDs. In the optional WebUI routes publish the v2 wire key when available, otherwise the v1 hash. Accept either full identity and the 20-byte v2 prefix. Construct the public mapping from validated local job records and metainfo within one request. Never truncate an arbitrary user-supplied hash. Suppress ambiguous keys and keep private jobs out of the results. Route writes through the existing authorized operations with the canonical queue ID.
+
+Bound the mapping by the queue entry ceiling and three keys per job. Rebuilding the mapping costs a metadata read for each entry. Avoid retaining full torrents or persisting a secondary index that could authorize operations on obsolete data.

@@ -24,6 +24,8 @@ Add `--compat` immediately after the key path for a subset of the [WebUI v2 prot
 
 Paths below start with `/api/v2/`. The wire family is 2.0, with `X-Artery-Compatibility: partial` on routed responses. Clients requiring all qBittorrent fields or exact version matching may fail.
 
+For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 value for v1 or the first 40 digits of the SHA-256 value for v2 and hybrid jobs. `infohash_v1` and `infohash_v2` carry the full hashes or an empty string when absent. `sync/maindata` uses the same short keys. Hash filters and single-job routes accept either verified full hash or the exact 20-byte v2 prefix. Private and removed jobs stay hidden. An ambiguous short key never selects a job. Native RPC and CLI IDs are unchanged.
+
 | Request | Parameters and behavior |
 | --- | --- |
 | GET app/version, app/webapiVersion, app/preferences, transfer/downloadLimit | Product identifier, protocol family and configured download limit |

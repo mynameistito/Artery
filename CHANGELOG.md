@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Matched qBittorrent's v2 and hybrid WebUI IDs across the optional listing, polling and control routes. Public jobs accept either full hash while native queue IDs remain unchanged.
+
 - Added `--utp-seeds` for incoming daemon transfers. TCP and uTP share rate and ratio limits. The desktop and API show each sampled upload's transport. Failed listener binds no longer report a successful queue start.
 
 - Added opt-in daemon tracker announcements after verified completion. The peer keeps its identity through handoff and closes the session on pause, quota exhaustion or a clean stop.
