@@ -1,0 +1,65 @@
+namespace artery
+
+test "tracker review accepts supported public origins and only the exact controlled HTTP endpoint" {
+    assert review_origin("https://Tracker.Example:443/opaque/announce?token=synthetic")? == "https://tracker.example:443"
+    assert review_origin("http://127.0.0.1:51912/announce")? == "http://127.0.0.1:51912"
+    assert review_origin("udp://[::1]:51913/announce")? == "udp://[::1]:51913"
+    for bad in [
+        "http://localhost:51912/announce", "http://name.local/announce", "https://[::1]:51912/announce",
+        "http://127.0.0.1:51912/other", "http://127.0.0.1:51912/announce?key=synthetic",
+        "http://127.0.0.1:80/announce", "https://127.1/announce", "http://0.0.0.0/announce",
+        "http://192.168.1.10:51912/announce", "http://host/announce", "https://tracker.example/a?info_hash=123",
+        "udp://192.168.1.11:51913/announce", "https://user@tracker.example/announce", "file:///etc/shadow"
+    ] { assert (try review_origin(bad)).is_err() }
+}
+
+test "tracker review binds metadata and ordered operator approvals before committing the checked snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("approved-review")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        let source = dir.join("sample")?
+        let meta = dir.join("sample.torrent")?
+        let list = dir.join("approved")?
+        std.sys.write_text(source, "synthetic sample")?
+        let one = "https://first.example/t/announce?token=fixture"
+        let two = "udp://[::1]:51379/announce"
+        let other = "https://other.example/not-selected"
+        create_file(source, meta, AuthorOptions { format: .Hybrid, trackers: [one.clone(), other.clone()] })?
+        let bytes = std.sys.Fs.read(meta)?
+        std.sys.write_text(list, "$two\n$one\n")?
+        let review = prepare_tracker_admission(meta, list)?.summary()
+        assert review.id == identifier(load(meta)?) && review.bytes == 16
+        assert review.tiers == [["https://first.example"], ["udp://[::1]:51379"]]
+        assert queue_list(root)?.is_empty()
+        for changed in ["$one\n$two\n", "$two\n${one}2\n", "$one\n"] {
+            std.sys.write_text(list, changed)?
+            let pending = prepare_tracker_admission(meta, list)?
+            let mismatch: Option<str> = try enqueue_reviewed(root, move pending, review)
+            assert mismatch.is_none() && queue_list(root)?.is_empty()
+        }
+        std.sys.write_text(list, "$two\n$one\n")?
+        let with_comment = std.bytes.Bytes.new()
+        // Change an outer field without changing either info hash.
+        with_comment.push_bytes(bytes[0..bytes.len() - 1])
+        with_comment.push_str("7:z-extra4:teste")
+        std.sys.Fs.write_atomic(meta, with_comment)?
+        let changed = prepare_tracker_admission(meta, list)?
+        assert changed.summary().id == review.id
+        let mismatch: Option<str> = try enqueue_reviewed(root, move changed, review)
+        assert mismatch.is_none() && queue_list(root)?.is_empty()
+        std.sys.Fs.write_atomic(meta, bytes)?
+        let final = prepare_tracker_admission(meta, list)?
+        std.sys.write_text(list, "$other\n")?
+        let id = enqueue_reviewed(root, move final, review)?
+        let saved = job_at(folder(root, id)?)?
+        let .Some(approved) = saved.tracker_approvals else { fail Invalid {} }
+        assert approved.tiers == [[one.clone()], [two.clone()]]
+        assert queue_tracker_status(root, id)?.approved == 2
+        let private_file = dir.join("private")?
+        create_file(source, private_file, AuthorOptions { restricted: true, trackers: [other.clone()] })?
+        let private_plan: Option<TrackerAdmission> = try prepare_tracker_admission(private_file, list)
+        assert private_plan.is_none()
+    }
+}

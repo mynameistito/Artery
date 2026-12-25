@@ -1,0 +1,87 @@
+namespace artery
+
+@derive(Eq)
+pub struct TrackerReview {
+    pub name: str
+    pub id: str
+    pub bytes: u64
+    pub tiers: Vec<Vec<str>>
+    priv metadata_digest: str
+    priv approval_digest: str
+}
+
+// Only the worker holds this snapshot. The UI receives a redacted review.
+pub struct TrackerAdmission {
+    priv torrent: Torrent
+    priv policy: TrackerApprovals
+    priv review: TrackerReview
+}
+
+pub fn tracker_local_http(url: str) -> bool {
+    if !url.starts_with("http://127.0.0.1:") { return false }
+    let suffix = url[17..url.len()].clone()
+    let parts = suffix.split("/")
+    if parts.len() != 2 || parts[1] != "announce" { return false }
+    let port = std.num.parse_u64(parts[0]) ?? 0
+    port >= 1024 && port <= 65535 && url == "http://127.0.0.1:$port/announce"
+}
+
+priv fn review_origin(url: str) -> str fails { Invalid } {
+    validate_announce_url(url)?
+    let origin = tracker_origin(url)
+    if origin.is_empty() { fail Invalid {} }
+    if url.starts_with("udp://") || tracker_local_http(url) { return origin }
+    let start: u64 = if origin.starts_with("https://") { 8 } else { 7 }
+    let authority = origin[start..origin.len()]
+    if authority.starts_with("[") {
+        let end = authority.find("]") ?? 0
+        if end <= 1 { fail Invalid {} }
+        let ip = std.sys.Ipv6Addr.parse(authority[1..end]) catch { std.Malformed { .. } => fail Invalid {} }
+        let address = std.sys.SocketAddr.V6 { ip, port: 1024, scope_id: 0 }
+        if udp_tracker_loopback(address) || !udp_tracker_allowed(address) { fail Invalid {} }
+    } else {
+        let host = authority[0..(authority.find(":") ?? authority.len())].clone()
+        let literal: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(host)
+        if literal is .Some(ip) {
+            if !udp_tracker_public4(ip) { fail Invalid {} }
+        } else {
+            // Avoid local search domains and alternate numeric address spellings.
+            if !host.contains(".") || host.ends_with(".") || host.ends_with(".localhost") || host.ends_with(".local") { fail Invalid {} }
+            let labels = host.split(".")
+            let suffix = labels[labels.len() - 1]
+            if !std.text.is_ascii_alpha(suffix.byte(0)) { fail Invalid {} }
+        }
+    }
+    origin
+}
+
+pub fn prepare_tracker_admission(source: str, list: str) -> TrackerAdmission needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let selected = author_trackers(list)?
+    let raw = read_metadata(source)?
+    let torrent = parse(raw)?
+    if torrent.restricted { fail Invalid {} }
+    let policy = approved_tiers(tracker_tiers(raw)?, selected)
+    if validate_approvals(policy)? != selected.len() { fail Invalid {} }
+    let tiers: Vec<Vec<str>> = []
+    for tier in policy.tiers {
+        let origins: Vec<str> = []
+        for url in tier { origins.push(review_origin(url)?) }
+        tiers.push(move origins)
+    }
+    let status = new_status(torrent, identifier(torrent))?
+    let review = TrackerReview {
+        name: status.name.clone(), id: status.id.clone(), bytes: status.total, tiers: move tiers,
+        metadata_digest: std.enc.hex_str(std.crypto.sha256(raw)),
+        approval_digest: std.enc.hex_str(std.crypto.sha256(std.json.encode(selected)))
+    }
+    TrackerAdmission { torrent: move torrent, policy: move policy, review: move review }
+}
+
+pub fn TrackerAdmission.summary(plan: TrackerAdmission) -> TrackerReview { plan.review.clone() }
+
+pub fn enqueue_reviewed(root: str, move plan: TrackerAdmission, expected: TrackerReview) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    if plan.review != expected { fail Invalid {} }
+    let TrackerAdmission { torrent, policy, .. } = move plan
+    enqueue_tracker_job(root, torrent, ImportOptions { tracker_approvals: .Some(move policy) })?
+}
