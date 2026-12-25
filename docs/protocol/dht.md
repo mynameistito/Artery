@@ -46,11 +46,26 @@ Use `bt queue jobs list` to inspect progress and `bt queue jobs stop` for cooper
 
 `bt add-dht SOURCE BOOTSTRAP --queue ABSOLUTE_PATH --json` supports the same route. A local torrent file can be admitted offline. A magnet needs TCP metadata resolution at admission. Supply a seed that stays available or announce another for the payload. The job stores the checked metadata and the bootstrap. For a one-time peer snapshot instead use [`add MAGNET --dht BOOTSTRAP`](magnet-discovery.md).
 
-Each attempt checks the image and selection first. An incomplete download asks for peers using the v1 hash for v1 and hybrid torrents and the first 20 bytes of the v2 digest for v2-only torrents. The lookup uses the queue's IP filter, checks for stop or a changed job revision at most 100 ms apart while polling, and has an eight-second overall budget. A miss follows the normal retry schedule. The job does not publish a peer or contact metadata-supplied trackers. A separately authorized sharing listener can serve public jobs.
+Each attempt checks the image and selection first. An incomplete download asks for peers using the v1 hash for v1 and hybrid torrents and the first 20 bytes of the v2 digest for v2-only torrents. The lookup uses the queue's IP filter, checks for stop or a changed job revision at most 100 ms apart while polling, and has an eight-second overall budget. A miss follows the normal retry schedule. By default the job only looks up peers and never contacts metadata-supplied trackers. A separately authorized sharing listener can serve public jobs.
 
 The `interop routed-magnet` fixture starts the runner against a silent node and requests shutdown during the wait. It then interrupts a live TCP download, replaces both the node and the seed, and restarts the runner. On Windows 11 x64 and Ubuntu x64 under WSL2 with Blood 0.0.22, the IPv4 TCP and IPv6 uTP cases each recovered 262,144 verified bytes of an 870,015-byte hybrid payload. The new seed sent 607,871 bytes. Direct byte comparison and `bt recheck` passed.
 
-On Windows 11 x64 the fixture also queried each entry node for both contact families and then for the opposite family alone. It verified the compact contact's port against the actual storage node, the empty opposite-family field, and the response size before continuing each transfer.
+On Windows 11 x64 and isolated Ubuntu x64 under WSL2 the fixture also queried each entry node for both contact families and then for the opposite family alone. It verified the compact contact's port against the actual storage node, the empty opposite-family field, and the response size before continuing each transfer.
+
+## Publish completed queue seeds
+
+Run the daemon with a TCP sharing bind and explicitly select the same node used by the job's saved `add-dht` route.
+
+```text
+arteryd queue jobs 1 51492 --dht-seeds 51490
+bt dht-fetch sample.torrent copy.bin 51490
+```
+
+Use `127.0.0.1` or `::1` for both endpoints with unprivileged ports. The UDP node and TCP listener can use the same port number. The option requires a TCP job and a matching loopback sharing listener. Interface pinning, dedicated private seeding and `--utp-seeds` are incompatible. The queue filter applies. The daemon verifies the complete image and remaining upload allowance before asking the specified node for a token. It refuses private jobs and known private aliases. The daemon sends at most two requests per attempt to the selected node, with the queue DHT deadlines, and ignores referrals.
+
+One worker considers up to eight matching complete jobs in ID order. It retries a failed attempt after 30 seconds and refreshes a successful publication every five minutes. Pausing or removing a job, exhausting its upload allowance or stopping the daemon ends refresh. Artery's node can still return the stale endpoint for up to 30 minutes after the last announcement. A paused or removed job refuses uploads on the sharing listener. Restarting without a sharing bind closes the listener. A separately authorized sharing bind can still serve eligible public jobs. Restarting with the publication option verifies the image again.
+
+The `interop queue-dht-seeds BT DAEMON NEW_DIRECTORY` fixture uses independent loopback node, daemon and fetch processes. On Windows 11 x64 build 26300, Artery peers built from this change with Blood 0.0.22 transferred two byte-identical 180,003-byte IPv4 images. The fixture checked read-only defaults, pause while the entry was still visible, restart with sharing disabled and a cold opt-in restart. A separate IPv6 loopback run used the same UDP and TCP port number, transferred the image in one clean peer session and shut down cooperatively. `fc.exe /b` matched all three copies.
 
 ## Scope
 

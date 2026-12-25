@@ -131,6 +131,8 @@ To share completed queue jobs on loopback while downloading, run `arteryd queue 
 
 Append `--announce-seeds` before any API flags to keep up to four completed [public tracker jobs](docs/protocol/queue-trackers.md) registered. For example, `arteryd queue jobs 2 51381 1000 524288 --announce-seeds` advertises each verified seed until its ratio is reached, the job changes, or the daemon stops. `bt queue jobs tracker-status ID` reports the session phase and acknowledged events.
 
+Append `--dht-seeds BOOTSTRAP` with an explicit loopback TCP sharing bind to [publish completed public DHT jobs](docs/protocol/dht.md#publish-completed-queue-seeds) whose saved route selects that node. For example, `arteryd queue jobs 1 51381 --dht-seeds 51490` publishes eligible jobs routed to `127.0.0.1:51490`.
+
 Append `--utp-seeds` to reserve one of the four upload slots for [uTP](docs/protocol/utp-queue.md). The TCP and UDP listeners share the same address, port, IP filter and upload budget. `arteryd queue jobs 2 51381 2000 524288 --utp-seeds --announce-seeds` keeps public tracker registrations active and accepts uTP peers.
 
 Use `arteryd queue jobs 2 51381 --private-seed APPROVED.torrent` to dedicate the TCP listener to one existing private job. The daemon requires a verified payload and an acknowledged registration with the selected tracker before serving it. Supply the approval again after restart. See [private queue seeding](docs/protocol/private-queue.md#dedicated-private-seed).

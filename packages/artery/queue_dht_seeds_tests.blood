@@ -1,0 +1,118 @@
+namespace artery
+
+test "queue DHT seed publication requires a compatible authorized bind and route" {
+    let node = std.sys.SocketAddr.localhost(51911)
+    let settings = share_binding("51912")?
+    assert (try check_dht_seed_binding(settings, node, IpFilter.disabled())).is_err()
+    settings.dht_seeds = .Some(node)
+    assert check_dht_seed_binding(settings, node, IpFilter.disabled())? == std.sys.SocketAddr.localhost(51912)
+    let same_port = std.sys.SocketAddr.localhost(51912)
+    settings.dht_seeds = .Some(same_port)
+    assert check_dht_seed_binding(settings, same_port, IpFilter.disabled())? == same_port
+    settings.dht_seeds = .Some(node)
+    assert (try check_dht_seed_binding(Sharing { port: 51912, dht_seeds: .Some(node) }, node, IpFilter.disabled())).is_err()
+    let v6 = std.sys.SocketAddr.localhost_v6(51911)
+    settings.dht_seeds = .Some(v6)
+    assert (try check_dht_seed_binding(settings, v6, IpFilter.disabled())).is_err()
+    settings.dht_seeds = .Some(node)
+    assert (try check_dht_seed_binding(settings, node, parse_filter("127.0.0.1")?)).is_err()
+    let public_job = Job { id: "job", peers: "dht=127.0.0.1:51911", revision: 1, action: "resume" }
+    assert dht_seed_route(public_job, node)?
+    assert !dht_seed_route(public_job, std.sys.SocketAddr.localhost(51913))?
+    public_job.private_tracker = .Some("http://127.0.0.1:51913/announce")
+    assert !dht_seed_route(public_job, node)?
+    public_job.private_tracker = .None
+    public_job.action = "pause"
+    assert !dht_seed_route(public_job, node)?
+    public_job.action = "remove"
+    assert !dht_seed_route(public_job, node)?
+    settings.utp = true
+    assert (try check_dht_seed_binding(settings, node, IpFilter.disabled())).is_err()
+}
+
+priv shareable service SeedLookupCount {
+    fn count() -> u64
+    fn record()
+}
+
+priv layer SeedLookupCount.Live(): SeedLookupCount {
+    let sends: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn count() -> u64 { sends.load(.Relaxed) }
+    fn record() { let _ = sends.fetch_add(1, .Relaxed) }
+}
+
+priv layer ObserveSeedLookup(wire: str): std.sys.Net needs { std.sys.Net, SeedLookupCount } {
+    fn send_to(_fd: std.os.Fd, address: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        assert address == std.sys.SocketAddr.localhost(51911)
+        let decoded: Option<DhtQuery> = try dht_decode_query(bytes, address)
+        assert decoded.is_some()
+        if decoded is .Some(query) {
+            assert query.method is .Get && query.read_only
+            assert std.enc.hex_str(query.target) == wire
+        }
+        SeedLookupCount.record()
+        fail std.sys.io(.TimedOut, "synthetic publication")
+    }
+    ..
+}
+
+test "queue DHT seed publication verifies image before its first query" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queue-dht-seeds")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        let source = dir.join("source")?
+        let meta = dir.join("meta")?
+        queue_init(root)?
+        std.sys.write_text(source, "test data")?
+        create_v2(source, meta, false)?
+        let t = load(meta)?
+        let node = std.sys.SocketAddr.localhost(51911)
+        let id = enqueue_dht(root, t, node)?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        std.sys.write_text(payload, "test data")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "complete"
+        let closed = dir.join("closed.torrent")?
+        let tracker = "http://127.0.0.1:51913/announce"
+        create_file(source, closed, AuthorOptions { format: .Hybrid, restricted: true, trackers: [tracker.clone()] })?
+        let _ = enqueue_private(root, closed, tracker)?
+        let private_torrent = load(closed)?
+        let .Some(tree) = private_torrent.merkle else { fail Invalid {} }
+        let lease = LookupLease { root: root.clone(), path: path.clone(), revision: job_at(path)?.revision, started: std.sys.Clock.now() }
+        let image = DhtSeedImage {
+            id: id.clone(), payload: std.sys.Fs.lstat(payload)?, metadata: std.sys.Fs.lstat(std.path.join(path, "meta.torrent"))?,
+            wire: std.enc.hex_str(t.hash), alias: "", size: payload_size(t)
+        }
+        check_dht_seed_current(lease, image, node, 0)?
+        image.wire = tree.digest[0..40].clone()
+        let alias: Option<()> = try check_dht_seed_current(lease, image, node, 0)
+        assert alias.is_none()
+        image.wire = std.enc.hex_str(t.hash)
+        let charge = std.path.join(path, "upload-charge")
+        std.sys.write_text(charge, "${image.size}")?
+        let exhausted: Option<()> = try check_dht_seed_current(lease, image, node, 1000)
+        assert exhausted.is_none()
+        std.sys.Fs.remove(charge)?
+        let state = queue_scheduler(root, 1)
+        restore_shares(root, mut state)?
+        let schedule = std.sync.Mutex.new(move state)
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let sharing = share_binding("51912")?
+        sharing.dht_seeds = .Some(node)
+        let filter = IpFilter.disabled()
+        let stopping = std.sync.Atomic.new<bool>(false)
+        provide { SeedLookupCount.Live(), ObserveSeedLookup(std.enc.hex_str(t.hash)) } {
+            let attempted: Option<()> = try publish_queue_dht_seed(root, id, sharing, node, schedule, filter, stopping)
+            assert attempted.is_none() && SeedLookupCount.count() == 1
+            std.sys.write_text(payload, "bad bytes")?
+            let damaged: Option<()> = try publish_queue_dht_seed(root, id, sharing, node, schedule, filter, stopping)
+            assert damaged.is_none() && SeedLookupCount.count() == 1
+            std.sys.write_text(payload, "test data")?
+            control(root, id, "pause")?
+            let paused: Option<()> = try publish_queue_dht_seed(root, id, sharing, node, schedule, filter, stopping)
+            assert paused.is_none() && SeedLookupCount.count() == 1
+        }
+    }
+}
