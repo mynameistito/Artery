@@ -1,12 +1,22 @@
 namespace interop
 
 priv fn compat_exchange(port: u16, key: str, route: str, form: str, status: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
-    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    let fd = compat_send(port, key, route, form)?
     defer std.sys.Net.close_quiet(move fd)
+    compat_reply(fd, key, status)?
+}
+
+priv fn compat_send(port: u16, key: str, route: str, form: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    errdefer std.sys.Net.close_quiet(move fd)
     let method = if form.is_empty() { "GET" } else { "POST" }
     let head = "$method /api/v2/torrents/$route HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-API-Key: $key\r\nConnection: close\r\n"
     if !form.is_empty() { head.push("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${form.len()}\r\n") }
     std.sys.Net.send(fd, "$head\r\n$form")?
+    move fd
+}
+
+priv fn compat_reply(fd: std.os.Fd, key: str, status: u64) -> str needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
     let data = std.bytes.Bytes.new()
     while data.len() < 16384 {
         ready_socket(fd)?
@@ -40,7 +50,7 @@ priv fn mcp_limits(program: str, move args: Vec<str>, id: str, log: str, control
     } else if !reply.contains("\"id\":2,\"error\":{\"code\":-32602") { fail artery.Invalid {} }
 }
 
-priv fn management_aliases(daemon: str, dir: str, key: str, key_path: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv fn management_aliases(bt: str, daemon: str, dir: str, key: str, key_path: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let source = std.path.join(dir, "hybrid.bin")
     let meta = std.path.join(dir, "hybrid.torrent")
     let secret = std.path.join(dir, "private.torrent")
@@ -83,8 +93,32 @@ priv fn management_aliases(daemon: str, dir: str, key: str, key_path: str) needs
     let _ = compat_exchange(port, key, "setUploadLimit", "hashes=$key_hash&limit=65536", 200)?
     let state = compat_exchange(port, key, "uploadLimit?hashes=${tree.digest}", "", 200)?
     if state != "{\"${tree.digest}\":65536}" || artery.job_rates(root, id)?.upload != 65536 { fail artery.Invalid {} }
-    if std.sys.Fs.list(std.path.join(root, "audit"))?.len() != 1 { fail artery.Invalid {} }
+    let toggle = "toggleSequentialDownload"
+    let full = tree.digest.clone()
+    let _ = compat_exchange(port, key, toggle, "hashes=$hidden_key", 400)?
+    if !compat_exchange(port, key, toggle, "hashes=$key_hash", 200)?.is_empty() { fail artery.Invalid {} }
+    let saved = storage_command(bt, ["queue", root.clone(), "selection", id.clone()])?
+    if saved.trim() != "sequential" { fail artery.Invalid {} }
+    {
+        let first = compat_send(port, key, toggle, "hashes=$id")?
+        defer std.sys.Net.close_quiet(move first)
+        let second = compat_send(port, key, toggle, "hashes=$full")?
+        defer std.sys.Net.close_quiet(move second)
+        if !compat_reply(first, key, 200)?.is_empty() || !compat_reply(second, key, 200)?.is_empty() { fail artery.Invalid {} }
+    }
+    let info = compat_exchange(port, key, "info?hashes=$key_hash", "", 200)?
+    if !info.contains("\"seq_dl\":true") || artery.selection(root, hidden)? != "rarest" { fail artery.Invalid {} }
+    if std.sys.Fs.list(std.path.join(root, "audit"))?.len() != 4 { fail artery.Invalid {} }
     private_stop(mut service, root)?
+    let next = storage_port()?
+    let readonly = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$next", key_path.clone(), "--compat"], "$root-readonly.log")?
+    defer std.sys.IoChild.abort(move readonly)
+    private_wait_listener(next)?
+    let _ = compat_exchange(next, key, toggle, "hashes=$full", 403)?
+    let persisted = compat_exchange(next, key, "info?hashes=$full", "", 200)?
+    if !persisted.contains("\"seq_dl\":true") { fail artery.Invalid {} }
+    private_stop(mut readonly, root)?
+    std.sys.Stdio.write_out("WebUI toggled one saved picker through hybrid short, full v1 and full v2 IDs. Two concurrent requests restored the starting mode. CLI and restart confirmed persistence. Private and read-only requests were refused.\n")?
     std.sys.Stdio.write_out("WebUI hybrid and full IDs selected the same job. A private v2 prefix remained hidden and read-only.\n")?
 }
 
@@ -138,7 +172,7 @@ priv fn management_fixture(bt: str, daemon: str, program: str, dir: str) needs {
         if std.sys.Fs.list(std.path.join(root, "audit"))?.len() != 3 || artery.status(root, id)?.phase != "paused" { fail artery.Invalid {} }
         private_stop(mut worker, root)?
     }
-    management_aliases(daemon, dir, key, key_path)?
+    management_aliases(bt, daemon, dir, key, key_path)?
     management_pieces(bt, daemon, dir, key, key_path)?
     std.sys.Stdio.write_out("CLI, Web API and MCP shared one paused job across restart. Three authorized requests logged, invalid key and read-only writes rejected.\n")?
 }

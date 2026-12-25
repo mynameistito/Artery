@@ -80,6 +80,8 @@ The [short commands](docs/cli.md) take `--queue ABSOLUTE_PATH` or `ARTERY_QUEUE`
 
 The default picker takes the rarest available piece within each priority tier. To prefer earlier pieces instead, use `bt queue jobs selection ID sequential` before starting or resuming. Use `rarest` to switch back or omit the mode to inspect it. Concurrent peers can still finish pieces out of order.
 
+The [authenticated WebUI compatibility route](docs/API.md#optional-qbittorrent-compatibility) can also toggle the saved order for one visible job.
+
 Choose the job's source at admission. [Public tracked jobs](docs/protocol/queue-trackers.md) require one to eight approved URLs. [Private jobs](docs/protocol/private-queue.md) require `bt queue jobs add-private TORRENT APPROVED_URL` with one exact embedded tracker. They remain local to CLI control. Direct public jobs can use [queued uTP](docs/protocol/utp-queue.md) or, for a controlled TCP route, a [loopback SOCKS5 proxy](docs/protocol/peer-proxy.md). To let other peers on an approved host suggest TCP ports, use [`bt queue jobs add-pex TORRENT_OR_MAGNET TCP_PEERS`](docs/protocol/discovery.md#queued-peer-exchange). This can disclose other connected addresses.
 
 Put `--interface INDEX LOCAL_IP` first on a CLI or daemon invocation to bind outgoing sockets to a specific interface and local address. [Interface selection](docs/protocol/interface-binding.md) requires numeric destinations and applies to that process.

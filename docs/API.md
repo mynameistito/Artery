@@ -47,6 +47,7 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 | POST torrents/delete | Requires one hashes value and explicit deleteFiles=false. Retains the entire job directory |
 | POST torrents/setCategory, addTags, removeTags | One hashes value, plus category or tags respectively |
 | POST torrents/filePrio | hash, pipe-separated id indices and priority. Values 0 and 1 are skip and normal. Both 6 and 7 map to high, reported as 6 |
+| POST torrents/toggleSequentialDownload | Exactly one visible `hashes` value. Flips saved piece order and returns an empty HTTP 200 |
 
 `info` filters public jobs first. `private=true` always returns an empty array. Filters include all, downloading, seeding, completed, stopped, paused, checking, errored, stalled_uploading and stalled_downloading. A blank tag or category selects jobs without one. A negative offset counts from the end of the ordered results, clamped to the start. Offset accepts signed 32-bit values. Limit zero returns all remaining matches within the response budget. Boolean values accept true, false, 1 or 0.
 
@@ -57,6 +58,8 @@ POST requires control permission and `application/x-www-form-urlencoded` with up
 The [pinned qBittorrent controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1574-L1633) accepts bulk writes. Artery requires one ID per write. It rejects an entire limit query if any ID is unknown, private or pending removal. `info` and `sync/maindata` include the saved `seq_dl`, `dl_limit` and `up_limit` values. Unlimited caps are zero in those views and −1 in `properties`. A committed removal hides the row immediately. The worker still announces the final removal in the event stream.
 
 Tag names retain their saved spelling. A tag disappears when its last visible torrent loses it or is removed. The [pinned qBittorrent endpoint](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1992-L1998) reads a session-wide registry that can also contain unassigned tags.
+
+The [sequential toggle](adr/0055-webui-sequential-download.md) updates the preference shown by `seq_dl`. The worker uses it on the next start or resume. Two successful toggles restore the previous mode. Read `seq_dl` after an uncertain response before deciding whether to toggle again.
 
 ### Piece observations
 
