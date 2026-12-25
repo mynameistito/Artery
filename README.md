@@ -128,6 +128,8 @@ To share completed queue jobs on loopback while downloading, run `arteryd queue 
 
 Append `--announce-seeds` before any API flags to keep up to four completed [public tracker jobs](docs/protocol/queue-trackers.md) registered. For example, `arteryd queue jobs 2 51381 1000 524288 --announce-seeds` advertises each verified seed until its ratio is reached, the job changes, or the daemon stops. `bt queue jobs tracker-status ID` reports the session phase and acknowledged events.
 
+Append `--utp-seeds` to reserve one of the four upload slots for [uTP](docs/protocol/utp-queue.md). The TCP and UDP listeners share the same address, port, IP filter and upload budget. `arteryd queue jobs 2 51381 2000 524288 --utp-seeds --announce-seeds` keeps public tracker registrations active and accepts uTP peers.
+
 A bare port binds to IPv4 loopback. You can specify a numeric listener such as `[::1]:51381` instead. An external address can expose all eligible completed public jobs to anyone with the torrent identifier. The management address is independent. IPv6 listeners require the inbound IP filter to be disabled. The outbound `--interface` policy restricts listeners to loopback.
 
 Read saved totals with `bt queue jobs uploaded ID` or `bt queue jobs stats`. The desktop displays the ratio to currently verified bytes. Statistics update after disconnect. After a crash the cap can include reserved bytes absent from the displayed total.

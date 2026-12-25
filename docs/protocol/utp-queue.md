@@ -1,4 +1,4 @@
-# Persistent uTP downloads
+# Queued uTP downloads and seeding
 
 Use a private queue directory, a non-private torrent and an explicit numeric peer running a uTP seed. In the first terminal, start the seed with its verified image.
 
@@ -17,15 +17,26 @@ arteryd queue jobs
 
 Run `bt queue jobs transport $id` to see the saved mode. New jobs and older records without a transport field use TCP. `bt queue jobs transport $id tcp` switches back. A change saves the mode and a new revision in one update. A paused job stays paused. An active job stops its current transfer and runs the new revision when scheduled.
 
-The job uses its saved protocol for all configured peers and retries. It does not try TCP if uTP fails or try uTP if TCP fails. A bare port means IPv4 loopback. IPv6 loopback takes the form `[::1]:51378`. A uTP queue job opens only outgoing sessions to its saved numeric peer addresses. The daemon's optional sharing listener uses TCP.
+The job uses its saved protocol for all configured peers and retries. It does not try TCP if uTP fails or try uTP if TCP fails. A bare port means IPv4 loopback. IPv6 loopback takes the form `[::1]:51378`. A uTP download contacts only its saved numeric peer addresses. Incoming uTP connections require the separate sharing option below.
 
 Use `bt queue jobs pause $id` and `bt queue jobs resume $id` to pause and resume. Use `bt queue jobs stop` for daemon shutdown. Resume verifies existing pieces or uses the queue's authenticated checkpoint when enabled. The normal storage policy, selection, priorities, download limit and `live` sampling apply. Each uTP peer owns at most one piece and requests one block at a time. When the peer disconnects, an incomplete piece is fetched again from an eligible peer or on retry.
 
-Import a queue deny list with `bt queue jobs filter-import RULES` while the daemon is stopped. The daemon applies the filter to uTP and TCP peer candidates before opening download sockets. Standalone transfers accept the same rules with `bt --ip-filter RULES utp-get TORRENT NEW_IMAGE PEER` and `bt --ip-filter RULES utp-seed TORRENT IMAGE BIND_ADDRESS`. The seed ignores blocked numeric IPv4 and IPv6 sources before replying to their SYN. Both standalone commands and the queue reject private torrents.
+Import a queue deny list with `bt queue jobs filter-import RULES` while the daemon is stopped. The daemon applies the filter to uTP and TCP peer candidates before opening download sockets. Standalone transfers accept the same rules with `bt --ip-filter RULES utp-get TORRENT NEW_IMAGE PEER` and `bt --ip-filter RULES utp-seed TORRENT IMAGE BIND_ADDRESS`. The seed ignores blocked numeric IPv4 and IPv6 sources before replying to their SYN. These uTP modes exclude private torrents.
 
 See [uTP transfers](utp.md) for the BEP 29 transport limits.
 
+## Serving completed jobs
+
+Run `arteryd queue jobs 2 51378 2000 524288 --utp-seeds` to share completed public jobs on TCP and UDP at 127.0.0.1 port 51378. Use `[::1]:51378` to serve IPv6 loopback. Both binds must succeed. The daemon keeps three TCP slots and one uTP slot with a common 512 KiB/s upload limit and a per-job ratio cap of 2.000 in this example. Omit `--utp-seeds` for four TCP slots. You can combine it with `--announce-seeds` before the API flags.
+
+One worker reads the UDP socket and accepts one peer at a time. A new peer may need to retry while that slot is busy. The daemon checks the source against the IP filter before replying to a SYN. It then uses the same job and file checks as for TCP. A known info hash grants access to an eligible image. Use an address and network you trust.
+
+The upload sample includes `transport` as `tcp` or `utp`. uTP records a payload frame when it is acknowledged. Rate and ratio limits count padding sent on the wire, including implicit zeros requested for a final v2 block. A ratio of exactly 1.000 can therefore be too small for one full copy. The daemon retains charges for a send that might have been partially delivered.
+
 ## Verified coverage
+
+- The `queue-sharing` fixture exercises a failed bind, concurrent TCP and uTP copies, live transport samples, a shared rate cap, persistent ratio accounting, shutdown during an incomplete handshake, IPv6 hybrid magnet download and rejection of filtered SYN packets.
+- On Ubuntu 26.04 under WSL2, qBittorrent-nox 5.1.4 received v1, hybrid and v2 torrents over uTP. Transmission 4.1.1 received v1. Every 1,680,021-byte file matched with `cmp`, SHA-256 and `bt recheck`. The v2-only qBittorrent transfer requested 1,687,552 bytes including implicit padding. All clients ran in disposable Linux namespaces with a single loopback interface. Transmission initially stalled at zero peers with 127.0.0.1. Two documentation addresses and a local-only route on that same interface allowed it to select a source.
 
 - On Windows 11 Pro x64 with Blood 0.0.22, separate Artery CLI and daemon processes transferred a 1,048,589-byte v1 image over IPv6 loopback. The daemon paused after verifying 262,144 bytes, stopped, and rebuilt the missing status snapshot on restart. The resumed seed supplied the remaining 786,445 bytes. `bt recheck` and a direct byte comparison passed. The source and destination SHA-256 was `d264589da51ba56480c425581dcb137647bac2fb60dc922f046cb3b324876a51`.
 - On IPv4 loopback, the daemon reached the configured storage ceiling before dialing, then downloaded the two selected v2 files after that ceiling was cleared. It fetched the high-priority piece first. Both exported files matched the fixture, and the seed reported 524,288 bytes sent.

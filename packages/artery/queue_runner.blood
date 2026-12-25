@@ -227,38 +227,52 @@ pub fn release_queue(move lease: QueueLease) needs { std.sys.Fs } {
 
 pub fn run_locked(lease: QueueLease, slots: u64, sharing: Sharing) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress, CompletionPlatform } fails { Invalid, std.sys.IoError } {
     let root = lease.root
-    if ((sharing.announce || sharing.bind.is_some()) && sharing.port == 0) || slots == 0 || slots > 4 || sharing.ratio_milli > 1000000 || (sharing.port != 0 && sharing.port < 1024) { fail Invalid {} }
+    if ((sharing.announce || sharing.utp || sharing.bind.is_some()) && sharing.port == 0) || slots == 0 || slots > 4 || sharing.ratio_milli > 1000000 || (sharing.port != 0 && sharing.port < 1024) { fail Invalid {} }
     let _ = rate_limit("${sharing.limit}")?
     let filter = queue_filter(root)?
-    start_activity(root)?
     let state = queue_scheduler(root, slots)
     state.announce_port = sharing.port
     state.seeds.enabled = sharing.announce
     if sharing.port != 0 { restore_shares(root, mut state)? }
     let schedule = std.sync.Mutex.new(move state)
     defer { let _ = std.sync.Mutex.into_inner(move schedule) }
-    note_event(root, schedule, QueueEvent { phase: "started" })
     if sharing.port == 0 {
+        queue_started(root, schedule)?
         if !run_lanes(root, schedule, slots, filter) { fail Invalid {} }
     } else {
-        let listener = std.sys.Net.listen(share_address(sharing, filter)?, std.sys.ListenOptions { backlog: 4 })?
+        let address = share_address(sharing, filter)?
+        let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
-        let ok = scope {
-            let task = fork {
-                let served: Option<()> = try share_loop(root, listener, sharing, schedule, filter)
-                if served.is_none() { schedule.with { mut s => s.stopping = true } }
-                served.is_some()
-            }
-            let downloads = if sharing.announce {
-                run_with_announcements(root, schedule, slots, filter, sharing)
-            } else { run_lanes(root, schedule, slots, filter) }
-            schedule.with { mut s => s.stopping = true }
-            std.tasks.Task.join_ok(move task) && downloads
-        }
+        let ok = if sharing.utp {
+            let udp = std.sys.bind_udp(address)?
+            defer std.sys.Net.close_quiet(move udp)
+            run_sharing(root, schedule, slots, filter, sharing, listener, udp)?
+        } else { run_sharing(root, schedule, slots, filter, sharing, listener, listener)? }
         if !ok { fail Invalid {} }
     }
     let marker = std.path.join(root, "stop")
     if read_record(marker)? != "" { fail Invalid {} }
     std.sys.Fs.remove(marker)?
     note_event(root, schedule, QueueEvent { phase: "stopped" })
+}
+
+priv fn queue_started(root: str, schedule: std.sync.Mutex<Scheduler>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    start_activity(root)?
+    note_event(root, schedule, QueueEvent { phase: "started" })
+}
+
+priv fn run_sharing(root: str, schedule: std.sync.Mutex<Scheduler>, slots: u64, filter: IpFilter, sharing: Sharing, listener: std.os.Fd, fourth: std.os.Fd) -> bool needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    queue_started(root, schedule)?
+    scope {
+        let task = fork {
+            let served: Option<()> = try share_loop(root, listener, fourth, sharing, schedule, filter)
+            if served.is_none() { schedule.with { mut s => s.stopping = true } }
+            served.is_some()
+        }
+        let downloads = if sharing.announce {
+            run_with_announcements(root, schedule, slots, filter, sharing)
+        } else { run_lanes(root, schedule, slots, filter) }
+        schedule.with { mut s => s.stopping = true }
+        std.tasks.Task.join_ok(move task) && downloads
+    }
 }

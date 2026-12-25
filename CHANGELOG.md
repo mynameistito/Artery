@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added `--utp-seeds` for incoming daemon transfers. TCP and uTP share rate and ratio limits. The desktop and API show each sampled upload's transport. Failed listener binds no longer report a successful queue start.
+
 - Added opt-in daemon tracker announcements after verified completion. The peer keeps its identity through handoff and closes the session on pause, quota exhaustion or a clean stop.
 
 - Added explicit IPv4 and IPv6 listener selection for daemon uploads. Ports without an address retain the IPv4 loopback default.

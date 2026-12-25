@@ -1,0 +1,53 @@
+namespace artery
+
+priv layer SeedUtpWait(schedule: view std.sync.Mutex<Scheduler>): UtpWait {
+    fn until(now: u64, deadline: u64) -> u64 fails { Invalid } {
+        if schedule.with({ mut s => s.stopping }) { fail Invalid {} }
+        std.num.min(deadline, now + 100000000)
+    }
+}
+
+priv fn utp_share_connection(root: str, fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut state: UtpState, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    errdefer utp_abort(fd, peer, state)
+    let other = utp_read_hello(fd, peer, mut poll, mut state)?
+    let target = share_target(root, other, settings, schedule)?
+    let file = share_file(target.path, target.torrent)?
+    defer std.sys.close_quiet(move file)
+    let rate_slot = attach_upload_rate(budget, target.path)?
+    defer detach_upload_rate(budget, rate_slot)
+    let (hello, negotiated) = seed_response(target.torrent, other, target.local, false)?
+    utp_write(fd, peer, mut poll, mut state, hello, false)?
+    let ipv4: Option<u32> = match peer {
+        .V4 { ip, .. } => .Some(ip.bits()),
+        .V6 { .. } => .None,
+    }
+    let policy = SharePolicy {
+        root: root.clone(), path: target.path.clone(), revision: target.revision, limit: settings.limit,
+        rate_slot, lane, maximum: target.maximum, ipv4, utp: true
+    }
+    attach_sender(budget, target.id, policy, negotiated)
+    defer detach_sender(budget, lane)
+    let ticket = UploadTicket {}
+    defer finish_upload(budget, target.path, ticket)
+    let _ = utp_upload(fd, peer, mut poll, mut state, target.torrent, file, negotiated, policy, budget, mut ticket)?
+}
+
+// A single owner reads the socket. Unrelated addresses and IDs cannot enter its stream.
+priv fn utp_share_lane(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _closed: Option<()> = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let seq = utp_nonce()?
+    while !schedule.with({ mut s => s.stopping }) && !std.sys.Fs.exists(std.path.join(root, "stop"))? {
+        let (peer, state) = utp_accept(fd, mut poll, seq, filter, std.sys.Clock.now() + 250000000) catch {
+            Invalid {} => continue
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNRESET || code == std.os.ECONNABORTED => continue
+            _ => ?
+        }
+        provide { SeedUtpWait(schedule) } {
+            let _served: Option<()> = try utp_share_connection(root, fd, peer, mut poll, mut state, settings, schedule, budget, lane)
+        }
+        if budget.with({ mut pool => pool.failed }) { fail Invalid {} }
+        seq = utp_nonce()?
+    }
+}

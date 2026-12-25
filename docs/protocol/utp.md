@@ -20,4 +20,4 @@ The BEP 29 version 1 transport carries BitTorrent handshakes, bitfields and bloc
 
 ## Limits
 
-The standalone commands use one connection, request one block at a time and negotiate baseline peer-wire messages. Swarms, resume, magnets, discovery and the queue remain separate. The transport uses a fixed maximum outgoing payload of 1,200 bytes and a capped congestion window. Adaptive MTU and zero-window probing are unimplemented. WAN fairness and long-haul behavior remain unverified.
+Standalone downloads use one connection and request one block at a time. See [metadata exchange](utp-metadata.md) and [daemon support](utp-queue.md) for magnets, resume and seeding. The transport starts at a maximum outgoing payload of 1,200 bytes and caps the congestion window. It supports [zero-window probes and size reduction](utp-flow.md). Active MTU discovery, WAN fairness and long-haul behavior remain unverified.

@@ -2,8 +2,8 @@
 
 | Platform | Compiler | Engine and networking | Native UI | Packaging and tests |
 | --- | --- | --- | --- | --- |
-| Windows 11 Pro x64, Ryzen 7 7700 | 0.0.22 executed | TCP, uTP, IPv4/IPv6 discovery, HTTP and UDP trackers, SHA-1/256, local queue | D3D12 host, queue controls and offscreen readback. See [Windows picker evidence](docs/compatibility/native-windows.md) | Seven development executables, 272 tests and local process fixtures passed at d8a1bdd. Portable test package, no installer |
-| Ubuntu 26.04 x64 under WSL2 | 0.0.22 executed with Clang 21.1.8 | TCP and uTP with Transmission, DHT, IPv6 tracking, local hybrid transfers | X11 and offscreen views verified with Mesa software Vulkan | Headless builds and [migration fixture](docs/compatibility/qbittorrent-migration.md). 272 tests and local process fixtures passed at d8a1bdd |
+| Windows 11 Pro x64, Ryzen 7 7700 | 0.0.22 executed | TCP, uTP, IPv4/IPv6 discovery, HTTP and UDP trackers, SHA-1/256, local queue | D3D12 host, queue controls and offscreen readback. See [Windows picker evidence](docs/compatibility/native-windows.md) | Seven development executables, 299 tests and local process fixtures passed at b7731c1. Portable test package, no installer |
+| Ubuntu 26.04 x64 under WSL2 | 0.0.22 executed with Clang 21.1.8 | TCP and uTP with Transmission, DHT, IPv6 tracking, local hybrid transfers | X11 and offscreen views verified with Mesa software Vulkan | Headless builds and [migration fixture](docs/compatibility/qbittorrent-migration.md). 299 tests and local process fixtures passed at b7731c1 |
 | macOS ARM64 | Release available | Unverified | Unverified | Unverified |
 | [Linux ARM64](docs/compatibility/linux-arm64.md) | 0.0.22 compiled on x86-64 and under QEMU | Emulated TCP CLI transfers and queued hybrid download | Cross-build blocked on a header | 14 focused native tests passed under QEMU. Full suite timed out after 900 seconds. No hardware or installer verification |
 | Windows ARM64 | Experimental cross target | Unverified | Unverified | Unverified |
@@ -11,6 +11,8 @@
 Scoped tasks, VM property tests, MemFs, temporary files, offset I/O, exclusive creation, sync and polling ran. A 4,294,967,301-byte boundary probe verified separate writes at zero and 4 GiB minus three bytes on both hosts. The Linux file used 12 KiB on disk. This does not measure sustained large-file throughput. The upstream C callback example passed on Windows. [Dual-stack multicast discovery](docs/protocol/discovery.md) passed in an isolated Linux namespace. The native Winsock membership adapter builds on Windows x64 and still needs live delivery tests. The CLI uses first-party directory handles and the UI uses Blood's native platform bindings.
 
 [Continued queue seeding](docs/protocol/queue-trackers.md) passed the HTTP loopback process fixture on Windows x64 and Linux x64 under WSL2. Public tracker deployments and continued HTTPS announces remain unverified.
+
+At `b7731c1` both x64 platforms passed 299 workspace tests and 256 VM parser cases. The Windows run built seven development executables, exercised the hidden picker, and passed the independent process suite. The WSL2 run passed the Linux process suite including isolated IPv4 and IPv6 multicast. The Linux source scan covered 409 tracked files.
 
 ## Linux desktop
 

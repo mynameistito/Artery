@@ -76,7 +76,7 @@ Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.
 | live | id | Current participating download peers, advertised selected pieces, verified bytes per second and up to 16 bands in physical piece order, or null |
 | events | Optional after integer | Up to 128 newer phase changes, cursor and reset flag. Refresh the queue when reset is true |
 | uploaded | id | Persisted upload bytes as an integer. Defaults to zero for jobs without a saved counter |
-| uploads | id | Up to four sampled TCP connections serving this job, or an empty array |
+| uploads | id | Up to four sampled incoming connections with `transport` set to `tcp` or `utp`, or an empty array |
 | trackers | id | Redacted metadata tracker tiers and private flag |
 | tracker_status | id | For approved public tracker jobs, the revision, approval count and latest announce counters without addresses or URLs |
 | transport | id | Configured peer download transport |
