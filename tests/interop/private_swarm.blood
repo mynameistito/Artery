@@ -1,9 +1,12 @@
 namespace interop
 
 // The isolated fixture hands out one controlled seed, only after its own announce.
-@derive(Copy, std.Json)
+@derive(std.Json)
 priv struct SwarmReport {
     registered: u64 = 0
+    started: u64 = 0
+    scrapes: u64 = 0
+    rejected: u64 = 0
     referred: u64 = 0
     completed: u64 = 0
     seed_stopped: u64 = 0
@@ -12,12 +15,21 @@ priv struct SwarmReport {
     received: u64 = 0
 }
 
+@derive(Copy)
+priv struct SwarmCounts {
+    seed: bool = false
+    receiver: bool = false
+    finished: bool = false
+    completed: u32 = 0
+}
+
 priv struct PrivateSwarm {
     seed: u16
     alias: bool
     primary: str
     secondary: str
-    active: Vec<str> = []
+    first: SwarmCounts = SwarmCounts {}
+    other: SwarmCounts = SwarmCounts {}
     report: SwarmReport = SwarmReport {}
 }
 
@@ -35,38 +47,71 @@ priv fn knows_cookie(tickets: Vec<TrackerTicket>, source: std.sys.SocketAddr, co
     false
 }
 
+priv fn swarm_counts(state: PrivateSwarm, wire: str) -> SwarmCounts fails { artery.Invalid } {
+    if wire == state.primary { return state.first }
+    if !state.secondary.is_empty() && wire == state.secondary { return state.other }
+    fail artery.Invalid {}
+}
+
+priv fn append_counts(mut reply: std.bytes.Bytes, counts: SwarmCounts, scrape: bool) {
+    let seeds: u32 = if counts.seed { 1 } else { 0 }
+    if counts.receiver && counts.finished { seeds += 1 }
+    let active: u32 = if counts.receiver && !counts.finished { 1 } else { 0 }
+    if scrape {
+        reply.push_u32_be(seeds)
+        reply.push_u32_be(counts.completed)
+        reply.push_u32_be(active)
+    } else {
+        reply.push_u32_be(10)
+        reply.push_u32_be(active)
+        reply.push_u32_be(seeds)
+    }
+}
+
+priv fn swarm_scrape(mut state: PrivateSwarm, data: [u8]) -> std.bytes.Bytes fails { artery.Invalid } {
+    if data.len() != 36 && data.len() != 56 { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(data[8..16])
+    for i in 0..((data.len() - 16) / 20) {
+        let offset = 16 + i * 20
+        let counts = swarm_counts(state, std.enc.hex_str(data[offset..offset + 20]))?
+        append_counts(mut reply, counts, true)
+    }
+    state.report.scrapes += 1
+    reply
+}
+
 priv fn swarm_announce(mut state: PrivateSwarm, data: [u8]) -> std.bytes.Bytes fails { artery.Invalid } {
     if data.len() < 98 || data.len() > 1200 || std.bytes.load_u32_be(data, 8) != 1 { fail artery.Invalid {} }
     let wire = std.enc.hex_str(data[16..36])
-    if wire != state.primary && wire != state.secondary { fail artery.Invalid {} }
+    let counts = swarm_counts(state, wire)?
     let event = std.bytes.load_u32_be(data, 80)
     let port = std.bytes.load_u16_be(data, 96)
     if port < 1024 || event > 3 { fail artery.Invalid {} }
     let left = std.bytes.load_u64_be(data, 64)
     let seed = port == state.seed
     if seed {
-        if event == 3 || left != 0 {
-            if event == 3 { state.report.seed_stopped += 1 }
-            for i in 0..state.active.len() {
-                if state.active[i] == wire { let _ = try state.active.remove(i); break }
-            }
-        } else if !state.active.contains(wire) {
-            state.active.push(wire.clone())
-            if wire == state.primary { state.report.registered += 1 }
-        }
+        if event == 3 { state.report.seed_stopped += 1 }
+        let available = event != 3 && left == 0
+        if available && !counts.seed && wire == state.primary { state.report.registered += 1 }
+        counts.seed = available
         state.report.seed_sent = std.num.max(state.report.seed_sent, std.bytes.load_u64_be(data, 72))
     } else {
         if event == 3 { state.report.client_stopped += 1 }
-        if event == 1 && left == 0 { state.report.completed += 1 }
+        if event == 2 { state.report.started += 1 }
+        if event == 1 && left == 0 && !counts.finished {
+            counts.completed += 1
+            state.report.completed += 1
+        }
+        counts.receiver = event != 3
+        counts.finished = left == 0
         state.report.received = std.num.max(state.report.received, std.bytes.load_u64_be(data, 56))
     }
-    let active = state.active.contains(wire)
+    if wire == state.primary { state.first = counts } else { state.other = counts }
     let reply = std.bytes.Bytes.new()
     reply.push_bytes(data[8..16])
-    reply.push_u32_be(10)
-    reply.push_u32_be(if !seed && left > 0 && event != 3 { 1 } else { 0 })
-    reply.push_u32_be(if active { 1 } else { 0 })
-    if !seed && active && left > 0 && event != 3 && std.bytes.load_u32_be(data, 92) != 0 {
+    append_counts(mut reply, counts, false)
+    if !seed && counts.seed && left > 0 && event != 3 && std.bytes.load_u32_be(data, 92) != 0 {
         reply.push_u32_be(if state.alias { 0xc0000214 } else { 0x7f000001 })
         reply.push_u16_be(state.seed)
         state.report.referred += 1
@@ -88,7 +133,9 @@ priv fn swarm_response(mut state: PrivateSwarm, mut tickets: Vec<TrackerTicket>,
         reply.push_bytes(random)
         return reply
     }
-    if action != 1 || !knows_cookie(tickets, source, cookie, now) { fail artery.Invalid {} }
+    if !knows_cookie(tickets, source, cookie, now) { fail artery.Invalid {} }
+    if action == 2 { return swarm_scrape(mut state, data)? }
+    if action != 1 { fail artery.Invalid {} }
     swarm_announce(mut state, data)?
 }
 
@@ -127,7 +174,11 @@ priv fn private_swarm(meta: str, dir: str, seed: str, mode: str) needs { std.sys
         let src = std.sys.Net.recv_from(fd, mut packet, 1201)?
         received += 1
         let response: Option<std.bytes.Bytes> = try swarm_response(mut state, mut tickets, packet, src.addr, std.sys.Clock.now())
-        let .Some(reply) = response else { continue }
+        let .Some(reply) = response else {
+            state.report.rejected += 1
+            std.sys.Fs.write_atomic(report, std.json.encode(state.report))?
+            continue
+        }
         if std.sys.Net.send_to(fd, src.addr, reply)? != reply.len() { fail artery.Invalid {} }
         if reply.len() >= 20 { std.sys.Fs.write_atomic(report, std.json.encode(state.report))? }
     }
