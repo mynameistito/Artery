@@ -15,6 +15,8 @@ Before `blood pkg fetch`, the job builds `tools/distribution/quality.blood` in a
 
 When approving a change, review the diff first. Confirm that package sources, commit and content hashes, capabilities and FFI match the intended boundary. Confirm full commit pins and least-privilege permissions for workflow changes. Stage the reviewed text, compute its digest from the staged blob and update the corresponding `Approval` entry in `tools/distribution/quality.blood`. Add or remove an entry when adding or removing a guarded file. The scanner normalizes CRLF to LF, so give Git blobs LF line endings when refreshing a pin.
 
+The Artery manifest permits `SetFileInformationByHandle` for the [Windows queue reservation boundary](../adr/0056-windows-queue-reservation.md). It uses allocation and EOF information classes on an existing writable payload handle.
+
 ```sh
 git show :packages/artery/package.blood | sha256sum
 ```
