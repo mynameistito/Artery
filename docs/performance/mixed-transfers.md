@@ -17,9 +17,9 @@ TMPDIR=/dev/shm taskset -c "$cpus" timeout -k 5 260s \
 
 The runner accepts one to five samples per client and alternates which client goes first. It checks namespace isolation and requires `/dev/shm` to be tmpfs. The mount namespace discards the private tmpfs on exit. Each client process receives a fresh HOME and XDG configuration, data, cache and runtime paths. The payloads are distinct deterministic 8,388,621-byte files, written before the samples. Seeds are checked before timing and each destination starts empty. This is a warmed tmpfs workload. Kernel caches are left in their normal state.
 
-The qBittorrent session settles for two seconds after both torrents are loaded. The clock starts just before the reference receiver is resumed, followed immediately by the timed client's download activation. The clock records completion of each direction separately. On a 50 ms polling loop the reference queue reports upload completion, and the timed client reports download completion through its queue or WebUI. The runner requires two observations in which both jobs are partially complete and both byte counts increase between observations. After timing, both destination images must match every source byte. Missing overlap, timeouts, shutdown failures and byte mismatches fail the run.
+The qBittorrent session settles for two seconds after both torrents are loaded. The clock starts just before the reference receiver is resumed, followed immediately by the timed client's download activation. The clock records completion of each direction separately. On a 50 ms polling loop the reference queue reports upload completion, and the timed client reports download completion through its queue or WebUI. The runner requires two observations in which both jobs are partially complete and both byte counts increase between observations. After timing, both destination images must match every source byte. Missing evidence of joint partial progress, timeouts, shutdown failures and byte mismatches fail the run.
 
-The `fixture` rows give the v1 info hash, SHA-256 and byte count in upload then download order. Each `mixed` row contains sample, timed client, verified bytes per direction, upload elapsed ns, download elapsed ns, timed client user plus system CPU ticks, and timed client resident KiB at the end of the last direction. CPU time excludes the reference process and polling commands. Divide ticks by the reported `CLK_TCK` to get CPU seconds. Elapsed time includes scheduling, connection setup and status polling. The test measures a paced loopback workload with two jobs and two connections. It cannot establish peak throughput or performance with internet peers or disk-backed payloads.
+The `fixture` rows give the v1 info hash, SHA-256 and byte count in upload then download order. Each `mixed` row contains sample, timed client, verified bytes per direction, upload elapsed ns, download elapsed ns, timed client user plus system CPU ticks, and one timed-client resident memory sample in KiB after completion. CPU ticks cover activation of both jobs through observed completion of both directions. RSS is a single sample taken after the CPU end reading. Both completion observations use the same polling loop with a 50 ms sleep plus status-query time. Sequential counter reads and status publication delays leave simultaneous TCP payload activity unverified. CPU time excludes the reference process and polling commands. Divide ticks by the reported `CLK_TCK` to get CPU seconds. Elapsed time includes scheduling, connection setup and status polling. The test measures a paced loopback workload with two jobs and two connections. It cannot establish peak throughput or performance with internet peers or disk-backed payloads.
 
 ## Local binaries
 
@@ -44,7 +44,7 @@ The two fixtures each contain 33 pieces, with 32 full 256 KiB pieces and a 13-by
 
 ## Recorded samples
 
-On 25 December 2026 two runs of three samples per client showed overlapping progress in all twelve samples. All 24 destination files matched their source byte for byte. The table records the second run. The harness, reference daemon and timed client inherited affinity to CPUs 12 and 14 on separate physical cores. Process snapshots before and after the run showed other Blood compilation on the shared WSL2 host, including a Clang process last scheduled on CPU 14 in the snapshot taken after the run. `CLK_TCK` was 100.
+On 25 December 2026 two runs of three samples per client showed that both receivers advanced while both jobs remained incomplete in all twelve samples. All 24 destination files matched their source byte for byte. The table records the second run. The harness, reference daemon and timed client inherited affinity to CPUs 12 and 14 on separate physical cores. Process snapshots before and after the run showed other Blood compilation on the shared WSL2 host, including a Clang process last scheduled on CPU 14 in the snapshot taken after the run. `CLK_TCK` was 100.
 
 | Sample | Timed client | Upload elapsed ns | Download elapsed ns | CPU ticks | End RSS KiB |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -56,3 +56,10 @@ On 25 December 2026 two runs of three samples per client showed overlapping prog
 | 3 | qBittorrent | 23,533,560,836 | 10,005,215,509 | 50 | 52,260 |
 
 The Artery queue publishes progress periodically and the qBittorrent path reads progress from WebUI. Completion detection also includes the benchmark's polling interval. No cause was isolated for the timing differences.
+
+A follow-up run checked the deadline again after polling and before accepting either completion. The rebuilt `performance` SHA-256 was `96fe6f5037327dfe2fa4e22d5d119c6f2b06c93540c134c9dd917ba279a8eb0a`. On the same host with the same CPU affinity, both receivers advanced while both jobs remained incomplete in each sample. All four destination files matched their sources byte for byte.
+
+| Timed client | Upload elapsed ns | Download elapsed ns | CPU ticks | End RSS KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Artery | 4,424,844,708 | 4,224,145,944 | 27 | 8,076 |
+| qBittorrent | 23,958,937,169 | 10,006,883,540 | 57 | 52,096 |
