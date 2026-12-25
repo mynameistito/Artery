@@ -135,6 +135,8 @@ Append `--dht-seeds BOOTSTRAP` with an explicit loopback TCP sharing bind to [pu
 
 Append `--utp-seeds` to reserve one of the four upload slots for [uTP](docs/protocol/utp-queue.md). The TCP and UDP listeners share the same address, port, IP filter and upload budget. `arteryd queue jobs 2 51381 2000 524288 --utp-seeds --announce-seeds` keeps public tracker registrations active and accepts uTP peers.
 
+Append `--adaptive-choking` to let more TCP peers wait on an explicit public seed listener while up to four upload. See the [adaptive choking guide](docs/protocol/adaptive-choking.md) for supported torrents and how to reproduce the contention test.
+
 Use `arteryd queue jobs 2 51381 --private-seed APPROVED.torrent` to dedicate the TCP listener to one existing private job. The daemon requires a verified payload and an acknowledged registration with the selected tracker before serving it. Supply the approval again after restart. See [private queue seeding](docs/protocol/private-queue.md#dedicated-private-seed).
 
 A bare port binds to IPv4 loopback. You can specify a numeric listener such as `[::1]:51381` instead. An external address can expose all eligible completed public jobs to anyone with the torrent identifier. The management address is independent. IPv6 listeners require the inbound IP filter to be disabled. The outbound `--interface` policy restricts listeners to loopback.
