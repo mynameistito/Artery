@@ -1,5 +1,7 @@
 # Artery
 
+**Work in progress.** Artery is a native BitTorrent client written in Blood. Development is public. The [feature matrix](FEATURE-PARITY.md) tracks what works today, what has been tested with other clients, and what still needs work.
+
 Experimental native Blood BitTorrent client for controlled transfers. Artery handles v1, v2 and hybrid torrents, magnet metadata, multi-peer transfers and persistent download queues. The [Windows](docs/desktop.md) and [Linux X11](docs/compatibility/linux-ui.md) desktops, CLI, stdio management server and headless daemon share the same on-disk queue. Use synthetic data in a private directory. Read [SECURITY.md](SECURITY.md) and [current limitations](FEATURE-PARITY.md) first.
 
 Artery’s independently written code is available under the [MIT License](LICENSE). See the [source inventory](docs/UPSTREAM.md) and [controlled-test packaging guide](docs/release.md) for dependencies, notices and current release limits.
