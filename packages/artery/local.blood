@@ -27,15 +27,19 @@ priv fn local_message(t: Torrent, port: u16, ipv6: bool) -> str fails { Invalid 
     "BT-SEARCH * HTTP/1.1\r\nHost: ${local_host(ipv6)}\r\nPort: $port\r\nInfohash: ${std.enc.hex_str(t.hash)}\r\n\r\n\r\n"
 }
 
-priv fn announced_port(t: Torrent, text: str, ipv6: bool) -> u16 fails { Invalid } {
-    if t.restricted || text.len() > 1400 || !text.ends_with("\r\n\r\n") { fail Invalid {} }
+priv struct LocalNotice {
+    port: u16
+    hashes: Vec<str>
+}
+
+priv fn local_notice(text: str, ipv6: bool) -> LocalNotice fails { Invalid } {
+    if text.len() > 1400 || !text.ends_with("\r\n\r\n") { fail Invalid {} }
     let lines = text.split("\r\n")
     if lines.len() < 6 || lines.len() > 48 || lines[0] != "BT-SEARCH * HTTP/1.1" { fail Invalid {} }
     let host = false
-    let matched = false
+    let hashes: Vec<str> = []
     let end = false
     let port: u64 = 0
-    let hash = std.enc.hex_str(t.hash)
     for i in 1..lines.len() {
         let line = lines[i]
         if line.is_empty() { end = true; continue }
@@ -52,11 +56,18 @@ priv fn announced_port(t: Torrent, text: str, ipv6: bool) -> u16 fails { Invalid
         } else if lower.starts_with("infohash:") {
             let value = lower[9..lower.len()].trim()
             if value.len() != 40 || !std.enc.is_lower_hex(value) { fail Invalid {} }
-            if value == hash { matched = true }
+            if !hashes.contains(value) { hashes.push(move value) }
         }
     }
-    if !host || !matched || port == 0 { fail Invalid {} }
-    port.to_u16()
+    if !host || hashes.is_empty() || port == 0 { fail Invalid {} }
+    LocalNotice { port: port.to_u16(), hashes: move hashes }
+}
+
+priv fn announced_port(t: Torrent, text: str, ipv6: bool) -> u16 fails { Invalid } {
+    if t.restricted { fail Invalid {} }
+    let notice = local_notice(text, ipv6)?
+    if !notice.hashes.contains(std.enc.hex_str(t.hash)) { fail Invalid {} }
+    notice.port
 }
 
 pub fn local_announce(t: Torrent, address: std.sys.SocketAddr) needs { std.sys.Net } fails { Invalid, std.sys.IoError } {
@@ -88,8 +99,14 @@ pub fn local_refresh(t: Torrent, address: std.sys.SocketAddr, mut last: u64) nee
     }
 }
 
-pub service LocalMembership {
+pub shareable service LocalMembership {
     fn open(index: u32) -> std.os.Fd from {} fails { std.sys.IoError }
+}
+
+pub layer LocalMembership.Disabled: LocalMembership {
+    fn open(_index: u32) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "disabled IPv6 multicast")
+    }
 }
 
 priv fn receiver_v6(text: str) -> std.sys.SocketAddr fails { Invalid } {
@@ -137,25 +154,38 @@ priv fn wait_local(fd: std.os.Fd, t: Torrent, interface: std.sys.SocketAddr) -> 
     fail Invalid {}
 }
 
-pub fn local_peer(t: Torrent, interface_ip: std.sys.Ipv4Addr) -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
-    if t.restricted || !lan_address(interface_ip) { fail Invalid {} }
+priv fn join_local_v4(interface_ip: std.sys.Ipv4Addr) -> std.os.Fd needs { std.sys.Net } fails { Invalid, std.sys.IoError } {
+    if !lan_address(interface_ip) { fail Invalid {} }
     let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(6771))?
-    defer std.sys.Net.close_quiet(move fd)
+    errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.join_multicast_v4(fd, std.sys.Ipv4Addr.from_bits(0xefc0988f), interface_ip)?
     std.sys.Net.set_nonblocking(fd, true)?
-    wait_local(fd, t, std.sys.SocketAddr.v4(interface_ip, 6771))?
+    move fd
 }
 
-pub fn local_peer_v6(t: Torrent, text: str) -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Poll, std.sys.Clock, LocalMembership } fails { Invalid, std.sys.IoError } {
-    if t.restricted { fail Invalid {} }
-    let addr = receiver_v6(text)?
+priv fn join_local_v6(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, LocalMembership } fails { Invalid, std.sys.IoError } {
     let .V6 { scope_id, .. } = addr else { fail Invalid {} }
     {
         let check = std.sys.bind_udp(addr.with_port(0))?
         defer std.sys.Net.close_quiet(move check)
     }
     let fd = LocalMembership.open(scope_id)?
-    defer std.sys.Net.close_quiet(move fd)
+    errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+pub fn local_peer(t: Torrent, interface_ip: std.sys.Ipv4Addr) -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    if t.restricted { fail Invalid {} }
+    let fd = join_local_v4(interface_ip)?
+    defer std.sys.Net.close_quiet(move fd)
+    wait_local(fd, t, std.sys.SocketAddr.v4(interface_ip, 6771))?
+}
+
+pub fn local_peer_v6(t: Torrent, text: str) -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Poll, std.sys.Clock, LocalMembership } fails { Invalid, std.sys.IoError } {
+    if t.restricted { fail Invalid {} }
+    let addr = receiver_v6(text)?
+    let fd = join_local_v6(addr)?
+    defer std.sys.Net.close_quiet(move fd)
     wait_local(fd, t, addr)?
 }

@@ -13,6 +13,8 @@ The admin package handles RPC authorization, MCP tools, key files and audit reco
 
 A queue worker takes jobs from the bounded [dispatch queue](docs/performance/dispatch.md). A periodic full scan recovers missed changes. Workers share logical allocation promises, accounting for retained payloads before agreeing to grow another image. [Bandwidth policy](docs/protocol/bandwidth.md) combines the current schedule with a job cap. Live upload samples expire separately from settled upload credit.
 
+[Queued local discovery](docs/adr/0039-local-queue.md) keeps waiting wire hashes in the scheduler. Two structured receiver tasks open a membership only when a public job requests one. The receiver checks the group, source and filter and wakes the existing dispatch queue. Waiting jobs release their download slots. The worker validates the revision and torrent again before dialing. A command revision invalidates pending referrals.
+
 With [continued tracker announcements](docs/adr/0031-queue-seed-announces.md) enabled, the scheduler hands the session to a separate worker after verifying the final piece and full image. A fixed set of four workers handles handoffs and cold starts. Each live slot retains its tracker tiers, identity, counters, revision and file stamp. The waiting list contains only deduplicated job IDs. The sharing listener looks up the registered peer ID by job and revision. Its own concurrency and byte limits apply independently.
 
 The [optional uTP upload worker](docs/adr/0032-queue-utp-seeding.md) owns its UDP socket and uses the fourth upload slot. It shares target selection, file validation, peer identity, rate scheduling and durable upload reservations with the TCP workers. Queue activation follows successful listener setup.

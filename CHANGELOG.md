@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added `add-local` for persistent TCP downloads discovered by IPv4 or scoped IPv6 multicast. Waiting jobs share listeners and release download slots. WebUI clients see a stalled download while the job waits for a seed.
+
 - Added peer exchange to the native Add transfer form for public torrents and magnets. The Network tab shows this source and Options hides unsupported transport changes.
 
 - Added `add-pex` for explicit peer exchange in persistent public TCP jobs. Live views identify referred peers and retries start from the approved list.

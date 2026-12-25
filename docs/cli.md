@@ -18,6 +18,7 @@ bt --queue /home/operator/private/jobs status FULL_JOB_ID --json
 | `uploads ID` | List recent incoming TCP and uTP peers with payload bytes sent and current rate. `bt queue ROOT uploads ID` is the JSON equivalent. |
 | `add TORRENT_OR_MAGNET PEERS` | Queue public metadata. Supply one to eight comma-separated numeric peer addresses. A bare port uses IPv4 loopback. For a public magnet, `add MAGNET --dht BOOTSTRAP` authorizes [loopback discovery](protocol/magnet-discovery.md). The command returns the job ID. |
 | `add-dht TORRENT_OR_MAGNET LOOPBACK_BOOTSTRAP` | Save one trusted DHT node for [fresh peer discovery](protocol/dht.md#persistent-queue-jobs) on each TCP or uTP download attempt. No DHT publication. A magnet requires an available TCP metadata peer at admission. |
+| `add-local TORRENT IPV4_OR_IPV6%INDEX` | [Listen for local seeds](protocol/discovery.md#local-queue-jobs) on an explicit trusted interface. Public torrent files only. |
 | `add-pex TORRENT_OR_MAGNET TCP_PEERS` | Enable [peer exchange](protocol/discovery.md#queued-peer-exchange) for a public job. One to eight explicit TCP endpoints. Peers can learn one another’s addresses. |
 | `pause ID`, `resume ID`, `recheck ID` | Publish a request for the next runner pass. |
 | `remove ID` | Request removal from the queue. The job directory and payload are retained. |

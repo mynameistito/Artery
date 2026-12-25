@@ -35,14 +35,29 @@ bt local-get TORRENT NEW_IMAGE IPV4|IPV6%INDEX
 bt local-seed TORRENT IMAGE BIND_ADDRESS
 ```
 
-`local-seed` verifies the image and binds TCP before sending the first announcement. It sends another announcement every five minutes while awaiting or serving one transfer. The receiver listens for up to five minutes and 30 seconds and uses the UDP sender's address plus the announced TCP port. Senders must be on the selected IPv4 interface's `/24`, and the advertised port must be unprivileged. IPv4 announcements use `239.192.152.143:6771`. Blood binds the UDP sender to the selected source address and the operating system chooses the IPv4 multicast route.
+`local-seed` verifies the image and binds TCP before sending the first announcement. It sends another announcement every five minutes while awaiting or serving one transfer. The standalone receiver listens for up to five minutes and 30 seconds and uses the UDP sender's address plus the announced TCP port. Senders must be on the selected IPv4 interface's `/24`, and the advertised port must be unprivileged. IPv4 announcements use `239.192.152.143:6771`. Blood binds the UDP sender to the selected source address and the operating system chooses the IPv4 multicast route.
 
 A scoped IPv6 bind such as `[fe80::1%3]:51378` selects the interface for `[ff15::efc0:988f]:6771`. Pass `fe80::2%3` to a receiver on interface 3 of a second host. Use a local numeric address with its numeric interface index. Loopback, link-local and unique-local senders must match the local `/64`. A link-local source must also match the selected scope. The [IPv6 membership adapter](../adr/0029-ipv6-local-discovery.md) is limited to Windows and Linux. One receiver can hold port 6771 per family. It processes at most 128 datagrams in the listening window.
 
-Build `bt` and `interop` in the current directory on Linux. Set `RUNNER_TEMP` to a writable temporary directory, then run the isolated fixture. It requires a disposable network namespace and refuses to start with any non-loopback interface. The local route on Linux delivers site-local IPv6 multicast to `lo`.
+## Local queue jobs
+
+```text
+bt --queue ROOT --json add-local TORRENT IPV4|IPV6%INDEX
+bt queue ROOT add-local TORRENT IPV4|IPV6%INDEX
+```
+
+Choose one trusted local interface, such as `192.168.1.20` or `fe80::2%3`. The daemon and foreground runner listen only for explicitly selected public torrent files. They do not announce these jobs. A magnet, tracker list, proxy, peer exchange or uTP cannot be combined with this source. An outbound `--interface` restriction prevents a join, including on restart. Socket failures follow normal queue retry limits.
+
+A job in `discovering` waits without a download slot. The WebUI compatibility state is `stalledDL`. The daemon opens at most one receiver per address family. Up to 10,000 interests can share 16 configured interface addresses. With several interfaces of one family, the receiver rotates every 17 seconds and can miss announcements on inactive interfaces. Each open receiver processes up to 128 datagrams per second. Notices are limited to 1,400 bytes and 48 lines. Only the UDP sender and its advertised unprivileged port can become a candidate. Up to eight distinct addresses wait for dispatch per job and expire together 330 seconds after the first accepted notice.
+
+The queue applies its IP filter before scheduling and before dialing. Pause, removal and restart discard these candidate addresses. On restart the daemon restores the interface request for unfinished jobs and waits for a new announcement. A matching prefix and wire identifier do not authenticate a sender. After discovery, transfers use the ordinary TCP verification and queue storage paths.
+
+## Isolated test
+
+Build `bt`, `arteryd` and `interop` in the current directory on Linux. Set `RUNNER_TEMP` to a writable temporary directory, then run the isolated fixture. It requires a disposable network namespace and refuses to start with any non-loopback interface. The local route on Linux delivers site-local IPv6 multicast to `lo`.
 
 ```sh
-export bt="$PWD/bt" interop="$PWD/interop"
+export daemon="$PWD/arteryd" bt="$PWD/bt" interop="$PWD/interop"
 trial=$(mktemp -d "$RUNNER_TEMP/multicast.XXXXXX")
 export trial
 timeout 90 unshare --user --map-root-user --net bash -s <<'ISOLATED'
@@ -57,7 +72,7 @@ ip route
 export HOME="$trial/home" XDG_CONFIG_HOME="$trial/config" XDG_CACHE_HOME="$trial/cache" XDG_DATA_HOME="$trial/data" XDG_RUNTIME_DIR="$trial/runtime"
 mkdir -m700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
 cd "$trial"
-"$interop" multicast "$bt" "$trial/test"
+"$interop" multicast "$bt" "$trial/test" "$daemon"
 ISOLATED
 ```
 
@@ -65,4 +80,4 @@ ISOLATED
 
 On Ubuntu 26.04.1 WSL2 with Blood 0.0.22 (`#22a8a91f`), the independent `ARFIX1` Blood fixture introduced an IPv6 seeder over IPv4 and an IPv4 seeder over IPv6. Each `pex-get` output matched all 131,102 source bytes. An IPv6 `pex-seed` served the same payload to a separate CLI process. The fixture is available as `interop pex TORRENT LOOPBACK_BIND LOOPBACK_TARGET`.
 
-An IPv4 receiver started after the first multicast announcement and downloaded an identical 40-byte file immediately after the five-minute refresh. The dual-stack fixture transferred 540,013 bytes of nonuniform data per family, compared the images byte for byte, rechecked the hybrid torrent and verified membership cleanup in `/proc/net/igmp` and `/proc/net/igmp6`. Windows group delivery and real LAN traffic remain unverified.
+An IPv4 receiver started after the first multicast announcement and downloaded an identical 40-byte file immediately after the five-minute refresh. The dual-stack fixture transferred 540,013 bytes of nonuniform data per family, compared the images byte for byte, rechecked the hybrid torrent and verified membership cleanup in `/proc/net/igmp` and `/proc/net/igmp6`. The queue fixture checked filtered notices and denied membership under a pinned interface in both families. With one download slot and two public jobs on one group, a pure v2 torrent completed first. The restarted foreground runner then recovered the waiting hybrid job and matched all 540,013 bytes. Windows group delivery and real LAN traffic remain unverified.

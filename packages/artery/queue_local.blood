@@ -1,0 +1,144 @@
+namespace artery
+
+priv const LOCAL_PREFIX: str = "local="
+priv const LOCAL_NOTICE_LIFETIME: u64 = 330000000000
+priv const LOCAL_ROTATION: u64 = 17000000000
+
+priv fn local_interface(text: str) -> std.sys.SocketAddr fails { Invalid } {
+    if text.contains(":") { return receiver_v6(text)? }
+    if text.is_empty() || text.len() > 15 { fail Invalid {} }
+    let address = std.sys.Ipv4Addr.parse(text) catch { std.Malformed { .. } => fail Invalid {} }
+    if !lan_address(address) || address.text() != text { fail Invalid {} }
+    std.sys.SocketAddr.v4(address, 6771)
+}
+
+priv fn queued_local(value: str) -> Option<std.sys.SocketAddr> fails { Invalid } {
+    if !value.starts_with(LOCAL_PREFIX) { return .None }
+    .Some(local_interface(value[LOCAL_PREFIX.len()..value.len()])?)
+}
+
+pub fn enqueue_local(root: str, t: Torrent, interface: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if t.restricted { fail Invalid {} }
+    let _ = local_interface(interface)?
+    enqueue_on(root, t, "$LOCAL_PREFIX$interface")?
+}
+
+priv struct LocalInterest {
+    id: str
+    revision: u64
+    interface: std.sys.SocketAddr
+    peers: Vec<std.sys.SocketAddr> = []
+    since: u64 = 0
+    failed: bool = false
+}
+
+@derive(Copy)
+priv struct LocalGroup {
+    address: std.sys.SocketAddr
+    users: u64
+}
+
+priv struct LocalBook {
+    interests: std.BTreeMap<str, LocalInterest> = std.BTreeMap.new()
+    groups: Vec<LocalGroup> = []
+}
+
+priv enum LocalPlan {
+    Waiting
+    Found(Vec<std.sys.SocketAddr>)
+    Unavailable
+}
+
+priv fn forget_local(mut book: LocalBook, id: str) {
+    if book.interests.is_empty() || id.len() < 40 { return }
+    let wire = id[0..40]
+    let .Some(previous) = book.interests.get_cloned(wire) else { return }
+    if previous.id != id { return }
+    let _ = book.interests.remove(wire)
+    for i in 0..book.groups.len() {
+        if book.groups[i].address != previous.interface { continue }
+        if book.groups[i].users == 1 { let _removed: Option<LocalGroup> = try book.groups.remove(i) }
+        else { book.groups[i].users -= 1 }
+        return
+    }
+}
+
+priv fn local_pending(book: LocalBook, job: Job) -> bool {
+    if job.id.len() < 40 { return false }
+    let .Some(entry) = book.interests.get_cloned(job.id[0..40]) else { return false }
+    entry.id == job.id && entry.revision == job.revision && !entry.failed && entry.peers.is_empty()
+}
+
+priv fn request_local(mut book: LocalBook, job: Job, address: std.sys.SocketAddr, now: u64) -> LocalPlan {
+    if job.id.len() < 40 || job.private_tracker.is_some() || job.action != "resume" { return .Unavailable }
+    let wire = job.id[0..40]
+    if book.interests.get_cloned(wire) is .Some(entry) {
+        // A truncated v2 hash must never claim another torrent's invitation.
+        if entry.id != job.id { return .Unavailable }
+        forget_local(mut book, job.id)
+        if entry.revision == job.revision && entry.interface == address {
+            if entry.failed { return .Unavailable }
+            if !entry.peers.is_empty() && now >= entry.since && now - entry.since < LOCAL_NOTICE_LIFETIME {
+                return .Found(move entry.peers)
+            }
+        }
+    }
+    if book.interests.len() >= 10000 { return .Unavailable }
+    let joined = for i in 0..book.groups.len() {
+        if book.groups[i].address == address {
+            book.groups[i].users += 1
+            break true
+        }
+    } else { false }
+    if !joined {
+        if book.groups.len() >= 16 { return .Unavailable }
+        book.groups.push(LocalGroup { address, users: 1 })
+    }
+    book.interests.insert(wire.clone(), LocalInterest { id: job.id.clone(), revision: job.revision, interface: address })
+    .Waiting
+}
+
+priv fn next_local_group(book: LocalBook, ipv6: bool, last: Option<std.sys.SocketAddr>) -> Option<std.sys.SocketAddr> {
+    let first: Option<std.sys.SocketAddr> = .None
+    let choose = last.is_none()
+    for group in book.groups {
+        if group.address.is_v6() != ipv6 { continue }
+        if first.is_none() { first = .Some(group.address) }
+        if choose { return .Some(group.address) }
+        if last == .Some(group.address) { choose = true }
+    }
+    first
+}
+
+priv fn local_group_used(book: LocalBook, address: std.sys.SocketAddr) -> bool {
+    for group in book.groups { if group.address == address { return true } }
+    false
+}
+
+priv fn receive_local(mut s: Scheduler, interface: std.sys.SocketAddr, source: std.sys.SocketAddr, notice: LocalNotice, filter: IpFilter, now: u64) {
+    if s.stopping || !source_matches(interface, source) || notice.port < 1024 { return }
+    let peer = source.with_port(notice.port)
+    if !allowed_dial(filter, peer) { return }
+    for wire in notice.hashes {
+        let .Some(entry) = s.local_peers.interests.get_cloned(wire) else { continue }
+        if entry.interface != interface || entry.failed { continue }
+        if !entry.peers.is_empty() && (now < entry.since || now - entry.since >= LOCAL_NOTICE_LIFETIME) { entry.peers.clear() }
+        if entry.peers.len() >= 8 || entry.peers.contains(peer) { continue }
+        if entry.peers.is_empty() {
+            entry.since = now
+            request_job(mut s, entry.id)
+        }
+        entry.peers.push(peer)
+        s.local_peers.interests.insert(wire.clone(), move entry)
+    }
+}
+
+priv fn failed_local_group(mut s: Scheduler, address: std.sys.SocketAddr) {
+    for wire in s.local_peers.interests.keys_cloned() {
+        let .Some(entry) = s.local_peers.interests.get_cloned(wire) else { continue }
+        if entry.interface != address || entry.failed || !entry.peers.is_empty() { continue }
+        entry.failed = true
+        request_job(mut s, entry.id)
+        s.local_peers.interests.insert(wire.clone(), move entry)
+    }
+}

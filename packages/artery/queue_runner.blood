@@ -59,11 +59,12 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     let route = queued_proxy(job.peers)?
     let discovery = queued_dht(job.peers)?
     let exchange = queued_pex(job.peers)?
+    let local = queued_local(job.peers)?
     let (peers, proxy): (Vec<std.sys.SocketAddr>, Option<std.sys.SocketAddr>) = if route is .Some(proxied) {
         (allowed_proxy_peers(proxied, filter), .Some(proxied.listener))
     } else if exchange is .Some(bootstrap) {
         (allowed_peers(filter, bootstrap), .None)
-    } else if tracked.is_some() || discovery.is_some() {
+    } else if tracked.is_some() || discovery.is_some() || local.is_some() {
         ([], .None)
     } else { (allowed_peers(filter, endpoints(job.peers)?), .None) }
     if !t.restricted && proxy.is_none() {
@@ -103,6 +104,20 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     if !t.restricted { save_verified_pieces(path, job.id, file, state) }
     if selected_ready(state) { record.phase = "selected"; return }
     if job.action == "recheck" { record.phase = "incomplete"; return }
+    if local is .Some(interface) {
+        if t.restricted { fail Invalid {} }
+        let now = std.sys.Clock.now()
+        let plan = schedule.with { mut s => request_local(mut s.local_peers, job, interface, now) }
+        match plan {
+            .Waiting => { record.phase = "discovering"; return }
+            .Unavailable => { record.phase = "unavailable"; return }
+            .Found(found) => {
+                check_queue_topics(root, std.enc.hex_str(t.hash), "")?
+                peers = allowed_peers(filter, found)
+                if interrupted(root, path, job.revision)? { return }
+            }
+        }
+    }
     if discovery is .Some(bootstrap) {
         peers = queue_dht_peers(root, path, job.revision, t, bootstrap, filter)?
         if interrupted(root, path, job.revision)? { return }
@@ -202,10 +217,10 @@ priv layer SeedAddress.Unavailable: SeedAddress {
 }
 
 pub fn run_parallel(root: str, slots: u64) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
-    provide { SeedAddress.Unavailable, DisabledQueueTracker, CompletionPlatform.Unavailable } { run_managed(root, slots, Sharing {})? }
+    provide { SeedAddress.Unavailable, DisabledQueueTracker, CompletionPlatform.Unavailable, LocalMembership.Disabled } { run_managed(root, slots, Sharing {})? }
 }
 
-pub fn run_managed(root: str, slots: u64, sharing: Sharing) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+pub fn run_managed(root: str, slots: u64, sharing: Sharing) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress, CompletionPlatform, LocalMembership } fails { Invalid, std.sys.IoError } {
     let lease = acquire_queue(root)?
     defer release_queue(move lease)
     run_locked(lease, slots, sharing)?
@@ -238,7 +253,7 @@ pub fn release_queue(move lease: QueueLease) needs { std.sys.Fs } {
     std.sys.close_quiet(move lock)
 }
 
-pub fn run_locked(lease: QueueLease, slots: u64, sharing: Sharing) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+pub fn run_locked(lease: QueueLease, slots: u64, sharing: Sharing) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress, CompletionPlatform, LocalMembership } fails { Invalid, std.sys.IoError } {
     let root = lease.root
     if ((sharing.announce || sharing.utp || sharing.bind.is_some()) && sharing.port == 0) || slots == 0 || slots > 4 || sharing.ratio_milli > 1000000 || (sharing.port != 0 && sharing.port < 1024) { fail Invalid {} }
     let _ = rate_limit("${sharing.limit}")?
@@ -249,19 +264,28 @@ pub fn run_locked(lease: QueueLease, slots: u64, sharing: Sharing) needs { Track
     if sharing.port != 0 { restore_shares(root, mut state)? }
     let schedule = std.sync.Mutex.new(move state)
     defer { let _ = std.sync.Mutex.into_inner(move schedule) }
-    if sharing.port == 0 {
-        queue_started(root, schedule)?
-        if !run_lanes(root, schedule, slots, filter) { fail Invalid {} }
-    } else {
-        let address = share_address(sharing, filter)?
-        let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4 })?
-        defer std.sys.Net.close_quiet(move listener)
-        let ok = if sharing.utp {
-            let udp = std.sys.bind_udp(address)?
-            defer std.sys.Net.close_quiet(move udp)
-            run_sharing(root, schedule, slots, filter, sharing, listener, udp)?
-        } else { run_sharing(root, schedule, slots, filter, sharing, listener, listener)? }
-        if !ok { fail Invalid {} }
+    scope {
+        let ipv4 = fork { local_receivers(schedule, filter, false) }
+        let ipv6 = fork { local_receivers(schedule, filter, true) }
+        defer {
+            schedule.with { mut s => s.stopping = true }
+            std.tasks.Task.join_ok(move ipv6)
+            std.tasks.Task.join_ok(move ipv4)
+        }
+        if sharing.port == 0 {
+            queue_started(root, schedule)?
+            if !run_lanes(root, schedule, slots, filter) { fail Invalid {} }
+        } else {
+            let address = share_address(sharing, filter)?
+            let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let ok = if sharing.utp {
+                let udp = std.sys.bind_udp(address)?
+                defer std.sys.Net.close_quiet(move udp)
+                run_sharing(root, schedule, slots, filter, sharing, listener, udp)?
+            } else { run_sharing(root, schedule, slots, filter, sharing, listener, listener)? }
+            if !ok { fail Invalid {} }
+        }
     }
     let marker = std.path.join(root, "stop")
     if read_record(marker)? != "" { fail Invalid {} }

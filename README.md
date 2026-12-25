@@ -120,6 +120,7 @@ Adoption is optional. It copies only verified pieces from an explicit single-fil
 ## Optional peer discovery
 
 - [Local service discovery](docs/protocol/discovery.md) is explicit. It announces torrent identifiers via multicast. Use an isolated network namespace with no external routes for testing.
+- `bt queue jobs add-local sample.torrent 127.0.0.1` waits for [local announcements](docs/protocol/discovery.md#local-queue-jobs) on the selected interface without holding a download slot. Use a trusted network and public metadata only.
 - `bt pex-get sample.torrent copy.bin 51378` handles peer additions and withdrawals from eligible peers. `bt pex-seed` advertises confirmed outbound contacts on loopback. Both discovery modes reject private torrents.
 
 ## Persistent seeding
