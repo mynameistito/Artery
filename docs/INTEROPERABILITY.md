@@ -8,6 +8,8 @@ The Linux workflow starts a two-slot queue before its peer comes online, waits f
 
 ## External clients
 
+For persistent daemon uploads run the [isolated queue seeding harness](../benchmarks/README.md#independent-queue-seeding). On Ubuntu 26.04 x64 under WSL2, qBittorrent-nox 5.1.4 received v1, hybrid and v2 over uTP and Transmission CLI 4.1.1 received v1. The four copies each matched 1,680,021 source bytes with SHA-256 `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`. qBittorrent's v2 transfer accounted for 1,687,552 wire payload bytes including final padding.
+
 Tested on Windows 11 Pro x64. The deterministic 700,013-byte fixture was filled by PowerShell 7.6.11 using System.Random with seed 42 and NextBytes on a byte array. It has SHA-256 `b90b26ff2e03502747cd829037250f934dbc23a154c1fc5a6ee5156c459ba440`. The generated torrent has BTIH `04fae74002612ec2660025844e49f7821565829a` and three pieces.
 
 1. Generate the fixture as payload.bin in a new test directory and run the README create command.

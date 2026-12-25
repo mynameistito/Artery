@@ -25,6 +25,28 @@ timeout 180s unshare --user --map-root-user --net --pid --fork --mount-proc --ki
 
 The runner requires PID 1, one interface named `lo` in the UP state and empty IPv4 and IPv6 main routing tables before launching any peer executable. The namespace has no external interface. Its PID namespace reaps remaining children if the run is interrupted. Use the invocation above with unprivileged namespaces. The harness uses ports 49370–49372 inside that namespace, one peer per TCP transfer and no tracker. It builds one trackerless synthetic v1 torrent and checks bytes and metainfo outside the timed windows. It rotates peer order and accepts one to five samples. A failed case ends the run with a diagnostic and a nonzero exit code. Each listener or transfer phase has a deadline.
 
+## Independent queue seeding
+
+Use the same pinned qBittorrent-nox executable and an absolute path to Transmission CLI 4.1.1. Set `transmission` to that path. Use the freshly built binaries above. Build the controlled tracker fixture before entering a disposable user, PID and network namespace. The two documentation addresses belong only to its loopback device. The local routing table directs every IPv4 address back to that device. Both main route tables must remain empty.
+
+```sh
+blood build interop.main -o "$out/interop"
+timeout -k 8 150 unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
+  bash -euc '
+    umask 077
+    ip link set dev lo up
+    ip address add 192.0.2.19/32 dev lo
+    ip address add 192.0.2.20/32 dev lo
+    ip route replace local 192.0.2.20/32 dev lo src 192.0.2.19 table local
+    ip route add local 0.0.0.0/0 dev lo src 192.0.2.19 table local
+    exec "$@"
+  ' bash "$out/performance" seed-interop "$out/bt" "$out/arteryd" "$out/interop" "$qbit" "$transmission"
+```
+
+The Blood runner checks PID 1, loopback isolation and the local route before starting an external client. Each run uses disposable profiles, ports 49370 through 49374 and a fresh 1,680,021-byte source. It sets qBittorrent to uTP only, verifies the imported info hashes, discovers the API ID, and adds the daemon peer explicitly. Transmission uses the fixture's `udp-alias` mode, which advertises 192.0.2.20 only when it is a local address. Using 127.0.0.1 alone left Transmission without a usable source address in this environment.
+
+Each successful row contains the transport, receiving client, creation mode, source size, settled upload counter and SHA-256 of the source. Each destination must compare byte for byte and pass an independent `bt recheck`. The harness also requires a positive uTP sample and rejects TCP fallback. The v2 wire count can include padding. These checks establish interoperability and do not measure throughput.
+
 ## Daemon scheduling
 
 Use the same network isolation for the daemon workload. It creates 1, 10, 100, 1,000 and 10,000 one-byte jobs with the engine, pauses them all, then launches a new daemon for each count. Queue setup uses the same platform filesystem capability as the daemon. No handwritten FFI symbols are added. Allow enough space for 10,000 job directories.

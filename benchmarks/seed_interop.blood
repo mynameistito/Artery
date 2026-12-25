@@ -1,0 +1,148 @@
+namespace performance
+
+priv const PROBE_SIZE: u64 = 1680021
+priv const PROBE_TRACKER: u64 = 49373
+
+priv struct SeedPrograms {
+    bt: str
+    daemon: str
+    interop: str
+    qbit: str
+    transmission: str
+}
+
+// qBittorrent may expose either wire key as its WebUI ID for a hybrid.
+priv fn qbit_seed_key(row: std.json.Cursor, t: artery.Torrent) -> str fails { Failure } {
+    let v1 = if t.hashes.is_empty() { "" } else { std.enc.hex_str(t.hash) }
+    let v2 = if t.merkle is .Some(tree) { tree.digest.clone() } else { "" }
+    let api = row.str_or("hash", "") ?? ""
+    if (row.str_or("infohash_v1", "") ?? "") != v1 || (row.str_or("infohash_v2", "") ?? "") != v2 {
+        fail rejection("Peer imported different metainfo")
+    }
+    if api.len() != 40 || (api != v1 && (v2.is_empty() || api != v2[0..40])) {
+        fail rejection("Peer API did not return a matching wire key")
+    }
+    api
+}
+
+priv fn wait_import(t: artery.Torrent) -> str needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < DEADLINE_NS {
+        let listing = run(qapi("torrents/info?filter=downloading", []))?
+        let row: Option<std.json.Cursor> = try std.json.Cursor.new(listing).index(0)
+        if row is .Some(value) { return qbit_seed_key(value, t)? }
+        tick()
+    }
+    fail rejection("qBittorrent did not accept the synthetic torrent")
+}
+
+priv fn require_utp_copy(root: str, f: Fixture, target: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let observed = false
+    let delivered = false
+    while std.perf.now_ns() - start < DEADLINE_NS {
+        for peer in artery.upload_peers(root, f.digest)? {
+            if peer.transport != "utp" || peer.slot != 4 { fail rejection("Unexpected TCP fallback") }
+            if peer.sent > 0 { observed = true }
+            if peer.sent >= PROBE_SIZE { delivered = true }
+        }
+        // Transmission can keep the socket open after writing the last verified piece.
+        if observed && (delivered || artery.uploaded(root, f.digest)? >= PROBE_SIZE) && std.sys.Fs.exists(target)? {
+            if std.sys.Fs.lstat(target)?.len != PROBE_SIZE { fail rejection("Wrong independent file size") }
+            let source = std.sys.Fs.read(f.source)?
+            if source.view_of().eq(std.sys.Fs.read(target)?) { return }
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail rejection("No verified uTP delivery before the deadline")
+}
+
+priv fn qbit_download(p: SeedPrograms, f: Fixture, dir: str, root: str, t: artery.Torrent) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let client = launch(qbit_command(p.qbit, dir)?)?
+    defer client.abort()
+    wait_listening(WEB_PORT, "qBittorrent WebUI")?
+    let _ = run(qapi("app/setPreferences", ["--data", "json={\"bittorrent_protocol\":2}"]))?
+    let preferences = run(qapi("app/preferences", []))?
+    if (std.json.Cursor.new(preferences).u64_or("bittorrent_protocol", 0) ?? 0) != 2 { fail rejection("uTP-only setting was refused") }
+    qbit_add(f, dir)?
+    let key = wait_import(t)?
+    let response = run(qapi("torrents/addPeers", ["--data", "hashes=$key", "--data", "peers=127.0.0.1:$ARTERY_PORT"]))?
+    let added: Option<u64> = try { std.json.Cursor.new(response).field(key)?.field("added")?.as_u64()? }
+    if added != .Some(1) { fail rejection("qBittorrent rejected the loopback endpoint") }
+    require_utp_copy(root, f, "$dir/payload.bin")?
+    let imported = f.clone()
+    imported.digest = move key
+    qbit_wait(imported, "seeding")?
+    let _ = run(qapi("app/shutdown", ["-X", "POST"]))?
+    if !(client.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("qBittorrent shutdown failed") }
+}
+
+priv fn transmission_download(p: SeedPrograms, f: Fixture, dir: str, root: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
+    let local = "$dir/local.torrent"
+    let tracker = launch(quiet(command(p.interop, [f.torrent.clone(), local.clone(), "$PROBE_TRACKER", "$ARTERY_PORT", "udp-alias"]), dir))?
+    defer tracker.abort()
+    let start = std.perf.now_ns()
+    while !std.sys.Fs.exists(local)? {
+        if std.perf.now_ns() - start >= DEADLINE_NS { fail rejection("No Transmission tracker fixture") }
+        tick()
+    }
+    let config = "$dir/transmission"
+    std.sys.Fs.create_dir_mode(config, 448)?
+    std.sys.write_text("$config/settings.json", "{\"bind-address-ipv4\":\"0.0.0.0\",\"bind-address-ipv6\":\"::1\",\"dht-enabled\":false,\"pex-enabled\":false,\"lpd-enabled\":false,\"port-forwarding-enabled\":false,\"tcp-enabled\":false,\"utp-enabled\":true}")?
+    let cmd = command(p.transmission, ["-g", config.clone(), "-p", "$PEER_PORT", "-M", "-et", "-w", dir.clone(), local.clone()])
+    let client = launch(peer_profile(cmd, dir))?
+    defer client.abort()
+    require_utp_copy(root, f, "$dir/payload.bin")?
+    if !(tracker.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("The local tracker did not serve the expected info hash") }
+}
+
+priv fn seed_case(p: SeedPrograms, kind: str, transmission: bool) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let temp = std.r#test.TempDir.with_prefix("artery-queue-seed")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let base = temp.path()
+    let root = "$base/jobs"
+    let source = "$base/original"
+    let meta = "$base/sample.torrent"
+    let receiving = "$base/peer"
+    std.sys.Fs.create_dir_mode(receiving, 448)?
+    let bytes = Vec.zeroed_u8(PROBE_SIZE)
+    for i in 0..bytes.len() { bytes[i] = ((i * 23 + i / 71) % 251).to_u8() }
+    std.sys.Fs.write(source, bytes)?
+    let _ = run(command(p.bt, [kind.clone(), source.clone(), meta.clone(), "--name", "payload.bin"]))?
+    let t = artery.load(meta)?
+    artery.queue_init(root)?
+    let id = artery.enqueue(root, t, "49374")?
+    artery.control(root, id, "pause")?
+    let _ = run(command(p.bt, ["queue", root.clone(), "adopt", id.clone(), source.clone()]))?
+    artery.control(root, id, "resume")?
+    let f = Fixture { source, torrent: meta.clone(), digest: id.clone() }
+    let host = if transmission { "192.0.2.20" } else { "127.0.0.1" }
+    let daemon = launch(quiet(command(p.daemon, ["queue", root.clone(), "1", "$host:$ARTERY_PORT", "2000", "524288", "--utp-seeds"]), base))?
+    defer daemon.abort()
+    let start = std.perf.now_ns()
+    while artery.status(root, id)?.phase != "complete" {
+        if std.perf.now_ns() - start >= DEADLINE_NS { fail rejection("Queue did not recheck the source image") }
+        tick()
+    }
+    if transmission { transmission_download(p, f, receiving, root)? }
+    else { qbit_download(p, f, receiving, root, t)? }
+    let _ = run(command(p.bt, ["recheck", meta.clone(), "$receiving/payload.bin"]))?
+    std.sys.write_text("$root/stop", "")?
+    if !(daemon.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("Seeding daemon shutdown failed") }
+    let client = if transmission { "transmission" } else { "qbittorrent" }
+    let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+    let wire = artery.uploaded(root, id)?
+    if wire < PROBE_SIZE || wire > 2 * PROBE_SIZE { fail rejection("Durable upload count outside the configured budget") }
+    output("utp,$client,$kind,$PROBE_SIZE,$wire,$digest")?
+}
+
+priv fn seed_interop(p: SeedPrograms) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    for path in [p.bt.clone(), p.daemon.clone(), p.interop.clone(), p.qbit.clone(), p.transmission.clone()] {
+        if !path.starts_with("/") { fail rejection("Use absolute executable paths for all fixture clients") }
+    }
+    verify_loopback()?
+    let route = run(command("/usr/sbin/ip", ["-4", "route", "get", "192.0.2.20"]))?
+    if !route.starts_with("local 192.0.2.20 dev lo src 192.0.2.19 ") { fail rejection("Expected the documented local-only Transmission addresses") }
+    for kind in ["create", "create-hybrid", "create-v2"] { seed_case(p, kind, false)? }
+    seed_case(p, "create", true)?
+}
