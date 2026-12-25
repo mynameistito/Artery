@@ -27,6 +27,11 @@ bt feeds ./queue list
 bt feeds ./queue poll
 ```
 
+Append `--exclude-title 'preview'` after the last enclosure URL when adding a
+subscription to skip titles containing that text. Omit the option or pass an
+empty value to disable exclusion. Existing subscriptions without an exclusion
+continue to use their positive filter and saved receipts.
+
 `poll` runs one pass and can enqueue jobs while the daemon is offline. Run
 `arteryd queue ./queue` to transfer the queued files. With the daemon running,
 `bt feeds ./queue watch` polls immediately, then waits 60 seconds between
@@ -39,8 +44,11 @@ Jobs already published to the queue retain their current state.
 
 ## Matching and retry
 
-The title filter is an ASCII case-insensitive substring. For each authorized
-enclosure URL, the first matching item in document order is eligible. A source
+Both title filters use literal substrings with ASCII case folding. Each filter
+allows up to 128 UTF-8 bytes and rejects control characters. Spaces, wildcards,
+and regex punctuation are literal. For each authorized enclosure URL, the first
+item in document order that passes both filters is eligible. Excluded items
+do not trigger metainfo requests or create receipts. A source
 that changes the torrent behind a stable URL should put the latest matching
 item first and use a new RSS GUID or Atom ID for each release. If the ID is
 missing, the item title identifies the release.
@@ -87,3 +95,19 @@ seeder and Artery daemon ran as separate processes. An RSS watch and an Atom
 one-shot poll each queued a transfer. Both 540,013-byte downloads matched the
 seed byte for byte. Labels and receipts persisted, and stopping the daemon
 also stopped the watcher. This exercise covered the loopback HTTP transport.
+
+The exclusion check used Windows 11 x64, Blood 0.0.22, and Artery CLI,
+daemon, and HTTP fixture binaries built from the same revision. In both RSS
+and Atom runs, the first poll recorded the eligible release and the second
+made no enclosure request. Each 540,013-byte download matched the seed byte
+for byte.
+
+To exercise exclusion with the process fixture, run
+`interop feed SAMPLE.torrent PORT rss` or use `atom` as the last argument.
+Configure the corresponding loopback feed and enclosure with the positive
+filter `release` and `--exclude-title preview`. The fixture serves a preview
+before the eligible release at the same authorized enclosure URL. The first
+poll should add one job and the second should make no enclosure request.
+`bt feeds ROOT list` should show a receipt for RSS GUID `1` or Atom ID
+`urn:local:1`, computed as the lowercase SHA-256 hex digest of the ID prefixed
+with `id:`.
