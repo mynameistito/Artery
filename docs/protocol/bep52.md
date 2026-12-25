@@ -4,6 +4,8 @@
 
 TCP resolution can combine batches from up to eight peers. With more peers available, a matching hash reject leaves that batch pending and resolution continues with the other batches on the current connection. A disconnect or invalid response ends that connection's attempt. Subsequent peers are asked only for batches still pending and can serve them without supplying the info dictionary again. Resolution fails if any batch remains missing. Verified private metadata stops resolution before any hash requests or peer fallback. Batches use fixed aligned ranges of up to 512 hashes. Peers must cover those ranges to contribute. The resolver keeps one request outstanding and applies the 8 MiB metainfo ceiling.
 
+TCP proof exchange allows up to two minutes per peer and eight minutes from the first proof attempt. Each peer receives at most one request per pending window and can send at most 64 incidental frames plus two per planned window across the exchange. The final metainfo parser runs once after all windows are verified. If the peer that completed resolution disconnects during `bt get`, the downloader can recover verified pieces and try the other supplied peers.
+
 `bt seed TORRENT IMAGE ENDPOINT` accepts direct v2 handshakes for v2 and hybrid torrents. The seed handles hash requests (21), replies with hashes (22) or sends a matching hash reject (23). It serves leaf and piece-layer requests with up to 512 hashes and the requested ancestor siblings. An unknown root, invalid range, unsupported layer or unavailable leaf data gets a reject. The seed derives upper hashes from validated metainfo and checks the local bytes against that metainfo before returning leaf hashes. Private torrents remain blocked from network sessions.
 
 Artery requests at least two hashes as specified by BEP 52. When serving, it also accepts the single-hash final piece batch sent by libtorrent when a file has exactly one hash left after its full 512-hash batches. A v2 peer that requests a full final block can receive implicit zero bytes after the verified file data. The seed's byte count includes any padding it sends.
@@ -24,6 +26,8 @@ This path covers TCP magnet resolution from partial peers and hash serving from 
 ## Interoperability checks
 
 The synthetic two-peer fixture passed on Windows x64 with Blood 0.0.22 and separate Artery CLI and interop processes. One peer provides the info dictionary and the tail of a 513-piece layer after rejecting the first batch. The other serves the missing batch without advertising metadata. The resolved metainfo matched byte for byte, and a corrupt proof produced no output.
+
+The same fixture verifies that incidental frames across multiple windows exhaust the peer's shared budget and force fallback. In the payload case, the last proof peer resets its connection after the downloader switches to payload requests. `bt get` then fetches all 8,404,992 bytes from a third authorized peer and compares them byte for byte with the source.
 
 ```powershell
 blood build bt.main -o bt.exe

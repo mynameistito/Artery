@@ -1,5 +1,8 @@
 namespace artery
 
+priv const HASH_PEER_TIME: u64 = 120000000000
+priv const HASH_LOOKUP_TIME: u64 = 480000000000
+
 priv fn hash_request(root: [u8], w: HashWindow) -> std.bytes.Bytes {
     let request = packet(21, HASH_HEADER)
     request.push_bytes(root)
@@ -41,21 +44,45 @@ priv struct PendingLayers {
     // Reserved layer bytes are filled only after authenticating the entire window.
     result: std.bytes.Bytes = std.bytes.Bytes.new()
     windows: Vec<PendingWindow> = []
+    lookup_started: Option<u64> = .None
+    terminal: bool = false
 }
 
-priv fn receive_hash_window(fd: std.os.Fd, mut stream: MagnetStream, root: [u8], w: HashWindow, size: u64) -> Option<std.bytes.Bytes> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
-    let request = hash_request(root, w)
-    magnet_send(fd, mut stream, request)?
+priv struct ProofBudget {
+    until: Option<u64>
+    incidental: u64
+}
+
+priv fn proof_timeout(limit: Option<u64>, start: u64) -> u64 fails { Invalid } {
+    let .Some(until) = limit else { return 10000000000 }
+    if start >= until { fail Invalid {} }
+    std.num.min(10000000000, until - start)
+}
+
+priv fn send_hash_frame(fd: std.os.Fd, mut stream: MagnetStream, data: std.bytes.Bytes, until: Option<u64>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    if until.is_none() { return magnet_send(fd, mut stream, data)? }
     let start = std.sys.Clock.now()
+    send_peer_by(fd, data, start, proof_timeout(until, start)?)?
+}
+
+priv fn receive_hash_window(fd: std.os.Fd, mut stream: MagnetStream, root: [u8], w: HashWindow, size: u64, mut budget: ProofBudget) -> Option<std.bytes.Bytes> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    let request = hash_request(root, w)
+    send_hash_frame(fd, mut stream, request, budget.until)?
+    let start = std.sys.Clock.now()
+    let timeout = proof_timeout(budget.until, start)?
     for _ in 0..64u64 {
-        let frame = magnet_read(fd, mut stream, start)?
-        if frame.is_empty() { continue }
-        let id = frame.view_of()[0]
-        if id == 21 { magnet_send(fd, mut stream, hash_reject(frame)?)?; continue }
+        let frame = if budget.until.is_some() { read_frame_by(fd, 50001, start, timeout)? } else { magnet_read(fd, mut stream, start)? }
+        let id = if frame.is_empty() { 0 } else { frame.view_of()[0] }
         if id == 7 { fail Invalid {} }
-        if id != 22 && id != 23 { continue }
-        if !hash_response(frame, request, w, size)? { return .None }
-        return .Some(move frame)
+        if id == 22 || id == 23 {
+            if !hash_response(frame, request, w, size)? { return .None }
+            return .Some(move frame)
+        }
+        if budget.until.is_some() {
+            if budget.incidental == 0 { fail Invalid {} }
+            budget.incidental -= 1
+        }
+        if id == 21 { send_hash_frame(fd, mut stream, hash_reject(frame)?, budget.until)? }
     }
     fail Invalid {}
 }
@@ -106,10 +133,17 @@ priv fn plan_layers(info: [u8]) -> PendingLayers fails { Invalid } {
 priv fn resolve_layers(fd: std.os.Fd, mut stream: MagnetStream, mut plan: PendingLayers, v2_session: bool, more_peers: bool) -> Torrent needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
     if !v2_session && !plan.windows.is_empty() { fail Invalid {} }
     let incomplete = false
+    let budget = ProofBudget { until: .None, incidental: 64 + 2 * plan.windows.len() }
+    if stream.udp.is_none() && !plan.windows.is_empty() {
+        let now = std.sys.Clock.now()
+        let started = plan.lookup_started ?? now
+        plan.lookup_started = .Some(started)
+        budget.until = .Some(std.num.min(now + HASH_PEER_TIME, started + HASH_LOOKUP_TIME))
+    }
     for window in mut plan.windows {
         if window.verified { continue }
         let root = plan.result.view_range(window.root_at, window.root_at + 32)
-        let .Some(frame) = receive_hash_window(fd, mut stream, root, window.request, window.file_size)? else {
+        let .Some(frame) = receive_hash_window(fd, mut stream, root, window.request, window.file_size, mut budget)? else {
             if !more_peers { fail Invalid {} }
             incomplete = true
             continue
@@ -118,6 +152,7 @@ priv fn resolve_layers(fd: std.os.Fd, mut stream: MagnetStream, mut plan: Pendin
         window.verified = true
     }
     if incomplete { fail Invalid {} }
+    plan.terminal = true
     parse(plan.result)?
 }
 

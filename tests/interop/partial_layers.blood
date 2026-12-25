@@ -42,7 +42,21 @@ priv fn partial_request(fd: std.os.Fd, index: u32, count: u32) -> std.bytes.Byte
     response
 }
 
-priv fn partial_peer(listener: std.os.Fd, info: [u8], metadata: bool, corrupt: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv fn partial_tail(fd: std.os.Fd, node: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let tail = partial_request(fd, 512, 2)?
+    tail.push_bytes(node)
+    let padding = std.bytes.Bytes.zeroed(64)
+    for _ in 0..9u64 {
+        tail.push_bytes(padding.view_range(0, 32))
+        let parent = std.crypto.sha256(padding)
+        padding.copy_from_slice(0, parent, 0, 32)
+        padding.copy_from_slice(32, parent, 0, 32)
+    }
+    tail.push_bytes(partial_hex(PARTIAL_HEAD)?)
+    partial_packet(fd, 22, tail)?
+}
+
+priv fn partial_peer(listener: std.os.Fd, info: [u8], metadata: bool, mode: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let fd = mixed_accept(listener)?
     defer std.sys.Net.close_quiet(move fd)
     let hello = endgame_read(fd, 68, std.sys.Clock.now())?
@@ -66,25 +80,34 @@ priv fn partial_peer(listener: std.os.Fd, info: [u8], metadata: bool, corrupt: b
         block.push_str("d8:msg_typei1e5:piecei0e10:total_sizei${info.len()}ee")
         block.push_bytes(info)
         partial_packet(fd, 20, block)?
-        partial_packet(fd, 23, partial_request(fd, 0, 512)?)?
-        let tail = partial_request(fd, 512, 2)?
-        tail.push_bytes(node)
-        let padding = std.bytes.Bytes.zeroed(64)
-        for _ in 0..9u64 {
-            tail.push_bytes(padding.view_range(0, 32))
-            let parent = std.crypto.sha256(padding)
-            padding.copy_from_slice(0, parent, 0, 32)
-            padding.copy_from_slice(32, parent, 0, 32)
-        }
-        tail.push_bytes(partial_hex(PARTIAL_HEAD)?)
-        partial_packet(fd, 22, tail)?
+        let reject = partial_request(fd, 0, 512)?
+        let noise = std.bytes.Bytes.zeroed(40 * 4)
+        if mode == "noisy" { std.sys.Net.send(fd, noise)? }
+        partial_packet(fd, 23, reject)?
+        if mode == "noisy" {
+            let _ = partial_request(fd, 512, 2)?
+            std.sys.Net.send(fd, noise)?
+            // Wait for the resolver to abandon this socket while it is still open.
+            let start = std.sys.Clock.now()
+            let frame: Option<std.bytes.Bytes> = try endgame_read(fd, 1, start)
+            if frame.is_some() || std.sys.Clock.now() - start >= 5000000000 { fail artery.Invalid {} }
+        } else { partial_tail(fd, node)? }
     } else {
         let head = partial_request(fd, 0, 512)?
         for _ in 0..512u64 { head.push_bytes(node) }
         head.push_bytes(partial_hex(PARTIAL_TAIL)?)
-        if corrupt { head.set(head.len() - 1, 0) }
+        if mode == "bad-proof" { head.set(head.len() - 1, 0) }
         partial_packet(fd, 22, head)?
-        if !corrupt && !partial_frame(fd, 1)?.view_of().eq([3]) { fail artery.Invalid {} }
+        if mode == "noisy" { partial_tail(fd, node)? }
+        if (mode == "valid" || mode == "noisy") && !partial_frame(fd, 1)?.view_of().eq([3]) { fail artery.Invalid {} }
+        if mode == "get" {
+            // Close with unread payload traffic after the downloader switches modes.
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+            let events: Vec<std.sys.PollEvent> = []
+            if std.sys.Poll.wait(mut poller, mut events, .Some(5000000000))? == 0 { fail artery.Invalid {} }
+        }
     }
 }
 
@@ -104,24 +127,47 @@ priv fn partial_layers_fixture(bt: str, directory: str) needs { std.sys.Host } f
     for _ in 0..513u64 { expected.push_bytes(node) }
     expected.push_str("ee")
     let magnet = "magnet:?xt=urn:btmh:1220${std.enc.hex_str(std.crypto.sha256(info))}"
-    for mode in ["valid", "bad-proof"] {
+    let source = std.path.join(directory, "source")
+    let meta = std.path.join(directory, "expected.torrent")
+    std.sys.Fs.write(source, Vec.zeroed_u8(8404992))?
+    std.sys.Fs.write(meta, expected.view_of().to_vec())?
+    for mode in ["valid", "bad-proof", "noisy"] {
+        partial_layers_case(bt, directory, magnet, info, expected, source, mode, 0)?
+    }
+    let port = storage_port()?
+    let log = std.path.join(directory, "payload-peer.log")
+    let seed = storage_child(bt, ["seed", move meta, source.clone(), "$port"], log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(log, "Listening on")?
+    partial_layers_case(bt, directory, magnet, info, expected, source, "get", port)?
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("Verified complementary TCP peers, aggregate frame limits, corrupt proof refusal and payload failover.\n")?
+}
+
+priv fn partial_layers_case(bt: str, directory: str, magnet: str, info: [u8], expected: [u8], source: str, mode: str, port: u16) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let target = std.path.join(directory, mode)
+    let child = {
         let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
         defer std.sys.Net.close_quiet(move first)
         let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
         defer std.sys.Net.close_quiet(move second)
         let peers = "${std.sys.Net.local_port(first)?},${std.sys.Net.local_port(second)?}"
-        let target = std.path.join(directory, mode)
-        let child = storage_child(bt, ["resolve", magnet.clone(), target.clone(), peers], std.path.join(directory, "$mode.log"))?
-        defer std.sys.IoChild.abort(move child)
-        let corrupt = mode == "bad-proof"
-        partial_peer(first, info, true, false)?
-        partial_peer(second, info, false, corrupt)?
-        let status = child.wait_within(5000000000)?
-        if corrupt {
-            if !(status is .Some(.Code { code: 3 })) || std.sys.Fs.exists(target)? { fail artery.Invalid {} }
-        } else {
-            if !(status is .Some(.Code { code: 0 })) || !std.sys.Fs.read(target)?.view_of().eq(expected) { fail artery.Invalid {} }
-        }
+        if port != 0 { peers.push(",$port") }
+        let command = if mode == "get" { "get" } else { "resolve" }
+        let runner = storage_child(bt, [command, magnet.clone(), target.clone(), peers], std.path.join(directory, "$mode.log"))?
+        errdefer std.sys.IoChild.abort(move runner)
+        partial_peer(first, info, true, mode)?
+        partial_peer(second, info, false, mode)?
+        move runner
     }
-    std.sys.Stdio.write_out("Verified complementary TCP peers and refusal of a corrupt proof through bt resolve.\n")?
+    defer std.sys.IoChild.abort(move child)
+    let status = child.wait_within(if mode == "get" { 30000000000 } else { 10000000000 })?
+    if mode == "bad-proof" {
+        if !(status is .Some(.Code { code: 3 })) || std.sys.Fs.exists(target)? { fail artery.Invalid {} }
+    } else if mode == "get" {
+        if !(status is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+        source_matches(target, source)?
+    } else {
+        if !(status is .Some(.Code { code: 0 })) || !std.sys.Fs.read(target)?.view_of().eq(expected) { fail artery.Invalid {} }
+    }
 }

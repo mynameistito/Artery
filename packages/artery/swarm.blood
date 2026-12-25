@@ -30,16 +30,16 @@ priv fn claim(mut state: Progress, peer: Availability, index: u64) -> bool {
     true
 }
 
-priv fn peer_work(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, width: u64, fast: bool) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn peer_work(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, width: u64, fast: bool, fallback: bool = false) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let discovery = std.sync.Mutex.new(PexPool {})
     defer { let _ = std.sync.Mutex.into_inner(move discovery) }
     let exchange = PexLink {}
-    peer_work_discovery(fd, t, file, progress, lane, width, fast, discovery, mut exchange)?
+    peer_work_discovery(fd, t, file, progress, lane, width, fast, discovery, mut exchange, fallback)?
 }
 
-priv fn peer_work_discovery(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, width: u64, fast: bool, discovery: std.sync.Mutex<PexPool>, mut exchange: PexLink) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn peer_work_discovery(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, width: u64, fast: bool, discovery: std.sync.Mutex<PexPool>, mut exchange: PexLink, fallback: bool = false) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Fs } fails { Invalid, std.sys.IoError } {
     if fast { send_peer(fd, packet(15, 1))? }
-    send_peer(fd, packet(2, 1))?
+    send_peer(fd, packet(2, 1), fallback)?
     let peer = Availability { fast }
     let assigned: Option<Flight> = .None
     let ledger: Vec<BlockRequest> = []
@@ -66,7 +66,7 @@ priv fn peer_work_discovery(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress
             }
             (cancel_requests(mut ledger, state, assigned), state.rarity.remaining == 0, state.stopping, state.rarity.in_flight != 0, state.verified)
         }
-        if !cancels.is_empty() { send_peer(fd, cancels)? }
+        if !cancels.is_empty() { send_peer(fd, cancels, fallback)? }
         if stopping { fail Invalid {} }
         if done {
             if fast { drain_cancelled(fd, t.count, mut reader, mut ledger, progress)? }
@@ -85,7 +85,7 @@ priv fn peer_work_discovery(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress
             let batch = progress.with { mut state => request_batch(mut state, f, lane, fast, mut ledger, now) }
             if !batch.is_empty() {
                 if limited { pace_download(progress, lane, std.bytes.load_u32_be(batch, 13).to_u64())? }
-                send_peer(fd, batch)?
+                send_peer(fd, batch, fallback)?
                 let sent = std.sys.Clock.now()
                 for request in mut ledger {
                     if request.size != 0 && !request.cancelled && request.sent == now { request.sent = sent }
@@ -106,7 +106,11 @@ priv fn peer_work_discovery(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress
             if now - started >= PEX_SESSION { fail Invalid {} }
             pex_tick(fd, discovery, mut exchange, now)?
         }
-        let .Some(frame) = peer_frame(fd, t.count, mut reader)? else { continue }
+        let incoming = peer_frame(fd, t.count, mut reader) catch {
+            std.sys.IoError { kind, .. } if fallback && peer_disconnected(kind) => fail Invalid {},
+            _ => ?
+        }
+        let .Some(frame) = incoming else { continue }
         let m = frame.view_of()
         if exchange.enabled && m.len() != 0 && m[0] == 20 {
             pex_receive(discovery, mut exchange, m, std.sys.Clock.now())?
@@ -137,12 +141,16 @@ priv fn peer_work_discovery(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress
         if !m.is_empty() && m[0] == 21 {
             if t.merkle.is_none() { fail Invalid {} }
             // The image is incomplete, so this connection cannot serve hash proofs.
-            send_peer(fd, hash_reject(m)?)?
+            send_peer(fd, hash_reject(m)?, fallback)?
             continue
         }
         observe_peer(mut peer, t.count, m, progress, lane)?
     }
-    finish_peer(fd)?
+    finish_peer(fd) catch {
+        // All pieces are complete. The caller still rechecks the image.
+        std.sys.IoError { kind, .. } if fallback && peer_disconnected(kind) => return,
+        _ => ?
+    }
 }
 
 priv fn received_response(mut ledger: Vec<BlockRequest>, m: [u8], fast: bool, progress: std.sync.Mutex<Progress>) -> BlockRequest fails { Invalid } {
