@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed web seeds accepting conflicting range headers. The CLI requests identity encoding and checks for a single matching range before hashing and storing each piece.
+
 - Verified private v1, v2 and hybrid queue transfers over a controlled HTTPS tracker in an isolated Linux namespace. Added trust-root and hostname rejection checks.
 
 - Added local discovery for torrent files in the desktop. Waiting transfers appear as Finding peers and the Network tab identifies the selected interface.

@@ -53,7 +53,7 @@ Run `bt trackers TORRENT` to inspect redacted tier origins as JSON. Only `bt tra
 
 [Tracker-backed seeds](docs/protocol/tracked-seeding.md) can serve public or explicitly approved private jobs. Use `tracked-seed` or `tracked-seed-private` with a one-URL approval file. Add `--until PATH` for continued seeding and `--limit BPS` for a per-process cap. Use `tracked-private-file` or `queue ROOT add-private-file` to keep download approvals out of command arguments.
 
-Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a directory URL ending in a slash. Multi-file torrents require a directory URL. The client appends encoded torrent paths, requests matching byte ranges and verifies shared pieces. Only HTTP has been exercised. Never supply URLs from untrusted sources without inspection. [Mixed sources](docs/protocol/web-seeds.md) allow TCP and explicit web seeds to supply distinct verified pieces.
+Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a directory URL ending in a slash. Multi-file torrents require a directory URL. The client appends encoded torrent paths, requests matching byte ranges and verifies shared pieces. Controlled HTTP and HTTPS tests exercise verified ranges. Never supply URLs from untrusted sources without inspection. [Mixed sources](docs/protocol/web-seeds.md) allow TCP and explicit web seeds to supply distinct verified pieces.
 
 ## DHT discovery
 
