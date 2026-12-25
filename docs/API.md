@@ -30,7 +30,7 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 | --- | --- |
 | GET app/version, app/webapiVersion, app/preferences, transfer/downloadLimit | Product identifier, protocol family and configured download limit |
 | GET transfer/info | Download limit and, when a sharing sample is available, session payload sent and current upload speed |
-| GET torrents/info | Optional hashes separated by pipes, category, tag, nonnegative offset, limit and filter. Filters include all, downloading, seeding, completed, stopped, paused, checking, errored, stalled_uploading and stalled_downloading |
+| GET torrents/info | Optional `hashes` separated by pipes, `category`, `tag`, `filter`, `private`, `sort`, `reverse`, signed `offset`, `limit`, `includeFiles` and `includeTrackers` |
 | GET torrents/trackers | One hash. Returns [redacted tracker origins](protocol/inspection.md) |
 | GET torrents/downloadLimit, torrents/uploadLimit | Up to 32 distinct public hashes separated by pipes in `hashes`. Returns a hash-to-bytes-per-second map. Unlimited is zero |
 | GET torrents/files, torrents/properties | One hash. File results skip padding indices |
@@ -43,6 +43,10 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 | POST torrents/delete | Requires one hashes value and explicit deleteFiles=false. Retains the entire job directory |
 | POST torrents/setCategory, addTags, removeTags | One hashes value, plus category or tags respectively |
 | POST torrents/filePrio | hash, pipe-separated id indices and priority. Values 0 and 1 are skip and normal. Both 6 and 7 map to high, reported as 6 |
+
+`info` filters public jobs first. `private=true` always returns an empty array. Filters include all, downloading, seeding, completed, stopped, paused, checking, errored, stalled_uploading and stalled_downloading. A blank tag or category selects jobs without one. A negative offset counts from the end of the ordered results, clamped to the start. Offset accepts signed 32-bit values. Limit zero returns all remaining matches within the response budget. Boolean values accept true, false, 1 or 0.
+
+Following the [pinned controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L676-L770), `sort` names a scalar field. Supported fields are `hash`, `infohash_v1`, `infohash_v2`, `name`, `state`, `size`, `total_size`, `amount_left`, `completed`, `progress`, `num_leechs`, `upspeed`, `dl_limit`, `up_limit`, `seq_dl`, `uploaded`, `ratio`, `category`, `tags` and `private`. Equal values retain native ID order. Missing live upload measurements sort as zero. Reverse applies only to the named column. File and tracker expansion uses the same padding exclusions, priorities and origin redaction as the individual routes.
 
 POST requires control permission and `application/x-www-form-urlencoded` with up to 16 fields and 16 KiB of body. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
 

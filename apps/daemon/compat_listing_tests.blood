@@ -1,0 +1,78 @@
+namespace daemon
+
+priv fn listing_add(root: str, name: str, size: u64, category: str, tags: str, cap: u64) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let tracker = "udp://127.0.0.1:51401/passkey?token=redact"
+    let value = "d8:announce${tracker.len()}:${tracker}4:infod6:lengthi${size}e4:name${name.len()}:${name}12:piece lengthi16e6:pieces20:01234567890123456789ee"
+    let id = artery.enqueue(root, artery.parse(value)?, "51630")?
+    artery.set_labels(root, id, artery.LabelInput { category: category.clone(), tags: tags.clone() })?
+    artery.set_job_rates(root, id, artery.JobRates { download: cap })?
+    id
+}
+
+test "compatibility sorts filtered public rows before signed paging and preserves equal-key order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("listing-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let a = listing_add(root, "Alpha", 10, "One", "green,blue", 98304)?
+        let b = listing_add(root, "Beta", 2, "Two", "red", 65536)?
+        let c = listing_add(root, "Gamma", 5, "One", "green", 32768)?
+        let values = info_rows(root, fields("sort=size")?)?
+        let sizes = std.json.Cursor.new(values)
+        assert sizes.index(0)?.field("hash")?.as_str()? == b
+        assert sizes.index(1)?.field("hash")?.as_str()? == c
+        assert sizes.index(2)?.field("hash")?.as_str()? == a
+        let last = info_rows(root, fields("category=One&tag=green&sort=name&reverse=true&offset=-1&limit=1")?)?
+        assert last.contains(a) && !last.contains(b) && !last.contains(c)
+        let page = info_rows(root, fields("sort=dl_limit&reverse=1&offset=1&limit=1")?)?
+        assert page.contains(b) && !page.contains(a) && !page.contains(c)
+        assert std.json.Cursor.new(page).index(0)?.field("dl_limit")?.as_u64()? == 65536
+        let two = info_rows(root, fields("sort=total_size&offset=-2")?)?
+        assert !two.contains(b) && two.contains(a) && two.contains(c)
+        let defaults = info_rows(root, fields("")?)?
+        assert info_rows(root, fields("sort=ratio&reverse=true")?)? == defaults
+        assert info_rows(root, fields("offset=-2147483648&limit=18446744073709551615")?)? == defaults
+        assert info_rows(root, fields("offset=4&limit=1")?)? == "[]"
+        assert info_rows(root, fields("sort=tags&offset=2147483647")?)? == "[]"
+        assert info_rows(root, fields("private=1")?)? == "[]"
+        assert info_rows(root, fields("private=false")?)? == defaults
+        assert info_rows(root, fields("offset=-1")?)? == info_rows(root, fields("offset=2")?)?
+        let queried = info_rows(root, fields("hashes=$a%7C$b&sort=category&reverse=true&limit=1")?)?
+        assert queried.contains(b) && !queried.contains(a) && !queried.contains(c)
+    }
+}
+
+test "compatibility nested files and trackers retain authentication and redaction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("listing-include")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let id = listing_add(root, "Data", 12, "A", "Test", 65536)?
+        let policy = Policy {
+            port: 47809, key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            server: admin.Server { root: root.clone(), api: true, listener: true }, compat: true
+        }
+        let host = "Host: 127.0.0.1:47809\r\n"
+        let auth = "${host}Authorization: Bearer ${policy.key}\r\n"
+        provide { Gateway(move policy) } {
+            let path = "/api/v2/torrents/info"
+            let uri = "$path?hashes=$id&includeFiles=TRUE&includeTrackers=1"
+            assert http.call(.Get, uri, host).status == 401
+            let response = http.call(.Get, uri, auth)
+            assert response.status == 200
+            let text = std.text.from_utf8_slice(response.body.as_bytes())?
+            assert !text.contains("passkey") && !text.contains("redact")
+            let row = std.json.Cursor.new(text).index(0)?
+            assert row.field("files")?.index(0)?.field("name")?.as_str()? == "Data"
+            assert row.field("trackers")?.index(0)?.field("url")?.as_str()? == "udp://127.0.0.1:51401"
+            let basic = http.call(.Get, "$path?includeFiles=0&includeTrackers=false", auth)
+            let plain = std.json.Cursor.new(basic.body.as_bytes()).index(0)?
+            assert plain.get_field("files")?.is_none() && plain.get_field("trackers")?.is_none()
+            for bad in ["sort=peer_ip", "sort=files", "sort=size&sort=name", "reverse=on", "offset=-", "offset=-2147483649", "offset=2147483648", "offset=--1", "limit=-1", "private=all", "includeFiles=2", "includeTrackers=0%00"] {
+                assert http.call(.Get, "$path?$bad", auth).status == 400
+            }
+        }
+    }
+}

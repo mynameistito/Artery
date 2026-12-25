@@ -65,25 +65,32 @@ priv fn compat_key(item: artery.QueueIdentity) -> str {
     if item.v2.is_empty() { item.v1.clone() } else { item.v2[0..40].clone() }
 }
 
-priv fn row_text(root: str, item: artery.QueueIdentity, key: str, labels: artery.Labels, rate: SendingRate) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+priv fn row_text(root: str, item: artery.QueueIdentity, view: ListingRow, details: ListingDetails) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
     let row = item.row
-    let state = compat_state(row, rate)
-    let progress = if row.total == 0 { 0.0 } else { row.bytes.to_f64() / row.total.to_f64() }
-    let tags = std.text.join(labels.tags, ", ")
-    let text = "{\"hash\":\"$key\",\"infohash_v1\":\"${item.v1}\",\"infohash_v2\":\"${item.v2}\","
-    text.push("\"name\":${std.json.encode(row.name)},\"state\":\"$state\",")
+    let progress = info_fraction(row.bytes, row.total)
+    let text = "{\"hash\":\"${view.key}\",\"infohash_v1\":\"${item.v1}\",\"infohash_v2\":\"${item.v2}\","
+    text.push("\"name\":${std.json.encode(row.name)},\"state\":\"${view.state}\",\"private\":false,")
     text.push("\"size\":${row.total},\"total_size\":${row.total},\"amount_left\":${row.total - row.bytes},")
     text.push("\"completed\":${row.bytes},\"progress\":${std.json.encode(progress)},")
-    if rate.count > 0 { text.push("\"num_leechs\":${rate.count},\"upspeed\":${rate.speed},") }
-    if row.phase != "damaged" {
-        let caps = artery.job_rates(root, row.id)?
-        let sequential = artery.selection(root, row.id)? == "sequential"
-        text.push("\"dl_limit\":${caps.download},\"up_limit\":${caps.upload},\"seq_dl\":$sequential,")
-        let sent = artery.uploaded(root, row.id)?
-        let ratio = if row.bytes == 0 { 0.0 } else { sent.to_f64() / row.bytes.to_f64() }
-        text.push("\"uploaded\":$sent,\"ratio\":${std.json.encode(ratio)},")
+    if view.rate.count > 0 { text.push("\"num_leechs\":${view.rate.count},\"upspeed\":${view.rate.speed},") }
+    let metrics = if view.metrics.loaded { view.metrics } else { listing_metrics(root, row)? }
+    if metrics.loaded {
+        text.push("\"dl_limit\":${metrics.caps.download},\"up_limit\":${metrics.caps.upload},\"seq_dl\":${metrics.sequential},")
+        let ratio = info_fraction(metrics.uploaded, row.bytes)
+        text.push("\"uploaded\":${metrics.uploaded},\"ratio\":${std.json.encode(ratio)},")
     }
-    text.push("\"category\":${std.json.encode(labels.category)},\"tags\":${std.json.encode(tags)}}")
+    text.push("\"category\":${std.json.encode(view.category)},\"tags\":${std.json.encode(view.tags)}")
+    if details.files {
+        let files = torrent_info(root, row.id, "torrents/files")?
+        text.push(",\"files\":")
+        text.push(files)
+    }
+    if details.trackers {
+        let trackers = compat_trackers(root, row.id)?
+        text.push(",\"trackers\":")
+        text.push(trackers)
+    }
+    text.push("}")
     text
 }
 
@@ -112,48 +119,6 @@ priv fn torrent_limits(root: str, f: Fields, download: bool) -> str needs { std.
     result
 }
 
-priv fn info_rows(root: str, f: Fields) -> str needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
-    form_only(f, ["hashes", "filter", "category", "tag", "offset", "limit"])?
-    let catalog = artery.public_catalog(root)?
-    let hashes: Vec<str> = []
-    if f.names.contains("hashes") {
-        for id in form_value(f, "hashes").split("|") {
-            if hashes.len() >= 128 { fail artery.Invalid {} }
-            hashes.push(catalog.resolve(compat_id(id)?) ?? "")
-        }
-    }
-    let filter = form_value(f, "filter", "all")
-    let category = form_value(f, "category")
-    let tag = form_value(f, "tag")
-    let limit = form_number(f, "limit", 0)?
-    let skip = form_number(f, "offset", 0)?
-    let sent: u64 = 0
-    let result = "["
-    let uploads = artery.queue_uploads(root)?
-    for item in catalog.items {
-        let row = item.row
-        if !hashes.is_empty() && !hashes.contains(row.id) { continue }
-        let key = compat_key(item)
-        if catalog.resolve(key) != .Some(row.id.clone()) { continue }
-        let rate = sending_rate(uploads, row)
-        if !matches(row, filter, rate)? { continue }
-        let labels = row_labels(root, row)?
-        if f.names.contains("category") && category != labels.category { continue }
-        if f.names.contains("tag") {
-            if tag.is_empty() && !labels.tags.is_empty() { continue }
-            if !tag.is_empty() && !labels.tags.contains(tag) { continue }
-        }
-        if skip > 0 { skip -= 1; continue }
-        if sent > 0 { result.push(",") }
-        result.push(row_text(root, item, key, labels, rate)?)
-        if result.len() > 16777000 { fail artery.Invalid {} }
-        sent += 1
-        if sent == limit { break }
-    }
-    result.push("]")
-    result
-}
-
 priv fn main_data(root: str, f: Fields) -> str needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
     form_only(f, ["rid"])?
     let prior = form_number(f, "rid", 0)?
@@ -168,7 +133,8 @@ priv fn main_data(root: str, f: Fields) -> str needs { std.sys.Fs, std.sys.Clock
         if !first { text.push(",") }
         first = false
         text.push("\"$key\":")
-        text.push(row_text(root, item, key, row_labels(root, row)?, sending_rate(uploads, row))?)
+        let view = listing_row(0, key, row, row_labels(root, row)?, sending_rate(uploads, row))
+        text.push(row_text(root, item, view, ListingDetails {})?)
         if text.len() > 16777000 { fail artery.Invalid {} }
     }
     text.push("},\"server_state\":${transfer_state(root, uploads)?}")
