@@ -1,0 +1,71 @@
+namespace interop
+
+priv fn dispatch_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+}
+
+priv fn dispatch_piece(peer: std.os.Fd, t: artery.Torrent, data: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(peer, true)?
+    let hello = endgame_read(peer, 68, std.sys.Clock.now())?
+    if !hello.view_range(1, 20).eq("BitTorrent protocol") || !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(hello.view_range(0, 20))
+    reply.push_u64_be(0)
+    reply.push_bytes(t.hash)
+    reply.push_str("-ARFIX2-000000000000")
+    std.sys.Net.send(peer, reply)?
+    std.sys.Net.send(peer, [0, 0, 0, 2, 5, 128, 0, 0, 0, 1, 1])?
+    if !endgame_frame(peer)?.view_of().eq([2]) { fail artery.Invalid {} }
+    let request = endgame_frame(peer)?
+    if request.len() != 13 || request.view_of()[0] != 6 ||
+        std.bytes.load_u32_be(request, 1) != 0 || std.bytes.load_u32_be(request, 5) != 0 ||
+        std.bytes.load_u32_be(request, 9).to_u64() != data.len() { fail artery.Invalid {} }
+    endgame_piece(peer, request, data)?
+    if !endgame_frame(peer)?.view_of().eq([3]) { fail artery.Invalid {} }
+}
+
+priv fn fixture_pex_dispatch(bt: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source")
+    let meta = std.path.join(dir, "source.torrent")
+    let target = std.path.join(dir, "download")
+    let content = "Verified through a second referral while the first handshake stalled."
+    std.sys.Fs.write(source, std.bytes.of_str(content))?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    let first = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move first)
+    let second = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move second)
+    let stalled = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move stalled)
+    let useful = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move useful)
+    let first_port = std.sys.Net.local_port(first)?
+    let second_port = std.sys.Net.local_port(second)?
+    let child = storage_child(bt, ["pex-get", meta.clone(), target.clone(), "$first_port,$second_port"], std.path.join(dir, "download.log"))?
+    defer std.sys.IoChild.abort(move child)
+    ready_socket(first)?
+    let a = std.sys.Net.accept(first)?
+    defer std.sys.Net.close_quiet(move a)
+    introduce_pex(a, t, std.sys.SocketAddr.localhost(std.sys.Net.local_port(stalled)?))?
+    {
+        ready_socket(stalled)?
+        let silent = std.sys.Net.accept(stalled)?
+        defer std.sys.Net.close_quiet(move silent)
+        std.sys.Net.set_nonblocking(silent, true)?
+        let hello = endgame_read(silent, 68, std.sys.Clock.now())?
+        if !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+        ready_socket(second)?
+        let b = std.sys.Net.accept(second)?
+        defer std.sys.Net.close_quiet(move b)
+        introduce_pex(b, t, std.sys.SocketAddr.localhost(std.sys.Net.local_port(useful)?))?
+        ready_socket(useful)?
+        let peer = std.sys.Net.accept(useful)?
+        defer std.sys.Net.close_quiet(move peer)
+        dispatch_piece(peer, t, content)?
+    }
+    if !(child.wait_within(15000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    source_matches(target, source)?
+    std.sys.Stdio.write_out("Matched ${content.len()} bytes after serving the second referral with the first handshake still open. Synthetic peer -ARFIX2-.\n")?
+}
