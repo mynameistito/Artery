@@ -30,6 +30,11 @@ bt search ./providers.json releases 'public release' --json
 ```
 
 Each search sends one GET with `t=search` and a UTF-8 percent-encoded `q`.
+To restrict requests from one provider record, add an optional `categories`
+field such as `"categories": [1000, 7000]`. Artery sends one `cat=1000,7000`
+parameter. Omit the field or use an empty list for the provider's default.
+Artery accepts up to 16 distinct IDs from 1 through 4,294,967,295. The
+provider determines which results match the categories.
 The provider sees the query. The CLI accepts HTTPS with a dotted ASCII host
 and an optional port. For local fixtures it also accepts cleartext IPv4 at
 `127.0.0.1` with an explicit unprivileged port. The endpoint path is fixed and
