@@ -1,5 +1,80 @@
 namespace artery
 
+priv fn partial_layer_info() -> std.bytes.Bytes fails { Invalid } {
+    let leaf = std.crypto.sha256(std.bytes.Bytes.zeroed(16384))
+    let hashes = std.bytes.Bytes.new()
+    for _ in 0..513u64 { hashes.push_bytes(leaf) }
+    let root = reduce_tree(hashes, 1)?
+    let info = std.bytes.Bytes.new()
+    info.push_str("d9:file treed1:xd0:d6:lengthi8404992e11:pieces root32:")
+    info.push_bytes(root)
+    info.push_str("eee12:meta versioni2e4:name1:x12:piece lengthi16384ee")
+    info
+}
+
+priv fn test_partial_layer_peer(listener: std.os.Fd, t: Torrent, first: bool, reject: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    if first {
+        if !handshake(fd, t.hash, false, true, "-ARTEST-000000000000")?.extended { fail Invalid {} }
+        if !read_frame(fd, 128)?.view_range(0, 2).eq([20, 0]) { fail Invalid {} }
+        send_extension(fd, 0, "d1:md11:ut_metadatai1ee13:metadata_sizei${t.info.len()}ee", b"")?
+        if !read_frame(fd, 128)?.view_range(0, 2).eq([20, 1]) { fail Invalid {} }
+        send_extension(fd, 1, "d8:msg_typei1e5:piecei0e10:total_sizei${t.info.len()}ee", t.info)?
+    } else {
+        let _ = handshake(fd, t.hash, false, false, "-ARTEST-000000000000")?
+    }
+    let request = read_frame(fd, HASH_HEADER)?
+    if request.len() != HASH_HEADER || request.view_of()[0] != 21 { fail Invalid {} }
+    let window = hash_window(request)
+    if window.index != (if first { 0 } else { 512 }) { fail Invalid {} }
+    if reject {
+        send_peer(fd, hash_reject(request)?)?
+        return
+    }
+    let .Some(tree) = t.merkle else { fail Invalid {} }
+    let key = std.enc.hex_str(request.view_range(1, 33))
+    let .Some(entry) = tree.roots.get_cloned(key) else { fail Invalid {} }
+    // Piece-layer responses come entirely from validated metainfo.
+    let cache = HashServing { read_budget: 0 }
+    send_peer(fd, seed_hashes(t, tree, fd, entry, key, request, window, mut cache)?)?
+    if first {
+        let pending = read_frame(fd, HASH_HEADER)?
+        if pending.len() != HASH_HEADER || pending.view_of()[0] != 21 || hash_window(pending).index != 512 { fail Invalid {} }
+    } else if !read_frame(fd, 1)?.view_of().eq([3]) { fail Invalid {} }
+}
+
+test "BEP 52 retains verified windows after disconnect and refuses unresolved layers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let info = partial_layer_info()?
+        let plan = plan_layers(info)?
+        let leaf = std.crypto.sha256(std.bytes.Bytes.zeroed(16384))
+        for window in plan.windows {
+            for offset in 0..(window.output_size / 32) {
+                plan.result.copy_from_slice(window.output_at + offset * 32, leaf, 0, 32)
+            }
+        }
+        let t = parse(plan.result)?
+        let uri = "magnet:?xt=urn:btmh:1220${identifier(t)}"
+        for reject in [false, true] {
+            let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move a)
+            let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move b)
+            let peers: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(std.sys.Net.local_port(a)?), std.sys.SocketAddr.localhost(std.sys.Net.local_port(b)?)]
+            scope {
+                let first = fork { let result: Option<()> = try test_partial_layer_peer(a, t, true, false); result }
+                let second = fork { let result: Option<()> = try test_partial_layer_peer(b, t, false, reject); result }
+                let resolved: Option<Torrent> = try resolve_magnet(uri, peers)
+                assert std.tasks.Task.join_ok(move first).is_some()
+                assert std.tasks.Task.join_ok(move second).is_some()
+                assert resolved.is_none() == reject
+                if resolved is .Some(actual) { assert metainfo(actual).view_of().eq(metainfo(t)) }
+            }
+        }
+    }
+}
+
 test "resolve v2 magnet with a padded four-node hash request" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("btmh")?

@@ -70,15 +70,42 @@ pub fn resolve(fd: std.os.Fd, uri: str) -> Torrent needs { std.sys.Clock, std.sy
 // None means the peer proved the wire identity and its info forbids discovery.
 // Callers must stop rather than disclose the identifier to another peer.
 priv fn resolve_topics(fd: std.os.Fd, v1: str, v2: str, hash: [u8]) -> Option<Torrent> needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let plan = PendingLayers {}
+    resolve_tcp_metadata(fd, v1, v2, hash, mut plan, false)?
+}
+
+priv fn resolve_tcp_metadata(fd: std.os.Fd, v1: str, v2: str, hash: [u8], mut plan: PendingLayers, more_peers: bool) -> Option<Torrent> needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
     let upgrade = if v1.is_empty() || v2.is_empty() { "" } else { v2[0..40].clone() }
     let negotiated = initiate_handshake(fd, hash, upgrade, peer_id()?, true)?
     let stream = MagnetStream {}
-    provide { StandaloneUtpWait } { resolve_metadata(fd, mut stream, v1, v2, negotiated)? }
+    provide { StandaloneUtpWait } { resolve_magnet_stream(fd, mut stream, v1, v2, negotiated, mut plan, more_peers)? }
 }
 
 priv fn resolve_metadata(fd: std.os.Fd, mut stream: MagnetStream, v1: str, v2: str, negotiated: Negotiated) -> Option<Torrent> needs { std.sys.Clock, std.sys.Poll, std.sys.Net, UtpWait } fails { Invalid, std.sys.IoError } {
-    if !negotiated.extended { fail Invalid {} }
+    let plan = PendingLayers {}
+    resolve_magnet_stream(fd, mut stream, v1, v2, negotiated, mut plan, false)?
+}
+
+priv fn resolve_magnet_stream(fd: std.os.Fd, mut stream: MagnetStream, v1: str, v2: str, negotiated: Negotiated, mut plan: PendingLayers, more_peers: bool) -> Option<Torrent> needs { std.sys.Clock, std.sys.Poll, std.sys.Net, UtpWait } fails { Invalid, std.sys.IoError } {
     let v2_session = v1.is_empty() || negotiated.v2
+    let t = if plan.result.is_empty() {
+        if !negotiated.extended { fail Invalid {} }
+        let info = receive_metadata(fd, mut stream, v2_session)?
+        if !magnet_info_allowed(info, v1, v2)? { return .None }
+        if field(info, "meta version")?.is_some() {
+            plan = plan_layers(info)?
+            resolve_layers(fd, mut stream, mut plan, v2_session, more_peers)?
+        } else {
+            parse(envelope(info))?
+        }
+    } else {
+        resolve_layers(fd, mut stream, mut plan, v2_session, more_peers)?
+    }
+    if t.restricted || (!v2.is_empty() && t.merkle.is_none()) || (!v1.is_empty() && t.hashes.is_empty()) { fail Invalid {} }
+    .Some(move t)
+}
+
+priv fn receive_metadata(fd: std.os.Fd, mut stream: MagnetStream, v2_session: bool) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Poll, std.sys.Net, UtpWait } fails { Invalid, std.sys.IoError } {
     magnet_send(fd, mut stream, extension_packet(0, "d1:md11:ut_metadatai1eee", b""))?
     let remote: u8 = 0
     let size: u64 = 0
@@ -106,12 +133,7 @@ priv fn resolve_metadata(fd: std.os.Fd, mut stream: MagnetStream, v1: str, v2: s
         } else {
             if remote == 0 { fail Invalid {} }
             metadata_block(payload, index, size, mut info)?
-            if info.len() == size {
-                if !magnet_info_allowed(info, v1, v2)? { return .None }
-                let t = if field(info, "meta version")?.is_some() { resolve_layers(fd, mut stream, info, v2_session)? } else { parse(envelope(info))? }
-                if t.restricted || (!v2.is_empty() && t.merkle.is_none()) || (!v1.is_empty() && t.hashes.is_empty()) { fail Invalid {} }
-                return .Some(move t)
-            }
+            if info.len() == size { return move info }
             index += 1
         }
         magnet_send(fd, mut stream, extension_packet(remote, "d8:msg_typei0e5:piecei${index}ee", b""))?

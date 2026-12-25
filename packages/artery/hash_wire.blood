@@ -28,58 +28,97 @@ priv fn hash_response(reply: [u8], request: std.bytes.Bytes, w: HashWindow, size
     true
 }
 
-priv fn fetch_layer(fd: std.os.Fd, mut stream: MagnetStream, root: [u8], size: u64, count: u64, piece: u64, mut result: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
-    let base = hash_height(piece / 16384)
-    let proof = hash_height(block_count(size)) - base - 1
-    let offset: u64 = 0
-    while offset < count {
-        let length = 1u64 << std.num.clamp(hash_height(count - offset), 1, 9).to_u8()
-        let w = HashWindow { base, index: offset, count: length, proof }
-        let request = hash_request(root, w)
-        magnet_send(fd, mut stream, request)?
-        let start = std.sys.Clock.now()
-        let received = for _ in 0..64u64 {
-            let frame = magnet_read(fd, mut stream, start)?
-            if frame.is_empty() { continue }
-            let id = frame.view_of()[0]
-            if id == 21 { magnet_send(fd, mut stream, hash_reject(frame)?)?; continue }
-            if id == 7 { fail Invalid {} }
-            if id != 22 && id != 23 { continue }
-            if !hash_response(frame, request, w, size)? { fail Invalid {} }
-            result.push_bytes(frame.view_range(HASH_HEADER, HASH_HEADER + 32 * std.num.min(count - offset, length)))
-            break true
-        } else { false }
-        if !received { fail Invalid {} }
-        offset += length
-    }
+priv struct PendingWindow {
+    request: HashWindow
+    file_size: u64
+    root_at: u64
+    output_at: u64
+    output_size: u64
+    verified: bool = false
 }
 
-priv fn resolve_layers(fd: std.os.Fd, mut stream: MagnetStream, info: [u8], v2_session: bool) -> Torrent needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+priv struct PendingLayers {
+    // Reserved layer bytes are filled only after authenticating the entire window.
+    result: std.bytes.Bytes = std.bytes.Bytes.new()
+    windows: Vec<PendingWindow> = []
+}
+
+priv fn receive_hash_window(fd: std.os.Fd, mut stream: MagnetStream, root: [u8], w: HashWindow, size: u64) -> Option<std.bytes.Bytes> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    let request = hash_request(root, w)
+    magnet_send(fd, mut stream, request)?
+    let start = std.sys.Clock.now()
+    for _ in 0..64u64 {
+        let frame = magnet_read(fd, mut stream, start)?
+        if frame.is_empty() { continue }
+        let id = frame.view_of()[0]
+        if id == 21 { magnet_send(fd, mut stream, hash_reject(frame)?)?; continue }
+        if id == 7 { fail Invalid {} }
+        if id != 22 && id != 23 { continue }
+        if !hash_response(frame, request, w, size)? { return .None }
+        return .Some(move frame)
+    }
+    fail Invalid {}
+}
+
+priv fn plan_layers(info: [u8]) -> PendingLayers fails { Invalid } {
     let piece = natural(info, "piece length")?
     if natural(info, "meta version")? != 2 || piece < 16384 || piece > 16777216 || (piece & (piece - 1)) != 0 { fail Invalid {} }
     let merkle = Merkle { hashes: std.bytes.Bytes.new(), layers: std.bytes.Bytes.new() }
     let tree = TreeIndex { layer: std.BTreeMap.new(), used: std.BTreeSet.new(), merkle: move merkle, piece, collecting: true }
     let span = required(info, "file tree")?
     walk_tree(mut tree, [], info[span.start..span.end], 0)?
-    if !v2_session && !tree.roots.is_empty() { fail Invalid {} }
     tree.roots.sort()
-    let result = std.bytes.Bytes.new()
-    result.push_str("d4:info")
-    result.push_bytes(info)
-    result.push_str("12:piece layersd")
+    let plan = PendingLayers {}
+    plan.result.push_str("d4:info")
+    plan.result.push_bytes(info)
+    plan.result.push_str("12:piece layersd")
+    let base = hash_height(piece / 16384)
     for key in tree.roots {
         let .Some(range) = tree.layer.get_cloned(key) else { fail Invalid {} }
         let .Some(file) = tree.merkle.roots.get_cloned(key) else { fail Invalid {} }
         let root = std.enc.hex_decode_vec(key) catch { std.Malformed { .. } => fail Invalid {} }
         let count = range.end
-        if result.len() + 48 + count * 32 > 8388608 { fail Invalid {} }
-        result.push_str("32:")
-        result.push_bytes(root)
-        result.push_str("${count * 32}:")
-        fetch_layer(fd, mut stream, root, file.size, count, piece, mut result)?
+        if plan.result.len() + 48 + count * 32 > 8388608 { fail Invalid {} }
+        plan.result.push_str("32:")
+        let root_at = plan.result.len()
+        plan.result.push_bytes(root)
+        plan.result.push_str("${count * 32}:")
+        let output_at = plan.result.len()
+        plan.result.resize(output_at + count * 32, 0)
+        let proof = hash_height(block_count(file.size)) - base - 1
+        let index: u64 = 0
+        while index < count {
+            let length = 1u64 << std.num.clamp(hash_height(count - index), 1, 9).to_u8()
+            plan.windows.push(PendingWindow {
+                request: HashWindow { base, index, count: length, proof },
+                file_size: file.size,
+                root_at,
+                output_at: output_at + index * 32,
+                output_size: 32 * std.num.min(count - index, length)
+            })
+            index += length
+        }
     }
-    result.push_str("ee")
-    parse(result)?
+    plan.result.push_str("ee")
+    plan
+}
+
+priv fn resolve_layers(fd: std.os.Fd, mut stream: MagnetStream, mut plan: PendingLayers, v2_session: bool, more_peers: bool) -> Torrent needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    if !v2_session && !plan.windows.is_empty() { fail Invalid {} }
+    let incomplete = false
+    for window in mut plan.windows {
+        if window.verified { continue }
+        let root = plan.result.view_range(window.root_at, window.root_at + 32)
+        let .Some(frame) = receive_hash_window(fd, mut stream, root, window.request, window.file_size)? else {
+            if !more_peers { fail Invalid {} }
+            incomplete = true
+            continue
+        }
+        plan.result.copy_from_slice(window.output_at, frame, HASH_HEADER, window.output_size)
+        window.verified = true
+    }
+    if incomplete { fail Invalid {} }
+    parse(plan.result)?
 }
 
 priv struct HashServing {
