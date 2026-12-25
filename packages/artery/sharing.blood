@@ -1,7 +1,7 @@
 namespace artery
 
-@derive(Copy)
 pub struct Sharing {
+    pub private_seed: Option<PrivateSeed> = .None
     pub port: u16 = 0
     pub bind: Option<std.sys.SocketAddr> = .None
     pub announce: bool = false
@@ -99,25 +99,42 @@ priv struct ShareTarget {
     torrent: Torrent
     local: Vec<u8>
     maximum: u64
+    metadata: Option<std.sys.Stat> = .None
 }
 
 priv fn share_target(root: str, other: std.bytes.Bytes, settings: Sharing, schedule: std.sync.Mutex<Scheduler>) -> ShareTarget needs { std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
     if other.len() != 68 || other.view_of()[0] != 19 || !other.view_range(1, 20).eq("BitTorrent protocol") { fail Invalid {} }
-    let wire_key = std.enc.hex_str(other.view_range(28, 48))
-    let .Some(id) = schedule.with({ mut s => s.shares.get_cloned(wire_key) }) else { fail Invalid {} }
+    let requested = other.view_range(28, 48)
+    let id = if settings.private_seed is .Some(approval) {
+        if settings.utp || !requested.eq(approval.wire) { fail Invalid {} }
+        approval.id.clone()
+    } else {
+        let wire_key = std.enc.hex_str(requested)
+        let .Some(found) = schedule.with({ mut s => s.shares.get_cloned(wire_key) }) else { fail Invalid {} }
+        move found
+    }
     if id.is_empty() { fail Invalid {} }
     let record = find_share(root, id)?
     let path = folder(root, record.id)?
     let job = job_at(path)?
-    if job.id != record.id || job.revision != record.revision || job.private_tracker.is_some() || job.peers.starts_with(PROXY_PREFIX) || (job.action != "resume" && job.action != "recheck") { fail Invalid {} }
-    let t = load(std.path.join(path, "meta.torrent"))?
-    if t.restricted || identifier(t) != record.id { fail Invalid {} }
+    if job.id != record.id || job.revision != record.revision || job.peers.starts_with(PROXY_PREFIX) || (job.action != "resume" && job.action != "recheck") { fail Invalid {} }
+    if settings.private_seed is .Some(approval) {
+        if !selected_job(approval, job) { fail Invalid {} }
+    } else if job.private_tracker.is_some() { fail Invalid {} }
+    let meta_path = std.path.join(path, "meta.torrent")
+    let metadata: Option<std.sys.Stat> = if settings.private_seed.is_some() { .Some(std.sys.Fs.lstat(meta_path)?) } else { .None }
+    let t = load_queue_torrent(path, job)?
+    if metadata is .Some(stamp) && stamp != std.sys.Fs.lstat(meta_path)? { fail Invalid {} }
+    if t.restricted != settings.private_seed.is_some() { fail Invalid {} }
     let maximum = allowance(payload_size(t), settings.ratio_milli, 0)
     let (_, charged) = upload_counters(path)?
     if charged >= maximum { fail Invalid {} }
     let registered = schedule.with { mut s => registered_peer(s.seeds, id, record.revision) }
-    let local = if registered is .Some(peer) { peer.clone() } else { peer_id()? }
-    ShareTarget { id: move id, revision: job.revision, path: move path, torrent: move t, local: move local, maximum }
+    let local = if registered is .Some(peer) { peer.clone() } else {
+        if t.restricted { fail Invalid {} }
+        peer_id()?
+    }
+    ShareTarget { id: move id, revision: job.revision, path: move path, torrent: move t, local: move local, maximum, metadata }
 }
 
 priv fn share_file(path: str, t: Torrent) -> std.os.Fd needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -136,7 +153,28 @@ priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
     defer std.sys.close_quiet(move file)
     let rate_slot = attach_upload_rate(budget, target.path)?
     defer detach_upload_rate(budget, rate_slot)
+    if settings.private_seed is .Some(selection) {
+        let stamp = std.sys.Fs.stat_fd(file)?
+        if !schedule.with({ mut s => begin_private_upload(mut s, target, stamp) }) { fail Invalid {} }
+        defer { schedule.with { mut s => finish_private_upload(mut s, target) } }
+        provide { RegisteredUpload(schedule, target, selection, root.clone(), stamp) } {
+            let reply = greeting(target.torrent.hash, target.local, false, true)?
+            let negotiated = negotiate(reply, other)
+            negotiated.v2 = target.torrent.hashes.is_empty()
+            if !UploadAccess.active() { fail Invalid {} }
+            send_peer(fd, reply)?
+            let policy = SharePolicy {
+                root: root.clone(), path: target.path.clone(), revision: target.revision, limit: settings.limit,
+                rate_slot, lane, maximum: target.maximum, ipv4: SeedAddress.ipv4(fd), tracked: true
+            }
+            let ticket = UploadTicket {}
+            defer finish_upload(budget, target.path, ticket)
+            let _ = upload_blocks(fd, target.torrent, file, negotiated, policy, budget, mut ticket)?
+        }
+        return
+    }
     let (hello, negotiated) = seed_response(target.torrent, other, target.local)?
+    if interrupted(root, target.path, target.revision)? { fail Invalid {} }
     send_peer(fd, hello)?
     let policy = SharePolicy {
         root: root.clone(), path: target.path.clone(), revision: target.revision, limit: settings.limit,
@@ -146,7 +184,9 @@ priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
     defer detach_sender(budget, lane)
     let ticket = UploadTicket {}
     defer finish_upload(budget, target.path, ticket)
-    let _ = upload_blocks(fd, target.torrent, file, negotiated, policy, budget, mut ticket)?
+    provide { OrdinaryUpload } {
+        let _ = upload_blocks(fd, target.torrent, file, negotiated, policy, budget, mut ticket)?
+    }
 }
 
 priv fn share_lane(root: str, listener: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, SeedAddress } fails { std.sys.IoError } {

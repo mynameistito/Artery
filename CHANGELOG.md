@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a dedicated daemon TCP listener for one explicitly approved private torrent. It serves verified data under the acknowledged tracker identity and requires fresh authorization at daemon startup.
+
 - Fixed web seeds accepting conflicting range headers. The CLI requests identity encoding and checks for a single matching range before hashing and storing each piece.
 
 - Verified private v1, v2 and hybrid queue transfers over a controlled HTTPS tracker in an isolated Linux namespace. Added trust-root and hostname rejection checks.

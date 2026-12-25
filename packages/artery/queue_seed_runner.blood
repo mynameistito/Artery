@@ -4,8 +4,11 @@ priv fn restore_seed(root: str, id: str, sharing: Sharing, schedule: std.sync.Mu
     let path = folder(root, id)?
     let record = find_share(root, id)?
     let job = job_at(path)?
-    if job.id != id || job.revision != record.revision || job.private_tracker.is_some() || !job.peers.is_empty() ||
+    if job.id != id || job.revision != record.revision || !job.peers.is_empty() ||
         (job.action != "resume" && job.action != "recheck") { fail Invalid {} }
+    if sharing.private_seed is .Some(approval) {
+        if !selected_job(approval, job) { fail Invalid {} }
+    } else if job.private_tracker.is_some() { fail Invalid {} }
     let torrent = load_queue_torrent(path, job)?
     let .Some(policy) = queue_tracker_policy(job, torrent)? else { fail Invalid {} }
     if policy.tiers.is_empty() { fail Invalid {} }
@@ -37,8 +40,12 @@ priv fn restore_seed(root: str, id: str, sharing: Sharing, schedule: std.sync.Mu
 }
 
 priv fn same_seed_approval(job: Job, session: QueueTrackerSession) -> bool {
-    if job.revision != session.report.revision || job.private_tracker.is_some() || !job.peers.is_empty() ||
+    if job.revision != session.report.revision || !job.peers.is_empty() ||
         (job.action != "resume" && job.action != "recheck") { return false }
+    if job.private_tracker is .Some(url) {
+        return job.tracker_approvals.is_none() && session.tiers.len() == 1 && session.tiers[0].len() == 1 &&
+            url == session.tiers[0][0].url
+    }
     let .Some(policy) = job.tracker_approvals else { return false }
     if policy.tiers.len() != session.tiers.len() { return false }
     for i in 0..policy.tiers.len() {
@@ -50,7 +57,13 @@ priv fn same_seed_approval(job: Job, session: QueueTrackerSession) -> bool {
     true
 }
 
-priv fn update_seed_bytes(mut run: SeedRun) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn update_seed_bytes(mut run: SeedRun, schedule: std.sync.Mutex<Scheduler>, id: str, restricted: bool) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if restricted {
+        let delivered = schedule.with { mut s => private_delivered(s, id) }
+        if delivered < run.stats.uploaded || delivered > std.u64.MAX - run.session.uploaded_before { fail Invalid {} }
+        run.stats.uploaded = delivered
+        return run.session.uploaded_before + delivered
+    }
     let total = counter(std.path.join(run.session.path, "uploaded"))?
     if total < run.session.uploaded_before || total - run.session.uploaded_before < run.stats.uploaded { fail Invalid {} }
     run.stats.uploaded = total - run.session.uploaded_before
@@ -61,9 +74,11 @@ priv fn maintain_seed(mut run: SeedRun, id: str, sharing: Sharing, schedule: std
     let path = run.session.path
     let root = run.session.root
     let image = std.path.join(path, "payload")
+    let restricted = sharing.private_seed.is_some()
     run.session.report.phase = "seeding"
     defer {
-        let _last: Option<u64> = try update_seed_bytes(mut run)
+        if restricted { drain_private(schedule, id) }
+        let _last: Option<u64> = try update_seed_bytes(mut run, schedule, id, restricted)
         send_terminal(mut run.session, run.hash, run.stats, .Stopped)
         run.session.report.phase = "closed"
         let latest: Option<QueueAnnounceStatus> = try read_announce_status(path)
@@ -77,25 +92,47 @@ priv fn maintain_seed(mut run: SeedRun, id: str, sharing: Sharing, schedule: std
     }
     let record = find_share(root, id)?
     if record.revision != run.session.report.revision || run.session.due == std.u64.MAX { return }
+    let meta_path = std.path.join(path, "meta.torrent")
+    let metadata: Option<std.sys.Stat> = if restricted {
+        let stamp = std.sys.Fs.lstat(meta_path)?
+        let job = job_at(path)?
+        let torrent = load_queue_torrent(path, job)?
+        if !torrent.restricted || torrent.hash != run.hash || std.sys.Fs.lstat(meta_path)? != stamp { return }
+        .Some(stamp)
+    } else { .None }
     let missed: u64 = 0
+    let admitted = false
     save_announce_status(path, run.session.report)
     while !schedule.with({ mut s => s.stopping }) && !std.sys.Fs.exists(std.path.join(root, "stop"))? {
         let job = job_at(path)?
         if job.id != id || !same_seed_approval(job, run.session) { return }
+        if sharing.private_seed is .Some(selection) {
+            if !selected_job(selection, job) || !selected_session(selection, id, run.hash, run.session) { return }
+            if metadata != .Some(std.sys.Fs.lstat(meta_path)?) { return }
+        }
         if std.sys.Fs.lstat(image)? != run.stamp { return }
-        let sent = update_seed_bytes(mut run)?
+        let sent = update_seed_bytes(mut run, schedule, id, restricted)?
         if allowance(run.size, sharing.ratio_milli, sent) == 0 { return }
+        if restricted && schedule.with({ mut s => private_quota_spent(s, id, path, run.size, sharing.ratio_milli)? }) { return }
         if std.sys.Clock.now() >= run.session.due {
             // Revalidate the saved identity before each new disclosure.
             let meta = load_queue_torrent(path, job)?
-            if meta.restricted || run.hash != meta.hash { return }
+            if meta.restricted != restricted || run.hash != meta.hash { return }
             let hash = run.hash
             let stats = run.stats
             let acknowledgements = run.session.report.started + run.session.report.regular
-            refresh_announcement(mut run.session, hash, false, stats, IpFilter.disabled())?
+            refresh_announcement(mut run.session, hash, restricted, stats, IpFilter.disabled())?
+            if restricted && run.session.retry { return }
             if run.session.report.started + run.session.report.regular == acknowledgements { missed += 1 }
             else { missed = 0 }
             if run.session.due == std.u64.MAX || missed >= 3 { return }
+        }
+        if restricted && !admitted {
+            if interrupted(root, path, run.session.report.revision)? || std.sys.Fs.lstat(image)? != run.stamp { return }
+            if metadata != .Some(std.sys.Fs.lstat(meta_path)?) || !same_seed_approval(job_at(path)?, run.session) { return }
+            let .Some(checked_meta) = metadata else { return }
+            admitted = schedule.with { mut s => admit_private(mut s, id, run, checked_meta) }
+            if !admitted { return }
         }
         std.tasks.sleep(std.time.millis(250)) catch { std.tasks.Cancelled {} => return }
     }
@@ -128,7 +165,8 @@ priv fn seed_workers(root: str, sharing: Sharing, schedule: std.sync.Mutex<Sched
 
 priv fn run_with_announcements(root: str, schedule: std.sync.Mutex<Scheduler>, slots: u64, filter: IpFilter, sharing: Sharing) -> bool needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, CompletionPlatform } {
     scope {
-        let task = fork { seed_workers(root, sharing, schedule, SEED_REGISTRATIONS) }
+        let workers = if sharing.private_seed.is_some() { 1u64 } else { SEED_REGISTRATIONS }
+        let task = fork { seed_workers(root, sharing, schedule, workers) }
         let ok = run_lanes(root, schedule, slots, filter)
         schedule.with { mut s => s.stopping = true }
         let _ = std.tasks.Task.join_ok(move task)

@@ -131,6 +131,8 @@ Append `--announce-seeds` before any API flags to keep up to four completed [pub
 
 Append `--utp-seeds` to reserve one of the four upload slots for [uTP](docs/protocol/utp-queue.md). The TCP and UDP listeners share the same address, port, IP filter and upload budget. `arteryd queue jobs 2 51381 2000 524288 --utp-seeds --announce-seeds` keeps public tracker registrations active and accepts uTP peers.
 
+Use `arteryd queue jobs 2 51381 --private-seed APPROVED.torrent` to dedicate the TCP listener to one existing private job. The daemon requires a verified payload and an acknowledged registration with the selected tracker before serving it. Supply the approval again after restart. See [private queue seeding](docs/protocol/private-queue.md#dedicated-private-seed).
+
 A bare port binds to IPv4 loopback. You can specify a numeric listener such as `[::1]:51381` instead. An external address can expose all eligible completed public jobs to anyone with the torrent identifier. The management address is independent. IPv6 listeners require the inbound IP filter to be disabled. The outbound `--interface` policy restricts listeners to loopback.
 
 Read saved totals with `bt queue jobs uploaded ID` or `bt queue jobs stats`. The desktop displays the ratio to currently verified bytes. Statistics update after disconnect. After a crash the cap can include reserved bytes absent from the displayed total.

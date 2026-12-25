@@ -19,6 +19,8 @@ With [continued tracker announcements](docs/adr/0031-queue-seed-announces.md) en
 
 The [optional uTP upload worker](docs/adr/0032-queue-utp-seeding.md) owns its UDP socket and uses the fourth upload slot. It shares target selection, file validation, peer identity, rate scheduling and durable upload reservations with the TCP workers. Queue activation follows successful listener setup.
 
+In [dedicated private mode](docs/adr/0041-private-daemon-seeding.md), a single registration authorizes the TCP upload workers for one job revision, file stamp, tracker and wire hash. The listener uses the registered peer identity and omits private peers from public activity snapshots. Other downloads retain their own announce ports.
+
 ## Durable state
 
 A private root contains artery.queue, daemon.lock, optional audit records and hash directories. Each job has meta.torrent, payload, job.json and status.json. Commands atomically replace a revisioned job. Only the daemon processes it. It publishes status snapshots, polls for interruption and resumes checking or downloading after a crash. Pause and stop are cooperative. A removed job retains data and can be reactivated with identical info bytes. Labels and priorities live in separate atomic files. A nonblocking command lock serializes job submissions and control changes. Concurrent writers may receive a busy error. Missing status snapshots trigger a recheck on resume. The health query tests whether a daemon holds the execution lock. It cannot detect a stalled process.

@@ -14,11 +14,23 @@ The queue saves the approval and the metainfo with its approved announce URL. Ea
 
 Before queued magnet resolution, the client checks the 20-byte wire identifiers of known private jobs, including the truncated v2 hash and the alternative v2 identity of a hybrid torrent. This cannot protect an unknown magnet. Do not supply private identifiers to discovery commands.
 
-The approved tracker is the sole discovery source for a private job. The queue declines tracker redirects and ignores other embedded URLs. Peer connections use the existing address and queue IP filters. The private job opens no inbound peer session, advertises no extension protocol or DHT support, and exchanges no metadata or peer lists. A separate loopback port is reserved for the announce identity while the attempt lives. The queue sharing listener serves public jobs only, even after private payload verification or a restart.
+The approved tracker is the sole discovery source for a private job. The queue declines tracker redirects and ignores other embedded URLs. Peer connections use the existing address and queue IP filters. By default a private download reserves a separate loopback port for its announce identity and accepts no inbound peers. Public sharing continues to exclude private jobs after verification and restart.
 
 `started`, regular announces and terminal events use the same peer ID, key and port within an attempt. After a tracker failure, the queue drains the attempt and retries using its normal backoff. A fully verified download sends `completed`, and each acknowledged session makes a best-effort `stopped` request when it drains. HTTP terminal requests have a three-second budget each. For UDP each terminal connect or announce exchange has a three-second budget. Force-killing the process can prevent `stopped`.
 
 The local CLI shows the job identifier, status and announce counts. `bt queue ROOT trackers ID` shows the private flag and omits all tracker origins. Desktop, HTTP and stdio management omit private jobs. The phase journal, peer samples, settings backup and completion export omit them as well. Protect full filesystem copies of the queue, which contain the private command records, metainfo and payload.
+
+## Dedicated private seed
+
+To serve a private job already in the queue, start the daemon with a TCP bind and an approval torrent. The approval must contain the private flag and exactly one effective tracker URL matching the saved job. A bare port binds to IPv4 loopback. The following example caps lifetime upload credit at twice the payload size and limits the upload rate to 512 KiB/s.
+
+```powershell
+arteryd queue ROOT 1 51381 2000 524288 --private-seed APPROVED.torrent
+```
+
+This listener serves one torrent on its primary wire hash. Other jobs can still download. Supply the option on each daemon start. It is mutually exclusive with `--announce-seeds` and `--utp-seeds`. Private upload handshakes use the registered peer ID and disable metadata exchange, PEX and DHT. An inbound peer that knows the address and hash can request pieces while registration is active.
+
+A finishing download hands off its acknowledged tracker session after full verification. A cold start rechecks the image and registers with a fresh peer ID before answering a handshake. The daemon verifies each requested piece and applies the queue IP filter, upload budget and ratio. Pause, removal, a changed approval or image, exhausted ratio, a failed tracker refresh or graceful shutdown withdraws admission. The daemon attempts a final `stopped` announce to the original tracker. See [ADR 0041](../adr/0041-private-daemon-seeding.md).
 
 ## Loopback fixture
 
@@ -31,6 +43,8 @@ Build `bt.main`, `daemon.main` and `interop.main` with Blood 0.0.22 and `--dev`,
 The fixture uses ephemeral loopback ports, an in-tree peer, a controlled HTTP tracker and synthetic data. On Windows 11 x64 and Ubuntu x64 under WSL2 at `bb86edc`, Blood 0.0.22 compared all six payload bytes after a pause, daemon restart and automatic retry. The fixture confirmed that an altered approval failed before any tracker connection, the unapproved tracker received no connection, the sharing listener refused the private handshake before and after restart, and management omitted the job and rejected direct operations. Settings backups omitted the private job on both platforms. A configured Linux export directory remained empty. The fixture exercises HTTP with a v1 torrent. UDP, HTTPS, hybrid metainfo and third-party private trackers have no independent-process evidence from this fixture.
 
 The [tracked queue fixture](tracked-seeding.md) also completed v1, v2 and hybrid private jobs from independently seeded images on Windows and Linux using a controlled HTTP tracker. The [isolated UDP tracker tests](../INTEROPERABILITY.md#private-transfers-with-independent-clients) exercise private downloads from qBittorrent and Transmission.
+
+The dedicated daemon case runs as part of `interop tracked-queue BT ARTERYD NEW_DIRECTORY`. With Blood 0.0.22 on Windows x64 and Ubuntu x64 under WSL2, an independent Artery CLI received and rechecked all 540,013 bytes of a private hybrid image both after registration handoff and after cold recovery. A pause disconnected an established peer. With a tracker reply pending, replacing the saved metainfo (including with identical bytes) or the payload closed the existing connection and refused the next one. A failed refresh revoked a paced request before payload delivery. The fixture also verified the original tracker's stopped event, persisted upload accounting, the ratio limit, refusal of a damaged image and absence of the private job from public listings. Both peers and the HTTP tracker ran on loopback.
 
 ## Isolated HTTPS
 

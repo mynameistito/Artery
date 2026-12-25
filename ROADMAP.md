@@ -3,7 +3,7 @@
 Use the [feature matrix](FEATURE-PARITY.md) for implemented behavior and the [compatibility matrix](COMPATIBILITY.md) for platform evidence. Release approval remains open.
 
 1. Test restart, cancellation and interrupted publication with active queues, disk pressure and concurrent control changes. Extend bounded state models and crash injection.
-2. Test opted-in private daemon uploads and larger groups of registered public seeds. Exercise stalled peers, silent MTU loss, partial v2 proof exchange, larger peer groups, and long mixed-source runs.
+2. Exercise dedicated private daemon uploads against independent clients and larger groups of registered public seeds. Exercise stalled peers, silent MTU loss, partial v2 proof exchange, larger peer groups, and long mixed-source runs.
 3. Verify Windows path and sharing semantics, isolated desktop integration and accessibility. Reproduce graphics on hardware and validate each target on its own OS.
 4. Harden authenticated local management, DNS and outbound policy, interface binding, request budgets and audit retention. Review secret handling and unaudited first-party security components before any production exposure.
 5. Expand managed tracker and file operations, migration fixtures, desktop automation, search and subscription controls. Match published qBittorrent behavior with independent client tests.
