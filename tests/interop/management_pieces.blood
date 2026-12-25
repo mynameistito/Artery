@@ -1,0 +1,50 @@
+namespace interop
+
+priv fn management_pieces(bt: str, daemon: str, dir: str, key: str, key_path: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let root = std.path.join(dir, "pieces")
+    let source = std.path.join(dir, "pieces.bin")
+    let meta = std.path.join(dir, "pieces.torrent")
+    let bytes = Vec.zeroed_u8(1048595)
+    for i in 0..bytes.len() { bytes[i] = ((i / 97 + i * 7) % 251).to_u8() }
+    std.sys.Fs.write(source, bytes)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    if t.count != 5 { fail artery.Invalid {} }
+    let expected: Vec<str> = []
+    for i in 0..t.count {
+        let start = t.piece * i
+        let end = std.num.min(start + t.piece, bytes.len())
+        expected.push(std.enc.hex_str(std.crypto.sha1(bytes.view_range(start, end))))
+    }
+    artery.queue_init(root)?
+    let port = storage_port()?
+    let seed = storage_seed(bt, source, meta, port, "${root}-seed.log")?
+    defer std.sys.IoChild.abort(move seed)
+    let id = artery.enqueue(root, t, "$port")?
+    artery.set_job_rates(root, id, artery.JobRates { download: 196608 })?
+    let api = storage_port()?
+    let worker = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$api", key_path.clone(), "--compat"], "$root.log")?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(api)?
+    if compat_exchange(api, key, "pieceHashes?hash=$id", "", 200)? != std.json.encode(expected) { fail artery.Invalid {} }
+    let observed = false
+    for _ in 0..150u64 {
+        let states = compat_exchange(api, key, "pieceStates?hash=$id", "", 200)?
+        if states.contains("1") && states.contains("2") && states.len() == 11 {
+            let copies = compat_exchange(api, key, "pieceAvailability?hash=$id", "", 200)?
+            if copies == "[1,1,1,1,1]" { observed = true; break }
+        }
+        if states == "[2,2,2,2,2]" { break }
+        std.sys.Clock.sleep(std.time.millis(75))
+    }
+    if !observed { fail std.sys.io(.TimedOut, "live piece inventory") }
+    storage_phase(root, id, "complete")?
+    if compat_exchange(api, key, "pieceStates?hash=$id", "", 200)? != "[2,2,2,2,2]" { fail artery.Invalid {} }
+    if compat_exchange(api, key, "pieceAvailability?hash=$id", "", 200)? != "[]" { fail artery.Invalid {} }
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    private_stop(mut worker, root)?
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    source_matches(payload, source)?
+    let _ = storage_command(bt, ["recheck", meta, payload])?
+    std.sys.Stdio.write_out("Observed five piece hashes, live requests, one source per piece and a verified 1048595-byte payload.\n")?
+}

@@ -34,6 +34,9 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 | GET torrents/trackers | One hash. Returns [redacted tracker origins](protocol/inspection.md) |
 | GET torrents/downloadLimit, torrents/uploadLimit | Up to 32 distinct public hashes separated by pipes in `hashes`. Returns a hash-to-bytes-per-second map. Unlimited is zero |
 | GET torrents/files, torrents/properties | One hash. File results skip padding indices |
+| GET torrents/pieceHashes | One hash. Returns SHA-1 piece hashes in order for v1 and hybrid jobs. A v2-only job has no SHA-1 piece hashes |
+| GET torrents/pieceStates | One hash. Returns a status per physical piece. Values are 0 for missing, 1 for an active request, 2 for verified |
+| GET torrents/pieceAvailability | One hash. Returns the number of connected peers known to have each physical piece when all inventories and the full selection are available |
 | GET sync/maindata | Poll with rid=0, then the last rid. Returns a full queue and limit snapshot when changed, otherwise just the ID. The content-derived 30-bit ID can collide. Refresh with zero periodically |
 | GET sync/torrentPeers | hash and optional rid. Returns observed download peers, with progress only for known, full-selection inventories |
 | POST transfer/setDownloadLimit | limit in bytes per second |
@@ -51,6 +54,12 @@ Following the [pinned controller](https://github.com/qbittorrent/qBittorrent/blo
 POST requires control permission and `application/x-www-form-urlencoded` with up to 16 fields and 16 KiB of body. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
 
 The [pinned qBittorrent controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1574-L1633) accepts bulk writes. Artery requires one ID per write. It rejects an entire limit query if any ID is unknown, private or pending removal. `info` and `sync/maindata` include the saved `seq_dl`, `dl_limit` and `up_limit` values. Unlimited caps are zero in those views and −1 in `properties`. A committed removal hides the row immediately. The worker still announces the final removal in the event stream.
+
+### Piece observations
+
+The [three piece queries](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1082-L1148) operate on public jobs and accept the same identities as the other compatibility routes. Data is in physical torrent order even when priorities change the order of requests. Each query is a separate observation. An empty array means there is no usable view. Check again after the first sampling interval. A SHA-1 list beyond the response budget is rejected before construction.
+
+Live samples update at most once per second. A sample more than 3.5 seconds old, a stopped daemon, a changed run or command revision, or a mismatched map invalidates the live observation. Missing inventories and selective downloads never imply zero availability for unseen pieces. A paused partial image can report its last verified locations while its file identity, length, timestamps and verified count still match. These are [display records](adr/0037-piece-views.md). Recheck the payload to verify the bytes.
 
 ## Live events
 

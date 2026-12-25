@@ -47,6 +47,10 @@ Build interop.main. Use unused ports, a private directory and one fresh seed per
 - A watch process observed a new arrival, the daemon retrieved the same synthetic payload and both exited with status zero after queue stop.
 - In an isolated Windows queue, terminating image adoption after 3,145,728 bytes left the published payload empty. Retrying copied all 129 pieces and reproduced the 33,554,439-byte source. A separate regression test simulates loss of status after the final rename.
 
+## Piece queries during a transfer
+
+Run `interop management BT ARTERYD MANAGEMENT NEW_DIRECTORY` with absolute executable paths. The test starts a separate TCP seeder and an authenticated, read-only compatibility listener. It independently computes the five expected SHA-1 values from a synthetic 1,048,595-byte file. During the paced transfer it requires a verified piece, an outstanding piece and exactly one source per piece. On completion it requires five verified pieces, no live availability report, byte equality and a separate `bt recheck`. These checks passed on Windows 11 x86-64 and Ubuntu 26.04 x86-64 under WSL2 using Blood 0.0.22.
+
 ## Recovery and storage
 
 - A 4,200,103-byte v1 image transferred with two local seeders, IPv6 loopback and an unavailable endpoint in separate trials. Corrupting a middle piece allowed 16 of 17 pieces to be reused.

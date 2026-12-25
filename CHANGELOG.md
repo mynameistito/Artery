@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added authenticated WebUI queries for piece hashes, per-piece states and observed availability. The queue now records the last verified count when a pause interrupts a download.
+
 - Extended the authenticated WebUI listing with stable column sorting, reverse order, negative offsets and optional file and redacted tracker arrays. Private jobs remain excluded.
 
 - Added a loopback UDP tracker and private transfer checks against independent qBittorrent and Transmission processes in both directions.
