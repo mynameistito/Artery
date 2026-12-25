@@ -2,6 +2,8 @@
 
 The Linux verification job uses the SHA-256-verified Blood 0.0.22 release and its matching standard store. It runs on pushes and pull requests with read-only contents access and checkout credential persistence disabled. The checks use the repository checkout, the Blood release and first-party package verification. The benchmark stage runs offline. The [isolated HTTPS step](../protocol/private-queue.md#isolated-https) uses temporary OpenSSL test certificates in a private mount and network namespace. The interoperability executable uses the same pinned Blood HTTP and TLS dependencies and capability lists as the daemon. It adds no FFI, callbacks or external package sources.
 
+Both x64 verification jobs run the five-job tracker saturation fixture after the tracked queue fixture. Each uses fresh synthetic files, one loopback tracker and independent CLI and daemon processes. The fixture checks that the waiting fifth job acquires a registration after a pause and that all five uploads match their sources.
+
 ## Security scan
 
 Before `blood pkg fetch`, the job builds `tools/distribution/quality.blood` in an isolated directory with a minimal manifest and no dependencies. It reads the Git index inventory and scans the tracked UTF-8 files in the clean checkout. Findings identify the file and rule with matching contents redacted.
