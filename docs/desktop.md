@@ -56,9 +56,12 @@ On Windows x64, **Browse…** selects a single torrent in **Add transfer** or **
 | Ctrl+R | Refresh the queue or activity history |
 | Ctrl+A with a transfer row focused | Select all matching transfers |
 | Escape in Preferences, Activity or transfer details | Return to the previous view |
+| Escape during transfer removal confirmation | Dismiss the prompt and return focus to Remove |
 | Escape in an add-transfer or creation form | Cancel pending work or return to the previous view |
 
 On macOS, use Command in place of Ctrl.
+
+Activating **Remove** focuses **Cancel**. Press Tab to reach **Remove transfer**, then Enter or Space to submit the removal. Focus moves to transfer search after submission.
 
 **Inspector** reads local metadata and can verify a local regular data file. Queue I/O, inspector verification and preference saves run in a scoped Blood task. Switching paths or leaving the inspector discards obsolete results. Inspector cancellation is checked between pieces, and queue cancellation is checked after the directory scan and between records. An in-progress filesystem call may still finish. A command already written to the queue can still take effect.
 
@@ -69,6 +72,8 @@ Build `blood build frames.main --dev -o frames.exe` separately from the applicat
 The checker uses Blood's native offscreen window, host text and GPU readback. It checks pixel variation, activates the peer, tracker and options tabs, edits and discards a download limit, verifies Tab order and compares the resulting frames. It opens Activity with the keyboard, checks its loaded frame and exercises refresh and keyboard jumps using an isolated journal. It exercises Tab, Enter and Escape in Preferences, clicks the bandwidth graph toggle, reloads preferences from an isolated file and checks that a file priority control fits at 760 × 580. It exits nonzero if the graphics host is unavailable. An earlier run on Windows 11 during an authenticated daemon transfer showed one peer advertising all 17 pieces. The 4,194,317-byte payload matched its source after completion.
 
 The isolated run also opens the add-transfer and creation forms at 760 × 580. It adds torrent files with local discovery, peer exchange and persistent DHT discovery, enters a magnet and bootstrap, checks cancellation and return focus, creates a verified v2 torrent, and opens it in Inspector. To exercise an independent loopback fixture, run `./frames.exe --magnet QUEUE URI PEER` for explicit peers, `./frames.exe --pex-magnet QUEUE URI PEER` for peer exchange, `./frames.exe --dht-magnet QUEUE URI BOOTSTRAP` for a snapshot or `./frames.exe --lookup-magnet QUEUE URI BOOTSTRAP` for repeated discovery with an isolated queue. Each command submits the magnet through the offscreen controls and writes the resulting transfer to that queue.
+
+At 760 × 580 the checker also opens the removal prompt with Enter, checks that Tab reaches the fully visible confirmation button, and verifies that Escape restores focus without submitting a command.
 
 For a complete desktop-to-runner restart test, pass the absolute frame checker path to `interop routed-magnet BT NEW_DIRECTORY 4|6 FRAMES`. Use a fresh directory for each address family. Windows 11 x64 and Ubuntu x64 under WSL2 (Xvfb with software Vulkan) both admitted a hybrid magnet through the native form, stopped during a silent lookup, and [recovered data from a different seed](protocol/dht.md#persistent-queue-jobs). Each copy matched all 870,015 bytes.
 
