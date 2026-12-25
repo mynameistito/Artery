@@ -1,0 +1,163 @@
+namespace performance
+
+priv struct PrivateTrial {
+    dir: str
+    peer_dir: str
+    tracker: str
+    approval: str
+    source: str
+    meta: str
+    target: str
+    id: str
+    transmission: bool
+    from_artery: bool
+}
+
+priv fn private_trial(dir: str, format: artery.TorrentFormat, transmission: bool, from_artery: bool) -> PrivateTrial needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let sender = "$dir/sending"
+    let receiver = "$dir/receiving"
+    std.sys.Fs.create_dir_mode(sender, 448)?
+    std.sys.Fs.create_dir_mode(receiver, 448)?
+    let source = "$sender/payload.bin"
+    let meta = "$dir/private.torrent"
+    let approval = "$dir/approved"
+    let bytes = Vec.zeroed_u8(PROBE_SIZE)
+    for i in 0..bytes.len() { bytes[i] = ((i * 23 + i / 71) % 251).to_u8() }
+    std.sys.Fs.write(source, bytes)?
+    let url = "udp://127.0.0.1:$PROBE_TRACKER/announce"
+    std.sys.write_text(approval, "$url\n")?
+    artery.create_file(source, meta, artery.AuthorOptions { format, restricted: true, trackers: [url] })?
+    let t = artery.load(meta)?
+    if !t.restricted { fail artery.Invalid {} }
+    let id = artery.identifier(t)
+    PrivateTrial {
+        dir: dir.clone(), peer_dir: if from_artery { receiver.clone() } else { sender.clone() },
+        source, meta, id, tracker: "$dir/tracker", approval, transmission, from_artery,
+        target: if from_artery { "$receiver/payload.bin" } else { "$dir/jobs/$id/payload" }
+    }
+}
+
+priv fn private_record(t: PrivateTrial, field: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "${t.tracker}/state.json"
+    if !std.sys.Fs.exists(path)? { return 0 }
+    let report = std.sys.Fs.read_text(path)?
+    if field == "ready" { return 1 }
+    std.json.Cursor.new(report).u64_or(field, 0) ?? 0
+}
+
+priv fn private_expect(t: PrivateTrial, field: str) needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError, std.Malformed } {
+    let start = std.perf.now_ns()
+    while private_record(t, field)? == 0 {
+        if std.perf.now_ns() - start >= DEADLINE_NS { fail rejection("Private fixture did not observe $field") }
+        tick()
+    }
+}
+
+// Transmission uses only TCP for private tests, in its own fresh profile.
+priv fn private_client(p: SeedPrograms, t: PrivateTrial) -> std.sys.IoChild needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+    let dir = t.peer_dir
+    if t.transmission { return transmission_peer(p.transmission, dir, t.meta, false)? }
+    let client = launch(qbit_command(p.qbit, dir)?)?
+    errdefer client.abort()
+    qbit_add(Fixture { torrent: t.meta.clone(), digest: t.id.clone(), source: t.source.clone() }, dir)?
+    move client
+}
+
+priv fn private_verify(p: SeedPrograms, t: PrivateTrial) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let start = std.perf.now_ns()
+    let original = std.sys.Fs.read(t.source)?
+    while true {
+        if std.sys.Fs.exists(t.target)? && std.sys.Fs.lstat(t.target)?.len == PROBE_SIZE && original.view_of().eq(std.sys.Fs.read(t.target)?) { break }
+        if std.perf.now_ns() - start >= DEADLINE_NS {
+            let referrals = private_record(t, "referred")?
+            let rejected = private_record(t, "rejected")?
+            let starts = private_record(t, "started")?
+            fail rejection("Incomplete private copy ($starts starts, $referrals referrals, $rejected rejected requests)")
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+    let _ = run(command(p.bt, ["recheck", t.meta.clone(), t.target.clone()]))?
+    if !t.transmission {
+        let meta = artery.load(t.meta)?
+        let key = wait_import(meta, "seeding")?
+        qbit_wait(Fixture { torrent: t.meta.clone(), source: t.source.clone(), digest: key }, "seeding")?
+    }
+    private_expect(t, "referred")?
+    private_expect(t, "completed")?
+    if private_record(t, "received")? < PROBE_SIZE { fail rejection("Missing private download accounting") }
+}
+
+priv fn private_client_stop(mut client: std.sys.IoChild, transmission: bool) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    if transmission { return }
+    let _ = run(qapi("app/shutdown", ["-X", "POST"]))?
+    if !(client.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("qBittorrent shutdown failed") }
+}
+
+priv fn private_download(p: SeedPrograms, t: PrivateTrial) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let client = private_client(p, t)?
+    defer client.abort()
+    private_expect(t, "registered")?
+    let root = "${t.dir}/jobs"
+    artery.queue_init(root)?
+    let _ = run(command(p.bt, ["queue", root.clone(), "add-private-file", t.meta.clone(), t.approval.clone()]))?
+    if !artery.public_queue_list(root)?.is_empty() { fail rejection("Private queue entry was visible") }
+    let daemon = launch(quiet(command(p.daemon, ["queue", root.clone()]), t.dir))?
+    defer daemon.abort()
+    private_verify(p, t)?
+    private_expect(t, "client_stopped")?
+    std.sys.write_text("$root/stop", "")?
+    if !(daemon.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("Private download daemon did not stop") }
+    if artery.status(root, t.id)?.phase != "complete" { fail rejection("Private transfer incomplete") }
+    let .Some(last) = artery.queue_tracker_status(root, t.id)?.last else { fail rejection("No private announce counters") }
+    if last.started == 0 || last.completed != 1 || last.stopped == 0 || last.allowed_peers == 0 {
+        fail rejection("Missing private download lifecycle events")
+    }
+    private_client_stop(mut client, t.transmission)?
+}
+
+priv fn private_upload(p: SeedPrograms, t: PrivateTrial) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let bind = if t.transmission { "192.0.2.20:$ARTERY_PORT" } else { "127.0.0.1:$ARTERY_PORT" }
+    let stop = "${t.dir}/stop"
+    let seed = launch(quiet(command(p.bt, ["tracked-seed-private", t.meta.clone(), t.source.clone(), bind, t.approval.clone(), "--until", stop.clone()]), t.dir))?
+    defer seed.abort()
+    private_expect(t, "registered")?
+    let client = private_client(p, t)?
+    defer client.abort()
+    private_verify(p, t)?
+    private_client_stop(mut client, t.transmission)?
+    std.sys.write_text(stop, "")?
+    if !(seed.wait_within(15000000000)? is .Some(.Code { code: 0 })) { fail rejection("Private seed shutdown failed") }
+    private_expect(t, "seed_stopped")?
+    if private_record(t, "seed_sent")? < PROBE_SIZE { fail rejection("Missing private upload accounting") }
+}
+
+priv fn private_case(p: SeedPrograms, format: artery.TorrentFormat, transmission: bool, from_artery: bool) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let temp = std.r#test.TempDir.with_prefix("private-interop")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let t = private_trial(temp.path(), format, transmission, from_artery)?
+    let kind = match format { .V1 => "v1", .V2 => "v2", .Hybrid => "hybrid" }
+    let direction = if from_artery { "upload" } else { "download" }
+    let peer = if transmission { "transmission" } else { "qbittorrent" }
+    output("testing,$direction,$peer,$kind")?
+    let endpoint = if from_artery { ARTERY_PORT } else { PEER_PORT }
+    let scope_name = if from_artery && transmission { "alias" } else { "local" }
+    let tracker = launch(quiet(command(p.interop, ["private-swarm", t.meta.clone(), t.tracker.clone(), "$endpoint", scope_name]), t.dir))?
+    defer tracker.abort()
+    private_expect(t, "ready")?
+    if from_artery { private_upload(p, t)? } else { private_download(p, t)? }
+    std.sys.write_text("${t.tracker}/stop", "")?
+    if !(tracker.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("Private tracker shutdown failed") }
+    let sent = private_record(t, if from_artery { "seed_sent" } else { "received" })?
+    let digest = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(t.target)?))
+    output("private,$direction,$peer,$kind,$PROBE_SIZE,$sent,$digest")?
+}
+
+priv fn private_interop(p: SeedPrograms) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    verify_peer_isolation(p)?
+    for from_artery in [false, true] {
+        for format in [artery.TorrentFormat.V1, artery.TorrentFormat.Hybrid, artery.TorrentFormat.V2] {
+            private_case(p, format, false, from_artery)?
+        }
+        private_case(p, .V1, true, from_artery)?
+    }
+}

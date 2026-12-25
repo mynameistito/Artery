@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a loopback UDP tracker and private transfer checks against independent qBittorrent and Transmission processes in both directions.
+
 - Added a two-step desktop tracker review for public torrents. Approval is bound to the chosen torrent and operator list, with paths and query strings hidden from the review.
 
 - The desktop can now queue a public torrent or magnet with repeated DHT discovery. Magnet users can still save a one-time peer list.

@@ -18,6 +18,12 @@ Tested on Windows 11 Pro x64. The deterministic 700,013-byte fixture was filled 
 4. Repeat with separate Artery seed and get processes. Truncate a separate copy to 300,000 bytes and use it as the resume input. One verified piece was reused. Both complete outputs matched the original hash.
 5. Run the README daemon with the same input and two successive get processes using distinct filenames. Both matched by byte comparison. The stop command drained the service with exit code 0.
 
+## Private transfers with independent clients
+
+On Ubuntu 26.04 x86-64 under WSL2, the [private tracker harness](../benchmarks/README.md#private-tracker-transfers) transferred 1,680,021 bytes in each direction between Artery and qBittorrent-nox 5.1.4 for v1, hybrid and v2, and between Artery and Transmission CLI 4.1.1 for v1. Inbound tests used the queue daemon. Outbound tests used `bt tracked-seed-private`. Each receiver matched the original byte for byte and passed a separate integrity check. All eight SHA-256 results were `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`. The pure v2 upload sent 1,687,552 bytes including padding.
+
+Early Transmission trials stalled when the legacy uTP setting left uTP first in the transport list. One later trial saw no referral after an initial stop. A trace showed that the client issued an independent scrape during startup. The harness now uses an explicit TCP preference, handles that scrape and checks the receiver's completion event. The fixture does not establish public tracker, HTTPS or third-party tracker service compatibility.
+
 ## Independent peers and trackers
 
 Build interop.main. Use unused ports, a private directory and one fresh seed per run. The fixture exits after answering one announce.

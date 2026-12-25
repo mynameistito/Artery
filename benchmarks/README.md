@@ -47,6 +47,14 @@ The Blood runner checks PID 1, loopback isolation and the local route before sta
 
 Each successful row contains the transport, receiving client, creation mode, source size, settled upload counter and SHA-256 of the source. Each destination must compare byte for byte and pass an independent `bt recheck`. The harness also requires a positive uTP sample and rejects TCP fallback. The v2 wire count can include padding. These checks establish interoperability and do not measure throughput.
 
+## Private tracker transfers
+
+Use the same namespace command as [independent queue seeding](#independent-queue-seeding), replacing `seed-interop` with `private-interop` and the outer timeout of 150 seconds with 340 seconds. Keep absolute paths and the isolated loopback routes. Each of eight trials starts from a fresh source, empty destination and disposable client profiles. Transmission 4.1.1 uses [preferred_transports](https://github.com/transmission/transmission/blob/4.1.1/docs/Editing-Configuration-Files.md) to select TCP in this suite and uTP in the public one.
+
+The fixture creates private metadata with a single approved UDP tracker on 127.0.0.1:49373. It advertises the registered complete seed only to requests for the same wire hash. There is no direct peer injection. Up to 32 connection IDs can be live for 120 seconds. The tracker stops after 256 datagrams, 75 seconds or a cooperative stop. It can answer a scrape of one or both known hashes. See [ADR 0036](../docs/adr/0036-private-interop.md).
+
+Each `testing` row identifies the direction from Artery's perspective, client and torrent format. A `private` row adds the source length, Artery's terminal tracker byte counter and the destination SHA-256. A pass requires a referral, receiver completion and byte counters, exact file equality, a fresh `bt recheck`, and the corresponding Artery stop. For a daemon download the job must be absent from the public queue. For qBittorrent the imported identities must match and the WebUI must report seeding. Final v2 padding can increase the sender's counter.
+
 ## Daemon scheduling
 
 Use the same network isolation for the daemon workload. It creates 1, 10, 100, 1,000 and 10,000 one-byte jobs with the engine, pauses them all, then launches a new daemon for each count. Queue setup uses the same platform filesystem capability as the daemon. No handwritten FFI symbols are added. Allow enough space for 10,000 job directories.

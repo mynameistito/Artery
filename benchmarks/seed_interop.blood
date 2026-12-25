@@ -25,10 +25,10 @@ priv fn qbit_seed_key(row: std.json.Cursor, t: artery.Torrent) -> str fails { Fa
     api
 }
 
-priv fn wait_import(t: artery.Torrent) -> str needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+priv fn wait_import(t: artery.Torrent, filter: str = "downloading") -> str needs { std.sys.Host } fails { Failure, std.sys.IoError } {
     let start = std.perf.now_ns()
     while std.perf.now_ns() - start < DEADLINE_NS {
-        let listing = run(qapi("torrents/info?filter=downloading", []))?
+        let listing = run(qapi("torrents/info?filter=$filter", []))?
         let row: Option<std.json.Cursor> = try std.json.Cursor.new(listing).index(0)
         if row is .Some(value) { return qbit_seed_key(value, t)? }
         tick()
@@ -77,6 +77,29 @@ priv fn qbit_download(p: SeedPrograms, f: Fixture, dir: str, root: str, t: arter
     if !(client.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("qBittorrent shutdown failed") }
 }
 
+// Transmission 4.1 accepts the legacy utp-enabled flag but still tries uTP first.
+@derive(std.Json)
+priv struct TransmissionProfile {
+    bind_address_ipv4: str = "0.0.0.0"
+    bind_address_ipv6: str = "::1"
+    dht_enabled: bool = false
+    pex_enabled: bool = false
+    lpd_enabled: bool = false
+    port_forwarding_enabled: bool = false
+    peer_port: u64 = PEER_PORT
+    peer_port_random_on_start: bool = false
+    preferred_transports: Vec<str>
+}
+
+priv fn transmission_peer(program: str, dir: str, torrent: str, utp: bool) -> std.sys.IoChild needs { std.sys.Host } fails { std.sys.IoError } {
+    let config = "$dir/transmission"
+    std.sys.Fs.create_dir_mode(config, 448)?
+    let profile = TransmissionProfile { preferred_transports: [if utp { "utp" } else { "tcp" }] }
+    std.sys.write_text("$config/settings.json", std.json.encode(profile))?
+    let cmd = command(program, ["-g", config.clone(), "-M", "-et", "-w", dir.clone(), torrent.clone()])
+    launch(peer_profile(cmd, dir))?
+}
+
 priv fn transmission_download(p: SeedPrograms, f: Fixture, dir: str, root: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
     let local = "$dir/local.torrent"
     let tracker = launch(quiet(command(p.interop, [f.torrent.clone(), local.clone(), "$PROBE_TRACKER", "$ARTERY_PORT", "udp-alias"]), dir))?
@@ -86,11 +109,7 @@ priv fn transmission_download(p: SeedPrograms, f: Fixture, dir: str, root: str) 
         if std.perf.now_ns() - start >= DEADLINE_NS { fail rejection("No Transmission tracker fixture") }
         tick()
     }
-    let config = "$dir/transmission"
-    std.sys.Fs.create_dir_mode(config, 448)?
-    std.sys.write_text("$config/settings.json", "{\"bind-address-ipv4\":\"0.0.0.0\",\"bind-address-ipv6\":\"::1\",\"dht-enabled\":false,\"pex-enabled\":false,\"lpd-enabled\":false,\"port-forwarding-enabled\":false,\"tcp-enabled\":false,\"utp-enabled\":true}")?
-    let cmd = command(p.transmission, ["-g", config.clone(), "-p", "$PEER_PORT", "-M", "-et", "-w", dir.clone(), local.clone()])
-    let client = launch(peer_profile(cmd, dir))?
+    let client = transmission_peer(p.transmission, dir, local, true)?
     defer client.abort()
     require_utp_copy(root, f, "$dir/payload.bin")?
     if !(tracker.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("The local tracker did not serve the expected info hash") }
@@ -136,13 +155,17 @@ priv fn seed_case(p: SeedPrograms, kind: str, transmission: bool) needs { std.sy
     output("utp,$client,$kind,$PROBE_SIZE,$wire,$digest")?
 }
 
-priv fn seed_interop(p: SeedPrograms) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+priv fn verify_peer_isolation(p: SeedPrograms) needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
     for path in [p.bt.clone(), p.daemon.clone(), p.interop.clone(), p.qbit.clone(), p.transmission.clone()] {
         if !path.starts_with("/") { fail rejection("Use absolute executable paths for all fixture clients") }
     }
     verify_loopback()?
     let route = run(command("/usr/sbin/ip", ["-4", "route", "get", "192.0.2.20"]))?
     if !route.starts_with("local 192.0.2.20 dev lo src 192.0.2.19 ") { fail rejection("Expected the documented local-only Transmission addresses") }
+}
+
+priv fn seed_interop(p: SeedPrograms) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    verify_peer_isolation(p)?
     for kind in ["create", "create-hybrid", "create-v2"] { seed_case(p, kind, false)? }
     seed_case(p, "create", true)?
 }
