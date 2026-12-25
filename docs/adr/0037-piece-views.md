@@ -1,0 +1,7 @@
+# 0037. Publish display-only piece samples
+
+The WebUI piece routes need physical indices. The existing activity report aggregates selected pieces into 16 bands, so it cannot supply an exact array. Keep the summary intact for the desktop. For public transfers, publish a bounded, optional binary sample next to it. Tie it to the live report by content digest. Reuse the existing freshness, daemon-run and command-revision checks. Do not publish per-piece availability if the connected peer inventory or selection is incomplete.
+
+A stopped partial job can keep a verified-bit display record tied to the job, payload file identity, timestamps, length and verified count. Keep it independent of the authenticated fast-resume record. A digest detects mismatched publications and accidental damage. It does not authenticate local writers. Neither display file participates in verification, selection, seeding, recovery or export. Ignore a missing or invalid sample, omit the detailed response and continue transfers if publication fails. Private jobs never write these records.
+
+This adds up to 400,000 bytes for a live map and 50,032 bytes for a partial record at the engine ceiling. Write a live map only when its contents change. Readers validate the regular file type and exact size before allocation and use no-follow opens. Serve these arrays only through the existing authenticated, opt-in compatibility routes. Do not introduce a new network listener or external dependency.
