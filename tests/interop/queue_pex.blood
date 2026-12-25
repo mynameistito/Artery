@@ -1,0 +1,128 @@
+namespace interop
+
+priv fn pex_pause(daemon: str, root: str, id: str, t: artery.Torrent, listener: std.os.Fd) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let runner = storage_child(daemon, ["queue", root.clone()], std.path.join(root, "pause.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    ready_socket(listener)?
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(peer, true)?
+    let hello = endgame_read(peer, 68, std.sys.Clock.now())?
+    if hello.view_of()[25] & 16 == 0 || !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+    // Leave the TCP stream open without completing the handshake.
+    let start = std.sys.Clock.now()
+    artery.control(root, id, "pause")?
+    storage_phase(root, id, "paused")?
+    if std.sys.Clock.now() - start > 1500000000 { fail std.sys.io(.TimedOut, "pause during PEX handshake") }
+    private_stop(mut runner, root)?
+}
+
+priv fn pex_blocked(daemon: str, root: str, id: str, t: artery.Torrent, listener: std.os.Fd) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let deny = std.path.join(root, "deny.txt")
+    std.sys.write_text(deny, "::1/128\n")?
+    artery.import_queue_filter(root, deny)?
+    artery.control(root, id, "resume")?
+    let target = route_endpoint(true, true)?
+    let trap = std.sys.Net.listen(target, std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move trap)
+    let runner = storage_child(daemon, ["queue", root.clone()], std.path.join(root, "filter.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    ready_socket(listener)?
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    introduce_pex(peer, t, target)?
+    std.sys.Clock.sleep(std.time.millis(500))
+    if artery.status(root, id)?.bytes != 0 { fail artery.Invalid {} }
+    private_stop(mut runner, root)?
+    require_quiet(trap)?
+    artery.clear_queue_filter(root)?
+}
+
+priv fn pex_transfer_fixture(bt: str, daemon: str, dir: str, t: artery.Torrent, listener: std.os.Fd, address: std.sys.SocketAddr, interrupt: bool) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let root = std.path.join(dir, "jobs")
+    let id = artery.identifier(t)
+    let meta = std.path.join(dir, "source.torrent")
+    let source = std.path.join(dir, "source.bin")
+    let stage = if interrupt { "part" } else { "last" }
+    let log = std.path.join(dir, "$stage-seed.log")
+    let seed = storage_child(bt, ["seed", meta.clone(), source.clone(), address.text()], log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(log, "Listening")?
+    artery.set_job_rates(root, id, artery.JobRates { download: if interrupt { 262144 } else { 0 } })?
+    let runner = storage_child(daemon, ["queue", root.clone()], std.path.join(dir, "$stage.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    ready_socket(listener)?
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    introduce_pex(peer, t, address)?
+    if interrupt {
+        for _ in 0..1200u64 {
+            let current = artery.status(root, id)?
+            if current.phase == "downloading" && current.bytes > 0 && current.bytes < current.total {
+                if artery.download_activity(root, id)? is .Some(live) {
+                    for p in live.peers {
+                        if p.address == address.text() && p.known && p.advertised == t.count { return current.bytes }
+                    }
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        fail std.sys.io(.TimedOut, "partial PEX transfer with a live referral")
+    }
+    storage_phase(root, id, "complete")?
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    private_stop(mut runner, root)?
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    source_matches(payload, source)?
+    let _ = storage_command(bt, ["recheck", meta, payload])?
+    let sent = private_read_text(log)?
+    let parts = sent.split("Sent ")
+    if parts.len() != 2 { fail artery.Invalid {} }
+    std.num.parse_u64(parts[1].split(" ")[0]) ?? 0
+}
+
+priv fn pex_magnet_fixture(bt: str, dir: str, t: artery.Torrent) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let id = artery.identifier(t)
+    let root = std.path.join(dir, "magnet")
+    artery.queue_init(root)?
+    let port = storage_port()?
+    let seed = storage_seed(bt, std.path.join(dir, "source.bin"), std.path.join(dir, "source.torrent"), port, std.path.join(dir, "magnet.log"))?
+    defer std.sys.IoChild.abort(move seed)
+    let digest = std.enc.hex_str(std.crypto.sha256(t.info))
+    let uri = "magnet:?xt=urn:btih:$id&xt=urn:btmh:1220$digest"
+    let added = storage_command(bt, ["queue", root.clone(), "add-pex", uri, "$port"])?
+    if added.trim() != id || artery.configured_peers(root, id)? != "pex=$port" { fail artery.Invalid {} }
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let resolved = artery.load(std.path.join(std.path.join(root, id), "meta.torrent"))?
+    if !resolved.info.view_of().eq(t.info) { fail artery.Invalid {} }
+}
+
+priv fn queue_pex_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let data = Vec.zeroed_u8(1340271)
+    for i in 0..data.len() { data[i] = ((i * 23 + i / 71) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create_v2(source, meta, true)?
+    let t = artery.load(meta)?
+    let id = artery.identifier(t)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let root = std.path.join(dir, "jobs")
+    artery.queue_init(root)?
+    let added = storage_command(bt, ["--queue", root.clone(), "--json", "add-pex", meta, "$port"])?
+    if added.trim() != "{\"id\":\"$id\",\"accepted\":true}" || artery.configured_peers(root, id)? != "pex=$port" { fail artery.Invalid {} }
+    pex_pause(daemon, root, id, t, listener)?
+    pex_blocked(daemon, root, id, t, listener)?
+    let first = route_endpoint(true, true)?
+    let partial = pex_transfer_fixture(bt, daemon, dir, t, listener, first, true)?
+    if artery.configured_peers(root, id)? != "pex=$port" { fail artery.Invalid {} }
+    let replacement = route_endpoint(true, true)?
+    if replacement == first { fail artery.Invalid {} }
+    let count = pex_transfer_fixture(bt, daemon, dir, t, listener, replacement, false)?
+    if count == 0 || count > data.len() - partial { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("Paused a silent PEX handshake, filtered a referral and reused ${data.len() - count} verified bytes with a replacement IPv6 peer. Matched ${data.len()} bytes.\n")?
+    pex_magnet_fixture(bt, dir, t)?
+}

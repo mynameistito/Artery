@@ -1,6 +1,6 @@
 # Peer exchange and local service discovery
 
-Both discovery commands require a public torrent file and explicit startup. Ordinary `get` and `seed` do not enable discovery. All transfers use the existing verified TCP piece path.
+Both discovery modes require public metadata and explicit startup. Ordinary `get` and `seed` do not enable discovery. All transfers use the existing verified TCP piece path.
 
 ## Peer exchange
 
@@ -14,6 +14,19 @@ Peer lists use comma-separated numeric endpoints. Write IPv6 endpoints as `[::1]
 `pex-seed` binds only to loopback and serves one accepted download. It can also open outgoing connections to up to seven explicitly configured loopback peers. A peer becomes eligible for advertisement only after completing a same-torrent handshake on an outgoing connection. Received hints are never relayed as live contacts. The first update can be sent as soon as a live contact is available. Later updates contain additions and drops since the last emission and are spaced by at least 60 seconds per peer. An unchanged list generates no update. The initial receive limit is 128 additions. Subsequent updates allow up to 50 additions and 50 drops, each combined across both address families. Inbound updates inside the one-minute window are ignored. Negotiated PEX waits up to 150 seconds for activity and caps each PEX transfer session at 15 minutes.
 
 Use `bt --ip-filter FILE pex-get …` to apply the same deny list to the initial peer and every later hint. A filtered `pex-seed` or `local-seed` validates outgoing contacts and checks incoming addresses before starting BitTorrent. With an active filter the listener must use IPv4 because Blood 0.0.22 exposes the inbound address only for IPv4.
+
+## Queued peer exchange
+
+```text
+bt --queue ROOT --json add-pex TORRENT_OR_MAGNET TCP_PEERS
+bt queue ROOT add-pex TORRENT_OR_MAGNET TCP_PEERS
+```
+
+Supply one to eight TCP peers, either all loopback or all public. For magnets, one of these peers must provide the matching metadata at admission. Each attempt begins with the saved list, applies the current queue filter and negotiates peer exchange where supported. A peer that does not negotiate the extension can still send data. The queue persists only the operator's list as a route. Up to 32 pending referrals are held in memory and disappear on retry or shutdown. The direct `pex-get` address and attempt limits apply. A bootstrap list of eight leaves no extra connection attempts for referrals.
+
+Only use this with trusted peers. Peers may see other connected addresses and suggest ports on approved hosts. The local live view includes the current address and inventory of a referred peer. Proxy, tracker, private and uTP jobs cannot enable this mode. Existing jobs retain their current discovery policy.
+
+Run `interop queue-pex BT DAEMON NEW_DIRECTORY` with absolute binary paths. On Windows 11 x64 and Ubuntu 26.04 WSL2 the fixture paused a silent handshake within 1.5 seconds, blocked a filtered IPv6 referral, sampled a live IPv6 peer, then killed the daemon and seed. A replacement peer advertised over IPv4 completed a 1,340,271-byte hybrid image. The fixture measured sent bytes to confirm reuse of at least 262,144 verified bytes, checked the file byte for byte, ran a full recheck and separately resolved a hybrid magnet.
 
 ## Local service discovery
 
