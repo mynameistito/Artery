@@ -2,8 +2,8 @@
 
 | Platform | Compiler | Engine and networking | Native UI | Packaging and tests |
 | --- | --- | --- | --- | --- |
-| Windows 11 Pro x64, Ryzen 7 7700 | 0.0.22 executed | TCP, uTP, IPv4/IPv6 discovery, HTTP and UDP trackers, SHA-1/256, local queue | D3D12 host, queue controls and offscreen readback. See [Windows picker evidence](docs/compatibility/native-windows.md) | Seven development executables, 299 tests and local process fixtures passed at b7731c1. Portable test package, no installer |
-| Ubuntu 26.04 x64 under WSL2 | 0.0.22 executed with Clang 21.1.8 | TCP and uTP with Transmission, DHT, IPv6 tracking, local hybrid transfers | X11 and offscreen views verified with Mesa software Vulkan | Headless builds and [migration fixture](docs/compatibility/qbittorrent-migration.md). 299 tests and local process fixtures passed at b7731c1 |
+| Windows 11 Pro x64, Ryzen 7 7700 | 0.0.22 executed | TCP, uTP, IPv4/IPv6 discovery, HTTP and UDP trackers, SHA-1/256, local queue | D3D12 host, queue controls and offscreen readback. See [Windows picker evidence](docs/compatibility/native-windows.md) | 337 workspace tests and the private and tracked queue process fixtures passed for ADR 0041. Portable test package, no installer |
+| Ubuntu 26.04 x64 under WSL2 | 0.0.22 executed with Clang 21.1.8 | TCP and uTP with Transmission, DHT, IPv6 tracking, local hybrid transfers | X11 and offscreen views verified with Mesa software Vulkan | Headless builds and [migration fixture](docs/compatibility/qbittorrent-migration.md). 337 workspace tests and the private and tracked queue process fixtures passed for ADR 0041 |
 | macOS ARM64 | Release available | Unverified | Unverified | Unverified |
 | [Linux ARM64](docs/compatibility/linux-arm64.md) | 0.0.22 compiled on x86-64 and under QEMU | Emulated TCP CLI transfers and queued hybrid download | Cross-build blocked on a header | 14 focused native tests passed under QEMU. Full suite timed out after 900 seconds. No hardware or installer verification |
 | Windows ARM64 | Experimental cross target | Unverified | Unverified | Unverified |
@@ -13,6 +13,8 @@ Scoped tasks, VM property tests, MemFs, temporary files, offset I/O, exclusive c
 [Continued queue seeding](docs/protocol/queue-trackers.md) passed the HTTP loopback process fixture on Windows x64 and Linux x64 under WSL2. Public tracker deployments and continued HTTPS announces remain unverified.
 
 At `b7731c1` both x64 platforms passed 299 workspace tests and 256 VM parser cases. The Windows run built seven development executables, exercised the hidden picker, and passed the independent process suite. The WSL2 run passed the Linux process suite including isolated IPv4 and IPv6 multicast. The Linux source scan covered 409 tracked files.
+
+The dedicated private daemon listener in `13618c1` passed 337 workspace tests with zero skips or refusals on Windows 11 x64 and Ubuntu x64 under WSL2. Both platforms passed 256 VM parser cases and the independent-process `tracked-queue` and `private-queue` fixtures. The tracked fixture checks the 540,013-byte transfer, pause, cold restart and revocation of an established peer. Linux used a loopback-only network namespace. [Private daemon verification](docs/protocol/private-queue.md#dedicated-private-seed).
 
 ## Linux desktop
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added bounded crash recovery for the generated Linux systemd user service. Verified that a replacement daemon reacquires the queue and that a cooperative stop leaves it offline.
+
+- The Linux fast-resume command now publishes its key atomically. Retrying after an interrupted first enable replaces a stale, owner-only staging file with a fresh key.
+
+- Added the authenticated WebUI tag list and verified migration of v2-only payloads from bencoded and SQLite qBittorrent 5.1.4 backups.
+
 - Added a dedicated daemon TCP listener for one explicitly approved private torrent. It serves verified data under the acknowledged tracker identity and requires fresh authorization at daemon startup.
 
 - Fixed web seeds accepting conflicting range headers. The CLI requests identity encoding and checks for a single matching range before hashing and storing each piece.
