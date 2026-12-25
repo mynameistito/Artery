@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added peer exchange to the native Add transfer form for public torrents and magnets. The Network tab shows this source and Options hides unsupported transport changes.
+
 - Added `add-pex` for explicit peer exchange in persistent public TCP jobs. Live views identify referred peers and retries start from the approved list.
 
 - Added authenticated WebUI queries for piece hashes, per-piece states and observed availability. The queue now records the last verified count when a pause interrupts a download.

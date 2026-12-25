@@ -26,7 +26,7 @@ Supply one to eight TCP peers, either all loopback or all public. For magnets, o
 
 Only use this with trusted peers. Peers may see other connected addresses and suggest ports on approved hosts. The local live view includes the current address and inventory of a referred peer. Proxy, tracker, private and uTP jobs cannot enable this mode. Existing jobs retain their current discovery policy.
 
-Run `interop queue-pex BT DAEMON NEW_DIRECTORY` with absolute binary paths. On Windows 11 x64 and Ubuntu 26.04 WSL2 the fixture paused a silent handshake within 1.5 seconds, blocked a filtered IPv6 referral, sampled a live IPv6 peer, then killed the daemon and seed. A replacement peer advertised over IPv4 completed a 1,340,271-byte hybrid image. The fixture measured sent bytes to confirm reuse of at least 262,144 verified bytes, checked the file byte for byte, ran a full recheck and separately resolved a hybrid magnet.
+Run `interop queue-pex BT DAEMON NEW_DIRECTORY [FRAMES]` with absolute binary paths. Pass the optional `frames` executable to submit the magnet through the [native desktop](../desktop.md). On Windows 11 x64 and Ubuntu 26.04 WSL2 the fixture paused a silent handshake within 1.5 seconds, blocked a filtered IPv6 referral, sampled a live IPv6 peer, then killed the daemon and seed. A replacement peer advertised over IPv4 completed a 1,340,271-byte hybrid image. The fixture measured sent bytes to confirm reuse of at least 262,144 verified bytes, checked the file byte for byte, ran a full recheck and separately resolved a hybrid magnet.
 
 ## Local service discovery
 
