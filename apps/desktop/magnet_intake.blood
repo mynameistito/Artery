@@ -78,6 +78,20 @@ priv fn magnet_endpoints(value: str) -> Vec<std.sys.SocketAddr> fails { artery.I
     peers
 }
 
+priv fn input_bootstrap(form: IntakeForm, filter: artery.IpFilter) -> std.sys.SocketAddr fails { WorkflowError } {
+    let bootstrap = numeric_peer(form.bootstrap.trim()) catch {
+        artery.Invalid {} => fail WorkflowError { message: "Enter a numeric loopback DHT address with a port." }
+    }
+    let port = bootstrap.port()
+    if bootstrap != std.sys.SocketAddr.localhost(port) && bootstrap != std.sys.SocketAddr.localhost_v6(port) {
+        fail WorkflowError { message: "Use 127.0.0.1 or [::1] for the trusted DHT node." }
+    }
+    if artery.allowed_peers(filter, [bootstrap]).is_empty() {
+        fail WorkflowError { message: "The queue IP filter blocks this DHT node." }
+    }
+    bootstrap
+}
+
 priv fn resolve_intake(form: IntakeForm, filter: artery.IpFilter, progress: std.sync.Atomic<u64>) -> (artery.Torrent, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Superseded, WorkflowError } {
     let uri = form.magnet.trim()
     let _ = artery.magnet(uri) catch {
@@ -85,17 +99,8 @@ priv fn resolve_intake(form: IntakeForm, filter: artery.IpFilter, progress: std.
     }
     let started = std.sys.Clock.now()
     provide { LookupPoll(progress, started), LookupNet(progress, started) } {
-        let peers = if form.source == .LoopbackDht {
-            let bootstrap = numeric_peer(form.bootstrap.trim()) catch {
-                artery.Invalid {} => fail WorkflowError { message: "Enter a numeric loopback DHT address with a port." }
-            }
-            let port = bootstrap.port()
-            if bootstrap != std.sys.SocketAddr.localhost(port) && bootstrap != std.sys.SocketAddr.localhost_v6(port) {
-                fail WorkflowError { message: "Use 127.0.0.1 or [::1] for the trusted DHT node." }
-            }
-            if artery.allowed_peers(filter, [bootstrap]).is_empty() {
-                fail WorkflowError { message: "The queue IP filter blocks this DHT node." }
-            }
+        let peers = if form.source == .LoopbackDht || form.source == .PersistentDht {
+            let bootstrap = input_bootstrap(form, filter)?
             workflow_stage(progress, DISCOVERING)?
             artery.magnet_dht_peers(uri, bootstrap, filter) catch {
                 artery.Invalid {} => {
@@ -120,6 +125,7 @@ priv fn resolve_intake(form: IntakeForm, filter: artery.IpFilter, progress: std.
             }
         }
         let _ = remaining_lookup(progress, started)?
+        if form.source == .PersistentDht { return (move torrent, "") }
         let endpoints = peers.map { address => address.text() }
         (move torrent, std.text.join(endpoints, ","))
     }
@@ -134,12 +140,22 @@ priv fn intake(root: str, form: IntakeForm, progress: std.sync.Atomic<u64>) -> s
             _ => ?
         }
         resolve_intake(form, artery.queue_filter(root)?, progress)?
+    } else if form.source == .PersistentDht {
+        (artery.load(form.path.trim())?, "")
     } else {
+        if form.source != .Direct { fail artery.Invalid {} }
         let peers = form.peers.trim()
         let _ = artery.endpoints(peers) catch {
             artery.Invalid {} => fail WorkflowError { message: "Enter one to eight unique peers or local ports, separated by commas." }
         }
         (artery.load(form.path.trim())?, move peers)
+    }
+    if form.source == .PersistentDht {
+        let node = input_bootstrap(form, artery.queue_filter(root)?)?
+        if torrent.restricted { fail WorkflowError { message: "Private torrents cannot use DHT discovery." } }
+        workflow_stage(progress, PUBLISHING)?
+        let _ = artery.enqueue_dht(root, torrent, node)?
+        return "Transfer added. The daemon will look up peers on each download attempt."
     }
     workflow_stage(progress, PUBLISHING)?
     let _ = artery.enqueue(root, torrent, peers)?
