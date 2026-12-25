@@ -18,6 +18,8 @@ The dedicated private daemon listener in `13618c1` passed 337 workspace tests wi
 
 At `b3cda95`, Windows 11 x64 and isolated Ubuntu 26.04.1 x64 under WSL2 passed all 339 tests, with zero skips or refusals. Separate CLI, daemon and management processes passed `tracked-queue-scale`, `management`, `tracked-queue` and `private-queue` on both. The fifth public seed registered after a slot opened and each of the five served its complete 540,013-byte payload. The management fixture verified a 1,048,595-byte payload across API clients.
 
+The WSL2 run at `f01c818` passed 343 tests, all four focused fast-resume cases and 256 parser fuzz cases. RSS and Atom each recovered a matching 540,013-byte download with the exclusion rule active. Xvfb and Lavapipe rendered four distinct 1120 × 780 frames and verified the focused removal controls at 760 × 580. At `2931279`, Windows passed 345 tests, 256 parser fuzz cases and the same native frame checks. Its PEX fixture completed while a stalled handshake was still open, and a separate resumed transfer matched 1,340,271 bytes.
+
 ## Linux desktop
 
 Follow the [native X11 build and verification guide](docs/compatibility/linux-ui.md). A headerless build can exit 2 at launch. The verified build uses system include paths in a private mount and a local Clang wrapper for the pinned UI library. On WSL2 the standalone desktop and the native frame checker compiled at 2aa62ec. Under Xvfb with Lavapipe the checker rendered distinct 1120×780 frames for all three views of a synthetic job. The loader could not open the hardware render nodes. Native Wayland and hardware acceleration remain unverified. Linux CI currently exercises headless tools.
