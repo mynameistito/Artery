@@ -20,7 +20,7 @@ Ubuntu 26.04 WSL2 tests used Clang 21.1.8 and Transmission CLI 4.1.1 (56442e2929
 
 ## Provenance
 
-The CLI [IPv6 multicast adapter](adr/0029-ipv6-local-discovery.md) uses operating system socket APIs through native Blood declarations. It links the system Winsock library on Windows. No additional code is bundled.
+The [IPv6 multicast adapter](adr/0029-ipv6-local-discovery.md) [shared by the CLI and daemon](adr/0039-local-queue.md) uses operating system socket APIs through native Blood declarations. It links the system Winsock library on Windows. No additional code is bundled.
 
 Application and test code independently implement the BEPs. No qBittorrent or libtorrent sources were translated, linked or bundled. qBittorrent source is GPLv2+ with the upstream exception and its binary includes GPLv3+ assets. libtorrent uses a BSD license. The first local interoperability executable was qBittorrent 5.3.0. The isolated WSL2 [benchmark environment](performance/wsl2-x86_64.md) used qBittorrent-nox 5.1.4 and libtorrent 2.0.12. These are separate test executables.
 
