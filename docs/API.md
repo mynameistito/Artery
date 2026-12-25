@@ -32,6 +32,7 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 | GET transfer/info | Download limit and, when a sharing sample is available, session payload sent and current upload speed |
 | GET torrents/info | Optional `hashes` separated by pipes, `category`, `tag`, `filter`, `private`, `sort`, `reverse`, signed `offset`, `limit`, `includeFiles` and `includeTrackers` |
 | GET torrents/tags | No parameters. Returns a sorted JSON array of distinct saved tag names on visible torrents |
+| GET torrents/categories | No parameters. Returns an object keyed by the distinct categories assigned to visible torrents. Each entry has its saved `name` and an empty `savePath` |
 | GET torrents/trackers | One hash. Returns [redacted tracker origins](protocol/inspection.md) |
 | GET torrents/downloadLimit, torrents/uploadLimit | Up to 32 distinct public hashes separated by pipes in `hashes`. Returns a hash-to-bytes-per-second map. Unlimited is zero |
 | GET torrents/files, torrents/properties | One hash. File results skip padding indices |
