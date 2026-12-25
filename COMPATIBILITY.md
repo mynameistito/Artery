@@ -16,6 +16,8 @@ At `b7731c1` both x64 platforms passed 299 workspace tests and 256 VM parser cas
 
 The dedicated private daemon listener in `13618c1` passed 337 workspace tests with zero skips or refusals on Windows 11 x64 and Ubuntu x64 under WSL2. Both platforms passed 256 VM parser cases and the independent-process `tracked-queue` and `private-queue` fixtures. The tracked fixture checks the 540,013-byte transfer, pause, cold restart and revocation of an established peer. Linux used a loopback-only network namespace. [Private daemon verification](docs/protocol/private-queue.md#dedicated-private-seed).
 
+At `b3cda95`, Windows 11 x64 and isolated Ubuntu 26.04.1 x64 under WSL2 passed all 339 tests, with zero skips or refusals. Separate CLI, daemon and management processes passed `tracked-queue-scale`, `management`, `tracked-queue` and `private-queue` on both. The fifth public seed registered after a slot opened and each of the five served its complete 540,013-byte payload. The management fixture verified a 1,048,595-byte payload across API clients.
+
 ## Linux desktop
 
 Follow the [native X11 build and verification guide](docs/compatibility/linux-ui.md). A headerless build can exit 2 at launch. The verified build uses system include paths in a private mount and a local Clang wrapper for the pinned UI library. On WSL2 the standalone desktop and the native frame checker compiled at 2aa62ec. Under Xvfb with Lavapipe the checker rendered distinct 1120×780 frames for all three views of a synthetic job. The loader could not open the hardware render nodes. Native Wayland and hardware acceleration remain unverified. Linux CI currently exercises headless tools.
