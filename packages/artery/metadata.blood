@@ -70,13 +70,13 @@ pub fn resolve(fd: std.os.Fd, uri: str) -> Torrent needs { std.sys.Clock, std.sy
 // None means the peer proved the wire identity and its info forbids discovery.
 // Callers must stop rather than disclose the identifier to another peer.
 priv fn resolve_topics(fd: std.os.Fd, v1: str, v2: str, hash: [u8]) -> Option<Torrent> needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
-    let plan = PendingLayers {}
+    let plan = PendingLayers { lookup_until: .Some(std.sys.Clock.now() + HASH_LOOKUP_TIME) }
     resolve_tcp_metadata(fd, v1, v2, hash, mut plan, false)?
 }
 
 priv fn resolve_tcp_metadata(fd: std.os.Fd, v1: str, v2: str, hash: [u8], mut plan: PendingLayers, more_peers: bool) -> Option<Torrent> needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
     let upgrade = if v1.is_empty() || v2.is_empty() { "" } else { v2[0..40].clone() }
-    let negotiated = initiate_handshake(fd, hash, upgrade, peer_id()?, true)?
+    let negotiated = initiate_handshake(fd, hash, upgrade, peer_id()?, true, plan.lookup_until)?
     let stream = MagnetStream {}
     provide { StandaloneUtpWait } { resolve_magnet_stream(fd, mut stream, v1, v2, negotiated, mut plan, more_peers)? }
 }
@@ -90,12 +90,13 @@ priv fn resolve_magnet_stream(fd: std.os.Fd, mut stream: MagnetStream, v1: str, 
     let v2_session = v1.is_empty() || negotiated.v2
     let t = if plan.result.is_empty() {
         if !negotiated.extended { fail Invalid {} }
-        let info = receive_metadata(fd, mut stream, v2_session)?
-        if !magnet_info_allowed(info, v1, v2)? { return .None }
-        plan.terminal = true
+        let until = plan.lookup_until
+        let info = receive_metadata(fd, mut stream, v2_session, until)?
+        if !magnet_info_allowed(info, v1, v2, mut plan.terminal)? { return .None }
         if field(info, "meta version")?.is_some() {
             let prepared = plan_layers(info)?
             plan = move prepared
+            plan.lookup_until = until
             resolve_layers(fd, mut stream, mut plan, v2_session, more_peers)?
         } else {
             parse(envelope(info))?
@@ -107,20 +108,21 @@ priv fn resolve_magnet_stream(fd: std.os.Fd, mut stream: MagnetStream, v1: str, 
     .Some(move t)
 }
 
-priv fn receive_metadata(fd: std.os.Fd, mut stream: MagnetStream, v2_session: bool) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Poll, std.sys.Net, UtpWait } fails { Invalid, std.sys.IoError } {
-    magnet_send(fd, mut stream, extension_packet(0, "d1:md11:ut_metadatai1eee", b""))?
+priv fn receive_metadata(fd: std.os.Fd, mut stream: MagnetStream, v2_session: bool, until: Option<u64>) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Poll, std.sys.Net, UtpWait } fails { Invalid, std.sys.IoError } {
+    send_hash_frame(fd, mut stream, extension_packet(0, "d1:md11:ut_metadatai1eee", b""), until)?
     let remote: u8 = 0
     let size: u64 = 0
     let index: u64 = 0
     let info = std.bytes.Bytes.new()
     let ignored: u64 = 0
     while ignored < 64 {
-        let frame = magnet_read(fd, mut stream, std.sys.Clock.now())?
+        let start = std.sys.Clock.now()
+        let frame = if until.is_some() { read_frame_by(fd, 50001, start, proof_timeout(until, start)?)? } else { magnet_read(fd, mut stream, start)? }
         let m = frame.view_of()
         if !m.is_empty() && (m[0] == 22 || m[0] == 23) { fail Invalid {} }
         if !m.is_empty() && m[0] == 21 {
             if !v2_session { fail Invalid {} }
-            magnet_send(fd, mut stream, hash_reject(m)?)?
+            send_hash_frame(fd, mut stream, hash_reject(m)?, until)?
         }
         if m.len() < 2 || m[0] != 20 || m[1] > 1 {
             ignored += 1
@@ -138,7 +140,7 @@ priv fn receive_metadata(fd: std.os.Fd, mut stream: MagnetStream, v2_session: bo
             if info.len() == size { return move info }
             index += 1
         }
-        magnet_send(fd, mut stream, extension_packet(remote, "d8:msg_typei0e5:piecei${index}ee", b""))?
+        send_hash_frame(fd, mut stream, extension_packet(remote, "d8:msg_typei0e5:piecei${index}ee", b""), until)?
     }
     fail Invalid {}
 }

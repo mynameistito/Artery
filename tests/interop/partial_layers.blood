@@ -128,31 +128,47 @@ priv fn partial_layers_fixture(bt: str, directory: str) needs { std.sys.Host } f
     expected.push_str("ee")
     let magnet = "magnet:?xt=urn:btmh:1220${std.enc.hex_str(std.crypto.sha256(info))}"
     let source = std.path.join(directory, "source")
-    let meta = std.path.join(directory, "expected.torrent")
     std.sys.Fs.write(source, Vec.zeroed_u8(8404992))?
-    std.sys.Fs.write(meta, expected.view_of().to_vec())?
-    for mode in ["valid", "bad-proof", "noisy"] {
-        partial_layers_case(bt, directory, magnet, info, expected, source, mode, 0)?
+    for mode in ["valid", "bad-proof", "noisy", "get"] {
+        partial_layers_case(bt, directory, magnet, info, expected, source, mode)?
     }
-    let port = storage_port()?
-    let log = std.path.join(directory, "payload-peer.log")
-    let seed = storage_child(bt, ["seed", move meta, source.clone(), "$port"], log)?
-    defer std.sys.IoChild.abort(move seed)
-    let _ = source_ready(log, "Listening on")?
-    partial_layers_case(bt, directory, magnet, info, expected, source, "get", port)?
-    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     std.sys.Stdio.write_out("Verified complementary TCP peers, aggregate frame limits, corrupt proof refusal and payload failover.\n")?
 }
 
-priv fn partial_layers_case(bt: str, directory: str, magnet: str, info: [u8], expected: [u8], source: str, mode: str, port: u16) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv fn partial_payload(listener: std.os.Fd, info: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = mixed_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let hello = endgame_read(fd, 68, std.sys.Clock.now())?
+    if !hello.view_range(28, 48).eq(std.crypto.sha256(info)[0..20]) { fail artery.Invalid {} }
+    for i in 20..28u64 { hello.set(i, 0) }
+    hello.copy_from_slice(48, "-ARTEST-PayloadPeer0", 0, 20)
+    std.sys.Net.send(fd, hello)?
+    let available = std.bytes.Bytes.zeroed(65)
+    for i in 0..64u64 { available.set(i, 255) }
+    available.set(64, 128)
+    partial_packet(fd, 5, available)?
+    partial_packet(fd, 1, b"")?
+    if !endgame_frame(fd)?.view_of().eq([2]) { fail artery.Invalid {} }
+    let piece = std.bytes.Bytes.zeroed(16384)
+    for _ in 0..513u64 {
+        let request = endgame_frame(fd)?
+        if request.len() != 13 || request.view_of()[0] != 6 || std.bytes.load_u32_be(request, 1) >= 513 || std.bytes.load_u32_be(request, 5) != 0 || std.bytes.load_u32_be(request, 9) != 16384 { fail artery.Invalid {} }
+        endgame_piece(fd, request, piece)?
+    }
+    if !endgame_frame(fd)?.view_of().eq([3]) { fail artery.Invalid {} }
+}
+
+priv fn partial_layers_case(bt: str, directory: str, magnet: str, info: [u8], expected: [u8], source: str, mode: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let target = std.path.join(directory, mode)
+    let payload_peer = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move payload_peer)
     let child = {
         let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
         defer std.sys.Net.close_quiet(move first)
         let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
         defer std.sys.Net.close_quiet(move second)
         let peers = "${std.sys.Net.local_port(first)?},${std.sys.Net.local_port(second)?}"
-        if port != 0 { peers.push(",$port") }
+        if mode == "get" { peers.push(",${std.sys.Net.local_port(payload_peer)?}") }
         let command = if mode == "get" { "get" } else { "resolve" }
         let runner = storage_child(bt, [command, magnet.clone(), target.clone(), peers], std.path.join(directory, "$mode.log"))?
         errdefer std.sys.IoChild.abort(move runner)
@@ -161,6 +177,7 @@ priv fn partial_layers_case(bt: str, directory: str, magnet: str, info: [u8], ex
         move runner
     }
     defer std.sys.IoChild.abort(move child)
+    if mode == "get" { partial_payload(payload_peer, info)? }
     let status = child.wait_within(if mode == "get" { 30000000000 } else { 10000000000 })?
     if mode == "bad-proof" {
         if !(status is .Some(.Code { code: 3 })) || std.sys.Fs.exists(target)? { fail artery.Invalid {} }
