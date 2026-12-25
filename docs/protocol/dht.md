@@ -28,6 +28,8 @@ Stop the entry process and start `bt dht-node entry.snapshot 51491` to exercise 
 
 The Windows x64 verification used Artery peers built from this change with Blood 0.0.22. On both loopback families, independent processes transferred 350,000 bytes across two clean TCP peer sessions. `fc.exe /b` matched the original in both runs. The entry node kept its identity and recovered the route to the storage node after restart without a bootstrap argument. The legacy `bt dht` command also fetched a byte-identical copy through the restarted IPv4 entry node.
 
+The lookup clients also accept BEP 32 responses with both IPv4 and IPv6 compact peer addresses. They select peers from the lookup family and reject a response containing a malformed address length. The two-hop `interop dht` fixture returned a mixed list to separate `bt dht` and `bt dht-fetch` processes on Windows 11 x64 with Blood 0.0.22. Both downloaded the same 350,013-byte synthetic file over IPv4 loopback, passed `bt recheck` and matched the source byte for byte.
+
 ## Persistent queue jobs
 
 Use this mode when payload peers can change between attempts. Choose a trusted loopback node and a public torrent. To try it with separate processes, create the torrent, run `bt dht-node storage.snapshot 51490` and start `bt dht-seed sample.torrent payload.bin 51492 51490` as above. In another terminal run the following commands.
