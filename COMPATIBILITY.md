@@ -20,6 +20,8 @@ At `b3cda95`, Windows 11 x64 and isolated Ubuntu 26.04.1 x64 under WSL2 passed a
 
 The WSL2 run at `f01c818` passed 343 tests, all four focused fast-resume cases and 256 parser fuzz cases. RSS and Atom each recovered a matching 540,013-byte download with the exclusion rule active. Xvfb and Lavapipe rendered four distinct 1120 × 780 frames and verified the focused removal controls at 760 × 580. At `2931279`, Windows passed 345 tests, 256 parser fuzz cases and the same native frame checks. Its PEX fixture completed while a stalled handshake was still open, and a separate resumed transfer matched 1,340,271 bytes.
 
+At `6ead496` both x64 platforms passed 348 tests and 256 parser fuzz cases. Two independent routed-magnet runs per platform checked the BEP 32 routing fields over IPv4 and IPv6. Each recovered 262,144 verified bytes and completed an 870,015-byte hybrid payload.
+
 ## Linux desktop
 
 Follow the [native X11 build and verification guide](docs/compatibility/linux-ui.md). A headerless build can exit 2 at launch. The verified build uses system include paths in a private mount and a local Clang wrapper for the pinned UI library. On WSL2 the standalone desktop and the native frame checker compiled at 2aa62ec. Under Xvfb with Lavapipe the checker rendered distinct 1120×780 frames for all three views of a synthetic job. The loader could not open the hardware render nodes. Native Wayland and hardware acceleration remain unverified. Linux CI currently exercises headless tools.
