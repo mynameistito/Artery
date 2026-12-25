@@ -16,6 +16,8 @@ requires independent security, platform and redistribution review, and separate 
 
 ## Build on the target operating system
 
+Two clean Windows x64 builds at `b3cda95` produced the same five executables and the same 22,953,984-byte unsigned archive. The extracted CLI completed a byte-verified loopback transfer. [Inputs, file hashes and reproduction steps](compatibility/windows-package.md).
+
 1. Use a clean, committed checkout and a new private output directory outside
    the source tree. Fetch the Blood 0.0.22 native archive and verify its SHA-256
    from [the upstream inventory](UPSTREAM.md) before extracting it. Keep the
