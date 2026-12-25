@@ -1,0 +1,85 @@
+namespace artery
+
+test "uTP path padding preserves stream bytes and selective ACK extension" {
+    let payload = Vec.zeroed_u8(UTP_PATH_BASE)
+    payload[0] = 17
+    payload[UTP_PATH_BASE - 1] = 23
+    for sack in [0u32, 5] {
+        let packet = utp_encode(UtpHeader { kind: UTP_DATA, id: 7, seq: 65535, sack }, payload, true)
+        assert packet.len() == UTP_PATH_SIZE
+        let h = utp_decode(packet)?
+        assert h.sack == sack && h.seq == 65535
+        assert packet.view_range(h.body, packet.len()).eq(payload)
+        let original = utp_encode(h, payload)
+        assert original.len() < packet.len()
+    }
+}
+
+priv fn utp_test_path_state() -> UtpState {
+    let s = UtpState {
+        send_id: 9, recv_id: 8, next: 65535, ack: 12, remote_ack: 65534
+        remote_window: 2400, payload_limit: UTP_PATH_BASE, path_seq: .Some(65535)
+    }
+    utp_record_send(mut s, UTP_DATA, Vec.zeroed_u8(UTP_PATH_BASE), 1)
+    s
+}
+
+test "uTP path promotion requires ACK of a pending DF sequence" {
+    let s = utp_test_path_state()
+    let ack = UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 65534, window: 2400, sack: 1 }
+    utp_ack(mut s, ack, 2)
+    assert s.payload_limit == UTP_PATH_BASE
+    assert s.path_seq == .Some(65535)
+    s.congestion = 1600
+    assert utp_write_size(s, 2000) == 1600 - UTP_PATH_SIZE
+    ack.ack = 65535
+    ack.sack = 0
+    utp_ack(mut s, ack, 3)
+    assert s.payload_limit == UTP_PAYLOAD
+    assert s.path_seq.is_none() && s.flight == 0
+}
+
+test "uTP path fallback makes a late ACK ineligible for promotion" {
+    let s = utp_test_path_state()
+    utp_path_fallback(mut s, 65535)
+    utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 65535, window: 2400 }, 2)
+    assert s.payload_limit == UTP_PATH_BASE
+    assert s.path_seq.is_none() && s.flight == 0
+}
+
+test "uTP path rejection restores the socket option and sends unchanged base bytes" {
+    assert utp_path_option().is_some() == (std.os.target() is .Linux || std.os.target() is .Windows)
+    let .Some((option, _)) = utp_path_option() else { return }
+    provide { std.sys.Host, std.os.Libc, LimitedUtpDatagram(UTP_HEADER + UTP_PATH_BASE), NativeUtpWait } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let receiver = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move receiver)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(receiver)?)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        utp_setup(receiver, mut poll)?
+        let before = std.os.get_option(fd, 0, option)?
+
+        let s = utp_test_state()
+        s.send.clear()
+        s.flight = 0
+        s.next = 65535
+        s.path_seq = .None
+        utp_path_enable(mut s, peer)
+        let payload = Vec.zeroed_u8(UTP_PATH_BASE)
+        payload[1023] = 17
+        let now = std.sys.Clock.now()
+        assert utp_send_data(fd, peer, mut s, payload, now)? == UTP_PATH_BASE
+        assert !s.path_ready && s.path_seq.is_none()
+        assert std.os.get_option(fd, 0, option)? == before
+
+        let datagram = std.bytes.Bytes.new()
+        assert utp_recv(receiver, mut poll, mut datagram, now + UTP_SECOND)?.is_some()
+        let h = utp_decode(datagram)?
+        assert h.seq == 65535 && h.body == UTP_HEADER
+        assert datagram.view_range(h.body, datagram.len()).eq(payload)
+        utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 65535, window: 2400 }, now + 1)
+        assert s.payload_limit == UTP_PATH_BASE && s.flight == 0
+    }
+}

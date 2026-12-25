@@ -1,7 +1,10 @@
 namespace interop
 
-// Hold the seed's send window closed until it retransmits a dropped probe.
-priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+@derive(Copy)
+priv enum UtpPathCase { Confirm, Drop, Reduced, Disabled }
+
+// Hold the seed's send window closed until it retransmits a dropped persist probe.
+priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr, path: UtpPathCase) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poll) }
     std.sys.Poll.register_fd(mut poll, socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
@@ -14,6 +17,10 @@ priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr) needs { std.
     let retried = false
     let opened = false
     let resumed = false
+    let candidate: Option<u16> = .None
+    let original = std.bytes.Bytes.new()
+    let fallback = false
+    let promoted = false
     let seed_fin: Option<u16> = .None
     let client_fin: Option<u16> = .None
     let seed_closed = false
@@ -46,6 +53,21 @@ priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr) needs { std.
                 if probe_seq == .Some(seq) || packet.len() != 51 || packet.view_of()[1] != 0 { fail artery.Invalid {} }
                 resumed = true
             }
+            if kind == 0 && resumed && packet.view_of()[1] == 255 {
+                if candidate.is_some() || path is .Reduced || path is .Disabled ||
+                    packet.len() != 1226 || packet.view_of()[20] != 0 || packet.view_of()[21] != 180 {
+                    fail artery.Invalid {}
+                }
+                candidate = .Some(seq)
+                original.push_bytes(packet.view_range(202, 1226))
+                if path is .Drop { continue }
+            } else if kind == 0 && resumed {
+                if packet.len() > 1050 { promoted = true }
+                if path is .Drop && candidate == .Some(seq) {
+                    if packet.view_of()[1] != 0 || !packet.view_range(20, packet.len()).eq(original) { fail artery.Invalid {} }
+                    fallback = true
+                }
+            }
             if kind == 1 { seed_fin = .Some(seq) }
             if client_fin == .Some(ack) { client_closed = true }
             let _ = std.sys.Net.send_to(socket, peer, packet)?
@@ -61,9 +83,15 @@ priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr) needs { std.
         }
     }
     if !resumed { fail artery.Invalid {} }
+    match path {
+        .Confirm => { if candidate.is_none() || !promoted { fail artery.Invalid {} } }
+        .Drop => { if !fallback || promoted { fail artery.Invalid {} } }
+        .Reduced => { if promoted { fail artery.Invalid {} } }
+        .Disabled => ()
+    }
 }
 
-priv fn utp_flow_transfer(bt: str, root: str, meta: str, source: str, kind: str, size: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv fn utp_flow_transfer(bt: str, root: str, meta: str, source: str, kind: str, size: u64, path: UtpPathCase) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let (seed, seed_port) = utp_metadata_seed(bt, meta, source, std.path.join(root, "seed.log"))?
     defer std.sys.IoChild.abort(move seed)
     let relay = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
@@ -72,12 +100,18 @@ priv fn utp_flow_transfer(bt: str, root: str, meta: str, source: str, kind: str,
     let image = std.path.join(root, "copy")
     let client = storage_child(bt, ["utp-get", meta.clone(), image.clone(), "$port"], std.path.join(root, "client.log"))?
     defer std.sys.IoChild.abort(move client)
-    utp_flow_relay(relay, std.sys.SocketAddr.localhost(seed_port))?
+    utp_flow_relay(relay, std.sys.SocketAddr.localhost(seed_port), path)?
     if !(client.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     source_matches(image, source)?
     let _ = storage_command(bt, ["recheck", meta.clone(), move image])?
-    std.sys.Stdio.write_out("Verified $kind $size payload bytes after a zero window, a lost probe and a 31-byte reopening.\n")?
+    let outcome = match path {
+        .Confirm => "confirmed path probe",
+        .Drop => "lost path probe with same-sequence fallback",
+        .Reduced => "reduced MTU without promotion",
+        .Disabled => "path probing disabled",
+    }
+    std.sys.Stdio.write_out("Verified $kind $size payload bytes after zero-window recovery and $outcome.\n")?
 }
 
 priv fn utp_flow_fixture(bt: str, directory: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
@@ -92,6 +126,11 @@ priv fn utp_flow_fixture(bt: str, directory: str) needs { std.sys.Host } fails {
         std.sys.Fs.create_dir_mode(root, 448)?
         let meta = std.path.join(root, "source.torrent")
         if kind == "v1" { artery.create(source, meta)? } else { artery.create_v2(source, meta, kind == "hybrid")? }
-        utp_flow_transfer(bt, root, meta, source, kind, size)?
+        let native = std.os.target() is .Linux || std.os.target() is .Windows
+        let path: UtpPathCase = if !native { .Disabled }
+            else if std.sys.Env.var("ARTERY_UTP_REDUCED_MTU") == .Some("1") { .Reduced }
+            else if kind == "v2" { .Drop }
+            else { .Confirm }
+        utp_flow_transfer(bt, root, meta, source, kind, size, path)?
     }
 }
