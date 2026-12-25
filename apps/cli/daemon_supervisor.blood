@@ -1,0 +1,188 @@
+namespace bt
+
+priv fn supervisor_path(root: str) -> str {
+    std.path.join(root, "supervisor.lock")
+}
+
+priv fn supervisor_stop_path(root: str) -> str {
+    std.path.join(root, "supervisor.stop")
+}
+
+priv fn empty_control_file(stat: std.sys.Stat) -> bool {
+    stat.kind is .File && stat.nlink == 1 && stat.len == 0
+}
+
+priv fn supervisor_stop_pending(root: str) -> bool needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    checked_stop_marker(supervisor_stop_path(root))?
+}
+
+priv fn checked_stop_marker(path: str) -> bool needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        _ => ?
+    }
+    if !empty_control_file(stat) { fail artery.Invalid {} }
+    true
+}
+
+priv fn lock_supervisor_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, how)?
+    errdefer std.sys.close_quiet(move file)
+    if !empty_control_file(std.sys.Fs.stat_fd(file)?) { fail artery.Invalid {} }
+    std.sys.Fs.lock(file, .ExclusiveNonBlocking)?
+    move file
+}
+
+priv fn supervisor_transition(root: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let path = std.path.join(root, "supervisor-transition.lock")
+    for _ in 0..40 {
+        let file = lock_supervisor_file(path, .ReadWriteCreateNoFollow) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(25)); continue },
+            _ => ?
+        }
+        return move file
+    }
+    fail std.sys.io(.WouldBlock, path)
+}
+
+priv fn supervisor_active(root: str) -> bool needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let file = lock_supervisor_file(supervisor_path(root), .ReadWriteNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        std.sys.IoError { kind: .WouldBlock, .. } => return true,
+        _ => ?
+    }
+    std.sys.Fs.close(move file)?
+    false
+}
+
+priv fn request_supervisor_stop(root: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    if !std.sys.Fs.exists(supervisor_path(root))? { return false }
+    let gate = supervisor_transition(root)?
+    defer std.sys.close_quiet(move gate)
+    if !supervisor_active(root)? { return false }
+    write_stop_marker(supervisor_stop_path(root), true)?
+    true
+}
+
+priv fn start_supervisor(root: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { CommandError, artery.Invalid, std.sys.IoError } {
+    let gate = supervisor_transition(root)?
+    defer std.sys.close_quiet(move gate)
+    let life = lock_supervisor_file(supervisor_path(root), .ReadWriteCreateNoFollow) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail CommandError { code: 5, message: "Queue already has a supervisor" },
+        _ => ?
+    }
+    errdefer std.sys.close_quiet(move life)
+    if artery.running(root)? { fail CommandError { code: 5, message: "Queue already has a runner" } }
+    move life
+}
+
+priv fn finish_supervisor(root: str, move life: std.os.Fd) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let gate = supervisor_transition(root) catch {
+        error => { std.sys.close_quiet(move life); fail error }
+    }
+    defer std.sys.close_quiet(move gate)
+    defer std.sys.close_quiet(move life)
+    if supervisor_stop_pending(root)? {
+        std.sys.Fs.remove(supervisor_stop_path(root))?
+        clear_relayed_stop(root)?
+    }
+}
+
+priv fn clear_relayed_stop(root: str) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let marker = std.path.join(root, "stop")
+    if !checked_stop_marker(marker)? { return }
+    let lease = artery.acquire_queue(root) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return,
+        _ => ?
+    }
+    defer artery.release_queue(move lease)
+    if checked_stop_marker(marker)? { std.sys.Fs.remove(marker)? }
+}
+
+priv fn check_supervisor_dirs(path: str) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let native = path.replace("/", "\\")
+    let current = native[0..3].clone()
+    let relative = native[3..native.len()].clone()
+    for part in relative.split("\\") {
+        current = std.path.join(current, part)
+        if !(std.sys.Fs.lstat(current)?.kind is .Dir) { fail artery.Invalid {} }
+    }
+}
+
+priv fn supervisor_command(root: str, binding: Option<artery.NetworkBinding>) -> std.sys.Command needs { std.sys.Fs, std.sys.Process } fails { CommandError, artery.Invalid, std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?
+    let _ = task_path(exe)?
+    let stat = std.sys.Fs.lstat(exe)?
+    if !(stat.kind is .File) || stat.nlink != 1 || !std.text.ascii_lower_str(exe).ends_with(".exe") {
+        fail input_error("Run the supervisor from a regular local CLI executable")
+    }
+    let parent = std.path.parent(exe) ?? ""
+    if parent.len() > 3 { check_supervisor_dirs(parent)? }
+    let argv: Vec<str> = [exe.clone()]
+    if binding is .Some(route) {
+        argv.push("--interface")
+        argv.push("${route.interface_index()}")
+        argv.push(route.local_ip())
+    }
+    argv.push("--queue")
+    argv.push(root.clone())
+    argv.push("daemon")
+    argv.push("start")
+    std.sys.argv_command(argv)
+}
+
+priv fn supervised_child(root: str, cmd: std.sys.Command) -> std.sys.Exit needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { artery.Invalid, std.sys.IoError } {
+    let child = {
+        let gate = supervisor_transition(root)?
+        defer std.sys.close_quiet(move gate)
+        if supervisor_stop_pending(root)? { return .Code { code: 0 } }
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false
+        })?
+    }
+    watch_supervised_child(root, mut child) catch {
+        artery.Invalid {} => { std.sys.IoChild.abort(move child); fail artery.Invalid {} },
+        std.sys.IoError { kind, path } => { std.sys.IoChild.abort(move child); fail std.sys.io(kind, path) }
+    }
+    std.sys.IoChild.close_exit(move child)?
+}
+
+priv fn watch_supervised_child(root: str, mut child: std.sys.IoChild) needs { std.sys.Clock, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let stopping = false
+    while child.try_wait()?.is_none() {
+        if !stopping && supervisor_stop_pending(root)? {
+            request_stop(root)?
+            stopping = true
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn run_supervised(root: str, cmd: std.sys.Command) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { artery.Invalid, std.sys.IoError } {
+    for attempt in 0..2 {
+        let status = supervised_child(root, cmd)?
+        if supervisor_stop_pending(root)? || (status is .Code { code: 0 }) { return 0 }
+        if status is .Code { code } {
+            if code >= 2 && code <= 5 { return code }
+        }
+        if attempt == 0 {
+            for _ in 0..10 {
+                if supervisor_stop_pending(root)? { return 0 }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+        }
+    }
+    5
+}
+
+priv fn supervise_queue(root: str, binding: Option<artery.NetworkBinding>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { CommandError, artery.Invalid, std.sys.IoError } {
+    check_supervisor_dirs(root)?
+    let cmd = supervisor_command(root, binding)?
+    let life = start_supervisor(root)?
+    let result = run_supervised(root, cmd) catch {
+        artery.Invalid {} => { finish_supervisor(root, move life)?; fail artery.Invalid {} },
+        std.sys.IoError { kind, path } => { finish_supervisor(root, move life)?; fail std.sys.io(kind, path) }
+    }
+    finish_supervisor(root, move life)?
+    result
+}

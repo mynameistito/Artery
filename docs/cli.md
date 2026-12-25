@@ -84,11 +84,11 @@ for ($i = 0; $i -lt 30; $i++) {
 if ($LASTEXITCODE -ne 0) { throw 'The queue is still offline' }
 ```
 
-The task requests an interactive token and the `LeastPrivilege` run level. Windows checks account eligibility during registration. The task runs the CLI directly, ignores overlapping starts and requests unlimited runtime for the task and logon trigger. Its scheduler failure policy requests up to three attempts at one-minute intervals. The operating system's battery settings apply. To pin outgoing connections, put `--interface INDEX LOCAL_IP` before `--queue` when generating the task. Use literal paths without percent variables or Task Scheduler argument placeholders. [Windows task security contexts](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks).
+The task requests an interactive token and the `LeastPrivilege` run level. Windows checks account eligibility during registration. The task runs the CLI supervisor, ignores overlapping starts and requests unlimited runtime for the task and logon trigger. The supervisor can replace a failed queue runner once per task run. The operating system's battery settings apply. To pin outgoing connections, put `--interface INDEX LOCAL_IP` before `--queue` when generating the task. Use literal paths without percent variables or Task Scheduler argument placeholders. [Windows task security contexts](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks).
 
 Stop the runner with `bt --queue QUEUE daemon stop --wait`. To remove the logon task, stop the runner and use `Unregister-ScheduledTask -TaskName ArteryQueue`. Keep the executable and queue in directories writable only by trusted accounts. [Task Scheduler registration](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskfolder-registertask).
 
-On Windows 11 x64, a temporary task started on demand acquired the private queue, acknowledged a cooperative stop and exited with status 0. After forced termination, both an on-demand launch and a one-time scheduled launch recorded result −1 and stayed offline for the 90-second observation. Use `Start-ScheduledTask` to recover that failure. An actual sign-out and logon cycle remains unverified.
+Re-register an older task from the new definition to enable child recovery. On Windows 11 x64, a temporary task started on demand recovered a queue after its child was forcibly terminated, verified a loopback transfer and exited with status 0 after a cooperative stop. Use `Start-ScheduledTask` after the supervisor exits with an error. See the [Windows queue supervisor verification guide](compatibility/windows-supervisor.md) for the tested lifecycle and its limits.
 
 ## Compatibility and scripting
 

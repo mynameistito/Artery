@@ -1,6 +1,7 @@
 namespace bt
 
-priv fn operator_daemon(root: str, action: str, options: CommandOptions) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, artery.LocalMembership, artery.CompletionPlatform } fails { CommandError, artery.Invalid, std.sys.IoError } {
+priv fn operator_daemon(root: str, action: str, options: CommandOptions, binding: Option<artery.NetworkBinding>) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, artery.LocalMembership, artery.CompletionPlatform } fails { CommandError, artery.Invalid, std.sys.IoError } {
+    if action == "supervise" { return supervise_queue(root, binding)? }
     if action == "start" {
         let slots = options.slots ?? 1
         {
@@ -15,20 +16,21 @@ priv fn operator_daemon(root: str, action: str, options: CommandOptions) -> u8 n
         print_result(options.json, "Queue stopped.", "{\"running\":false}")?
         return 0
     }
-    let active = artery.running(root)?
     if action == "health" {
+        let active = artery.running(root)?
         let label = if active { "Queue runner is active." } else { "Queue runner is offline." }
         print_result(options.json, label, "{\"running\":$active}")?
         return if active { 0 } else { 5 }
     }
-    if !active {
+    let supervised = if std.os.target() is .Windows { request_supervisor_stop(root)? } else { false }
+    if !supervised && !artery.running(root)? {
         print_result(options.json, "Queue runner is already offline.", "{\"running\":false,\"stopRequested\":false}")?
         return 0
     }
-    request_stop(root)?
+    if !supervised { request_stop(root)? }
     if options.wait {
         let since = std.sys.Clock.now()
-        while artery.running(root)? {
+        while artery.running(root)? || (supervised && supervisor_active(root)?) {
             if std.sys.Clock.now() - since >= 30000000000 {
                 fail CommandError { code: 5, message: "Shutdown requested. Queue runner still holds the lock after 30 seconds" }
             }
@@ -42,7 +44,10 @@ priv fn operator_daemon(root: str, action: str, options: CommandOptions) -> u8 n
 }
 
 priv fn request_stop(root: str) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
-    let marker = std.path.join(root, "stop")
+    write_stop_marker(std.path.join(root, "stop"), false)?
+}
+
+priv fn write_stop_marker(marker: str, durable: bool) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
     let fd = std.sys.Fs.open(marker, .CreateNew) catch {
         std.sys.IoError { kind: .Exists, .. } => {
             let stat = std.sys.Fs.lstat(marker) catch {
@@ -53,6 +58,11 @@ priv fn request_stop(root: str) needs { std.sys.Fs } fails { artery.Invalid, std
             return
         }
         _ => ?
+    }
+    if durable {
+        std.sys.Fs.sync(fd, .Stable) catch {
+            error => { std.sys.close_quiet(move fd); fail error }
+        }
     }
     std.sys.Fs.close(move fd)?
 }
@@ -108,13 +118,13 @@ priv fn windows_task(executable: str, root: str, sid: str, binding: Option<arter
     let command = task_path(executable)?
     let queue = task_path(root)?
     let prefix = if binding is .Some(route) { "--interface ${route.interface_index()} ${route.local_ip()} " } else { "" }
-    let arg_units = prefix.len() + "--queue \"\" daemon start".len() + std.utf16.utf8_to_utf16(root).len()
+    let arg_units = prefix.len() + "--queue \"\" daemon supervise".len() + std.utf16.utf8_to_utf16(root).len()
     // Include the quoted program, separator and terminating UTF-16 NUL.
     if exe_units + arg_units + 4 > 32767 { fail input_error("Queue command exceeds the Windows command line limit") }
     let header = "<?xml version=\"1.0\"?>\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
     let trigger = "  <Triggers><LogonTrigger><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><UserId>$sid</UserId></LogonTrigger></Triggers>\n"
     let principal = "  <Principals><Principal id=\"Owner\"><UserId>$sid</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\n"
-    let settings = "  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure></Settings>\n"
-    let action = "  <Actions Context=\"Owner\"><Exec><Command>$command</Command><Arguments>${prefix}--queue &quot;$queue&quot; daemon start</Arguments></Exec></Actions>\n"
+    let settings = "  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>\n"
+    let action = "  <Actions Context=\"Owner\"><Exec><Command>$command</Command><Arguments>${prefix}--queue &quot;$queue&quot; daemon supervise</Arguments></Exec></Actions>\n"
     "$header$trigger$principal$settings$action</Task>\n"
 }
