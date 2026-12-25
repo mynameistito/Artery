@@ -48,12 +48,60 @@ priv layer ObserveSeedLookup(wire: str): std.sys.Net needs { std.sys.Net, SeedLo
         assert decoded.is_some()
         if decoded is .Some(query) {
             assert query.method is .Get && query.read_only
-            assert std.enc.hex_str(query.target) == wire
+            if !wire.is_empty() { assert std.enc.hex_str(query.target) == wire }
         }
         SeedLookupCount.record()
         fail std.sys.io(.TimedOut, "synthetic publication")
     }
     ..
+}
+
+test "queue DHT seed deadlines distinguish refresh retry and a new revision" {
+    for published in [false, true] {
+        let delay: u64 = if published { 300000000000 } else { 30000000000 }
+        let due = next_dht_seed_due(2, 100, published)
+        assert !dht_seed_ready(due, 2, 100 + delay - 1)
+        assert dht_seed_ready(due, 2, 100 + delay)
+        assert dht_seed_ready(due, 3, 100)
+    }
+}
+
+test "queue DHT seed cap hands a freed slot to the ninth job" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("dht-seed-cap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        let node = std.sys.SocketAddr.localhost(51911)
+        let ids: Vec<str> = []
+        for i in 0..9u64 {
+            let source = dir.join("source-$i")?
+            let meta = dir.join("meta-$i")?
+            std.sys.write_text(source, "payload $i")?
+            create_v2(source, meta, false)?
+            let id = enqueue_dht(root, load(meta)?, node)?
+            std.sys.write_text(std.path.join(folder(root, id)?, "payload"), "payload $i")?
+            queue_tick(root)?
+            assert status(root, id)?.phase == "complete"
+            ids.push(id)
+        }
+        ids.sort()
+        let state = queue_scheduler(root, 1)
+        restore_shares(root, mut state)?
+        let schedule = std.sync.Mutex.new(move state)
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let sharing = share_binding("51912")?
+        sharing.dht_seeds = .Some(node)
+        let stopping = std.sync.Atomic.new<bool>(false)
+        provide { SeedLookupCount.Live(), ObserveSeedLookup("") } {
+            let first = dht_seed_pass(root, sharing, node, schedule, Map.new(), stopping)?
+            assert first.len() == 8 && !first.contains(ids[8]) && SeedLookupCount.count() == 8
+            control(root, ids[0], "pause")?
+            let second = dht_seed_pass(root, sharing, node, schedule, first, stopping)?
+            assert second.len() == 8 && !second.contains(ids[0]) && second.contains(ids[8])
+            assert SeedLookupCount.count() == 9
+        }
+    }
 }
 
 test "queue DHT seed publication verifies image before its first query" {
