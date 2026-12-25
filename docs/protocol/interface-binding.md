@@ -22,3 +22,25 @@ The prefix applies to the current process. The systemd unit printed by the prefi
 Run `interop interface BT DAEMON NEW_DIRECTORY` with absolute paths. Windows 11 x64 and Ubuntu x86-64 under WSL2 had loopback interface 1. Each platform transferred a 540,013-byte hybrid image through the TCP CLI and the uTP queue daemon over both IPv4 and IPv6. All four results matched the original and passed a fresh recheck. An IPv4 trap listener remained quiet on invalid index, missing index and family mismatch. Separate tests assert that the socket setting is readable on TCP and UDP and confirm the observed UDP source.
 
 Windows returned the IPv4 interface index in host byte order even though the setting takes network order. On Linux, setting and reading an unused positive index both succeeded. Resolving the bound device name with `SO_BINDTODEVICE` rejected it. Real VPN failover and adapter replacement are unverified. This feature cannot enforce a machine-wide network policy.
+
+### Linux address loss
+
+Run the fixture with absolute paths to native builds and to iproute2's `ip`. It creates a synthetic IPv4 address on loopback and deletes it during the test. Run it inside a fresh user and network namespace with private profile directories.
+
+```sh
+run=$(mktemp -d /var/tmp/artery-interface.XXXXXX)
+mkdir -m 700 "$run/home" "$run/config" "$run/data" "$run/cache" "$run/state" "$run/runtime"
+env -i PATH=/usr/bin:/bin:/usr/sbin HOME="$run/home" \
+  XDG_CONFIG_HOME="$run/config" XDG_DATA_HOME="$run/data" \
+  XDG_CACHE_HOME="$run/cache" XDG_STATE_HOME="$run/state" \
+  XDG_RUNTIME_DIR="$run/runtime" \
+  unshare --user --map-root-user --net --fork sh -ec '
+    "$5" link set lo up
+    cd "$4"
+    exec "$1" interface-loss "$2" "$3" "$4/result" "$5"
+  ' sh /absolute/interop /absolute/bt /absolute/arteryd "$run" /usr/sbin/ip
+```
+
+On Ubuntu 26.04.1 x86-64 under WSL2 (Linux `6.18.58.1-microsoft-standard-WSL2`), the fixture passed for TCP and uTP against independent Artery CLI seeders built from `623787b`. It starts a daemon with `192.0.2.10/32` on loopback, removes the address before resuming a paused job and observes two zero-byte retry events. A fresh CLI invocation must exit with code 4, and a live loopback trap must receive no TCP connection or UDP datagram during the outage. The fixture then starts the seeder at the same endpoint, restores the source address and waits for the same daemon to complete its retry. It compares all 540,013 bytes and runs a fresh recheck.
+
+Linux controls whether an address is bindable. For example, the kernel can accept other addresses in `127.0.0.0/8` while the loopback route remains installed, so deleting an alias from that range cannot demonstrate bind refusal. This test covers new sockets after loss of the synthetic address. Established sessions, IPv6 address loss, adapter removal and address migration between interfaces remain unverified.

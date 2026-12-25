@@ -1,0 +1,99 @@
+namespace interop
+
+priv const LOSS_SOURCE: str = "192.0.2.10"
+priv const LOSS_PREFIX: str = "192.0.2.10/32"
+
+priv fn wait_binding_retries(root: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    for _ in 0..1500u64 {
+        let matches: u64 = 0
+        let page = artery.queue_events(root, 0)?
+        for event in page.events {
+            if event.id != id { continue }
+            if event.phase == "error" { fail artery.Invalid {} }
+            if event.phase == "retrying" {
+                if event.bytes != 0 { fail artery.Invalid {} }
+                matches += 1
+            }
+        }
+        if matches >= 2 { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, "interface loss retries")
+}
+
+priv fn binding_startup_refused(trial: BindingTrial, mode: str, peer: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let output = std.path.join(trial.dir, "refused")
+    let cmd = std.sys.command(trial.bt)
+    cmd.args = ["--interface", "1", LOSS_SOURCE, mode.clone(), trial.meta.clone(), output.clone(), peer.clone()]
+    std.sys.timeout(mut cmd, 5000000000)
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 4 }) ||
+        !result.stderr.contains("Cannot bind the selected network interface and address") ||
+        std.sys.Fs.exists(output)? { fail artery.Invalid {} }
+}
+
+priv fn loss_peer(trial: BindingTrial, ip: str, root: str, kind: str) -> (str, str, std.sys.IoChild) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let utp = kind == "utp"
+    let local = std.sys.SocketAddr.localhost(0)
+    let trap = if utp { std.sys.bind_udp(local)? }
+        else { std.sys.Net.listen(local, std.sys.ListenOptions { backlog: 4 })? }
+    defer std.sys.Net.close_quiet(move trap)
+    let peer = local.with_port(std.sys.Net.local_port(trap)?).text()
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, trap.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let id = artery.enqueue(root, artery.load(trial.meta)?, peer)?
+    if utp { artery.set_queue_transport(root, id, "utp")? }
+    let _ = storage_command(trial.bt, ["queue", root.clone(), "pause", id.clone()])?
+    let daemon = storage_child(trial.daemon, ["--interface", "1", LOSS_SOURCE, "queue", root.clone()], std.path.join(root, "daemon.log"))?
+    errdefer std.sys.IoChild.abort(move daemon)
+    storage_phase(root, id, "paused")?
+    let _ = storage_command(ip, ["address", "del", LOSS_PREFIX, "dev", "lo"])?
+    binding_startup_refused(trial, if utp { "utp-get" } else { "get" }, peer)?
+    let _ = storage_command(trial.bt, ["queue", root.clone(), "resume", id.clone()])?
+    wait_binding_retries(root, id)?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poll, mut events, .Some(0))? != 0 { fail artery.Invalid {} }
+    (move peer, move id, move daemon)
+}
+
+priv fn loss_transfer(trial: BindingTrial, ip: str, kind: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let utp = kind == "utp"
+    let root = std.path.join(trial.dir, kind)
+    artery.queue_init(root)?
+    let _ = storage_command(ip, ["address", "add", LOSS_PREFIX, "dev", "lo"])?
+    let (peer, id, daemon) = loss_peer(trial, ip, root, kind)?
+    defer std.sys.IoChild.abort(move daemon)
+    let log = std.path.join(root, "seed.log")
+    let seed = storage_child(trial.bt, [if utp { "utp-seed" } else { "seed" }, trial.meta.clone(), trial.source.clone(), peer.clone()], log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(log, if utp { "Listening for uTP" } else { "Listening on" })?
+    let _ = storage_command(ip, ["address", "add", LOSS_PREFIX, "dev", "lo"])?
+    storage_phase(root, id, "complete")?
+    let _ = storage_command(trial.bt, ["queue", root.clone(), "stop"])?
+    if !(daemon.wait_within(5000000000)? is .Some(.Code { code: 0 })) ||
+        !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let output = std.path.join(std.path.join(root, id), "payload")
+    source_matches(output, trial.source)?
+    let _ = storage_command(trial.bt, ["recheck", trial.meta.clone(), output])?
+    let _ = storage_command(ip, ["address", "del", LOSS_PREFIX, "dev", "lo"])?
+    std.sys.Stdio.write_out("Verified $kind startup refusal, silent retries and byte-identical recovery.\n")?
+}
+
+priv fn interface_loss_fixture(bt: str, daemon: str, dir: str, ip: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if !(std.os.target() is .Linux) { fail artery.Invalid {} }
+    let links = storage_command(ip, ["-o", "link", "show"])?.trim()
+    if !links.starts_with("1: lo:") || links.lines().len() != 1 { fail artery.Invalid {} }
+    for family in ["-4", "-6"] {
+        if !storage_command(ip, [family.clone(), "route", "show"])?.trim().is_empty() { fail artery.Invalid {} }
+    }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "reference.bin")
+    let meta = std.path.join(dir, "hybrid.torrent")
+    let bytes = Vec.zeroed_u8(540013)
+    for i in 0..bytes.len() { bytes[i] = ((i + i / 8192) % 251).to_u8() }
+    std.sys.Fs.write(source, bytes)?
+    artery.create_v2(source, meta, true)?
+    let trial = BindingTrial { bt: bt.clone(), daemon: daemon.clone(), dir: dir.clone(), source, meta }
+    for kind in ["tcp", "utp"] { loss_transfer(trial, ip, kind)? }
+}
