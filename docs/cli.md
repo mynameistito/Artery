@@ -58,9 +58,37 @@ systemctl --user status artery.service
 
 The service retries after a crash or I/O failure, waiting five seconds between attempts and allowing at most three starts in one minute. A clean shutdown, invalid command or queue, or occupied queue lock ends the run. After fixing a persistent problem, run `systemctl --user reset-failed artery.service` and `systemctl --user start artery.service`. Files created by the service use an owner-only umask. The user manager starts enabled units when the user session starts. [systemd service restart settings](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Restart=) and [unit start limits](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=).
 
-For a cooperative shutdown, use `bt --queue /home/operator/private/jobs daemon stop --wait`. A systemd stop signals the service's own process directly. To uninstall, run `systemctl --user disable --now artery.service`, remove the installed unit and run `systemctl --user daemon-reload`. On Windows and macOS, use the foreground command with an operator-managed supervisor.
+For a cooperative shutdown, use `bt --queue /home/operator/private/jobs daemon stop --wait`. A systemd stop signals the service's own process directly. To uninstall, run `systemctl --user disable --now artery.service`, remove the installed unit and run `systemctl --user daemon-reload`. On macOS, use the foreground command with an operator-managed supervisor.
 
 The generated unit passed `systemd-analyze --user verify` with systemd 259 on WSL. A transient user service with the generated restart settings ran the native Linux CLI against an empty private queue in its own loopback-only network namespace. After SIGKILL, the manager started a new process that reacquired the queue lease. A competing service exited with code 5. Cooperative shutdown released the lease, removed the stop marker and kept the service offline past the restart delay. The test used a temporary service and queue; persistence across login and boot remains unverified.
+
+### Install a Windows logon task
+
+Initialize the queue in a private directory first. Sign in as the standard Windows user who will run it. In PowerShell 7 select the installed CLI executable and queue on trusted local volumes. Mapped drives and junctions can redirect drive-letter paths. Generate the definition and inspect its executable, queue, interface arguments and user SID.
+
+```powershell
+$bt = (Resolve-Path 'C:\Apps\Artery\bt.exe').Path
+$queue = (Resolve-Path 'C:\My Queues\Artery').Path
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$definition = & $bt --queue $queue daemon service windows-task $bt $sid
+if ($LASTEXITCODE -ne 0) { throw 'Artery could not generate the task definition' }
+$xml = $definition -join [Environment]::NewLine
+$xml
+Register-ScheduledTask -TaskName ArteryQueue -Xml $xml -ErrorAction Stop
+Start-ScheduledTask -TaskName ArteryQueue -ErrorAction Stop
+for ($i = 0; $i -lt 30; $i++) {
+    & $bt --queue $queue daemon health
+    if ($LASTEXITCODE -eq 0) { break }
+    Start-Sleep -Milliseconds 250
+}
+if ($LASTEXITCODE -ne 0) { throw 'The queue is still offline' }
+```
+
+The task requests an interactive token and the `LeastPrivilege` run level. Windows checks account eligibility during registration. The task runs the CLI directly, ignores overlapping starts and requests unlimited runtime for the task and logon trigger. Its scheduler failure policy requests up to three attempts at one-minute intervals. The operating system's battery settings apply. To pin outgoing connections, put `--interface INDEX LOCAL_IP` before `--queue` when generating the task. Use literal paths without percent variables or Task Scheduler argument placeholders. [Windows task security contexts](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks).
+
+Stop the runner with `bt --queue QUEUE daemon stop --wait`. To remove the logon task, stop the runner and use `Unregister-ScheduledTask -TaskName ArteryQueue`. Keep the executable and queue in directories writable only by trusted accounts. [Task Scheduler registration](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskfolder-registertask).
+
+On Windows 11 x64, a temporary task started on demand acquired the private queue, acknowledged a cooperative stop and exited with status 0. After forced termination, both an on-demand launch and a one-time scheduled launch recorded result −1 and stayed offline for the 90-second observation. Use `Start-ScheduledTask` to recover that failure. An actual sign-out and logon cycle remains unverified.
 
 ## Compatibility and scripting
 
