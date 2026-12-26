@@ -52,15 +52,21 @@ priv fn choke_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
     let file = share_file(target.path, t)?
     defer std.sys.close_quiet(move file)
     if interrupted(root, target.path, target.revision)? { fail Invalid {} }
-    choke_send(fd, greeting(t.hash, target.local, false, false)?)?
-    let bits = packet(5, 1 + (t.count + 7) / 8)
-    for _ in 0..(t.count / 8) { bits.push_byte(255) }
-    if t.count % 8 != 0 { bits.push_byte(255u8 << (8 - t.count % 8).to_u8()) }
-    choke_send(fd, bits)?
+    let hello = greeting(t.hash, target.local, false, true)?
+    let negotiated = negotiate(hello, other)
+    choke_send(fd, hello)?
+    if negotiated.fast {
+        choke_send(fd, packet(14, 1))?
+    } else {
+        let bits = packet(5, 1 + (t.count + 7) / 8)
+        for _ in 0..(t.count / 8) { bits.push_byte(255) }
+        if t.count % 8 != 0 { bits.push_byte(255u8 << (8 - t.count % 8).to_u8()) }
+        choke_send(fd, bits)?
+    }
     let started = std.sys.Clock.now()
     candidates.with { mut peers => peers[candidate] = ChokeCandidate { waiting_since: started, progress: started } }
     let reader = PeerReader { allow_end: true }
-    let received = Availability {}
+    let received = Availability { fast: negotiated.fast }
     let total: u64 = 0
     while !reader.ended && !schedule.with({ mut s => s.stopping }) {
         if interrupted(root, target.path, target.revision)? || total >= 2 * t.length { return }
@@ -69,7 +75,10 @@ priv fn choke_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
         // A complete frame can still have more choked input queued behind it.
         if reader.started.is_some() || peer_readable(fd)? {
             candidates.with { mut peers => peers[candidate].ready = false }
-            let _ = choke_request(fd, t, candidates, candidate, mut reader, mut received)?
+            let pending = choke_request(fd, t, candidates, candidate, mut reader, mut received)?
+            if pending is .Some(request) {
+                if negotiated.fast { choke_send(fd, choke_reject(request))? }
+            }
             continue
         }
         let now = std.sys.Clock.now()
@@ -85,7 +94,7 @@ priv fn choke_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
                     root: root.clone(), path: target.path.clone(), revision: target.revision, limit: settings.limit,
                     rate_slot, lane, maximum: target.maximum, ipv4: SeedAddress.ipv4(fd)
                 }
-                choke_turn(fd, file, target, policy, budget, candidates, candidate, schedule, 2 * t.length - total, mut reader, mut received)?
+                choke_turn(fd, file, target, policy, budget, candidates, candidate, schedule, 2 * t.length - total, negotiated, mut reader, mut received)?
             }
             // The turn has written choke and detached its accounting before this permit is reusable.
             candidates.with { mut peers => choke_release(mut peers, candidate, std.sys.Clock.now()) }
@@ -101,26 +110,43 @@ priv struct ChokeRequest {
     length: u64
 }
 
+priv fn choke_reject(request: ChokeRequest) -> std.bytes.Bytes {
+    let frame = packet(16, 13)
+    frame.push_u32_be(request.index.to_u32())
+    frame.push_u32_be(request.start.to_u32())
+    frame.push_u32_be(request.length.to_u32())
+    frame
+}
+
 priv fn choke_request(fd: std.os.Fd, t: Torrent, candidates: std.sync.Mutex<Vec<ChokeCandidate>>, candidate: u64, mut reader: PeerReader, mut received: Availability) -> Option<ChokeRequest> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let .Some(frame) = peer_frame(fd, t.count, mut reader)? else { return .None }
     let m = frame.view_of()
-    if m.len() == 0 { return .None }
-    if m[0] <= 3 && m.len() != 1 { fail Invalid {} }
-    if m[0] == 2 || m[0] == 3 {
+    let request = choke_frame(t, mut received, m)?
+    if m.len() != 0 && (m[0] == 2 || m[0] == 3) {
         candidates.with { mut peers =>
             peers[candidate].interested = m[0] == 2
             if m[0] == 3 { peers[candidate].offered_lanes = 0 }
         }
-    } else if m[0] == 4 || m[0] == 5 {
+    }
+    request
+}
+
+priv fn choke_frame(t: Torrent, mut received: Availability, m: [u8]) -> Option<ChokeRequest> fails { Invalid } {
+    if m.len() == 0 { return .None }
+    if m[0] <= 3 && m.len() != 1 { fail Invalid {} }
+    if m[0] == 4 || m[0] == 5 || (m[0] >= 13 && m[0] <= 17) {
         update_peer(mut received, t.count, m)?
-    } else if m[0] == 6 || m[0] == 8 {
+        return .None
+    }
+    if received.fast && !received.known { fail Invalid {} }
+    if m[0] == 6 || m[0] == 8 {
         if m.len() != 13 { fail Invalid {} }
         let index = std.bytes.load_u32_be(m, 1).to_u64()
         let start = std.bytes.load_u32_be(m, 5).to_u64()
         let length = std.bytes.load_u32_be(m, 9).to_u64()
         if length == 0 || length > 16384 || start + length > piece_size(t, index)? { fail Invalid {} }
         if m[0] == 6 { return .Some(ChokeRequest { index, start, length }) }
-    } else if m[0] > 1 { fail Invalid {} }
+    } else if m[0] > 3 { fail Invalid {} }
     .None
 }
 
@@ -129,11 +155,11 @@ priv layer ChokePacing(start: u64): UploadAccess needs { std.sys.Clock } {
     fn delivered(_size: u64) {}
 }
 
-priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, candidates: std.sync.Mutex<Vec<ChokeCandidate>>, candidate: u64, schedule: std.sync.Mutex<Scheduler>, capacity: u64, mut reader: PeerReader, mut received: Availability) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, candidates: std.sync.Mutex<Vec<ChokeCandidate>>, candidate: u64, schedule: std.sync.Mutex<Scheduler>, capacity: u64, negotiated: Negotiated, mut reader: PeerReader, mut received: Availability) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let t = target.torrent
     let ticket = UploadTicket {}
     defer finish_upload(budget, target.path, ticket)
-    attach_sender(budget, target.id, policy, Negotiated { extended: false, fast: false })
+    attach_sender(budget, target.id, policy, negotiated)
     defer detach_sender(budget, policy.lane)
     choke_send(fd, packet(1, 1))?
     let cached = t.count
@@ -149,13 +175,19 @@ priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: 
             break
         }
         let .Some(request) = choke_request(fd, t, candidates, candidate, mut reader, mut received)? else { continue }
-        if request.length > capacity - ticket.sent { fail Invalid {} }
+        if request.length > capacity - ticket.sent {
+            if negotiated.fast { choke_send(fd, choke_reject(request))? }
+            fail Invalid {}
+        }
         if cached != request.index {
             piece = read_range(file, request.index * t.piece, piece_size(t, request.index)?)?
             verify(t, request.index, piece)?
             cached = request.index
         }
-        if !reserve_upload(budget, policy, mut ticket, request.length)? { fail Invalid {} }
+        if !reserve_upload(budget, policy, mut ticket, request.length)? {
+            if negotiated.fast { choke_send(fd, choke_reject(request))? }
+            fail Invalid {}
+        }
         provide { ChokePacing(state.active_since) } { pace_upload(budget, policy, request.length)? }
         if interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
         let reply = packet(7, 9 + request.length)
