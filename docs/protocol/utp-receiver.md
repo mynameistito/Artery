@@ -25,11 +25,16 @@ repository root.
   blood build performance.main --dev -o "$out/performance"
   unset BLOOD_THREADS
 
+  aggregate=0
   for kind in v1 v2 hybrid; do
+    result=0
     timeout -k 8s 100s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
       bash -ec 'ip link set lo up; exec "$@"' bash \
-      "$out/performance" utp-receiver "$out/bt" "$qbit" "$kind"
+      "$out/performance" utp-receiver "$out/bt" "$qbit" "$kind" || result=$?
+    printf 'utp-receiver,exit,%s,%s\n' "$kind" "$result"
+    if [ "$result" -ne 0 ]; then aggregate=1; fi
   done
+  exit "$aggregate"
 )
 ```
 
@@ -64,5 +69,10 @@ available sample. Completion requires metadata, zero remaining bytes and
 every piece present. qBittorrent's `addPeers` acknowledgment means the
 WebUI submitted the endpoint to libtorrent. The connection count and
 transfer progress show whether the asynchronous request produced activity.
+On a trial failure the fixture waits up to 100 milliseconds to report the
+seeder's available exit status before cleanup. A v2 or hybrid export
+retries recognized HTTP 409 piece hash errors within a ten-second ceiling.
+The deadline retains the last export error, and successful HTTP responses
+still go through metainfo validation.
 
 The three independent receiver transfers are pending guest verification.
