@@ -47,6 +47,10 @@ The Blood runner checks PID 1, loopback isolation and the local route before sta
 
 Each successful row contains the transport, receiving client, creation mode, source size, settled upload counter and SHA-256 of the source. Each destination must compare byte for byte and pass an independent `bt recheck`. The harness also requires a positive uTP sample and rejects TCP fallback. The v2 wire count can include padding. These checks establish interoperability and do not measure throughput.
 
+## Adaptive TCP seeding
+
+Use the same namespace command and binaries, with `adaptive-interop` in place of `seed-interop`. This mode adopts the synthetic public v1 image and waits for queue completion before starting a fresh daemon with `--adaptive-choking`. qBittorrent uses the verified TCP-only WebUI setting and an explicitly added peer. Transmission CLI 4.1.1 uses TCP with a controlled UDP tracker referral. See the [adaptive client fixture](../docs/compatibility/adaptive-clients.md) for the pass conditions and run evidence.
+
 ## Private tracker transfers
 
 Use the same namespace command as [independent queue seeding](#independent-queue-seeding), replacing `seed-interop` with `private-interop` and the outer timeout of 150 seconds with 490 seconds. Keep absolute paths and the isolated loopback routes. The twelve transfers cover daemon intake, dedicated daemon upload and standalone CLI upload for qBittorrent v1, hybrid and v2 and Transmission v1. Each receiver starts with an empty destination and a disposable profile. Transmission 4.1.1 uses [preferred_transports](https://github.com/transmission/transmission/blob/4.1.1/docs/Editing-Configuration-Files.md) to select TCP in this suite and uTP in the public one.

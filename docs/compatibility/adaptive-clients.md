@@ -1,0 +1,19 @@
+# Adaptive TCP seeding with independent clients
+
+On Linux, run `performance adaptive-interop BT DAEMON INTEROP QBIT TRANSMISSION` with absolute executable paths using the [benchmark build and namespace commands](../../benchmarks/README.md#independent-queue-seeding). The runner checks PID 1, the single active loopback interface, empty IPv4 and IPv6 main routing tables and the expected local route before launching clients. Each receiver gets fresh HOME and XDG paths. Use Transmission CLI 4.1.1 and qBittorrent-nox with WebUI support.
+
+The fixture creates a deterministic 1,680,021-byte public v1 torrent for each receiver. It adopts the source into a paused queue job, resumes it, waits for it to complete and shuts down the preparation daemon. The adaptive daemon reopens the completed queue and serves one receiver. qBittorrent confirms TCP-only mode through its WebUI and uses `torrents/addPeers` after the info hash is verified. Transmission's `preferred_transports` contains only `tcp`. The UDP tracker fixture advertises the TCP endpoint at `192.0.2.20` on loopback. The local route selects `192.0.2.19` as the source.
+
+A pass requires positive TCP upload activity, exact byte equality, an independent `bt recheck`, and clean receiver and daemon exits. After stopping the daemon, the durable upload count must equal 1,680,021 bytes and the active upload list must be empty. The `client` rows record executable versions. Each `adaptive` row records transport, receiver, creation mode, payload length, durable upload bytes and source SHA-256.
+
+The test covers one receiver per daemon. See the [synthetic contention fixture](../protocol/adaptive-choking.md#contention-fixture) for upload permit rotation.
+
+## WSL2 results
+
+Ubuntu 26.04.1 LTS x86_64 under WSL2 kernel `6.18.58.1-microsoft-standard-WSL2` ran the fixture with Blood 0.0.22 (compiler `#22a8a91f`, store `#97d9c993`). qBittorrent-nox 5.1.4 with libtorrent 2.0.12.0 and Transmission CLI 4.1.1 (`56442e2929`) each received all 1,680,021 bytes over TCP. Both files compared byte for byte, passed `bt recheck` and had SHA-256 `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`. Both daemon runs exited cleanly and settled at exactly 1,680,021 uploaded bytes with no active upload entries.
+
+Transmission handled SIGINT and exited successfully. The one-shot tracker exits after the referral, so the harness allows a longer shutdown window while Transmission tries to send its final announce.
+
+The separate `seed-interop` regression run passed all four uTP cases. qBittorrent received v1, hybrid and v2 torrents, and Transmission received v1.
+
+The harness refused both a host-side invocation and an isolated invocation with a blackhole route in the main IPv4 table. In both cases it exited with code 2 before launching any client.
