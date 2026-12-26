@@ -26,6 +26,8 @@ With `ARTERY_UTP_PATH_SHRINK=1` on native Linux or Windows, the v1 relay drops t
 
 Set `ARTERY_UTP_PATH_SHRINK=persist` for a v1-only run that advertises 31 bytes of credit after dropping the first oversized packet. The relay also drops its first byte-identical retry. It requires the next retry to carry the same sequence and complete payload, then passes the receiver's actual window only after an ACK covers the recovered sequence. The relay gives recovery and reopening eight seconds from the initial drop. The fixture still compares the completed image and runs `bt recheck`.
 
+These wire assertions verify recovery while the relay advertises reduced credit. Both sender timers can emit the same two retries within the fixture's deadline. Timing and the absence of fresh DATA during that interval cannot establish which timer ran, since either congestion or receive credit can limit fresh sends.
+
 ### Native Linux MTU reduction
 
 Prepare absolute paths to the Linux `bt` and `interop` binaries and a new output directory under a disposable workspace. From an unprivileged account, start a private namespace with `unshare --user --map-root-user --mount --pid --fork --kill-child --mount-proc --net bash`. Inside that shell, verify that both `$$` and the first field in `/proc/self/stat` are 1 by reading the latter with the Bash builtin `read`. Confirm that `ip -o link show` lists only `lo` and that both IPv4 and IPv6 main routing tables are empty. Stop if any guard fails. Bring up only loopback at MTU 65,536.
