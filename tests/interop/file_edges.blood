@@ -1,0 +1,107 @@
+namespace interop
+
+priv const EDGE_PIECE_COUNT: u64 = 4
+priv const EDGE_BLOCK: u64 = 16384
+
+priv fn edge_request(frame: [u8], piece: u64, length: u64) -> (u64, u64, u64) fails { artery.Invalid } {
+    if frame.len() != 13 || frame[0] != 6 { fail artery.Invalid {} }
+    let index = std.bytes.load_u32_be(frame, 1).to_u64()
+    let begin = std.bytes.load_u32_be(frame, 5).to_u64()
+    let size = std.bytes.load_u32_be(frame, 9).to_u64()
+    if index >= EDGE_PIECE_COUNT || begin >= piece || begin % EDGE_BLOCK != 0 { fail artery.Invalid {} }
+    let offset = index * piece + begin
+    if offset >= length || size != std.num.min(EDGE_BLOCK, std.num.min(piece - begin, length - offset)) {
+        fail artery.Invalid {}
+    }
+    (index, offset, size)
+}
+
+priv fn edge_frame(fd: std.os.Fd, start: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let header = endgame_read(fd, 4, start)?
+    let size = std.bytes.load_u32_be(header, 0).to_u64()
+    if size > 13 { fail artery.Invalid {} }
+    endgame_read(fd, size, start)?
+}
+
+priv fn edge_seed(fd: std.os.Fd, t: artery.Torrent, data: [u8]) -> Vec<u64> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let start = std.sys.Clock.now()
+    let reply = choking_greeting(t.hash, 71, false)?
+    let hello = endgame_read(fd, 68, start)?
+    if !hello.view_range(0, 20).eq(reply.view_range(0, 20)) || !hello.view_range(28, 48).eq(t.hash) {
+        fail artery.Invalid {}
+    }
+    std.sys.Net.send(fd, reply)?
+    // Advertise all four pieces with the base protocol, then unchoke.
+    std.sys.Net.send(fd, [0, 0, 0, 2, 5, 0xf0, 0, 0, 0, 1, 1])?
+    if !edge_frame(fd, start)?.view_of().eq([2]) { fail artery.Invalid {} }
+    let order: Vec<u64> = []
+    let blocks = (data.len() + EDGE_BLOCK - 1) / EDGE_BLOCK
+    let seen = Vec.zeroed_u8(blocks)
+    let served: u64 = 0
+    for _ in 0..blocks + EDGE_PIECE_COUNT {
+        let request = edge_frame(fd, start)?
+        if request.len() == 5 && request.view_of()[0] == 4 { continue }
+        let (index, offset, size) = edge_request(request, t.piece, data.len())?
+        let block = offset / EDGE_BLOCK
+        if seen[block] != 0 { fail artery.Invalid {} }
+        seen[block] = 1
+        if !order.contains(index) { order.push(index) }
+        endgame_piece(fd, request, data[offset..offset + size])?
+        served += 1
+        if served == blocks { return order }
+    }
+    fail artery.Invalid {}
+}
+
+priv fn file_edges_trial(bt: str, daemon: str, dir: str, meta: str, source: str, t: artery.Torrent, data: [u8], enabled: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let name = if enabled { "edges" } else { "baseline" }
+    let root = std.path.join(dir, name)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let id = artery.identifier(t)
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let added = storage_command(bt, ["queue", root.clone(), "add", meta.clone(), "127.0.0.1:$port"])?
+    if added.trim() != id { fail artery.Invalid {} }
+    let selection = storage_command(bt, ["queue", root.clone(), "selection", id.clone(), "sequential"])?
+    if selection.trim() != "sequential" { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+    let runner = storage_child(daemon, ["queue", root.clone(), "1"], std.path.join(dir, "$name.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    storage_phase(root, id, "paused")?
+    let revision = artery.status(root, id)?.revision
+    if enabled { artery.toggle_public_first_last_piece_priority(root, id)? }
+    let paused = artery.status(root, id)?
+    if paused.phase != "paused" || paused.revision != revision { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
+    ready_socket(listener)?
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let order = edge_seed(fd, t, data)?
+    let expected: Vec<u64> = if enabled { [0, 3, 1, 2] } else { [0, 1, 2, 3] }
+    let observed = std.json.encode(order)
+    if order != expected {
+        std.sys.Stdio.eprintln("$name requested $observed, expected ${std.json.encode(expected)}")
+        fail artery.Invalid {}
+    }
+    storage_phase(root, id, "complete")?
+    source_matches(std.path.join(std.path.join(root, id), "payload"), source)?
+    let _ = storage_command(bt, ["queue", root.clone(), "stop"])?
+    if !(runner.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("$name requested pieces $observed and verified ${t.length} payload bytes\n")?
+}
+
+priv fn file_edges_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let data = Vec.zeroed_u8(3 * artery.TREE_V2_PIECE + 1)
+    for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    if t.count != EDGE_PIECE_COUNT || t.piece != artery.TREE_V2_PIECE || t.length != data.len() { fail artery.Invalid {} }
+    file_edges_trial(bt, daemon, dir, meta, source, t, data, false)?
+    file_edges_trial(bt, daemon, dir, meta, source, t, data, true)?
+}
