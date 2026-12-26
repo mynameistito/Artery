@@ -49,7 +49,9 @@ dedicated machines.
 7. Keep the command status, revision or tree hash, fixture rows, file digests
    and failure logs. A guest disconnect, a timeout or a missing verdict leaves
    the affected check incomplete. Repeat that check on a fresh guest. The
-   [full DHT expiry check](dht-seed-lifetime.md) cannot fit into one lease.
+   [full DHT expiry check](dht-seed-lifetime.md) exceeds a single lease in
+   real time. The [simulated clock run](dht-seed-lifetime.md#full-expiry-under-a-simulated-clock)
+   covers the same sequence with a different timing model.
 
 ## Independent peers
 
