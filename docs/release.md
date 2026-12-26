@@ -108,7 +108,9 @@ stores, native object caches, output directories and temporary directories.
 It disables the compiler daemon and reuses the verified
 toolchain and package downloads, fetches offline for the second build, and
 checks the lockfile before and after compiling in each checkout. One packager
-stages and verifies both binary sets and checks both extractions. CI compares
+stages and verifies both binary sets and checks both extractions and portable
+installs. Distribution tests cover missing acknowledgement and mismatched
+archive sidecars. CI compares
 the full SHA-256 digests of every packaged binary and the archive. Machine
 paths, clock time and run IDs are
 excluded from generated metadata. Linker, SDK, sysroot or compiler changes can
@@ -120,12 +122,14 @@ An unsigned package has no authenticated publisher.
 Run this on the package's target operating system. Use the same expected target,
 revision and builder from your independent build record. Pass absolute paths
 to the complete package output and a fresh directory with an existing parent.
-Use a private local filesystem and keep both paths and their ancestors under
-your exclusive control throughout the command. On Windows, use drive-letter
-paths and a parent with an account-private ACL for the new files to inherit.
+Use a local filesystem and an existing account-private destination parent.
+Keep the package and destination paths stable so other users and processes
+cannot replace their path components during installation. On Windows, use
+drive-letter paths and an account-private ACL for the new files to inherit.
 
 ```powershell
-$install = Join-Path $root portable
+# Set $privateParent to the absolute path of your existing account-private directory.
+$install = Join-Path $privateParent portable
 & $pack install --controlled-test $target $revision $builder $out $install
 ```
 
