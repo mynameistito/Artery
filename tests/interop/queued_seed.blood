@@ -1,15 +1,38 @@
 namespace interop
 
 priv fn daemon_announce(tracker: std.os.Fd, hash: [u8], event: u32, down: u64, up: u64, left: u64, interval: u64, seed: u16 = 0) -> FixtureIdentity needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
-    errdefer { std.sys.Stdio.eprintln("Expected announce event=$event downloaded=$down uploaded=$up left=$left") }
+    let stage = "waiting for connection"
+    errdefer { std.sys.Stdio.eprintln("Public tracker failed while $stage for event=$event downloaded=$down uploaded=$up left=$left") }
     ready_socket(tracker)?
+    stage = "accepting connection"
     let fd = std.sys.Net.accept(tracker)?
     defer std.sys.Net.close_quiet(move fd)
+    stage = "reading and parsing request"
     let request = read_http_announce(fd, hash)?
-    if request.event != event || request.downloaded != down || request.uploaded != up || request.left != left { fail artery.Invalid {} }
-    if (event == 1 || event == 3) && request.want != 0 { fail artery.Invalid {} }
+    stage = "checking request counters"
+    if request.event != event || request.downloaded != down || request.uploaded != up || request.left != left ||
+        ((event == 1 || event == 3) && request.want != 0) {
+        std.sys.Stdio.eprintln("Received event=${request.event} downloaded=${request.downloaded} uploaded=${request.uploaded} left=${request.left} numwant=${request.want}")
+        fail artery.Invalid {}
+    }
+    stage = "sending tracker reply"
     seed_http_reply(fd, interval, seed)?
     announce_identity(request)
+}
+
+priv fn public_seed_acknowledged(status: artery.QueueTrackerStatus, port: u16) -> bool {
+    let .Some(report) = status.last else { return false }
+    report.revision == status.revision && report.port == port && report.phase == "seeding" &&
+        report.started == 1 && report.stopped == 0 && report.completed == 0
+}
+
+priv fn wait_public_seed_ack(root: str, id: str, port: u16) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let since = std.sys.Clock.now()
+    loop {
+        if public_seed_acknowledged(artery.queue_tracker_status(root, id)?, port) { return }
+        if std.sys.Clock.now() - since >= 5000000000 { fail artery.Invalid {} }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
 }
 
 priv fn registered_daemon_fixture(bt: str, daemon: str, dir: str, source: str, data: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
@@ -64,13 +87,40 @@ priv fn registered_daemon_fixture(bt: str, daemon: str, dir: str, source: str, d
     defer std.sys.IoChild.abort(move restart)
     let serving = daemon_announce(tracker, t.hash, 2, 0, 0, 0, 300)?
     if serving.port != resumed || serving.peer.view_of().eq(registration.peer) { fail artery.Invalid {} }
+    // A sent HTTP reply and a peer handshake can precede the seed worker recording the acknowledgement.
+    stage = "restart tracker acknowledgement"
+    wait_public_seed_ack(root, id, resumed)?
+    stage = "restart peer probe"
     registered_probe(resumed, t.hash, serving, true)?
-    stage = "restart shutdown"
-    std.sys.write_text(std.path.join(root, "stop"), "")?
-    same_private_identity(serving, daemon_announce(tracker, t.hash, 3, 0, 0, 0, 300)?)?
-    if !(restart.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
-    let .Some(restored) = artery.queue_tracker_status(root, id)?.last else { fail artery.Invalid {} }
-    if restored.started != 1 || restored.stopped != 1 || restored.completed != 0 || restored.phase != "closed" { fail artery.Invalid {} }
+    stage = "restart stop marker creation"
+    let stop = std.path.join(root, "stop")
+    let marker = std.sys.Fs.open(stop, .CreateNew)?
+    std.sys.close_quiet(move marker)
+    stage = "restart stopped announce"
+    let stopped = daemon_announce(tracker, t.hash, 3, 0, 0, 0, 300)?
+    stage = "restart stopped identity validation"
+    same_private_identity(serving, stopped)?
+    stage = "restart daemon exit wait"
+    let .Some(exit) = restart.wait_within(5000000000)? else {
+        std.sys.Stdio.eprintln("Restarted public seed daemon did not exit within five seconds of the stopped reply")
+        fail artery.Invalid {}
+    }
+    stage = "restart daemon exit status"
+    let .Code { code } = exit else { fail artery.Invalid {} }
+    if code != 0 {
+        std.sys.Stdio.eprintln("Restarted public seed daemon exit code: $code")
+        fail artery.Invalid {}
+    }
+    stage = "restart stop marker removal"
+    if std.sys.Fs.exists(stop)? { fail artery.Invalid {} }
+    stage = "restart closed tracker status"
+    let status = artery.queue_tracker_status(root, id)?
+    let .Some(restored) = status.last else { fail artery.Invalid {} }
+    if restored.revision != status.revision || restored.port != resumed || restored.started != 1 ||
+        restored.stopped != 1 || restored.completed != 0 || restored.phase != "closed" {
+        std.sys.Stdio.eprintln("Saved public tracker phase=${restored.phase} revision=${restored.revision} expected_revision=${status.revision} port=${restored.port} expected_port=$resumed started=${restored.started} stopped=${restored.stopped} completed=${restored.completed} failures=${restored.failures}")
+        fail artery.Invalid {}
+    }
     // Cold recovery must work without changing the revision or waking the download scheduler.
     stage = "quota restart"
     let limited_port = storage_port()?
