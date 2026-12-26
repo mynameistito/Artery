@@ -125,20 +125,42 @@ priv fn matches_status(filter: InfoFilter, state: str, rate: SendingRate, downlo
     }
 }
 
-priv fn wanted_complete(root: str, row: artery.Status, known: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+@derive(Copy)
+priv struct CompletionBudget {
+    layouts: u64 = 32
+    partial_pieces: u64 = 800000
+}
+
+priv fn has_wanted_payload(move t: artery.Torrent, ranks: str) -> bool fails { artery.Invalid } {
+    let files = artery.logical_files(move t)?
+    if !ranks.is_empty() && ranks.len() != files.len() { fail artery.Invalid {} }
+    let wanted = false
+    for i in 0..files.len() {
+        let rank = file_rank(files[i], ranks, i)?
+        if rank != 0 && files[i].length > 0 { wanted = true }
+    }
+    wanted
+}
+
+priv fn wanted_complete(root: str, row: artery.Status, known: bool, mut budget: CompletionBudget) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !known || row.verified == 0 || row.total == 0 { return false }
-    if row.phase != "selected" && row.phase != "paused" && row.phase != "complete" { return false }
+    if row.phase != "selected" && row.phase != "paused" && row.phase != "complete" && row.phase != "incomplete" { return false }
+    let partial = row.verified != row.pieces
+    if budget.layouts == 0 || (partial && row.pieces > budget.partial_pieces) { return false }
+    if !artery.piece_status_current(root, row) { return false }
     let result: Option<bool> = try {
         let ranks = artery.priorities(root, row.id)?
         // With no skipped files, incomplete physical progress cannot qualify.
         if row.bytes < row.total && !ranks.contains("0") { return false }
+        budget.layouts -= 1
+        if partial { budget.partial_pieces -= row.pieces }
         let t = compat_torrent(root, row.id)?
-        let view = artery.file_view(root, row.id, move t)?
-        if !selected_files_complete(view, ranks)? { return false }
-        let current = artery.status(root, row.id)?
-        current.phase == row.phase && current.revision == row.revision && current.attempt == row.attempt &&
-            current.pieces == row.pieces && current.verified == row.verified && current.total == row.total &&
-            current.bytes == row.bytes && artery.priorities(root, row.id)? == ranks
+        if t.count != row.pieces || artery.payload_size(t) != row.total { return false }
+        if partial {
+            let view = artery.file_view(root, row.id, move t)?
+            if !selected_files_complete(view, ranks)? { return false }
+        } else if !has_wanted_payload(move t, ranks)? || !artery.complete_view_current(root, row) { return false }
+        artery.priorities(root, row.id)? == ranks && artery.piece_status_current(root, row)
     }
     result ?? false
 }
@@ -283,6 +305,7 @@ priv fn main_data(root: str, f: Fields) -> str needs { std.sys.Fs, std.sys.Clock
     let first = true
     let uploads = artery.queue_uploads(root)?
     let catalog = artery.public_catalog(root)?
+    let completion = CompletionBudget {}
     for item in catalog.items {
         let row = item.row
         let key = compat_key(item)
@@ -293,7 +316,7 @@ priv fn main_data(root: str, f: Fields) -> str needs { std.sys.Fs, std.sys.Clock
         let saved = row_labels(root, row)?
         let rate = sending_rate(uploads, row)
         let known = known_progress(root, row)
-        let state = compat_state(row, rate, known, wanted_complete(root, row, known))
+        let state = compat_state(row, rate, known, wanted_complete(root, row, known, mut completion))
         let view = listing_row(0, key, state, saved, rate, known)
         view.download_rate = receiving_rate(root, row)
         append_main_data(mut text, row_text(root, item, view, ListingDetails {})?)?

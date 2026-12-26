@@ -19,4 +19,6 @@ Download observations measure verified bytes. A missing or expired sample provid
 
 A verified finished selection appears in the upload-side stopped state while listing byte counters still describe the full payload. Errors are excluded from completed results.
 
+Each listing or main-data sync request runs completion proof for at most 32 candidate layouts and admits at most 800,000 physical pieces across partial candidates. Full candidates use the compact verification record and inspect the layout for a nonempty wanted file. Rows beyond the allowance lack a completion result for that request. Narrow by hash, category, or tag when querying completed status across a large queue. A pending command revision invalidates completion until the worker publishes a matching snapshot.
+
 Filtering precedes sorting and paging. Unsupported values, including `moving`, return HTTP 400 even on an empty queue. Private transfers are excluded.
