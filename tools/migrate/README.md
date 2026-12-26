@@ -86,6 +86,25 @@ For legacy backups, see the [`bt queue migrate` command](../../README.md#migrate
 The [WSL2 compatibility run](../../docs/compatibility/qbittorrent-migration.md)
 covers both formats.
 
+## Verify a magnet-only backup in an isolated Linux VM
+
+Use the [migration driver setup](../../docs/compatibility/qbittorrent-migration.md#reproduce)
+to build the three executables and prepare the pinned qBittorrent binary in a
+disposable Linux VM. With `out` and `qbit` set as in that setup, run this
+opt-in scenario in a fresh namespace and output directory.
+
+```sh
+trial=$(mktemp -d "$out/magnet-trial.XXXXXX")
+timeout 180s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
+  "$out/verify" "$out/bt" "$out/artery-migrate" "$qbit" "$trial" --magnet-only
+```
+
+The scenario adds a synthetic magnet with no source of metadata to each
+disposable profile. It checks for one rejected SQLite row and a skipped legacy
+resume-only entry on both imports. The five full-data jobs still exercise
+the existing migration and transfer checks. The four-argument invocation
+runs the full-data scenario alone.
+
 ## Use alternate caps in a UTC schedule
 
 With qBittorrent closed, copy its INI into a private local directory

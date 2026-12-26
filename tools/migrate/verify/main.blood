@@ -158,11 +158,11 @@ priv fn add(f: Fixture, dir: str, stopped: bool) needs { std.sys.Host } fails { 
     require(result.trim() == "Ok.", "qBittorrent refused synthetic torrent")?
 }
 
-priv fn wait_torrent(f: Fixture, states: Vec<str>) -> str needs { std.sys.Host } fails { Failed } {
+priv fn wait_torrent(hash: str, states: Vec<str>) -> str needs { std.sys.Host } fails { Failed } {
     let start = std.perf.now_ns()
     let state = ""
     while std.perf.now_ns() - start < 15_000_000_000 {
-        let result = fetch("torrents/info?hashes=${f.qbit_id}")?
+        let result = fetch("torrents/info?hashes=$hash")?
         let row: Option<std.json.Cursor> = try std.json.Cursor.new(result).index(0)
         if row is .Some(job) {
             state = job.str_or("state", "") ?? ""
@@ -170,10 +170,10 @@ priv fn wait_torrent(f: Fixture, states: Vec<str>) -> str needs { std.sys.Host }
         }
         std.time.sleep(std.time.millis(100))
     }
-    fail Failed { message: "Unexpected qBittorrent state '$state' for ${f.id}" }
+    fail Failed { message: "Unexpected qBittorrent state '$state' for $hash" }
 }
 
-priv fn profile(qbit: str, root: str, fixtures: Vec<Fixture>, storage: str) needs { std.sys.Host } fails { Failed, std.sys.IoError } {
+priv fn profile(qbit: str, root: str, fixtures: Vec<Fixture>, storage: str, magnet_only: bool) needs { std.sys.Host } fails { Failed, std.sys.IoError } {
     let dir = "$root/$storage"
     let config = "$dir/config/qBittorrent"
     for path in [config.clone(), "$dir/data", "$dir/cache", "$dir/runtime", "$dir/empty"] { std.sys.Fs.make_dir_all(path)? }
@@ -200,11 +200,11 @@ priv fn profile(qbit: str, root: str, fixtures: Vec<Fixture>, storage: str) need
             let save = if i == 1 || i == 2 { "$dir/empty" } else { fixtures[i].dir.clone() }
             add(fixtures[i], save, i == 1)?
         }
-        let complete = wait_torrent(fixtures[0], ["stalledUP", "uploading"])?
-        let stopped = wait_torrent(fixtures[1], ["stoppedDL", "pausedDL"])?
-        let incomplete = wait_torrent(fixtures[2], ["stalledDL", "downloading"])?
-        let hybrid = wait_torrent(fixtures[3], ["stalledUP", "uploading"])?
-        let v2 = wait_torrent(fixtures[4], ["stalledUP", "uploading"])?
+        let complete = wait_torrent(fixtures[0].qbit_id, ["stalledUP", "uploading"])?
+        let stopped = wait_torrent(fixtures[1].qbit_id, ["stoppedDL", "pausedDL"])?
+        let incomplete = wait_torrent(fixtures[2].qbit_id, ["stalledDL", "downloading"])?
+        let hybrid = wait_torrent(fixtures[3].qbit_id, ["stalledUP", "uploading"])?
+        let v2 = wait_torrent(fixtures[4].qbit_id, ["stalledUP", "uploading"])?
         let hash = fixtures[1].id
         submit("torrents/setCategory", [("hashes", hash.clone()), ("category", "Local/Fixture")])?
         submit("torrents/addTags", [("hashes", hash.clone()), ("tags", "one,two")])?
@@ -214,6 +214,7 @@ priv fn profile(qbit: str, root: str, fixtures: Vec<Fixture>, storage: str) need
             submit("torrents/filePrio", [("hash", hash.clone()), ("id", "$i"), ("priority", "$priority")])?
         }
         output("$storage $version ${build.trim()} states=$complete,$stopped,$incomplete,$hybrid,$v2")?
+        if magnet_only { add_magnet(root, storage)? }
         submit("app/shutdown", [])?
     }
     let exit = child.wait()?
@@ -352,17 +353,20 @@ priv struct Programs {
     qbit: str,
 }
 
-priv fn migrate_copy(programs: Programs, root: str, storage: str, fixtures: Vec<Fixture>) needs { std.sys.Host } fails { Failed, std.sys.IoError, artery.Invalid } {
+priv fn migrate_copy(programs: Programs, root: str, storage: str, fixtures: Vec<Fixture>, magnet_only: bool) needs { std.sys.Host } fails { Failed, std.sys.IoError, std.Malformed, artery.Invalid } {
     let files = copy_backup(root, storage)?
     let queue = "$root/queue-$storage"
     let backup = "$root/offline-$storage"
     let _ = run(command(programs.bt, ["queue", queue.clone(), "init"]))?
     let cmd = if storage == "SQLite" { command(programs.migrate, ["sqlite", queue.clone(), "$backup/torrents.db", "$SEED"]) }
         else { command(programs.bt, ["queue", queue.clone(), "migrate", backup.clone(), "$SEED"]) }
-    let first = run(cmd)?
-    require(first.trim() == "{\"added\":5,\"existing\":0,\"rejected\":0}", "$storage migration report: $first")?
-    let second = run(cmd)?
-    require(second.trim() == "{\"added\":0,\"existing\":5,\"rejected\":0}", "$storage repeated migration report: $second")?
+    let (first, second) = if magnet_only { verify_magnet_import(cmd, root, storage, queue, fixtures)? } else {
+        let first = run(cmd)?
+        require(first.trim() == "{\"added\":5,\"existing\":0,\"rejected\":0}", "$storage migration report: $first")?
+        let second = run(cmd)?
+        require(second.trim() == "{\"added\":0,\"existing\":5,\"rejected\":0}", "$storage repeated migration report: $second")?
+        (move first, move second)
+    }
     output("$storage import=${first.trim()} repeat=${second.trim()}")?
     let limit = run(command(programs.migrate, ["ini", queue.clone(), "$backup/qBittorrent.conf"]))?
     require(limit.trim() == "65536" && artery.download_limit(queue)? == 65536, "Primary download limit differs from qBittorrent")?
@@ -377,7 +381,9 @@ priv fn migrate_copy(programs: Programs, root: str, storage: str, fixtures: Vec<
 priv fn verify() needs { std.sys.Host } fails { Failed, std.sys.IoError, std.Malformed, artery.Invalid } {
     isolated()?
     let args = std.os.args()
-    require(args.len() == 4, "Usage: migration_verify /absolute/bt /absolute/artery-migrate /absolute/qbittorrent-nox /absolute/private-empty-dir")?
+    require(args.len() == 4 || (args.len() == 5 && args[4] == "--magnet-only"),
+        "Usage: migration_verify /absolute/bt /absolute/artery-migrate /absolute/qbittorrent-nox /absolute/private-empty-dir [--magnet-only]")?
+    let magnet_only = args.len() == 5
     let programs = Programs { bt: args[0].clone(), migrate: args[1].clone(), qbit: args[2].clone() }
     let root = args[3]
     require(programs.bt.starts_with("/") && programs.migrate.starts_with("/") && programs.qbit.starts_with("/") &&
@@ -392,8 +398,8 @@ priv fn verify() needs { std.sys.Host } fails { Failed, std.sys.IoError, std.Mal
         fixture(programs.bt, "$root/payloads", "v2-only", .V2)?
     ]
     for f in fixtures { output("${f.id} ${f.torrent} ${f.image}")? }
-    for storage in ["Legacy", "SQLite"] { profile(programs.qbit, root, fixtures, storage)? }
-    for storage in ["Legacy", "SQLite"] { migrate_copy(programs, root, storage, fixtures)? }
+    for storage in ["Legacy", "SQLite"] { profile(programs.qbit, root, fixtures, storage, magnet_only)? }
+    for storage in ["Legacy", "SQLite"] { migrate_copy(programs, root, storage, fixtures, magnet_only)? }
 }
 
 pub fn main() -> u8 {
