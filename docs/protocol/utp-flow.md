@@ -18,6 +18,14 @@ After promotion, a timeout or size rejection when retrying a packet above 1,024 
 
 When the advertised window is smaller than the oldest outstanding packet, the first timed persist attempt uses the ordinary retry path. If the next persist timer fires with the same sequence still outstanding, an oversized packet uses fragmentation recovery. Reopening the window resets this persist history.
 
+### Reconnect after a path failure
+
+A queue seed remembers an oversized retransmission that needed fragmentation fallback. For the next 120 seconds, a new connection from the same IP starts at 1,024 stream bytes and skips the padded probe, even if its UDP port changed. This affects at most 16 addresses per listener. Scope and family stay distinct. Expiry or listener shutdown restores the usual probe. [ADR 0124](../adr/0124-utp-reconnect-ceiling.md) describes the tradeoff for peers sharing an address.
+
+Run `interop utp-reconnect BT DAEMON NEW_DIRECTORY` with absolute executable paths. An IPv4 loopback relay delivers the probe, drops promoted datagrams and waits for the same missing packet to be retried. It then reconnects from another port. Three Windows x64 trials and three isolated Linux x86-64 trials using Blood 0.0.22 verified all 700,013 bytes, with no probe or DATA payload above 1,024 bytes after reconnect. The earlier daemon at `a2375c7` sent a new padded probe and failed the test on Windows.
+
+This trial drops whole UDP datagrams. It does not reproduce an IP router discarding selected fragments, or recover the lost data on the original connection.
+
 ## Loopback verification
 
 Run `interop utp-flow BT NEW_DIRECTORY` with absolute paths. The relay tests a zero window, a lost persist probe and a 31-byte reopening. It then forwards the padded path probe on v1 and hybrid and checks that subsequent datagrams use the larger ceiling. For v2 it drops the padded probe, checks the smaller retransmission's bytes and sequence, and checks that the sender stays at base size. The fixture uses separate downloader and seeder processes, compares their files and runs `bt recheck` for each 700,013-byte transfer.

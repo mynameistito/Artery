@@ -29,6 +29,8 @@ The synthetic two-peer fixture passed on Windows x64 with Blood 0.0.22 and separ
 
 The same fixture verifies that incidental frames across multiple windows exhaust the peer's shared budget and force fallback. In the payload case, the last proof peer resets its connection after the downloader switches to payload requests. `bt get` then fetches all 8,404,992 bytes from a third authorized peer that is bound before the command starts. The fixture compares them byte for byte with the source.
 
+Run `interop proof-churn BT NEW_DIRECTORY` to exercise a disconnect just after a valid first window. A second peer changes one byte of the tail. With those two peers the resolver must refuse the proof and leave the output absent. With a third peer it asks only for the missing tail and publishes byte-identical metainfo. Both cases passed with independent Blood 0.0.22 processes on Windows x64 and isolated Linux x86-64.
+
 ```powershell
 blood build bt.main -o bt.exe
 blood build interop.main -o interop.exe

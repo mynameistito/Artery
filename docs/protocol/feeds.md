@@ -192,6 +192,13 @@ local NTFS volume. The runner expects IPv4 loopback on interface index 1.
 .\interop.exe feed-controls .\bt.exe .\arteryd.exe .\interop.exe .\feed-controls-run --check-trailing
 ```
 
+The same command checks admission with a running daemon. RSS uses `--start-paused`
+and Atom uses `start-mode NAME paused`. Both polls publish a stopped job.
+Switching the subscription back to running and polling again must leave the
+original transfer quiet. An explicit queue resume then downloads and compares
+540,013 bytes. Both formats passed on Windows x64 and isolated Linux x86-64
+with Blood 0.0.22.
+
 For each format the runner checks the paused and active sequences below. It
 replaces and clears filters while the quiet listener watches for connections.
 The runner also edits and clears size rules offline and checks exact
