@@ -188,13 +188,13 @@ priv fn adoption_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fa
     }
 }
 
-priv fn adoption_marker(marker: str, revision: u64, empty: bool) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn adoption_marker(marker: str, revision: u64) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let .Some(stat) = adoption_stat(marker)? else { return false }
     if !(stat.kind is .File) || stat.nlink != 1 { fail Invalid {} }
     let text = read_record(marker, 20)?
     let parsed: Option<u64> = try std.num.parse_u64(text)
     let .Some(saved) = parsed else { fail Invalid {} }
-    if text != "$saved" || saved > revision || (!empty && saved != revision) { fail Invalid {} }
+    if text != "$saved" || saved > revision { fail Invalid {} }
     true
 }
 
@@ -206,16 +206,29 @@ priv struct AdoptionStage {
     inode_hi: u64
 }
 
-priv fn find_adoption_stage(journal: str, payload: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn adoption_pending(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    adoption_stat(std.path.join(path, "adopting-stage"))?.is_some() ||
+        adoption_stat(std.path.join(path, "adopting"))?.is_some()
+}
+
+priv fn adoption_identity(entry: AdoptionStage, stat: std.sys.Stat) -> bool {
+    stat.kind is .File && stat.nlink == 1 && stat.dev == entry.dev &&
+        stat.inode == entry.inode && stat.inode_hi == entry.inode_hi
+}
+
+priv fn read_adoption_journal(journal: str) -> Option<AdoptionStage> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let .Some(stat) = adoption_stat(journal)? else { return .None }
     if !(stat.kind is .File) || stat.nlink != 1 { fail Invalid {} }
     let text = read_record(journal, 256)?
     let entry = std.json.decode<AdoptionStage>(text) catch { std.json.Bad { .. } => fail Invalid {} }
     if entry.slot >= 32 || (entry.inode == 0 && entry.inode_hi == 0) { fail Invalid {} }
+    .Some(entry)
+}
+
+priv fn find_adoption_stage(entry: AdoptionStage, payload: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let stage = "$payload.pending-${entry.slot}"
     let .Some(current) = adoption_stat(stage)? else { return .None }
-    if !(current.kind is .File) || current.nlink != 1 || current.dev != entry.dev ||
-        current.inode != entry.inode || current.inode_hi != entry.inode_hi { fail Invalid {} }
+    if !adoption_identity(entry, current) { fail Invalid {} }
     .Some((move stage, current))
 }
 
@@ -237,9 +250,14 @@ pub fn discard_adoption(root: str, id: str) needs { std.sys.Fs } fails { Invalid
     let job = job_at(path)?
     if job.id != id || job.action != "remove" { fail Invalid {} }
     let journal = std.path.join(path, "adopting-stage")
-    if find_adoption_stage(journal, std.path.join(path, "payload"))? is .Some((stage, _)) {
-        std.sys.Fs.remove(stage)?
+    let marker = std.path.join(path, "adopting")
+    let marked = adoption_marker(marker, job.revision)?
+    if read_adoption_journal(journal)? is .Some(entry) {
+        if find_adoption_stage(entry, std.path.join(path, "payload"))? is .Some((stage, _)) {
+            std.sys.Fs.remove(stage)?
+        }
     }
+    if marked { std.sys.Fs.remove(marker)? }
     remove_adoption_journal(path, journal)?
 }
 
@@ -327,10 +345,12 @@ pub fn adopt_with_platform(root: str, id: str, source: str) -> Status needs { st
     let marker = std.path.join(path, "adopting")
     let journal = std.path.join(path, "adopting-stage")
     let revision = "${job.revision}"
-    let interrupted = adoption_marker(marker, job.revision, output.len == 0)?
-    if output.len != 0 && !interrupted { fail Invalid {} }
-    let previous = find_adoption_stage(journal, payload)?
+    let marked = adoption_marker(marker, job.revision)?
+    let entry = read_adoption_journal(journal)?
+    let previous: Option<(str, std.sys.Stat)> = if entry is .Some(saved) { find_adoption_stage(saved, payload)? } else { .None }
     let state = if output.len != 0 {
+        let .Some(saved) = entry else { fail Invalid {} }
+        if !adoption_identity(saved, output) { fail Invalid {} }
         if previous.is_some() { fail Invalid {} }
         rehash_adoption(t, payload, output)?
     } else {
@@ -360,7 +380,7 @@ pub fn adopt_with_platform(root: str, id: str, source: str) -> Status needs { st
     let stamp: Option<std.sys.Stat> = try std.sys.Fs.lstat(payload)
     if stamp is .Some(current) { save_verified_pieces(path, id, current, state) }
     write_adoption_record(std.path.join(path, "status.json"), std.json.encode(record))?
-    if adoption_stat(journal)?.is_some() { std.sys.Fs.remove(journal)? }
-    std.sys.Fs.remove(marker)?
+    if output.len == 0 || marked { std.sys.Fs.remove(marker)? }
+    remove_adoption_journal(path, journal)?
     record
 }
