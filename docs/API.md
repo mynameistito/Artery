@@ -82,6 +82,10 @@ When a saved completion lacks a matching display record, `torrents/info` and `sy
 
 ### Piece observations
 
+`torrents/properties` returns `pieces_num` and, when the daemon has current verification evidence, `pieces_have`. This includes verified pieces covering skipped files. A missing or stale map, a superseded worker snapshot, or a pending pause or recheck can leave the count unknown. The response then omits it. An empty, newly queued payload can report zero.
+
+For a verified complete job, `up_speed` sums current matching upload peers in bytes per second. A measured zero is distinct from an absent field. Artery omits `dl_speed` and `total_downloaded` because [verified bytes and received bytes differ](adr/0079-webui-transfer-properties.md). Rechecking local data can increase verified progress without receiving any traffic.
+
 The [three piece queries](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1082-L1148) operate on public jobs and accept the same identities as the other compatibility routes. Data is in physical torrent order even when priorities change the order of requests. Each query is a separate observation. An empty array means there is no usable view. Check again after the first sampling interval. A SHA-1 list beyond the response budget is rejected before construction.
 
 Live samples update at most once per second. A sample more than 3.5 seconds old, a stopped daemon, a changed run or command revision, or a mismatched map invalidates the live observation. Missing inventories and selective downloads never imply zero availability for unseen pieces. A paused partial image can report its last verified locations while its file identity, length, timestamps and verified count still match. These are [display records](adr/0037-piece-views.md). Recheck the payload to verify the bytes.
