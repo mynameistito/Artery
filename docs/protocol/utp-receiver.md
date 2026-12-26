@@ -36,11 +36,14 @@ repository root.
 Each invocation requires PID 1, its own procfs, one active loopback
 interface and empty IPv4 and IPv6 main route tables. It creates a fresh
 profile and an empty receive directory. The WebUI on TCP 49372 must
-report uTP-only protocol 2 and peer port 49371. The fixture waits for the
+report uTP-only protocol 2, peer port 49371 and disabled peer encryption.
+The fixture explicitly starts the magnet and waits for the
 IPv4 loopback UDP binds on 49371 for qBittorrent and 49370 for Artery.
 The trial has an 80-second process budget after fixture creation. WebUI
 calls have a two-second timeout, readiness and completion polls have
-30-second ceilings, and final child waits have ceilings of five seconds
+30-second ceilings, and the completion poll reserves time for both status
+requests before starting another sample. Each status request also has a
+three-second process deadline and a 64 KiB response limit. Final child waits have ceilings of five seconds
 for qBittorrent and twelve seconds for Artery within the trial budget.
 The outer watchdog covers namespace startup, fixture creation and cleanup.
 
@@ -52,5 +55,14 @@ fixture checks the WebUI's torrent identities, compares the exported info
 dictionary and received payload byte for byte, runs `bt recheck` and
 observes zero exit status from both clients. Save stdout and stderr
 outside the temporary directory for diagnosis.
+
+After peer addition, the fixture emits `receiver,progress` at most once
+every five seconds plus the completion sample. It reports the torrent
+state, metadata availability, downloaded and remaining bytes, pieces and
+connection count. A deadline or status request failure includes the last
+available sample. Completion requires metadata, zero remaining bytes and
+every piece present. qBittorrent's `addPeers` acknowledgment means the
+WebUI submitted the endpoint to libtorrent. The connection count and
+transfer progress show whether the asynchronous request produced activity.
 
 The three independent receiver transfers are pending guest verification.

@@ -2,6 +2,7 @@ namespace performance
 
 priv const RECEIVER_NS: u64 = 80_000_000_000
 priv const RECEIVER_PEER: str = "127.0.0.1:$ARTERY_PORT"
+priv const RECEIVER_POLL_NS: u64 = 3_000_000_000
 
 priv fn receiver_udp_bound(table: str, port_hex: str) -> bool {
     for line in table.lines() {
@@ -33,18 +34,80 @@ priv fn receiver_settings(deadline: u64) needs { std.sys.Host } fails { Failure,
     if version != "v5.1.4" || libtorrent != "2.0.12.0" {
         fail rejection("Expected qBittorrent v5.1.4 and libtorrent 2.0.12.0, got $version and $libtorrent")
     }
-    let settings = "json={\"bittorrent_protocol\":$UTP_ONLY,\"listen_port\":$PEER_PORT,\"dht\":false,\"pex\":false,\"lsd\":false,\"upnp\":false}"
+    let settings = "json={\"bittorrent_protocol\":$UTP_ONLY,\"listen_port\":$PEER_PORT,\"encryption\":2,\"dht\":false,\"pex\":false,\"lsd\":false,\"upnp\":false}"
     let _ = run(qapi("app/setPreferences", ["--data", settings]), deadline)?
-    check_utp_endpoint(run(qapi("app/preferences", []), deadline)?)?
+    let preferences = run(qapi("app/preferences", []), deadline)?
+    check_utp_endpoint(preferences)?
+    if (std.json.Cursor.new(preferences).u64_or("encryption", 0) ?? 0) != 2 {
+        fail rejection("qBittorrent did not select plaintext peer connections")
+    }
     receiver_wait_udp(PEER_PORT, "qBittorrent peer", deadline)?
     output("client,qbittorrent,$version,libtorrent,$libtorrent,utp-only,127.0.0.1:$PEER_PORT")?
 }
 
 priv fn receiver_add_magnet(magnet: str, destination: str, expected: artery.Torrent, deadline: u64) -> str needs { std.sys.Host } fails { Failure, std.sys.IoError } {
     let result = run(qapi("torrents/add", ["--form-string", "urls=$magnet", "--form-string", "savepath=$destination",
-        "--form-string", "autoTMM=false", "--form-string", "contentLayout=Original"]), deadline)?
+        "--form-string", "autoTMM=false", "--form-string", "stopped=false", "--form-string", "contentLayout=Original"]), deadline)?
     if result.trim() != "Ok." { fail rejection("qBittorrent refused the exact-topic magnet") }
     wait_import(expected, "all", deadline)?
+}
+
+priv fn receiver_state(raw: str) -> str {
+    match raw {
+        "metaDL" | "forcedMetaDL" => "metadata",
+        "checkingDL" | "checkingUP" | "checkingResumeData" => "checking",
+        "stalledDL" => "stalled",
+        "downloading" | "forcedDL" => "downloading",
+        "stoppedDL" | "pausedDL" | "queuedDL" => "inactive",
+        "uploading" | "stalledUP" | "forcedUP" | "queuedUP" | "stoppedUP" => "seeding",
+        "error" | "missingFiles" => "error",
+        _ => "unknown"
+    }
+}
+
+priv fn receiver_complete(state: str, metadata: bool, left: u64, pieces_have: u64, pieces_total: u64) -> bool {
+    state == "seeding" && metadata && left == 0 && pieces_total > 0 && pieces_have == pieces_total
+}
+
+priv fn receiver_poll(action: str, end: u64, last: str) -> str needs { std.sys.Process } fails { Failure } {
+    let request = qapi(action, ["--max-filesize", "65536"])
+    request.timeout_ns = RECEIVER_POLL_NS
+    run(request, end) catch {
+        Failure.Benchmark { detail } => fail rejection("qBittorrent status request failed ($last): $detail")
+        std.sys.IoError { kind, .. } => fail rejection("qBittorrent status request failed ($last): ${kind.message()}")
+    }
+}
+
+priv fn receiver_wait_content(key: str, deadline: u64) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let end = std.num.min(deadline, std.perf.now_ns() + DEADLINE_NS)
+    let next_report: u64 = 0
+    let last = "no receiver sample"
+    while (budget_left(std.perf.now_ns(), end, 2 * RECEIVER_POLL_NS) ?? 0) == 2 * RECEIVER_POLL_NS {
+        let listing = receiver_poll("torrents/info?hashes=$key", end, last)?
+        let row: Option<std.json.Cursor> = try std.json.Cursor.new(listing).index(0)
+        let .Some(job) = row else { fail rejection("qBittorrent no longer lists the imported magnet") }
+        let raw = receiver_poll("torrents/properties?hash=$key", end, last)?
+        let properties = std.json.Cursor.new(raw)
+        let state = receiver_state(job.str_or("state", "") ?? "")
+        let left = job.u64_or("amount_left", PAYLOAD_BYTES) ?? PAYLOAD_BYTES
+        let metadata: Option<bool> = try { properties.field("has_metadata")?.as_bool()? }
+        let downloaded = properties.u64_or("total_downloaded_session", 0) ?? 0
+        let connected = properties.u64_or("nb_connections", 0) ?? 0
+        let have = properties.u64_or("pieces_have", 0) ?? 0
+        let total = properties.u64_or("pieces_num", 0) ?? 0
+        let metadata_status = if metadata == .Some(true) { "yes" } else if metadata == .Some(false) { "no" } else { "unknown" }
+        last = "state=$state metadata=$metadata_status downloaded=$downloaded left=$left pieces=$have/$total connections=$connected"
+        let complete = receiver_complete(state, metadata == .Some(true), left, have, total)
+        let now = std.perf.now_ns()
+        if now >= next_report || complete {
+            output("receiver,progress,$last")?
+            next_report = now + 5_000_000_000
+        }
+        if complete { return }
+        if state == "error" { fail rejection("qBittorrent reported a transfer error ($last)") }
+        tick_before(end, 500_000_000)
+    }
+    fail rejection("qBittorrent did not finish receiving content before the deadline ($last)")
 }
 
 priv fn receiver_check_peer_reply(raw: str, key: str) fails { Failure } {
@@ -89,9 +152,7 @@ priv fn utp_receiver_trial(bt: str, qbit: str, format: artery.TorrentFormat, kin
     let reply = run(qapi("torrents/addPeers", ["--data", "hashes=$key", "--data", "peers=$RECEIVER_PEER"]), deadline)?
     receiver_check_peer_reply(reply, key)?
     output("peer,added,$RECEIVER_PEER")?
-    let imported = fixture.clone()
-    imported.digest = key.clone()
-    qbit_wait(imported, "seeding", WEB_PORT, deadline)?
+    receiver_wait_content(key, deadline)?
     let elapsed = std.perf.now_ns() - start
 
     let exported = "$receiver/exported.torrent"
