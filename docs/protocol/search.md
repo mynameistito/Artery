@@ -103,7 +103,8 @@ CLI as a separate process. It checks request encoding and scope, both output
 formats, and refusal of redirects, oversized bodies, unsupported encodings,
 malformed RSS and a stalled response. Multi-provider cases cover selection
 validation before I/O, ordered category requests, duplicate attribution,
-successful empty responses and partial results after HTTP or RSS failures.
+successful empty responses, partial results after HTTP or RSS failures, and
+the exit statuses for selections where all providers succeed or all fail.
 
 The fixture passed on Windows 11 x64 with both executables built in development
 mode using Blood 0.0.22.
