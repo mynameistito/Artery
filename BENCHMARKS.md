@@ -20,4 +20,6 @@ At 1f9949c on Ubuntu x86-64 under WSL2 the `quality_parse_v1` gate passed agains
 
 The [mixed TCP benchmark](docs/performance/mixed-transfers.md) compared Artery and qBittorrent-nox 5.1.4 on warmed tmpfs. The same reference peer capped each direction at 2 MiB/s. In twelve samples, both receivers advanced while both transfers were incomplete. All 24 outputs matched their 8,388,621-byte inputs. Individual TCP payload timings were not measured.
 
+The [native transfer list benchmark](docs/performance/transfer-frames.md) measures offscreen drawing and pixel readback for one through 10,000 rows. It includes per-frame verification and timings for three Windows runs. Queue loading, sorting and display presentation are outside the measurement.
+
 For comparative runs use identical hardware, data, peer counts and cache state. Record startup, CPU, idle memory, network and disk throughput, hash rate, lookup latency, restoration and frame time for 1, 10, 100, 1,000 and 10,000 torrents. Include multi-gigabyte data. The Linux listing benchmark reached 10,000 jobs on tmpfs. Active transfer scaling, sustained disk and network throughput, and the desktop frame-time matrix remain unmeasured.
