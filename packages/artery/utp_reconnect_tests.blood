@@ -1,0 +1,83 @@
+namespace artery
+
+priv fn reconnect_download(fd: std.os.Fd, peer: std.sys.SocketAddr, id: str, output: str)
+    needs { std.sys.Host, UtpWait } fails { Invalid, std.sys.IoError } {
+    let link = utp_magnet_link(fd, peer)?
+    let next = utp_next(link.state.recv_id)
+    let t = {
+        let stream = MagnetStream { udp: .Some(move link) }
+        defer close_magnet_link(mut stream)?
+        utp_magnet_session(fd, mut stream, id, "", .None)?
+    }
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let state = utp_connect(fd, peer, mut poll, next)?
+    utp_handshake(fd, peer, mut poll, mut state, t, true)?
+    let dest = std.sys.Fs.open(output, .ReadWriteCreateNew)?
+    defer std.sys.close_quiet(move dest)
+    let inventory = Availability {}
+    utp_download(fd, peer, mut poll, mut state, t, dest, mut inventory, false)?
+}
+
+test "uTP metadata reconnect serves verified bytes on the second handshake" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("utp-reconnect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let path = dir.join("meta.torrent")?
+        let output = dir.join("output")?
+        let data = Vec.zeroed_u8(32777)
+        for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+        std.sys.Fs.write(source, data)?
+        create(source, path)?
+        let torrent = load(path)?
+        let id = identifier(torrent)
+        let file = std.sys.Fs.open(source, .Read)?
+        defer std.sys.close_quiet(move file)
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move client)
+        scope {
+            let seed = fork {
+                try { utp_seed_filtered(listener, torrent, file, IpFilter.disabled(), true)? }
+                catch { Invalid {} => 0, std.sys.IoError { .. } => 0 }
+            }
+            let result: Option<()> = try {
+                provide { StandaloneUtpWait } { reconnect_download(client, peer, id, output)? }
+            }
+            assert std.tasks.Task.join_ok(move seed) == data.len()
+            assert result.is_some()
+        }
+        assert std.sys.Fs.read(output)?.view_of().eq(data)
+    }
+}
+
+test "uTP metadata reconnect ignores a different endpoint and a replayed connection ID" {
+    provide { std.sys.Host } {
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let receiver = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move receiver)
+        let stranger = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move stranger)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        utp_setup(listener, mut poll)?
+        let previous = PreviousUtpSession { peer: std.sys.SocketAddr.localhost(std.sys.Net.local_port(receiver)?), id: 65535 }
+        let syn = UtpHeader { kind: UTP_SYN, id: 65535, seq: 1, window: 65536 }
+        let _ = std.sys.Net.send_to(receiver, peer, utp_encode(syn, b""))?
+        syn.id = 0
+        let _ = std.sys.Net.send_to(stranger, peer, utp_encode(syn, b""))?
+        let _ = std.sys.Net.send_to(receiver, peer, utp_encode(syn, b""))?
+        let (selected, state) = utp_accept(listener, mut poll, 7, IpFilter.disabled(), std.sys.Clock.now() + UTP_SECOND, .Some(previous))?
+        assert selected == previous.peer && state.send_id == 0
+        let denied = parse_filter("127.0.0.1/32\n")?
+        let _ = std.sys.Net.send_to(receiver, peer, utp_encode(syn, b""))?
+        let blocked: Option<(std.sys.SocketAddr, UtpState)> = try utp_accept(listener, mut poll, 7, denied, std.sys.Clock.now() + 100000000, .Some(previous))
+        assert blocked.is_none()
+    }
+}

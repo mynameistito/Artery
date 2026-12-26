@@ -197,12 +197,13 @@ priv layer UtpUploadPacing: UploadAccess needs { std.sys.Clock, UtpWait } {
     fn delivered(_size: u64) {}
 }
 
-priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, negotiated: Negotiated, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, mut ticket: UploadTicket) -> u64 needs { std.sys.Clock, std.sys.Fs, UtpWait } fails { Invalid, std.sys.IoError } {
+priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, negotiated: Negotiated, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, mut ticket: UploadTicket) -> (u64, bool) needs { std.sys.Clock, std.sys.Fs, UtpWait } fails { Invalid, std.sys.IoError } {
     let bitmap = packet(5, 1 + (t.count + 7) / 8)
     for _ in 0..(t.count / 8) { bitmap.push_byte(255) }
     if t.count % 8 != 0 { bitmap.push_byte(255u8 << (8 - t.count % 8).to_u8()) }
     utp_write(fd, peer, mut poll, mut s, bitmap, false)?
     let remote: u8 = 0
+    let sent_metadata = false
     let metadata_budget = if negotiated.extended { 2 * ((t.info.len() + 16383) / 16384) } else { 0 }
     if negotiated.extended {
         let offer = extension_packet(0, "d1:md11:ut_metadatai1ee13:metadata_sizei${t.info.len()}ee", b"")
@@ -221,7 +222,7 @@ priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Po
     for _ in 0..frame_budget {
         let .Some(frame) = utp_frame(fd, peer, mut poll, mut s, t)? else {
             utp_finish(fd, peer, mut poll, mut s)?
-            return ticket.sent
+            return (ticket.sent, sent_metadata)
         }
         if !policy.root.is_empty() && interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
         let m = frame.view_of()
@@ -230,7 +231,7 @@ priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Po
             owned += utp_inventory(mut inventory, t.count, m)?
             if ticket.sent > 0 && owned == t.count {
                 utp_finish(fd, peer, mut poll, mut s)?
-                return ticket.sent
+                return (ticket.sent, sent_metadata)
             }
         } else if m[0] == 2 || m[0] == 3 {
             if m.len() != 1 { fail Invalid {} }
@@ -239,7 +240,7 @@ priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Po
                 utp_write(fd, peer, mut poll, mut s, packet(1, 1), false)?
             } else if ticket.sent > 0 {
                 utp_finish(fd, peer, mut poll, mut s)?
-                return ticket.sent
+                return (ticket.sent, sent_metadata)
             }
         } else if m[0] == 6 || m[0] == 8 {
             if m.len() != 13 { fail Invalid {} }
@@ -269,7 +270,8 @@ priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Po
             if !policy.root.is_empty() { budget.with { mut pool => sent_block(mut pool, policy.lane, size) } }
         } else if m[0] == 20 && negotiated.extended {
             if metadata_reply(t, m, mut remote, mut metadata_budget)? is .Some(reply) {
-                utp_write(fd, peer, mut poll, mut s, reply, false)?
+                utp_write(fd, peer, mut poll, mut s, reply.packet, false)?
+                if reply.data { sent_metadata = true }
             }
         } else if m[0] == 21 {
             if hash_budget == 0 { fail Invalid {} }
@@ -291,12 +293,23 @@ pub fn utp_seed(fd: std.os.Fd, t: Torrent, file: std.os.Fd) -> u64 needs { std.s
 
 /// The caller grants exclusive use of the UDP socket, including its options, for this call.
 /// On an IoError with path "restore uTP socket", close the socket without further use.
-pub fn utp_seed_filtered(fd: std.os.Fd, t: Torrent, file: std.os.Fd, filter: IpFilter) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
+pub fn utp_seed_filtered(fd: std.os.Fd, t: Torrent, file: std.os.Fd, filter: IpFilter, metadata_reconnect: bool = false) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
     if t.restricted { fail Invalid {} }
     let poll = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poll) }
     utp_setup(fd, mut poll)?
     let (peer, s) = utp_accept(fd, mut poll, utp_nonce()?, filter, std.sys.Clock.now() + 30 * UTP_SECOND)?
+    let previous = PreviousUtpSession { peer, id: s.send_id }
+    let (sent, metadata) = utp_serve_session(fd, peer, mut poll, move s, t, file)?
+    if !metadata_reconnect || sent != 0 || !metadata { return sent }
+    let until = std.sys.Clock.now() + 12 * UTP_SECOND
+    let (next, state) = utp_accept(fd, mut poll, utp_nonce()?, filter, until, .Some(previous))?
+    let (payload, _) = utp_serve_session(fd, next, mut poll, move state, t, file)?
+    payload
+}
+
+priv fn utp_serve_session(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, move s: UtpState,
+    t: Torrent, file: std.os.Fd) -> (u64, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
     try {
         utp_path_enable(mut s, peer)
         provide { NativeUtpWait } {

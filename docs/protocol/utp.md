@@ -12,6 +12,14 @@ A bare port uses IPv4 loopback. Numeric addresses such as `[::1]:51378` are also
 
 The BEP 29 version 1 transport carries BitTorrent handshakes, bitfields and block messages. It uses cumulative and selective acknowledgements, a bounded reorder buffer, retransmission with backoff, advertised receive windows and delay-based congestion control. Datagram input is capped at 1,500 bytes, the receive buffer at 64 KiB and outstanding sends at 32 packets. The transport allows ten seconds per handshake phase, peer-wire frame or write. The downloader holds its socket briefly after closing to acknowledge retransmitted FIN packets.
 
+Some magnet receivers close the connection after fetching the info dictionary. Run
+`bt utp-seed sample.torrent payload.bin 51378 --metadata-reconnect` to
+allow [one follow-up connection](../adr/0098-utp-metadata-reconnect.md).
+After a clean close with a metadata block sent and no payload sent, the
+seed waits up to 12 seconds for a new connection ID from that same IP
+address and port. It checks the filter and handshake again. The original
+command still exits when the first session ends.
+
 ## Verified coverage
 
 - Blood 0.0.22 on Windows 11 Pro x64. Separate Artery processes transferred 700,013 bytes in three pieces for v1, v2 and hybrid torrents. v1 and hybrid used IPv4 loopback, and v2 used IPv6 loopback. Both processes exited successfully for each transfer. Direct byte comparisons and `bt recheck` passed.

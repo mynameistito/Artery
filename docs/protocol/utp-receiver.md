@@ -1,7 +1,8 @@
 # Receive an Artery uTP magnet in qBittorrent
 
 `performance utp-receiver BT QBIT v1|v2|hybrid` starts an independent
-qBittorrent receiver and the standalone Artery `bt utp-seed`. It imports
+qBittorrent receiver and the standalone Artery `bt utp-seed` with
+[`--metadata-reconnect`](../adr/0098-utp-metadata-reconnect.md). It imports
 only the exact topics of a trackerless synthetic torrent and uses
 `torrents/addPeers` to supply the single IPv4 loopback seed.
 
