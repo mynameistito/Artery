@@ -31,6 +31,8 @@ Choose **Create torrent** in Transfers or Inspector. Enter a local file or folde
 
 Click a column heading to sort and click again to reverse the order. The name column is always visible. The transfer and file lists mount only the rows intersecting the viewport. Use the wheel or scrollbar to browse. With a row focused, use Up and Down, Page Up and Page Down, or Home and End. Enter or Space activates a transfer row or changes the priority of a focused file. Padding files have no priority control.
 
+Choose **Actions** beside a transfer name, or press Shift+F10 with that row focused. The panel names the transfer and offers **Details**, **Pause** or **Resume** as applicable, **Recheck**, and **Remove**. These actions apply to that transfer alone, including while several transfers are selected. The panel follows the same transfer through sorting and refresh. **Close** or Escape returns focus to its Actions button if the row still matches the filter. On Windows, use the button or shortcut to open the panel.
+
 Open **Files** and select **Peers and pieces** for current download inventories and availability across up to 16 ranges. While seeding, this tab shows the incoming TCP and uTP connections, their IP addresses where available, protocol versions, connection ages, sent bytes and rates. **Seeding** in Transfers selects completed jobs with recent incoming connections. They remain visible under **Complete**. The graph uses the sharing daemon’s session counter when available so that closing a socket cannot add the same data twice. The tab keeps pending priority edits. Configured endpoints are shown separately. Changing views or closing the desktop leaves the daemon running.
 
 Open **Pieces** in transfer details to inspect individual pieces in torrent order. **Previous pieces** and **Next pieces** show six rows at a time. With either button focused, use Left, Right, Page Up or Page Down to change pages, and Home or End to jump to either end. Each row reports verification or download state and the number of participating peers that advertise that piece when their inventories are known. Zero peers is an observation. Missing or expired observations appear as unknown. Verified states outside an active download come from the engine’s current verification record.
@@ -61,13 +63,15 @@ On Windows x64, **Browse…** selects a single torrent in **Add transfer** or **
 | Ctrl+Enter | Submit the add-transfer or creation form |
 | Ctrl+R | Refresh the queue or activity history |
 | Ctrl+A with a transfer row focused | Select all matching transfers |
+| Shift+F10 with a transfer row focused | Open actions for that transfer |
+| Escape in transfer actions | Close the panel and return focus to the row’s Actions button |
 | Escape in Preferences, Activity or transfer details | Return to the previous view |
 | Escape during transfer removal confirmation | Dismiss the prompt and return focus to Remove |
 | Escape in an add-transfer or creation form | Cancel pending work or return to the previous view |
 
 On macOS, use Command in place of Ctrl.
 
-Activating **Remove** focuses **Cancel**. Press Tab to reach **Remove transfer**, then Enter or Space to submit the removal. Focus moves to transfer search after submission.
+Activating **Remove** focuses **Cancel**. Cancelling a removal started from a row returns to **Remove** in that transfer’s Actions panel. Press Tab from **Cancel** to reach **Remove transfer**, then Enter or Space to submit the removal. Focus moves to transfer search after submission.
 
 **Inspector** reads local metadata and can verify a local regular data file. Queue I/O, inspector verification and preference saves run in a scoped Blood task. Switching paths or leaving the inspector discards obsolete results. Inspector cancellation is checked between pieces, and queue cancellation is checked after the directory scan and between records. An in-progress filesystem call may still finish. A command already written to the queue can still take effect.
 
@@ -93,7 +97,7 @@ The same run checks the Pieces tab with 400,000 in-memory pieces. It checks sema
 | 150% | 1× | 150% | 1140 × 870 |
 | 200% | 2× | 100% | 1520 × 1160 |
 
-The checker verifies visible keyboard focus, a stable transfer name and unchecked/checked switch states, and the names and roles of the removal prompt and buttons. It checks that selection and confirmation actions fit inside the logical viewport and that clicking the selection indicator toggles the row. The keyboard opens the prompt, tabs from Cancel to Remove transfer, and dismisses it with Escape without submitting a request. A second scene uses the same host text metrics and captures Blood’s committed semantic tree through `ui.engine.Backend.access`. Assertions on that tree cover the labels and roles Blood supplies to adapters. Screen-reader narration requires a separate OS-level test.
+The checker verifies visible keyboard focus, a stable transfer name and unchecked/checked switch states, and the names and roles of the removal prompt and buttons. It checks row action bounds, opens the panel with Shift+F10, and checks that Escape restores focus. It checks that selection and confirmation actions fit inside the logical viewport and that clicking the selection indicator toggles the row. The keyboard opens the prompt, tabs from Cancel to Remove transfer, and dismisses it with Escape without submitting a request. A second scene uses the same host text metrics and captures Blood’s committed semantic tree through `ui.engine.Backend.access`. Assertions on that tree cover the labels and roles Blood supplies to adapters. Screen-reader narration requires a separate OS-level test.
 
 For Linux, use the [isolated build setup](compatibility/linux-ui.md) with the current revision, set `BLOOD_JOBS` and `BLOOD_THREADS` to 1 in `blood_env`, and run the following in the same shell.
 
