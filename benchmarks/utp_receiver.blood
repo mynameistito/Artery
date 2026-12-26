@@ -1,7 +1,6 @@
 namespace performance
 
 priv const RECEIVER_NS: u64 = 80_000_000_000
-priv const RECEIVER_PEER: str = "127.0.0.1:$ARTERY_PORT"
 priv const RECEIVER_POLL_NS: u64 = 3_000_000_000
 
 priv fn receiver_udp_bound(table: str, port_hex: str) -> bool {
@@ -14,19 +13,28 @@ priv fn receiver_udp_bound(table: str, port_hex: str) -> bool {
     false
 }
 
-priv fn receiver_wait_udp(port: u64, label: str, deadline: u64) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+priv fn receiver_wait_udp(port: u64, label: str, ipv6_pid: Option<u32>, deadline: u64) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
     let hex = std.bytes.Bytes.new()
     hex.push_hex(port, 4, .Upper)
     let target = hex.to_str()?
     let end = std.num.min(deadline, std.perf.now_ns() + DEADLINE_NS)
     while std.perf.now_ns() < end {
-        if receiver_udp_bound(std.sys.Fs.read_text("/proc/net/udp")?, target) { return }
+        if ipv6_pid is .Some(pid) {
+            if utp_ipv6_inode(std.sys.Fs.read_text("/proc/net/udp6")?, target) is .Some(inode) {
+                if owns_utp_ipv6(pid, inode)? { return }
+            }
+        } else if receiver_udp_bound(std.sys.Fs.read_text("/proc/net/udp")?, target) { return }
         tick_before(end)
     }
-    fail rejection("Timed out waiting for $label UDP bind on 127.0.0.1:$port")
+    let endpoint = receiver_endpoint(port, ipv6_pid.is_some())
+    fail rejection("Timed out verifying $label UDP bind on $endpoint")
 }
 
-priv fn receiver_settings(deadline: u64) needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+priv fn receiver_endpoint(port: u64, ipv6: bool) -> str {
+    if ipv6 { "[::1]:$port" } else { "127.0.0.1:$port" }
+}
+
+priv fn receiver_settings(ipv6_pid: Option<u32>, deadline: u64) needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
     wait_listening(WEB_PORT, "qBittorrent WebUI", "0100007F", deadline)?
     let version = run(qapi("app/version", []), deadline)?.trim()
     let build = run(qapi("app/buildInfo", []), deadline)?
@@ -41,8 +49,10 @@ priv fn receiver_settings(deadline: u64) needs { std.sys.Host } fails { Failure,
     if (std.json.Cursor.new(preferences).u64_or("encryption", 0) ?? 0) != 2 {
         fail rejection("qBittorrent did not select plaintext peer connections")
     }
-    receiver_wait_udp(PEER_PORT, "qBittorrent peer", deadline)?
-    output("client,qbittorrent,$version,libtorrent,$libtorrent,utp-only,127.0.0.1:$PEER_PORT")?
+    if ipv6_pid.is_some() { check_utp_ipv6_preferences(preferences)? }
+    receiver_wait_udp(PEER_PORT, "qBittorrent peer", ipv6_pid, deadline)?
+    let endpoint = receiver_endpoint(PEER_PORT, ipv6_pid.is_some())
+    output("client,qbittorrent,$version,libtorrent,$libtorrent,utp-only,$endpoint")?
 }
 
 priv fn receiver_add_magnet(magnet: str, destination: str, expected: artery.Torrent, deadline: u64) -> str needs { std.sys.Host } fails { Failure, std.sys.IoError } {
@@ -147,13 +157,13 @@ priv fn receiver_export(key: str, target: str, expected: artery.Torrent, deadlin
     fail rejection("qBittorrent export deadline expired: $last")
 }
 
-priv fn receiver_check_peer_reply(raw: str, key: str) fails { Failure } {
+priv fn receiver_check_peer_reply(raw: str, key: str, endpoint: str) fails { Failure } {
     let result: Option<std.json.Cursor> = try std.json.Cursor.new(raw).field(key)
     let .Some(row) = result else { fail rejection("qBittorrent omitted the magnet job from its addPeers reply") }
     let added = row.u64_or("added", 0) ?? 0
     let failed = row.u64_or("failed", 1) ?? 1
     if added != 1 || failed != 0 {
-        fail rejection("qBittorrent refused the single loopback peer $RECEIVER_PEER (added $added, failed $failed)")
+        fail rejection("qBittorrent refused the single loopback peer $endpoint (added $added, failed $failed)")
     }
 }
 
@@ -163,8 +173,11 @@ priv fn receiver_seed_exit(status: Option<std.sys.Exit>) -> str {
     "Artery uTP seeder exit status unavailable before cleanup"
 }
 
-priv fn utp_receiver_trial(bt: str, qbit: str, format: artery.TorrentFormat, kind: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
-    output("testing,utp-receiver,$kind")?
+priv fn utp_receiver_trial(bt: str, qbit: str, format: artery.TorrentFormat, kind: str, ipv6: bool) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let trial = if ipv6 { "utp-receiver6" } else { "utp-receiver" }
+    let source = if ipv6 { "::1" } else { "127.0.0.1" }
+    let endpoint = receiver_endpoint(ARTERY_PORT, ipv6)
+    output("testing,$trial,$kind")?
     let temp = std.r#test.TempDir.with_prefix("artery-qbit-utp-receiver")?
     defer std.r#test.TempDir.close_quiet(move temp)
     let dir = temp.path()
@@ -176,16 +189,17 @@ priv fn utp_receiver_trial(bt: str, qbit: str, format: artery.TorrentFormat, kin
     let magnet = utp_metadata_magnet(expected)
 
     let deadline = std.perf.now_ns() + RECEIVER_NS
-    let cmd = qbit_command(qbit, receiver, PEER_PORT, WEB_PORT, "127.0.0.1", UTP_ONLY)?
+    let cmd = qbit_command(qbit, receiver, PEER_PORT, WEB_PORT, source, UTP_ONLY)?
     cmd.timeout_ns = time_remaining(deadline, RECEIVER_NS)?
     cmd.stderr = .Inherit
     let client = launch(cmd)?
     defer client.abort()
-    receiver_settings(deadline)?
+    let client_pid: Option<u32> = if ipv6 { .Some(client.pid()) } else { .None }
+    receiver_settings(client_pid, deadline)?
     let key = receiver_add_magnet(magnet, destination, expected, deadline)?
     output("magnet,imported,$key")?
 
-    let seed_cmd = peer_profile(command(bt, ["utp-seed", fixture.torrent.clone(), fixture.source.clone(), RECEIVER_PEER, "--metadata-reconnect"]), dir)
+    let seed_cmd = peer_profile(command(bt, ["utp-seed", fixture.torrent.clone(), fixture.source.clone(), endpoint.clone(), "--metadata-reconnect"]), dir)
     seed_cmd.timeout_ns = time_remaining(deadline, RECEIVER_NS)?
     seed_cmd.stderr = .Inherit
     let seed = launch(seed_cmd)?
@@ -194,11 +208,12 @@ priv fn utp_receiver_trial(bt: str, qbit: str, format: artery.TorrentFormat, kin
         let status = seed.wait_within(100_000_000) ?? .None
         std.sys.Stdio.eprintln(receiver_seed_exit(status))
     }
-    receiver_wait_udp(ARTERY_PORT, "Artery uTP seed", deadline)?
+    let seed_pid: Option<u32> = if ipv6 { .Some(seed.pid()) } else { .None }
+    receiver_wait_udp(ARTERY_PORT, "Artery uTP seed", seed_pid, deadline)?
     let start = std.perf.now_ns()
-    let reply = run(qapi("torrents/addPeers", ["--data", "hashes=$key", "--data", "peers=$RECEIVER_PEER"]), deadline)?
-    receiver_check_peer_reply(reply, key)?
-    output("peer,added,$RECEIVER_PEER")?
+    let reply = run(qapi("torrents/addPeers", ["--data", "hashes=$key", "--data-urlencode", "peers=$endpoint"]), deadline)?
+    receiver_check_peer_reply(reply, key, endpoint)?
+    output("peer,added,$endpoint")?
     receiver_wait_content(key, deadline)?
     let elapsed = std.perf.now_ns() - start
 
@@ -216,10 +231,10 @@ priv fn utp_receiver_trial(bt: str, qbit: str, format: artery.TorrentFormat, kin
     if !(seed_status is .Some(.Code { code: 0 })) {
         fail rejection(receiver_seed_exit(seed_status))
     }
-    output("utp-receiver,$kind,$elapsed,${expected.info.len()},$PAYLOAD_BYTES,$key,$magnet")?
+    output("$trial,$kind,$elapsed,${expected.info.len()},$PAYLOAD_BYTES,$key,$magnet")?
 }
 
-priv fn utp_receiver_interop(bt: str, qbit: str, kind: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+priv fn utp_receiver_interop(bt: str, qbit: str, kind: str, ipv6: bool) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
     if !bt.starts_with("/") || !qbit.starts_with("/") { fail rejection("Use absolute executable paths for bt and qBittorrent-nox") }
     let format: artery.TorrentFormat = match kind {
         "v1" => .V1,
@@ -228,5 +243,5 @@ priv fn utp_receiver_interop(bt: str, qbit: str, kind: str) needs { std.sys.Host
         _ => fail rejection("Choose v1, v2 or hybrid")
     }
     verify_loopback()?
-    utp_receiver_trial(bt, qbit, format, kind)?
+    utp_receiver_trial(bt, qbit, format, kind, ipv6)?
 }

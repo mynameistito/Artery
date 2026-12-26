@@ -1,10 +1,14 @@
 # Receive an Artery uTP magnet in qBittorrent
 
-`performance utp-receiver BT QBIT v1|v2|hybrid` starts an independent
+`performance utp-receiver BT QBIT v1|v2|hybrid` uses IPv4 loopback.
+`performance utp-receiver6 BT QBIT v1|v2|hybrid` uses IPv6 loopback for
+peer traffic on Linux x86-64. Both start an independent
 qBittorrent receiver and the standalone Artery `bt utp-seed` with
 [`--metadata-reconnect`](../adr/0098-utp-metadata-reconnect.md). It imports
 only the exact topics of a trackerless synthetic torrent and uses
-`torrents/addPeers` to supply the single IPv4 loopback seed.
+`torrents/addPeers` to supply one loopback seed. The IPv6 mode submits
+the bracketed endpoint `[::1]:49370` in the
+[qBittorrent 5.1.4 peer address format](https://github.com/qbittorrent/qBittorrent/blob/release-5.1.4/src/base/bittorrent/peeraddress.cpp).
 
 Use the [pinned disposable Debian 13 guest environment](../compatibility/ssh-gift.md#independent-peers)
 with Blood 0.0.22, qBittorrent-nox 5.1.4 and libtorrent 2.0.12.0. Set
@@ -20,19 +24,20 @@ repository root.
   out=$(mktemp -d /tmp/artery-utp-receiver.XXXXXXXX)
   trap 'status=$?; rm -rf -- "$out" || echo "Cleanup failed for $out" >&2; exit "$status"' EXIT
   mkdir "$out/tmp"
-  export TMPDIR="$out/tmp" BLOOD_JOBS=1 BLOOD_THREADS=1
+  export TMPDIR="$out/tmp" BLOOD_DAEMON=0 BLOOD_JOBS=1 BLOOD_THREADS=1
   blood pkg fetch --offline
   blood build bt.main --dev -o "$out/bt"
   blood build performance.main --dev -o "$out/performance"
   unset BLOOD_THREADS
 
+  mode=utp-receiver6 # Use utp-receiver for IPv4.
   aggregate=0
   for kind in v1 v2 hybrid; do
     result=0
     timeout -k 8s 100s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
       bash -ec 'ip link set lo up; exec "$@"' bash \
-      "$out/performance" utp-receiver "$out/bt" "$qbit" "$kind" || result=$?
-    printf 'utp-receiver,exit,%s,%s\n' "$kind" "$result"
+      "$out/performance" "$mode" "$out/bt" "$qbit" "$kind" || result=$?
+    printf '%s,exit,%s,%s\n' "$mode" "$kind" "$result"
     if [ "$result" -ne 0 ]; then aggregate=1; fi
   done
   exit "$aggregate"
@@ -41,10 +46,13 @@ repository root.
 
 Each invocation requires PID 1, its own procfs, one active loopback
 interface and empty IPv4 and IPv6 main route tables. It creates a fresh
-profile and an empty receive directory. The WebUI on TCP 49372 must
+profile and an empty receive directory. The WebUI on IPv4 loopback TCP 49372 must
 report uTP-only protocol 2, peer port 49371 and disabled peer encryption.
 The fixture explicitly starts the magnet and waits for the
-IPv4 loopback UDP binds on 49371 for qBittorrent and 49370 for Artery.
+loopback UDP binds on 49371 for qBittorrent and 49370 for Artery. The IPv6
+mode verifies qBittorrent's effective peer interface and address (`lo`
+and `::1`). It checks both exact unconnected `::1` bindings in
+`/proc/net/udp6` and matches each socket inode to the corresponding child.
 The trial has an 80-second process budget after fixture creation. WebUI
 calls have a two-second timeout, readiness and completion polls have
 30-second ceilings, and the completion poll reserves time for both status
@@ -53,7 +61,7 @@ three-second process deadline and a 64 KiB response limit. Final child waits hav
 for qBittorrent and twelve seconds for Artery within the trial budget.
 The outer watchdog covers namespace startup, fixture creation and cleanup.
 
-On success, expect one `utp-receiver` CSV row per invocation containing
+On success, expect one CSV row with the invoked mode per invocation containing
 the format, elapsed nanoseconds from peer addition to observed completion,
 verified info dictionary bytes, verified payload bytes (8,388,621), the
 WebUI wire key and the exact-topic magnet. Before emitting the row the
@@ -80,8 +88,9 @@ still go through metainfo validation.
 
 On 26 December 2026 UTC the pinned qBittorrent receiver obtained the
 metadata at `2bdaaba` but stalled at zero of 33 pieces in all three cases.
-The v1 trace showed a new connection ID on the same UDP endpoint after
-the receiver closed its metadata stream. The single-session command had
+These were IPv4 loopback trials. The v1 trace showed a new connection ID
+on the same UDP endpoint after the receiver closed its metadata stream.
+The single-session command had
 already exited. This motivated [one bounded reconnect](../adr/0098-utp-metadata-reconnect.md).
 
 Both `f4b3f50` and `97786e6` passed the three receiver cases on separate
@@ -97,5 +106,5 @@ fixture compared every logical byte and ran `bt recheck`.
 | Hybrid | 851 | 8,388,621 | 8,388,621 |
 
 The v2 counter includes the rest of the final 16 KiB block. The comparison
-uses the declared file size. This covers the standalone opt-in command
-on IPv4 and leaves queue seeding policy unchanged.
+uses the declared file size. These results cover the standalone opt-in command
+on IPv4. Independent IPv6 receiver results are pending.
