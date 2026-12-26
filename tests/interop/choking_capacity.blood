@@ -2,6 +2,21 @@ namespace interop
 
 priv const CHOKING_CAPACITY_PEERS: u64 = 12
 priv const CHOKING_OPTIMISTIC_PEER: u64 = 0
+priv const CHOKING_ADMISSION_NS: u64 = 2000000000
+priv const CHOKING_OPTIMISTIC_NS: u64 = 4000000000
+priv const CHOKING_REGULAR_NS: u64 = 6000000000
+priv const CHOKING_EXCHANGE_NS: u64 = 24000000000
+
+priv fn choking_capacity_admission(elapsed: u64, grant: Option<u64>, counts: artery.AdaptiveUploadCounts) -> bool {
+    elapsed < CHOKING_ADMISSION_NS && grant.is_some() &&
+        counts.interested == 1 && counts.granted == 1 && counts.optimistic
+}
+
+priv fn choking_capacity_sample(elapsed: u64, grant: Option<u64>, counts: artery.AdaptiveUploadCounts) -> bool {
+    let .Some(observed) = grant else { return false }
+    elapsed - observed < CHOKING_OPTIMISTIC_NS && counts.active == CHOKING_CAPACITY_PEERS &&
+        counts.interested == CHOKING_CAPACITY_PEERS && counts.granted == 4 && counts.optimistic
+}
 
 @derive(Copy)
 priv struct ChokeCapacityPeer {
@@ -30,7 +45,7 @@ priv fn choking_capacity_excess(grants: u64, elapsed: u64, since: Option<u64>) -
     if elapsed - start >= 300000000 { fail artery.Invalid {} }
     if grants <= 4 { return .None }
     // Until the first four-second turn can expire, there is no handoff to reconcile.
-    if elapsed < 4000000000 { fail artery.Invalid {} }
+    if elapsed < CHOKING_OPTIMISTIC_NS { fail artery.Invalid {} }
     .Some(start)
 }
 
@@ -66,8 +81,10 @@ priv fn choking_capacity_frame(mut peer: ChokeCapacityPeer, frame: [u8], data: [
 
 // All peers stay interested until a rotation. Only the optimistic lane
 // can rotate before the first six-second regular turn ends.
-priv fn choking_early_rotation(peers: Vec<ChokeCapacityPeer>, elapsed: u64) -> bool {
-    if elapsed < 4000000000 || elapsed >= 6000000000 { return false }
+priv fn choking_early_rotation(peers: Vec<ChokeCapacityPeer>, elapsed: u64, grant: Option<u64>, full_sample: bool) -> bool {
+    let .Some(observed) = grant else { return false }
+    // The claim lies between Interested and the observed Unchoke.
+    if !full_sample || elapsed < CHOKING_OPTIMISTIC_NS || elapsed - observed >= CHOKING_REGULAR_NS { return false }
     let regular: u64 = 0
     let replacements: u64 = 0
     for i in 0..peers.len() {
@@ -92,7 +109,10 @@ priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.o
     for _ in 0..sockets.len() { frames.push(std.bytes.Bytes.new()) }
     // The scheduler fills the optimistic permit first. Keep every other peer uninterested
     // until the sole wire grant is corroborated by the adaptive sample.
+    let interested_at = std.sys.Clock.now()
     std.sys.Net.send(sockets.view_linear()[CHOKING_OPTIMISTIC_PEER], [0, 0, 0, 1, 2])?
+    let first_grant: Option<u64> = .None
+    let initial_grants: u64 = 0
     let admitted = false
     let peak: u64 = 0
     let wire_peak: u64 = 0
@@ -103,14 +123,13 @@ priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.o
     let full_sample = false
     let early_rotation = false
     let draining = false
-    while std.sys.Clock.now() - start < 24000000000 {
+    while std.sys.Clock.now() - start < CHOKING_EXCHANGE_NS {
         if artery.adaptive_uploads(root, id)? is .Some(counts) {
             if counts.granted > 4 || counts.active > CHOKING_CAPACITY_PEERS { fail artery.Invalid {} }
-            full_sample = full_sample || (admitted && std.sys.Clock.now() - start < 4000000000 &&
-                counts.active == CHOKING_CAPACITY_PEERS &&
-                counts.interested == CHOKING_CAPACITY_PEERS && counts.granted == 4 && counts.optimistic)
-            if !admitted && peers[CHOKING_OPTIMISTIC_PEER].ready &&
-                counts.interested == 1 && counts.granted == 1 && counts.optimistic {
+            let elapsed = std.sys.Clock.now() - interested_at
+            full_sample = full_sample || (admitted && peers[CHOKING_OPTIMISTIC_PEER].ready && !peers[CHOKING_OPTIMISTIC_PEER].choked &&
+                choking_capacity_sample(elapsed, first_grant, counts))
+            if !admitted && peers[CHOKING_OPTIMISTIC_PEER].ready && choking_capacity_admission(elapsed, first_grant, counts) {
                 for i in 0..sockets.len() {
                     if i == CHOKING_OPTIMISTIC_PEER { continue }
                     std.sys.Net.send(sockets.view_linear()[i], [0, 0, 0, 1, 2])?
@@ -130,26 +149,36 @@ priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.o
             if peer.ready { grants += 1 }
         }
         let now = std.sys.Clock.now()
-        if now - start >= 24000000000 { break }
-        // Different sockets can expose the two sides of a handoff out of order.
-        excess = choking_capacity_excess(grants, now - start, excess)?
-        if excess.is_none() { wire_peak = std.num.max(wire_peak, grants) }
-        if !full_sample && now - start >= 4000000000 {
-            std.sys.Stdio.eprintln("No fresh full-capacity sample before optimistic turnover")
+        if now - start >= CHOKING_EXCHANGE_NS { break }
+        let elapsed = now - interested_at
+        if !admitted && elapsed >= CHOKING_ADMISSION_NS {
+            if first_grant.is_none() {
+                std.sys.Stdio.eprintln("Capacity admission timed out waiting for peer 0 Unchoke")
+            } else {
+                std.sys.Stdio.eprintln("Capacity admission timed out waiting for the sole optimistic sample")
+            }
             fail artery.Invalid {}
         }
-        early_rotation = early_rotation || (full_sample && choking_early_rotation(peers, now - start))
-        if !early_rotation && now - start >= 6000000000 {
-            std.sys.Stdio.eprintln("No verified optimistic handoff before regular turnover")
-            fail artery.Invalid {}
+        // Different sockets can expose the two sides of a handoff out of order.
+        excess = choking_capacity_excess(grants, elapsed, excess)?
+        if excess.is_none() { wire_peak = std.num.max(wire_peak, grants) }
+        if first_grant is .Some(observed) {
+            if !full_sample && elapsed - observed >= CHOKING_OPTIMISTIC_NS {
+                std.sys.Stdio.eprintln("Capacity checkpoint timed out waiting for a fresh 12 active, 12 interested, 4 granted sample")
+                fail artery.Invalid {}
+            }
+            if !early_rotation && elapsed - observed >= CHOKING_REGULAR_NS {
+                std.sys.Stdio.eprintln("Capacity handoff timed out waiting for peer 0 to yield and a fifth peer to verify a block with all three regular grants held")
+                fail artery.Invalid {}
+            }
         }
         draining = draining || (full_sample && wire_peak == 4 && served == sockets.len() && recovered != 0 && probe_verified && early_rotation)
         let quiet = draining && pending == 0 && excess.is_none()
-        let count = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(50000000, 24000000000 - (now - start))))?
+        let count = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(50000000, CHOKING_EXCHANGE_NS - (now - start))))?
         if count != 0 {
             quiet_since = .None
             for event in events {
-                if std.sys.Clock.now() - start >= 24000000000 { fail artery.Invalid {} }
+                if std.sys.Clock.now() - start >= CHOKING_EXCHANGE_NS { fail artery.Invalid {} }
                 let i = event.token.raw
                 let need = choking_capacity_need(frames[i].view_of())?
                 let received = std.sys.Net.recv_upto(sockets.view_linear()[i], mut frames[i], need) catch {
@@ -167,16 +196,32 @@ priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.o
                     }
                 }
                 if had_grant != peers[i].ready {
-                    let elapsed = std.sys.Clock.now() - start
-                    if !early_rotation && had_grant &&
-                        (i != CHOKING_OPTIMISTIC_PEER || elapsed < 4000000000 || !full_sample) {
-                        std.sys.Stdio.eprintln("Unexpected early choke on capacity peer $i")
-                        fail artery.Invalid {}
+                    let elapsed = std.sys.Clock.now() - interested_at
+                    if first_grant.is_none() && i == CHOKING_OPTIMISTIC_PEER && !had_grant && elapsed < CHOKING_ADMISSION_NS {
+                        first_grant = .Some(elapsed)
                     }
-                    if !had_grant && elapsed < 4000000000 { peers[i].initial_grant = true }
+                    if !early_rotation && had_grant {
+                        if i != CHOKING_OPTIMISTIC_PEER || elapsed < CHOKING_OPTIMISTIC_NS {
+                            std.sys.Stdio.eprintln("Unexpected choke on capacity peer $i before verified optimistic handoff")
+                            fail artery.Invalid {}
+                        }
+                        if !full_sample {
+                            std.sys.Stdio.eprintln("Peer 0 yielded before the fresh full-capacity checkpoint")
+                            fail artery.Invalid {}
+                        }
+                    }
+                    if first_grant is .Some(observed) {
+                        // The replacement may be readable before the original owner's choke.
+                        if !had_grant && initial_grants < 4 && elapsed - observed < CHOKING_OPTIMISTIC_NS &&
+                            !peers[CHOKING_OPTIMISTIC_PEER].choked && !peers[i].initial_grant {
+                            peers[i].initial_grant = true
+                            initial_grants += 1
+                        }
+                    }
                     if had_grant { grants -= 1 } else { grants += 1 }
                     excess = choking_capacity_excess(grants, elapsed, excess)?
                 }
+                early_rotation = early_rotation || choking_early_rotation(peers, std.sys.Clock.now() - interested_at, first_grant, full_sample)
                 frames[i].clear()
                 if peers[i].probing && !peers[i].pending {
                     probe_verified = true
