@@ -44,6 +44,7 @@ Build interop.main. Use unused ports, a private directory and one fresh seed per
 - With Fast negotiated, qBittorrent sent the extension handshake before announcing availability. The original strict ordering failed. After accommodating that order the reverse download matched byte-for-byte. A regression test also exercises choked request rejection and subsequent unchoke.
 
 - For two-hop DHT discovery, start `bt seed sample.torrent payload.bin 51498` and `interop dht sample.torrent 51499 51498`. Run `bt dht sample.torrent dht.bin 51499` and compare the bytes. The first node refers the client to a second node on an ephemeral port. The second supplies the peer. The fixture validates read-only mode, identity prefix and info hash.
+- [DHT transfers with qBittorrent](compatibility/dht-external.md) cover both directions. The receiver trial distinguishes a DHT reply from a full verified download.
 
 ## Migration and IPv6
 
