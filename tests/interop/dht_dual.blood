@@ -20,7 +20,7 @@ priv fn dual_receive(socket: std.os.Fd, mut poller: std.sys.Poller, mut out: std
     .None
 }
 
-priv fn dual_routes(socket: std.os.Fd, mut poller: std.sys.Poller, entry: std.sys.SocketAddr, identity: str, stores: [std.sys.SocketAddr], ids: [str], opposite_only: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+priv fn dual_routes(socket: std.os.Fd, mut poller: std.sys.Poller, entry: std.sys.SocketAddr, identity: str, stores: [std.sys.SocketAddr], ids: [str], opposite_only: bool, expect_empty: bool = false) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
     let packet = std.bytes.Bytes.new()
     packet.push_str("d1:ad2:id20:ArteryFixtureNode0006:target20:ArteryFixtureHash0004:want")
     if !opposite_only {
@@ -38,7 +38,7 @@ priv fn dual_routes(socket: std.os.Fd, mut poller: std.sys.Poller, entry: std.sy
     if std.sys.Net.send_to(socket, entry, packet)? != packet.len() { fail artery.Invalid {} }
     let out = std.bytes.Bytes.new()
     let .Some(sender) = dual_receive(socket, mut poller, mut out, 1000000000)? else {
-        if opposite_only { fail std.sys.io(.TimedOut, "dual DHT opposite-only query on ${entry.text()}") }
+        if opposite_only || expect_empty { fail std.sys.io(.TimedOut, "dual DHT route query on ${entry.text()}") }
         return false
     }
     if sender != entry || out.len() > packet.len() || out.len() > 1024 {
@@ -58,6 +58,10 @@ priv fn dual_routes(socket: std.os.Fd, mut poller: std.sys.Poller, entry: std.sy
             continue
         }
         let compact = artery.string_field(body, key)?
+        if expect_empty {
+            if compact.start != compact.end { fail std.sys.io_of(std.os.EINVAL, "dual DHT published an unverified referral") }
+            continue
+        }
         let width = if address.is_v6() { 38u64 } else { 26u64 }
         if compact.start == compact.end {
             if opposite_only { fail std.sys.io_of(std.os.EINVAL, "dual DHT opposite contact was empty") }
@@ -155,6 +159,94 @@ priv fn dual_backlog(busy: std.sys.SocketAddr, other: std.sys.SocketAddr, identi
     for _ in 0..96u64 { let _ = std.sys.Net.send_to(socket, busy, packet)? }
     if artery.probe_dht(other)? != identity { fail artery.Invalid {} }
 }
+
+priv fn dual_gate_query(socket: std.os.Fd, mut poller: std.sys.Poller, expected: std.sys.SocketAddr) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let packet = std.bytes.Bytes.new()
+    let .Some(sender) = dual_receive(socket, mut poller, mut packet, 3000000000)? else {
+        fail std.sys.io(.TimedOut, "dual DHT IPv6 verification probe")
+    }
+    if sender != expected { fail artery.Invalid {} }
+    artery.validate(packet)?
+    let method = artery.string_field(packet, "q")?
+    if !packet.view_range(method.start, method.end).eq("find_node") { fail artery.Invalid {} }
+    let tx = artery.string_field(packet, "t")?
+    let transaction: Vec<u8> = []
+    transaction.push_bytes(packet.view_range(tx.start, tx.end))
+    transaction
+}
+
+priv const DUAL_GATE_ID: str = "ArteryFixtureGate000"
+
+priv fn dual_gate_reply(socket: std.os.Fd, destination: std.sys.SocketAddr, tx: [u8], referral: [u8]) needs { std.sys.Net } fails { artery.Invalid, std.sys.IoError } {
+    let reply = std.bytes.Bytes.new()
+    reply.push_str("d1:rd2:id20:$DUAL_GATE_ID")
+    reply.push_str("6:nodes6${referral.len()}:")
+    reply.push_bytes(referral)
+    reply.push_str("e1:t${tx.len()}:")
+    reply.push_bytes(tx)
+    reply.push_str("1:y1:re")
+    artery.validate(reply)?
+    if std.sys.Net.send_to(socket, destination, reply)? != reply.len() { fail artery.Invalid {} }
+}
+
+priv fn dual_bootstrap_fixture(bt: str, dir: str, store: std.sys.SocketAddr, store_id: str, original: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let gate_address = std.sys.SocketAddr.localhost_v6(0)
+    let gate = std.sys.bind_udp(gate_address)?
+    defer std.sys.Net.close_quiet(move gate)
+    let gate_endpoint = gate_address.with_port(std.sys.Net.local_port(gate)?)
+    std.sys.Net.set_nonblocking(gate, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, gate.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let entry_dir = std.path.join(dir, "bootstrap-entry")
+    let join_dir = std.path.join(dir, "bootstrap-join")
+    std.sys.Fs.create_dir_mode(entry_dir, 448)?
+    std.sys.Fs.create_dir_mode(join_dir, 448)?
+    let entry4 = route_endpoint(false)?
+    let entry6 = route_endpoint(true)?
+    let entry = storage_child(bt, ["dht-node-dual", entry_dir.clone(), entry4.text(), entry6.text(), "-", gate_endpoint.text()], std.path.join(entry_dir, "node.log"))?
+    defer std.sys.IoChild.abort(move entry)
+    let entry_tx = dual_gate_query(gate, mut poller, entry6)?
+    dual_gate_reply(gate, entry6, entry_tx, b"")?
+    let entry_id = route_identity(entry4)?
+    await_dual_routes(entry4, entry_id, [gate_endpoint], [std.enc.hex_str(DUAL_GATE_ID)])?
+    let join4 = route_endpoint(false)?
+    let join6 = route_endpoint(true)?
+    let joiner = storage_child(bt, ["dht-node-dual", join_dir.clone(), join4.text(), join6.text(), entry4.text(), "-"], std.path.join(join_dir, "node.log"))?
+    defer std.sys.IoChild.abort(move joiner)
+    let join_tx = dual_gate_query(gate, mut poller, join6)?
+    let join_snapshot = std.path.join(join_dir, "ipv6.snapshot")
+    let join_id = artery.probe_dht(join4)?
+    let observer = std.sys.bind_udp(join4.with_port(0))?
+    defer std.sys.Net.close_quiet(move observer)
+    std.sys.Net.set_nonblocking(observer, true)?
+    let observe = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut observe) }
+    std.sys.Poll.register_fd(mut observe, observer.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    if !dual_routes(observer, mut observe, join4, join_id, [gate_endpoint], [std.enc.hex_str(DUAL_GATE_ID)], true, true)? || std.sys.Fs.lstat(join_snapshot)?.len != 43 {
+        fail std.sys.io_of(std.os.EINVAL, "dual DHT published an unverified referral")
+    }
+    let compact = std.bytes.Bytes.new()
+    compact.push_bytes(std.enc.hex_decode_vec(store_id) catch { std.Malformed { .. } => fail artery.Invalid {} })
+    compact.push_u64_be(0)
+    compact.push_u64_be(1)
+    compact.push_u16_be(store.port())
+    dual_gate_reply(gate, join6, join_tx, compact)?
+    await_contacts(join_snapshot, 81)?
+    // Use a distinct hash because the earlier seed's announcement can outlive its process.
+    let source = std.path.join(join_dir, "source.bin")
+    let meta = std.path.join(join_dir, "source.torrent")
+    let payload = std.sys.Fs.read(original)?
+    payload.push(0)
+    std.sys.Fs.write(source, payload)?
+    let _ = storage_command(bt, ["create", source.clone(), meta.clone()])?
+    let peer = route_endpoint(true, true)?
+    let seed = storage_child(bt, ["dht-seed", meta.clone(), source.clone(), peer.text(), store.text()], std.path.join(join_dir, "seed.log"))?
+    defer std.sys.IoChild.abort(move seed)
+    await_dht_seed(artery.load(meta)?, store, peer)?
+    fetch_published_seed(bt, meta, source, std.path.join(join_dir, "copy.bin"), join6)?
+}
+
 priv fn dht_dual_fixture(bt: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     std.sys.Fs.create_dir_mode(dir, 448)?
     let store4 = route_endpoint(false)?
@@ -228,5 +320,6 @@ priv fn dht_dual_fixture(bt: str, dir: str) needs { std.sys.Host } fails { arter
         dual_check_values(opposite, if ipv6 { ids[0] } else { ids[1] }, torrent.hash, if ipv6 { published4 } else { .None })?
         if !ipv6 { published4 = .Some(peer.port()) }
     }
-    std.sys.Stdio.write_out("Dual DHT restored both routes and verified both loopback transfers\n")?
+    dual_bootstrap_fixture(bt, dir, store6, store_ids[1], source)?
+    std.sys.Stdio.write_out("Dual DHT restored both routes and verified transfers through both families and the IPv4-seeded joiner\n")?
 }

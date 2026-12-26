@@ -13,6 +13,7 @@ priv struct DhtContact {
 priv struct DhtReply {
     priv contact: DhtContact
     priv nodes: Vec<DhtContact> = []
+    priv referrals: Vec<DhtContact> = []
     priv peers: Vec<std.sys.SocketAddr> = []
     priv token: Vec<u8> = []
 }
@@ -143,13 +144,14 @@ priv fn dht_decode_query(data: [u8], address: std.sys.SocketAddr) -> DhtQuery fa
     query
 }
 
-priv fn dht_encode_query(method: DhtMethod, own: DhtContact, target: [u8], tx: [u8], read_only: bool, port: u16, token: [u8]) -> std.bytes.Bytes {
+priv fn dht_encode_query(method: DhtMethod, own: DhtContact, target: [u8], tx: [u8], read_only: bool, port: u16, token: [u8], both: bool = false) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("d1:ad2:id20:")
     out.push_bytes(own.id)
     if method is .Find {
         out.push_str("6:target20:")
         out.push_bytes(target)
+        if both { out.push_str("4:wantl2:n42:n6e") }
     }
     if method is .Get | .Announce {
         out.push_str("9:info_hash20:")
@@ -178,7 +180,22 @@ priv fn dht_encode_query(method: DhtMethod, own: DhtContact, target: [u8], tx: [
     out
 }
 
-priv fn dht_decode_reply(data: [u8], expected: DhtContact, sender: std.sys.SocketAddr, tx: [u8], method: DhtMethod) -> DhtReply fails { Invalid } {
+priv fn dht_nodes(body: [u8], span: Span, v6: bool, limit: u64) -> Vec<DhtContact> fails { Invalid } {
+    let stride = 20 + dht_address_size(v6)
+    let size = span.end - span.start
+    let nodes: Vec<DhtContact> = []
+    if size % stride != 0 || size > limit * stride { fail Invalid {} }
+    for i in 0..(size / stride) {
+        let pos = span.start + i * stride
+        let address = dht_read_address(body[pos + 20..pos + stride], v6)?
+        let identity: Vec<u8> = []
+        identity.push_bytes(body[pos..pos + 20])
+        nodes.push(DhtContact { address, id: move identity })
+    }
+    nodes
+}
+
+priv fn dht_decode_reply(data: [u8], expected: DhtContact, sender: std.sys.SocketAddr, tx: [u8], method: DhtMethod, both: bool = false) -> DhtReply fails { Invalid } {
     if sender != expected.address || data.len() > DHT_PACKET { fail Invalid {} }
     validate(data)?
     if !dht_binary(data, "y", 1, 1)?.view_of().eq("r") || !dht_binary(data, "t", 1, 16)?.view_of().eq(tx) { fail Invalid {} }
@@ -190,23 +207,19 @@ priv fn dht_decode_reply(data: [u8], expected: DhtContact, sender: std.sys.Socke
     if !(method is .Find | .Get) { return reply }
     let v6 = sender.is_v6()
     let key = if v6 { "nodes6" } else { "nodes" }
-    let stride = 20 + dht_address_size(v6)
     if field(body, key)?.is_some() {
-        let nodes = string_field(body, key)?
-        let size = nodes.end - nodes.start
-        if size % stride != 0 || size > 32 * stride { fail Invalid {} }
-        for i in 0..(size / stride) {
-            let pos = nodes.start + i * stride
-            let address = dht_read_address(body[pos + 20..pos + stride], v6)?
-            let node = body[pos..pos + 20]
-            if !dht_scope(address, sender) || !dht_identity(address, node) { continue }
-            let identity: Vec<u8> = []
-            identity.push_bytes(node)
-            reply.nodes.push(DhtContact { address, id: move identity })
+        for node in dht_nodes(body, string_field(body, key)?, v6, 32)? {
+            if dht_scope(node.address, sender) && dht_identity(node.address, node.id) { reply.nodes.push(node.clone()) }
         }
     }
     if method is .Find {
         if field(body, key)?.is_none() { fail Invalid {} }
+        if both && udp_tracker_loopback(sender) {
+            let opposite = if v6 { "nodes" } else { "nodes6" }
+            if field(body, opposite)?.is_some() {
+                reply.referrals = dht_nodes(body, string_field(body, opposite)?, !v6, DHT_K)?
+            }
+        }
         return reply
     }
     if field(body, "token")?.is_some() { reply.token = dht_binary(body, "token", 1, 64)? }

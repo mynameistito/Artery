@@ -1,5 +1,115 @@
 namespace artery
 
+priv fn dht_referral_packet(sender: DhtContact, compact: [u8]) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.new()
+    packet.push_str("d1:rd2:id20:")
+    packet.push_bytes(sender.id)
+    packet.push_str("5:nodes0:6:nodes6")
+    dht_write_blob(mut packet, compact)
+    packet.push_str("e1:t2:aa1:y1:re")
+    packet
+}
+
+test "DHT dual referrals require a matching find that requested both families" {
+    let sender = dht_test_contact(51001, 1, 1)
+    let address = std.sys.SocketAddr.localhost_v6(51002)
+    let compact = std.bytes.Bytes.new()
+    compact.push_bytes(Vec.zeroed_u8(20))
+    dht_write_address(mut compact, address)
+    let packet = dht_referral_packet(sender, compact)
+    assert dht_decode_reply(packet, sender, sender.address, b"aa", .Find)?.referrals.is_empty()
+    assert dht_decode_reply(packet, sender, sender.address, b"aa", .Get, true)?.referrals.is_empty()
+    let answer = dht_decode_reply(packet, sender, sender.address, b"aa", .Find, true)?
+    assert answer.referrals.len() == 1 && answer.referrals[0].address == address
+    assert answer.nodes.is_empty() && answer.token.is_empty() && answer.peers.is_empty()
+    assert (try dht_decode_reply(packet, sender, address, b"aa", .Find, true)).is_err()
+    assert (try dht_decode_reply(packet, sender, sender.address, b"zz", .Find, true)).is_err()
+    let impostor = dht_test_contact(51001, 2, 2)
+    assert (try dht_decode_reply(packet, impostor, sender.address, b"aa", .Find, true)).is_err()
+    let stride = compact.len()
+    for size in [stride - 1, stride * (DHT_K + 1), DHT_PACKET] {
+        let malformed = dht_referral_packet(sender, Vec.zeroed_u8(size))
+        assert (try dht_decode_reply(malformed, sender, sender.address, b"aa", .Find, true)).is_err()
+    }
+    let request = dht_encode_query(.Find, sender, sender.id, b"aa", false, 0, b"", true)
+    let want = dht_decode_query(request, sender.address)?.want
+    assert want is .Some(flags) && flags.v4 && flags.v6 && request.len() <= 1024
+}
+
+test "DHT dual referral admission rechecks scope and retains the walk budget" {
+    let own = dht_test_contact(51000, 0, 0)
+    let contact = dht_test_contact(51001, 1, 1)
+    let walk = DhtWalk { target: own.id.clone() }
+    let duplicate_id = DhtContact { address: std.sys.SocketAddr.localhost(51002), id: contact.id.clone() }
+    let self_id = DhtContact { address: std.sys.SocketAddr.localhost(51003), id: own.id.clone() }
+    let wrong_family = DhtContact { address: std.sys.SocketAddr.localhost_v6(51001), id: contact.id.clone() }
+    let low_port = dht_test_contact(80, 2, 2)
+    let off_loopback = DhtContact { address: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x08080808), 51001), id: contact.id.clone() }
+    dht_queue_referrals(mut walk, own, [own.clone(), self_id, wrong_family, low_port, off_loopback, contact.clone(), contact.clone(), duplicate_id])
+    assert walk.pending.len() == 1 && dht_same(walk.pending[0], contact)
+    for i in 0..DHT_CANDIDATES {
+        let candidate = dht_test_contact((52000 + i).to_u16(), 128, i.to_u8())
+        dht_queue_referrals(mut walk, own, [candidate])
+    }
+    assert walk.seen.len() == DHT_CANDIDATES
+    for _ in 0..DHT_ROUND { assert dht_next(mut walk, DHT_ROUND).is_some() }
+    assert dht_next(mut walk, DHT_ROUND).is_none()
+}
+
+priv layer DhtFault(kind: std.sys.IoKind): std.sys.Net needs { std.sys.Net } {
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(kind, "DHT test send")
+    }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        fail std.sys.io(kind, "DHT test receive")
+    }
+    ..
+}
+
+test "DHT dual receive survives a transient datagram error and returns a persistent socket failure" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let own = dht_test_contact(51000, 0, 0)
+        let opposite = DhtContact { address: std.sys.SocketAddr.localhost_v6(51000), id: Vec.zeroed_u8(20) }
+        let local = DhtService {
+            node: DhtNode { routing: dht_routing(own, 0), secret: [] },
+            maintenance: DhtMaintenance { walk: DhtWalk { target: own.id.clone() }, restoring: false },
+            saved_at: 0
+        }
+        let other = DhtService {
+            node: DhtNode { routing: dht_routing(opposite, 0), secret: [] },
+            maintenance: DhtMaintenance { walk: DhtWalk { target: opposite.id.clone() }, restoring: false },
+            saved_at: 0
+        }
+        let data = std.bytes.Bytes.new()
+        provide { DhtFault(.Other { code: std.os.ECONNRESET }) } {
+            dht_dual_receive(fd, mut local, mut other, mut data)?
+        }
+        provide { DhtFault(.Denied) } {
+            let result = try dht_dual_receive(fd, mut local, mut other, mut data)
+            assert result is .Err(error) && error.kind is .Denied
+        }
+    }
+}
+
+test "DHT response drops transient send errors and propagates persistent send errors" {
+    provide { std.sys.Net.Live } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let own = dht_test_contact(51000, 0, 0)
+        let node = DhtNode { routing: dht_routing(own, 0), secret: Vec.zeroed_u8(32) }
+        let query = DhtQuery { method: .Ping, contact: dht_test_contact(51001, 1, 1), tx: [1u8], read_only: true }
+        provide { DhtFault(.WouldBlock) } {
+            dht_reply(fd, mut node, query, 100, 0, [])?
+        }
+        provide { DhtFault(.Denied) } {
+            let result = try dht_reply(fd, mut node, query, 100, 0, [])
+            assert result is .Err(error) && error.kind is .Denied
+        }
+    }
+}
+
 test "DHT dual poll ignores error-only readiness without losing the other family" {
     let events = [
         std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: false, writable: false, hangup: true, error: true },
