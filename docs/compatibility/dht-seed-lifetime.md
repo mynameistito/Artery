@@ -1,8 +1,11 @@
 # Queued DHT seed lifetime
 
-Run this opt-in fixture on Linux, including Ubuntu under WSL2, with the pinned
-Blood 0.0.22 compiler and matching standard library store. Allow 37 minutes
-after building. The regular interop selection does not run this fixture.
+Run this opt-in fixture on isolated Linux with the pinned Blood 0.0.22
+compiler and matching standard library store. Allow 37 minutes after building.
+For a shorter session, use `timeout 6m ./interop dht-seed-refresh` with the
+same arguments and isolation. It runs through the real five-minute refresh,
+transfer and pause checks, then stops before the thirty-minute expiry check.
+The regular interop selection does not run either variant.
 
 Use a fresh private checkout and a copy of the offline package cache. Set
 `HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and
@@ -48,7 +51,7 @@ bounds derived from the lookup observations.
 
 ## Observed run of the original fixture
 
-The real-time run of fixture commit `d5ceeff` used Ubuntu 26.04.1 LTS
+The real-time run of the original fixture (integrated as `c20bf56`) used Ubuntu 26.04.1 LTS
 x86-64 under WSL2. These timings predate the PID namespace, direct
 TCP refusal check and pre-query timestamp for the lower expiry bound.
 The revised fixture awaits a full-duration run. The CLI and daemon
