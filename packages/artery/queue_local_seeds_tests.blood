@@ -34,10 +34,14 @@ test "local seed publication requires explicit compatible listener and job route
     assert !local_seed_route(job, address)?
 }
 
-priv layer LocalSeedTestSocket(root: str, pause: str, lose_owner: bool): LocalSeedSocket needs { std.sys.Net, std.sys.Fs } {
+priv layer LocalSeedTestSocket(root: str, pause: str, lose_owner: bool, charge: str): LocalSeedSocket needs { std.sys.Net, std.sys.Fs } {
     let checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     fn open(address: std.sys.SocketAddr) -> std.os.Fd fails { Invalid, std.sys.IoError } {
         if !pause.is_empty() { control(root, pause, "pause")? }
+        if !charge.is_empty() {
+            let grant = claim_upload(SharePolicy { path: charge.clone(), maximum: 10 }, 10, 0)?
+            assert grant == 10
+        }
         std.sys.Net.socket(address.family(), .Datagram)?
     }
     fn identity(_fd: std.os.Fd, _address: std.sys.SocketAddr) -> Option<InterfaceStamp> fails { std.sys.IoError } {
@@ -94,35 +98,41 @@ test "local seed publication sends only a current verified share" {
         restore_shares(root, mut state)?
         let schedule = std.sync.Mutex.new(move state)
         defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let budget = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move budget) }
         let settings = share_binding("127.0.0.1:51223", true)?
         let address = share_address(settings, IpFilter.disabled())?
         let stopping = std.sync.Atomic.new<bool>(false)
-        let first = next_local_seed(root, address, "", false, stopping)?
-        let .Some(first_record) = first else { assert false; return }
-        let .Some(next_record) = next_local_seed(root, address, first_record.id, false, stopping)? else { assert false; return }
-        assert first_record.id.cmp(next_record.id) is .Less
-        assert next_local_seed(root, address, next_record.id, false, stopping)?.is_none()
-        provide { LocalSeedPackets.Counter(), LocalSeedTestNet(t), LocalSeedTestSocket(root, "", false) } {
-            publish_local_seed(root, record, settings, address, schedule, stopping)?
+        let ids = available_local_seeds(root, address, false, stopping)?
+        assert ids.len() == 2 && ids.contains(id) && ids.contains(next_id)
+        provide { LocalSeedPackets.Counter(), LocalSeedTestNet(t), LocalSeedTestSocket(root, "", false, "") } {
+            publish_local_seed(root, record, settings, address, schedule, budget, stopping)?
             assert LocalSeedPackets.count() == 1
             settings.local_seeds = false
-            let off: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
+            let off: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
             assert off.is_none()
             settings.local_seeds = true
             std.sys.write_text(payload, "wrong seed")?
-            let corrupt: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
+            let corrupt: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
             assert corrupt.is_none()
             std.sys.write_text(payload, "local seed")?
-            provide { LocalSeedTestSocket(root, "", true) } {
-                let lost: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
+            provide { LocalSeedTestSocket(root, "", true, "") } {
+                let lost: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
                 assert lost.is_none()
             }
+            settings.ratio_milli = 1000
+            provide { LocalSeedTestSocket(root, "", false, folder(root, id)?) } {
+                let exhausted: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
+                assert exhausted.is_none()
+                assert LocalSeedPackets.count() == 1
+            }
+            settings.ratio_milli = 0
             stopping.store(true, .Release)
-            let retired: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
+            let retired: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
             assert retired.is_none()
             stopping.store(false, .Release)
-            provide { LocalSeedTestSocket(root, id, false) } {
-                let paused: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
+            provide { LocalSeedTestSocket(root, id, false, "") } {
+                let paused: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
                 assert paused.is_none()
             }
             assert job_at(folder(root, id)?)?.action == "pause"
@@ -132,19 +142,27 @@ test "local seed publication sends only a current verified share" {
 }
 
 test "local seed rotation paces consecutive attempts and wraparound" {
-    let rotation = LocalSeedRotation {}
-    let first: u64 = 10
-    advance_local_seeds(mut rotation, .Some("first"), first)
-    assert rotation.after == "first"
-    assert rotation.next == first + 60000000000
-    let failed = rotation.next + 123
-    // A failed attempt advances the cursor and starts the same cooldown.
-    advance_local_seeds(mut rotation, .Some("second"), failed)
-    assert rotation.after == "second"
-    assert rotation.next == failed + 60000000000
-    advance_local_seeds(mut rotation, .None, rotation.next)
-    assert rotation.after == ""
-    assert rotation.next == failed + 300000000000
+    let ids = ["a", "b", "c", "d", "e", "f", "g"]
+    for count in 2..8u64 {
+        let rotation = LocalSeedRotation {}
+        let period = std.num.max(count * LOCAL_SEED_INTERVAL, LOCAL_PERIOD)
+        for round in 0..3u64 {
+            for index in 0..count {
+                let now = round * period + index * LOCAL_SEED_INTERVAL
+                assert choose_local_seed(rotation, ids[0..count], now) == .Some(ids[index].clone())
+                record_local_seed_attempt(mut rotation, ids[index], now)
+                assert choose_local_seed(rotation, ids[0..count], now + LOCAL_SEED_INTERVAL - 1).is_none()
+                assert rotation.recent.len() <= 5
+            }
+        }
+    }
+    let changing = LocalSeedRotation {}
+    record_local_seed_attempt(mut changing, "a", 0)
+    assert choose_local_seed(changing, ["b"], LOCAL_SEED_INTERVAL) == .Some("b")
+    record_local_seed_attempt(mut changing, "b", LOCAL_SEED_INTERVAL)
+    assert choose_local_seed(changing, ["a"], 2 * LOCAL_SEED_INTERVAL).is_none()
+    assert next_local_seed_scan(changing, LOCAL_PERIOD - 1) == LOCAL_PERIOD
+    assert choose_local_seed(changing, ["a"], LOCAL_PERIOD) == .Some("a")
     assert local_seed_deadline(std.u64.MAX - 1, LOCAL_PERIOD) == std.u64.MAX
 }
 
