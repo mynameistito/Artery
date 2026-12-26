@@ -7,7 +7,9 @@ and `0` otherwise. Missing and disabled schedules both report
 `0`. Invalid schedule records return HTTP 400 without their contents.
 
 With both `--compat` and `--control` enabled, the authenticated listener
-accepts these POST requests using `application/x-www-form-urlencoded`.
+accepts the following form posts. Use `application/x-www-form-urlencoded`
+for the mode field. An empty toggle can omit `Content-Type`, as in the
+[pinned WebUI client](../UPSTREAM.md).
 
 | Endpoint | Body |
 | --- | --- |
@@ -23,7 +25,9 @@ The daemon evaluates the saved rule against the current UTC wall clock for
 each request. The start minute is inclusive and the end minute is exclusive.
 An overnight window belongs to the day on which it starts. An active profile
 can have cap values equal to the normal profile, including zero for unlimited.
-Manual selection takes effect immediately and persists across daemon
+The next management request sees the saved choice immediately. Active
+transfers can reuse the previous rule for up to 500 ms and finish work
+already granted under it. The manual choice persists across daemon
 restarts until the next UTC transition. Editing the schedule or restoring
 settings returns control to the UTC rule. Saving the same schedule again
 also clears the override. A wall clock reading before the

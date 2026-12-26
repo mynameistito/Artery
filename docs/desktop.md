@@ -81,6 +81,8 @@ Use Tab to move through the fields and Enter on **Save schedule** or **Disable s
 
 **Queue bandwidth** shows the effective saved mode. With a valid saved schedule, Tab from **Alternate speed schedule** to **Switch speed mode** and press Enter or Space. The manual selection lasts until the next UTC transition. Saving or disabling the schedule clears it. Pending bandwidth and schedule edits stay available after a switch.
 
+If another client changed the rule or the active mode, the desktop refreshes the saved state and leaves the newer choice in place. Check the displayed mode before switching again.
+
 Preferences accepts one queue limit save at a time. Wait for it to finish before editing either limit, activating the other save, or leaving Preferences. Closing the window can interrupt a save that is still waiting for a refresh or for the worker to start. A write already in progress may finish. Reopen the queue to check the saved value.
 
 Preferences live in `Artery/desktop-preferences` under `%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS, and `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file contains display choices and notice preferences. On Windows x64, an [optional tray icon and silent completion notices](compatibility/tray.md) use separate settings, both disabled by default. Queue paths, torrent paths, peer addresses, transfer labels, search text and credentials are never saved in it. A missing file uses defaults. An unreadable file also uses defaults and reports the issue in Preferences. Saving replaces the file atomically, with the last save taking precedence when multiple windows use the same profile.

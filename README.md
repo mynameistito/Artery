@@ -92,6 +92,8 @@ Choose **Preferences** in the desktop or run `bt queue jobs limit 262144` to cap
 
 Run `bt queue jobs upload-limit 131072` to cap all queue uploads at 128 KiB/s, including active transfers. A stricter daemon rate or [schedule and per-job limits](docs/protocol/bandwidth.md) still apply. For either command, omit the value to read the setting. Use 0 to clear it or a value from 32,768 to 1,099,511,627,776 bytes per second. Limits exclude protocol overhead and standalone get or seed commands. `arteryd session.json 262144` caps uploads in a separate seed service.
 
+Run `bt queue jobs speed-mode` to see which profile is active. With a [schedule](docs/protocol/bandwidth.md) saved, use `bt queue jobs speed-mode alternate` to switch now. Choose `normal` to switch back, or `toggle` to change modes in one operation. The next scheduled transition restores automatic selection.
+
 Configure [storage limits](docs/protocol/storage.md), [budget and completion export](docs/protocol/completion.md) before starting the daemon.
 
 ## File trees and priorities

@@ -34,7 +34,10 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | GET app/preferences | Saved queue limits in `dl_limit` and `up_limit`, in bytes per second |
 | POST app/setPreferences | A single `json` field containing one [saved rate preference](adr/0086-webui-rate-preferences.md). For example, `json=%7B%22dl_limit%22%3A65536%7D` sets the queue download limit to 65,536 bytes per second |
 | GET transfer/downloadLimit, transfer/uploadLimit | No parameters. Returns the saved queue limit as decimal text in bytes per second |
-| GET transfer/speedLimitsMode | [Saved UTC schedule](protocol/webui-speed-mode.md) at the time of the request. Plain text `1` for alternate limits, `0` for normal limits |
+| GET transfer/speedLimitsMode | [Effective speed mode](protocol/webui-speed-mode.md) at the time of the request. Plain text `1` for alternate limits, `0` for normal limits |
+| POST transfer/setSpeedLimitsMode | `mode=0` selects normal limits. `mode=1` selects the saved alternate limits. Manual selection expires at the next UTC schedule transition |
+| POST transfer/toggleSpeedLimitsMode | Empty body. Switches between normal and alternate limits under the queue lock |
+| POST app/shutdown | Empty body. [Requests a cooperative stop](protocol/webui-shutdown.md) before the response. Requires control permission |
 | GET transfer/info | Selected queue limits in `dl_rate_limit` and `up_rate_limit` (including the saved upload ceiling) and fresh public session measurements in `dl_info_data`, `dl_info_speed`, `up_info_data` and `up_info_speed` when available |
 | GET torrents/info | Optional `hashes` separated by pipes, `category`, `tag`, `filter`, `private`, `sort`, `reverse`, signed `offset`, `limit`, `includeFiles` and `includeTrackers` |
 | GET torrents/count | No parameters or body. Returns the number of rows eligible for the unfiltered public torrent listing as decimal plain text. See [WebUI torrent count](adr/0123-webui-count.md) |
@@ -71,7 +74,7 @@ Following the [pinned controller](https://github.com/qbittorrent/qBittorrent/blo
 
 `transfer/info` and sync `server_state` report `dl_info_data` as the public payload bytes accepted by the current managed queue worker and `dl_info_speed` as bytes per second measured from that same counter. The total starts over when the worker restarts. Only newly received pieces that pass verification and storage count, including explicit padding bytes and skipped-file bytes received within those pieces. Synthetic padding, private transfers, recovered data and standalone fetches are excluded. Zero is a measurement. Both fields are omitted together when the observation is missing, invalid or more than 3.5 seconds old. See [public download session activity](adr/0090-public-download-session.md).
 
-POST requires control permission and `application/x-www-form-urlencoded` with up to 16 fields and 16 KiB of body. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
+POST requires control permission. Send `application/x-www-form-urlencoded` with up to 16 fields and a 16 KiB body. Only `transfer/toggleSpeedLimitsMode` and `app/shutdown` allow a missing content type on an empty POST. The browser header restrictions still apply. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
 
 The [pinned qBittorrent controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1574-L1633) accepts bulk writes. Artery requires one ID per write. It rejects an entire limit query if any ID is unknown, private or pending removal. `info` and `sync/maindata` include the saved `seq_dl`, `f_l_piece_prio`, `dl_limit` and `up_limit` values. Unlimited caps are zero in those views and −1 in `properties`. A committed removal hides the row immediately. The worker still announces the final removal in the event stream.
 
@@ -172,6 +175,8 @@ Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.
 | set_limit | bytesPerSecond | Authorized update effective at next start or resume. Use integer 0 for unlimited or 32768 through 1099511627776 |
 | upload_limit | none | Saved queue upload ceiling in bytes per second. Zero means no extra ceiling |
 | set_upload_limit | bytesPerSecond | Saves and returns the queue upload ceiling. Use integer zero to clear it or 32768 through 1099511627776 |
+| speed_mode | none | Effective profile as `{"alternate":true}` or `{"alternate":false}` |
+| set_speed_mode | alternate | Boolean. Selects the profile until the next UTC transition and returns the effective profile. Alternate requires a saved rule |
 | pause, resume, recheck | id | Accepted command, applied asynchronously |
 | label | id, category, tags | Replaces both fields. Tags are comma-separated, at most 16. Each label is at most 64 UTF-8 bytes |
 | priority | id, ranks | Stores ranks for next resume, in files order |
@@ -204,9 +209,11 @@ management mcp jobs --allow add,pause sample.torrent 51413
 
 The first two commands connect to the numeric loopback listener through [the shared RPC client](adr/0028-authenticated-mcp.md). Connected mode authenticates at startup and on every tool call. It has no queue path. The daemon needs `--control` for writes and its own startup approval for `add`. A missing grant, a rejected key or an unavailable daemon never triggers direct queue access. Restart the MCP process when changing the daemon policy or rotating keys.
 
-The last two commands open a trusted local queue. This mode inherits the launching account's filesystem access. Omit write options for read-only tools. Local `--control` retains broad access to supported writes. Prefer `--allow` followed by distinct comma-separated names from `pause`, `resume`, `recheck`, `add`, `label`, `priority`, `set_selection`, `set_limit`, `set_upload_limit`, `set_job_limits` and `set_transport`. Tool discovery and dispatch apply the same checks. The allowance restricts this process. Anyone with the full daemon key can still call the daemon directly.
+The last two commands open a trusted local queue. This mode inherits the launching account's filesystem access. Omit write options for read-only tools. Local `--control` grants all supported writes except `set_speed_mode`. Prefer `--allow` followed by distinct comma-separated names from `pause`, `resume`, `recheck`, `add`, `label`, `priority`, `set_selection`, `set_limit`, `set_upload_limit`, `set_job_limits`, `set_speed_mode` and `set_transport`. Tool discovery and dispatch apply the same checks. The allowance restricts this process. Anyone with the full daemon key can still call the daemon directly.
 
 Connected MCP discovers upload ceiling support through `uploadCeiling: true` in the daemon's `v1.server` response. Older v1 daemons omit the capability. Other tools remain available under the usual scope rules, and startup rejects an explicit `set_upload_limit` grant when the daemon lacks that capability.
+
+[Speed mode](adr/0141-native-speed-mode.md) uses `speedMode: true` for discovery. Connected MCP hides both speed mode tools if this flag is missing or false. The setter needs `--allow set_speed_mode` even on a local queue.
 
 ## Activity samples
 
