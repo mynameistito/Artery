@@ -124,6 +124,55 @@ test "queued uTP revokes an idle pinned listener and exits during the outage" {
     }
 }
 
+priv layer StopDuringRebind(schedule: std.sync.Mutex<Scheduler>, marker: bool): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn sleep(_delay: std.time.Duration) {
+        if marker {
+            let written: Option<()> = try std.sys.write_text("/queue/stop", "")
+            assert written.is_some()
+        } else {
+            schedule.with { mut current => current.stopping = true }
+        }
+    }
+    ..
+}
+
+priv layer RejectRebind(opened: std.sync.Atomic<bool>): std.sys.Net needs { std.sys.Net } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        opened.store(true, .Release)
+        fail std.sys.io(.Other { code: std.os.EADDRINUSE }, "unexpected rebind")
+    }
+    ..
+}
+
+priv fn check_rebind_stop(schedule: std.sync.Mutex<Scheduler>, marker: bool, opened: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpPathOptions, std.tasks.Tasks } {
+    let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}] })
+    defer { let _ = std.sync.Mutex.into_inner(move budget) }
+    let empty: Option<std.os.Fd> = .None
+    let pending = std.sync.Mutex.new(move empty)
+    defer close_pending_udp(move pending)
+    let settings = Sharing { port: 51401, utp: true }
+    provide { StopDuringRebind(schedule, marker), RejectRebind(opened) } {
+        assert utp_share_listener("/queue", pending, settings, schedule, IpFilter.disabled(), budget)
+    }
+}
+
+test "queued uTP skips rebind when either shutdown signal arrives during backoff" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, NativeUtpPathOptions } {
+        for marker in [false, true] {
+            provide { std.sys.MemFs } {
+                queue_init("/queue")?
+                let schedule = std.sync.Mutex.new(scheduler(1))
+                defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+                let opened: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+                check_rebind_stop(schedule, marker, opened)
+                assert !opened.load(.Acquire)
+                assert std.sys.Fs.exists("/queue/stop")? == marker
+                assert schedule.with({ mut current => current.stopping }) == !marker
+            }
+        }
+    }
+}
+
 test "queued uTP admits disjoint connection pairs on the same tuple across ID wrap" {
     let endpoint = UtpEndpoint { inboxes: [UtpInbox {}, UtpInbox {}] }
     let peer = std.sys.SocketAddr.localhost(40001)
