@@ -1,0 +1,141 @@
+namespace interop
+
+priv const ADAPTIVE_METADATA_BLOCK: u64 = 16384
+
+priv fn adaptive_metadata_frame(fd: std.os.Fd, start: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let header = endgame_read(fd, 4, start)?
+    let length = std.bytes.load_u32_be(header, 0).to_u64()
+    if length == 0 || length > ADAPTIVE_METADATA_BLOCK + 128 { fail artery.Invalid {} }
+    endgame_read(fd, length, start)?
+}
+
+priv fn adaptive_metadata_send(fd: std.os.Fd, id: u8, body: str, start: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be((2 + body.len()).to_u32())
+    frame.push_byte(20)
+    frame.push_byte(id)
+    frame.push_str(body)
+    fixture_send_by(fd, frame, start)?
+}
+
+priv fn adaptive_metadata_hello(fd: std.os.Fd, t: artery.Torrent, extended: bool, fast: bool, start: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(19)
+    hello.push_str("BitTorrent protocol")
+    hello.push_u64_be((if extended { 0x100000u64 } else { 0 }) + (if fast { 4u64 } else { 0 }))
+    hello.push_bytes(t.hash)
+    hello.push_str("-AM0001-000000000001")
+    fixture_send_by(fd, hello, start)?
+    let reply = endgame_read(fd, 68, start)?
+    if !reply.view_range(0, 20).eq(hello.view_range(0, 20)) ||
+        !reply.view_range(28, 48).eq(t.hash) ||
+        (reply.view_of()[25] & 16 != 0) != extended ||
+        reply.view_of()[27] & 4 == 0 {
+        fail sharing_failure("adaptive metadata greeting")
+    }
+    let availability = adaptive_metadata_frame(fd, start)?
+    if !(if fast { availability.view_of().eq([14]) } else { availability.view_of().eq([5, 128]) }) {
+        fail sharing_failure("adaptive metadata initial availability")
+    }
+    if extended {
+        let offer = adaptive_metadata_frame(fd, start)?
+        if offer.len() < 3 || !offer.view_range(0, 2).eq([20, 0]) { fail sharing_failure("adaptive metadata offer order") }
+        let body = offer.view_range(2, offer.len())
+        let .Some(map) = artery.field(body, "m")? else { fail artery.Invalid {} }
+        if artery.natural(body[map.start..map.end], "ut_metadata")? != 1 ||
+            artery.natural(body, "metadata_size")? != t.info.len() {
+            fail sharing_failure("adaptive metadata offer mapping or size")
+        }
+    }
+}
+
+priv fn adaptive_metadata_request(fd: std.os.Fd, info: [u8], index: u64, reply_id: u8, start: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    adaptive_metadata_send(fd, 1, "d8:msg_typei0e5:piecei${index}ee", start)?
+    let frame = adaptive_metadata_frame(fd, start)?
+    if frame.len() < 2 || !frame.view_range(0, 2).eq([20, reply_id]) { fail sharing_failure("adaptive metadata reply mapping") }
+    let body = frame.view_range(2, frame.len())
+    let blocks = (info.len() + ADAPTIVE_METADATA_BLOCK - 1) / ADAPTIVE_METADATA_BLOCK
+    if index >= blocks {
+        if !body.eq("d8:msg_typei2e5:piecei${index}ee") { fail sharing_failure("adaptive metadata reject") }
+        return
+    }
+    let header = "d8:msg_typei1e5:piecei${index}e10:total_sizei${info.len()}ee"
+    let offset = index * ADAPTIVE_METADATA_BLOCK
+    let end = std.num.min(offset + ADAPTIVE_METADATA_BLOCK, info.len())
+    if body.len() != header.len() + end - offset ||
+        !body[0..header.len()].eq(header) || !body[header.len()..body.len()].eq(info[offset..end]) {
+        fail sharing_failure("adaptive metadata data header or exact block bytes")
+    }
+}
+
+priv fn adaptive_metadata_probe(port: u16, t: artery.Torrent) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    {
+        let fd = stalled_peer_socket(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        let start = std.sys.Clock.now()
+        adaptive_metadata_hello(fd, t, false, false, start)?
+        fixture_send(fd, [0, 0, 0, 1, 2])?
+        if !adaptive_metadata_frame(fd, start)?.view_of().eq([1]) { fail sharing_failure("adaptive base peer expected Unchoke") }
+    }
+    let fd = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let start = std.sys.Clock.now()
+    adaptive_metadata_hello(fd, t, true, true, start)?
+    fixture_send(fd, [0, 0, 0, 1, 15])?
+    choking_request(fd, 0, 1)?
+    if !adaptive_metadata_frame(fd, start)?.view_of().eq([16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]) {
+        fail sharing_failure("adaptive metadata peer expected choked payload rejection")
+    }
+    adaptive_metadata_send(fd, 0, "d1:md11:ut_metadatai7eee", start)?
+    adaptive_metadata_request(fd, t.info, 1, 7, start)?
+    adaptive_metadata_request(fd, t.info, 2, 7, start)?
+    adaptive_metadata_send(fd, 0, "d1:md11:ut_metadatai27eee", start)?
+    adaptive_metadata_request(fd, t.info, 0, 27, start)?
+    adaptive_metadata_request(fd, t.info, 2, 27, start)?
+    // Both rejects count toward the four requests. A remap after exhaustion must still close.
+    adaptive_metadata_send(fd, 0, "d1:md11:ut_metadatai31eee", start)?
+    adaptive_metadata_send(fd, 1, "d8:msg_typei0e5:piecei1ee", start)?
+    choking_closed(fd)?
+}
+
+priv fn adaptive_metadata(bt: str, daemon: str, root: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if std.sys.Fs.exists(root)? { fail sharing_failure("adaptive metadata requires a new directory") }
+    std.sys.Fs.create_dir_mode(root, 448)?
+    let queue = std.path.join(root, "queue")
+    let source = std.path.join(root, "source.bin")
+    let meta = std.path.join(root, "source.torrent")
+    let data = Vec.zeroed_u8(4099)
+    for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    // An extra info key makes a short second metadata block with a one-piece payload.
+    let info = std.bytes.Bytes.new()
+    info.push_str("d6:lengthi4099e4:name10:source.bin12:piece lengthi16384e6:pieces20:")
+    info.push_bytes(std.crypto.sha1(data))
+    info.push_str("1:z16384:")
+    info.push_bytes(Vec.zeroed_u8(ADAPTIVE_METADATA_BLOCK))
+    info.push_byte(101)
+    artery.publish_metainfo(meta, artery.envelope(info))?
+    let t = artery.load(meta)?
+    if t.count != 1 || t.info.len() <= ADAPTIVE_METADATA_BLOCK || t.info.len() >= 2 * ADAPTIVE_METADATA_BLOCK { fail artery.Invalid {} }
+    artery.queue_init(queue)?
+    let id = artery.enqueue(queue, t, "51420")?
+    artery.control(queue, id, "pause")?
+    let _ = storage_command(bt, ["queue", queue.clone(), "adopt", id.clone(), source.clone()])?
+    artery.control(queue, id, "resume")?
+    let port = storage_port()?
+    let service = storage_child(daemon, ["queue", queue.clone(), "1", "$port", "0", "--adaptive-choking"], std.path.join(root, "daemon.log"))?
+    defer std.sys.IoChild.abort(move service)
+    storage_phase(queue, id, "complete")?
+    adaptive_metadata_probe(port, t)?
+    let magnet = "magnet:?xt=urn:btih:${artery.identifier(t)}"
+    let resolved = std.path.join(root, "resolved.torrent")
+    let _ = storage_command(bt, ["resolve", magnet.clone(), resolved.clone(), "$port"])?
+    source_matches(resolved, meta)?
+    if artery.uploaded(queue, id)? != 0 { fail sharing_failure("adaptive metadata counted as uploaded payload") }
+    let target = std.path.join(root, "download.bin")
+    let _ = storage_command(bt, ["get", move magnet, target.clone(), "$port"])?
+    source_matches(target, source)?
+    private_stop(mut service, queue)?
+    if artery.uploaded(queue, id)? != data.len() { fail sharing_failure("adaptive metadata transfer payload accounting") }
+    std.sys.Stdio.write_out("Verified adaptive TCP magnet resolution, exact v1 download, remapped metadata replies and request budget.\n")?
+}

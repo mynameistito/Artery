@@ -1,0 +1,236 @@
+namespace interop
+
+priv const REMAP_TIMEOUT: u64 = 10000000000
+priv const REMAP_BLOCK: u64 = 16384
+
+priv struct RemapPeer {
+    udp: Option<std.sys.SocketAddr> = .None
+    id: u16 = 0
+    next: u16 = 100
+    ack: u16 = 0
+    remote_ack: u16 = 99
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+    finished: bool = false
+    start: u64
+}
+
+priv fn remap_ready(fd: std.os.Fd, start: u64) needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let elapsed = std.sys.Clock.now() - start
+    if elapsed >= REMAP_TIMEOUT || std.sys.Poll.wait(mut poll, mut events, .Some(REMAP_TIMEOUT - elapsed))? == 0 {
+        fail std.sys.io(.TimedOut, "metadata remap peer timed out")
+    }
+}
+
+// The UDP fixture runs one ordered, stop-and-wait BEP 29 stream on loopback.
+priv fn remap_datagram(fd: std.os.Fd, peer: RemapPeer, kind: u8, payload: [u8]) needs { std.sys.Clock, std.sys.Net } fails { artery.Invalid, std.sys.IoError } {
+    let .Some(addr) = peer.udp else { fail artery.Invalid {} }
+    let packet = std.bytes.Bytes.new()
+    packet.push_byte((kind << 4) | 1)
+    packet.push_byte(0)
+    packet.push_u16_be(peer.id)
+    packet.push_u32_be(((std.sys.Clock.now() / 1000) & 4294967295).to_u32())
+    packet.push_u32_be(0)
+    packet.push_u32_be(65536)
+    packet.push_u16_be(peer.next)
+    packet.push_u16_be(peer.ack)
+    packet.push_bytes(payload)
+    if std.sys.Net.send_to(fd, addr, packet)? != packet.len() { fail artery.Invalid {} }
+}
+
+priv fn remap_syn(fd: std.os.Fd, mut peer: RemapPeer) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    remap_ready(fd, peer.start)?
+    let packet = std.bytes.Bytes.new()
+    let from = std.sys.Net.recv_from(fd, mut packet, 1500)?.addr
+    if from != std.sys.SocketAddr.localhost(from.port()) || packet.len() != 20 || !packet.view_range(0, 2).eq([65, 0]) {
+        fail std.sys.io(.Invalid, "expected a loopback uTP SYN")
+    }
+    peer.udp = .Some(from)
+    peer.id = std.bytes.load_u16_be(packet, 2)
+    peer.ack = std.bytes.load_u16_be(packet, 16)
+    remap_datagram(fd, peer, 2, b"")?
+}
+
+priv fn remap_receive(fd: std.os.Fd, mut peer: RemapPeer) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    remap_ready(fd, peer.start)?
+    let packet = std.bytes.Bytes.new()
+    let from = std.sys.Net.recv_from(fd, mut packet, 1500)?.addr
+    if peer.udp != .Some(from) || packet.len() < 20 || packet.view_of()[0] & 15 != 1 { fail artery.Invalid {} }
+    let kind = packet.view_of()[0] >> 4
+    let id = std.bytes.load_u16_be(packet, 2)
+    let seq = std.bytes.load_u16_be(packet, 16)
+    if id != ((peer.id.to_u64() + 1) & 65535).to_u16() { fail artery.Invalid {} }
+    let ack = std.bytes.load_u16_be(packet, 18)
+    if ack > peer.next || ack < 99 { fail artery.Invalid {} }
+    if ack > peer.remote_ack { peer.remote_ack = ack }
+    if kind == 2 { return }
+    if kind > 1 || packet.view_of()[1] != 0 { fail artery.Invalid {} }
+    if seq.to_u64() == ((peer.ack.to_u64() + 1) & 65535) {
+        if peer.finished || peer.input.len() + packet.len() - 20 > 256 { fail artery.Invalid {} }
+        if kind == 1 {
+            if packet.len() != 20 { fail artery.Invalid {} }
+            peer.finished = true
+        } else {
+            peer.input.push_bytes(packet.view_range(20, packet.len()))
+        }
+        peer.ack = seq
+    } else if seq != peer.ack {
+        fail artery.Invalid {}
+    }
+    remap_datagram(fd, peer, 2, b"")?
+}
+
+priv fn remap_send(fd: std.os.Fd, mut peer: RemapPeer, frame: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    if peer.udp.is_none() { return fixture_send_by(fd, frame, peer.start)? }
+    let offset: u64 = 0
+    while offset < frame.len() {
+        let end = std.num.min(frame.len(), offset + 1024)
+        let seq = peer.next
+        remap_datagram(fd, peer, 0, frame.view_range(offset, end))?
+        peer.next += 1
+        while peer.remote_ack < seq { remap_receive(fd, mut peer)? }
+        offset = end
+    }
+}
+
+priv fn remap_read(fd: std.os.Fd, mut peer: RemapPeer, size: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    if peer.udp.is_none() { return endgame_read(fd, size, peer.start)? }
+    while peer.input.len() - peer.offset < size {
+        if peer.finished { fail std.sys.io(.Invalid, "uTP closed before the expected metadata request") }
+        remap_receive(fd, mut peer)?
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(peer.input.view_range(peer.offset, peer.offset + size))
+    peer.offset += size
+    data
+}
+
+priv fn remap_packet(id: u8, header: str, data: [u8]) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be((2 + header.len() + data.len()).to_u32())
+    frame.push_byte(20)
+    frame.push_byte(id)
+    frame.push_str(header)
+    frame.push_bytes(data)
+    frame
+}
+
+priv fn remap_expect(fd: std.os.Fd, mut peer: RemapPeer, id: u8, header: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let expected = remap_packet(id, header, b"")
+    let actual = remap_read(fd, mut peer, expected.len())?
+    if !actual.view_of().eq(expected.view_of()) {
+        fail std.sys.io(.Invalid, "expected extended message $id $header")
+    }
+}
+
+priv fn remap_pending(fd: std.os.Fd, mut peer: RemapPeer) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let until = std.num.min(peer.start + REMAP_TIMEOUT, std.sys.Clock.now() + 100000000)
+    loop {
+        if peer.offset != peer.input.len() || peer.finished {
+            fail std.sys.io(.Invalid, "uTP sent data or closed with a metadata request outstanding")
+        }
+        let now = std.sys.Clock.now()
+        events.clear()
+        if now >= until || std.sys.Poll.wait(mut poll, mut events, .Some(until - now))? == 0 { return }
+        if peer.udp.is_none() { fail std.sys.io(.Invalid, "TCP sent data or closed with a metadata request outstanding") }
+        remap_receive(fd, mut peer)?
+    }
+}
+
+priv fn remap_finish(fd: std.os.Fd, mut peer: RemapPeer) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    if peer.udp.is_some() {
+        while !peer.finished { remap_receive(fd, mut peer)? }
+        if peer.offset != peer.input.len() { fail std.sys.io(.Invalid, "unexpected extra uTP metadata request") }
+        remap_datagram(fd, peer, 1, b"")?
+        return
+    }
+    let extra = std.bytes.Bytes.new()
+    loop {
+        remap_ready(fd, peer.start)?
+        let size = std.sys.Net.recv_upto(fd, mut extra, 1) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            _ => ?
+        }
+        if size != 0 { fail std.sys.io(.Invalid, "unexpected extra TCP metadata request") }
+        return
+    }
+}
+
+priv fn remap_exchange(fd: std.os.Fd, mut peer: RemapPeer, torrent: artery.Torrent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let hello = remap_read(fd, mut peer, 68)?
+    if !hello.view_range(1, 20).eq("BitTorrent protocol") || hello.view_of()[0] != 19 ||
+        hello.view_of()[25] & 16 == 0 || !hello.view_range(28, 48).eq(torrent.hash) { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(hello.view_range(0, 20))
+    reply.push_u64_be(0x100000)
+    reply.push_bytes(torrent.hash)
+    reply.push_str("-ARREM0-000000000000")
+    // One payload piece is available before the first extension handshake.
+    reply.push_bytes([0, 0, 0, 2, 5, 128])
+    remap_send(fd, mut peer, reply)?
+    remap_expect(fd, mut peer, 0, "d1:md11:ut_metadatai1eee")?
+
+    let size = torrent.info.len()
+    remap_send(fd, mut peer, remap_packet(0, "d1:md11:ut_metadatai7ee13:metadata_sizei${size}ee", b""))?
+    remap_expect(fd, mut peer, 7, "d8:msg_typei0e5:piecei0ee")?
+
+    // Remap before replying to piece zero. Omission preserves the updated ID.
+    remap_send(fd, mut peer, remap_packet(0, "d1:md11:ut_metadatai13eee", b""))?
+    remap_send(fd, mut peer, remap_packet(0, "d1:md6:ut_pexi3eee", b""))?
+    remap_send(fd, mut peer, remap_packet(1, "d8:msg_typei9e5:piecei0ee", b""))?
+    remap_pending(fd, mut peer)?
+    remap_send(fd, mut peer, remap_packet(1, "d8:msg_typei1e5:piecei0e10:total_sizei${size}ee", torrent.info.view_range(0, REMAP_BLOCK)))?
+    remap_expect(fd, mut peer, 13, "d8:msg_typei0e5:piecei1ee")?
+    remap_send(fd, mut peer, remap_packet(1, "d8:msg_typei1e5:piecei1e10:total_sizei${size}ee", torrent.info.view_range(REMAP_BLOCK, size)))?
+    remap_finish(fd, mut peer)?
+}
+
+priv fn remap_cli(bt: str, root: str, torrent: artery.Torrent, udp: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let listener = if udp { std.sys.bind_udp(std.sys.SocketAddr.localhost(0))? } else { dispatch_listener()? }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let mode = if udp { "utp-resolve" } else { "resolve" }
+    let uri = "magnet:?xt=urn:btih:${artery.identifier(torrent)}"
+    let output = std.path.join(root, "$mode.torrent")
+    let cli = storage_child(bt, [mode.clone(), uri, output.clone(), "$port"], std.path.join(root, "$mode.log"))?
+    defer std.sys.IoChild.abort(move cli)
+    let peer = RemapPeer { start: std.sys.Clock.now() }
+    if udp {
+        remap_syn(listener, mut peer)?
+        remap_exchange(listener, mut peer, torrent)?
+    } else {
+        remap_ready(listener, peer.start)?
+        let socket = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true)?
+        remap_exchange(socket, mut peer, torrent)?
+    }
+    if !(cli.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let actual = artery.load(output)?
+    let expected = artery.envelope(torrent.info)
+    if !actual.hash.eq(torrent.hash) || !actual.info.view_of().eq(torrent.info.view_of()) ||
+        !std.sys.Fs.read(output)?.view_of().eq(expected.view_of()) { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("$mode verified two metadata requests and exact metainfo bytes.\n")?
+}
+
+priv fn metadata_remap_fixture(bt: str, directory: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(directory, 448)?
+    let info = std.bytes.Bytes.new()
+    info.push_str("d7:comment16400:")
+    for i in 0..16400u64 { info.push_byte((i % 251).to_u8()) }
+    info.push_str("6:lengthi1e4:name5:remap12:piece lengthi16384e6:pieces20:")
+    info.push_bytes(std.crypto.sha1(b"x"))
+    info.push_byte(101)
+    let torrent = artery.parse(artery.envelope(info))?
+    if torrent.info.len() <= REMAP_BLOCK || torrent.info.len() >= 2 * REMAP_BLOCK { fail artery.Invalid {} }
+    remap_cli(bt, directory, torrent, false)?
+    remap_cli(bt, directory, torrent, true)?
+}
