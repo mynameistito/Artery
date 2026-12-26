@@ -61,9 +61,10 @@ priv layer LocalSeedPackets.Counter(): LocalSeedPackets {
     fn record() { let _ = sends.fetch_add(1, .Relaxed) }
 }
 
-priv layer LocalSeedTestNet(t: Torrent): std.sys.Net needs { std.sys.Net, LocalSeedPackets } {
+priv layer LocalSeedTestNet(t: Torrent, slot: u64): std.sys.Net needs { std.sys.Net, std.sys.Clock, LocalSeedPackets } {
     fn send_to(_fd: std.os.Fd, address: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         assert address.text() == "239.192.152.143:6771"
+        assert std.sys.Clock.now() >= slot
         let message = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "local notice") }
         let port = announced_port(t, message, false) catch { Invalid {} => fail std.sys.io(.Invalid, "local notice") }
         assert port == 51223
@@ -105,8 +106,9 @@ test "local seed publication sends only a current verified share" {
         let stopping = std.sync.Atomic.new<bool>(false)
         let ids = available_local_seeds(root, address, false, stopping)?
         assert ids.len() == 2 && ids.contains(id) && ids.contains(next_id)
-        provide { LocalSeedPackets.Counter(), LocalSeedTestNet(t), LocalSeedTestSocket(root, "", false, "") } {
-            publish_local_seed(root, record, settings, address, schedule, budget, stopping)?
+        let slot = local_seed_deadline(std.sys.Clock.now(), 150000000)
+        provide { LocalSeedPackets.Counter(), LocalSeedTestNet(t, slot), LocalSeedTestSocket(root, "", false, "") } {
+            publish_local_seed(root, record, settings, address, schedule, budget, stopping, slot)?
             assert LocalSeedPackets.count() == 1
             settings.local_seeds = false
             let off: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
@@ -124,6 +126,10 @@ test "local seed publication sends only a current verified share" {
             provide { LocalSeedTestSocket(root, "", false, folder(root, id)?) } {
                 let exhausted: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
                 assert exhausted.is_none()
+                // Opening the fake socket again would try to reserve already exhausted quota.
+                let retry: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
+                assert retry.is_none()
+                assert !available_local_seeds(root, address, false, stopping, 1000)?.contains(id)
                 assert LocalSeedPackets.count() == 1
             }
             settings.ratio_milli = 0
@@ -164,6 +170,24 @@ test "local seed rotation paces consecutive attempts and wraparound" {
     assert next_local_seed_scan(changing, LOCAL_PERIOD - 1) == LOCAL_PERIOD
     assert choose_local_seed(changing, ["a"], LOCAL_PERIOD) == .Some("a")
     assert local_seed_deadline(std.u64.MAX - 1, LOCAL_PERIOD) == std.u64.MAX
+}
+
+test "local seed preparation overlaps eight seconds of verification for five jobs" {
+    let ids = ["a", "b", "c", "d", "e"]
+    let rotation = LocalSeedRotation {}
+    let verification: u64 = 8000000000
+    for round in 0..3u64 {
+        for index in 0..5u64 {
+            let send_at = verification + round * LOCAL_PERIOD + index * LOCAL_SEED_INTERVAL
+            let start = if round == 0 && index == 0 { 0u64 } else { send_at - LOCAL_SEED_PREPARE }
+            let horizon = local_seed_deadline(start, LOCAL_SEED_PREPARE)
+            let .Some(id) = choose_local_seed(rotation, ids, horizon) else { assert false; return }
+            assert id == ids[index]
+            let ready = local_seed_deadline(start, verification)
+            assert std.num.max(ready, local_seed_slot(rotation, id)) == send_at
+            record_local_seed_attempt(mut rotation, id, send_at)
+        }
+    }
 }
 
 priv layer PauseDuringLocalSeedScan(root: str, id: str): std.sys.Fs needs { std.sys.Fs } {

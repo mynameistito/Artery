@@ -3,6 +3,7 @@ namespace artery
 priv const LOCAL_SEED_INTERVAL: u64 = 60000000000
 priv const LOCAL_SEED_VERIFY_TIME: u64 = 20000000000
 priv const LOCAL_SEED_FINAL_WINDOW: u64 = 200000000
+priv const LOCAL_SEED_PREPARE: u64 = 25000000000
 
 priv shareable service LocalSeedSocket {
     fn open(address: std.sys.SocketAddr) -> std.os.Fd from {} fails { Invalid, std.sys.IoError }
@@ -136,7 +137,7 @@ priv fn verify_local_seed(root: str, path: str, revision: u64, t: Torrent, file:
     if std.sys.Clock.now() - start >= LOCAL_SEED_VERIFY_TIME { fail Invalid {} }
 }
 
-priv fn publish_local_seed(root: str, record: Status, sharing: Sharing, address: std.sys.SocketAddr, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, stopping: std.sync.Atomic<bool>) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Net, LocalSeedSocket } fails { Invalid, std.sys.IoError } {
+priv fn publish_local_seed(root: str, record: Status, sharing: Sharing, address: std.sys.SocketAddr, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, stopping: std.sync.Atomic<bool>, slot: u64 = 0) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.tasks.Tasks, LocalSeedSocket } fails { Invalid, std.sys.IoError } {
     if !sharing.local_seeds || stopping.load(.Acquire) { fail Invalid {} }
     let path = folder(root, record.id)?
     let job = job_at(path)?
@@ -145,6 +146,8 @@ priv fn publish_local_seed(root: str, record: Status, sharing: Sharing, address:
     if !(metadata.kind is .File) || metadata.nlink != 1 { fail Invalid {} }
     let t = load_queue_torrent(path, job)?
     if sharing.adaptive && t.hashes.is_empty() { fail Invalid {} }
+    let (_, charged) = upload_counters(path)?
+    if allowance(payload_size(t), sharing.ratio_milli, charged) == 0 { fail Invalid {} }
     let wire = std.enc.hex_str(t.hash)
     let message = local_message(t, address.port(), address.is_v6())?
     if !local_seed_active(schedule, stopping, wire, record.id) { fail Invalid {} }
@@ -158,34 +161,54 @@ priv fn publish_local_seed(root: str, record: Status, sharing: Sharing, address:
     defer std.sys.Net.close_quiet(move fd)
     let identity = LocalSeedSocket.identity(fd, address)?
     let topics = scan_local_seed_topics(root, wire)?
+    while std.sys.Clock.now() < slot {
+        if stopping.load(.Acquire) || interrupted(root, path, image.revision)? { fail Invalid {} }
+        let now = std.sys.Clock.now()
+        if now >= slot { break }
+        std.tasks.sleep(std.time.nanos(std.num.min(slot - now, LOCAL_SEED_FINAL_WINDOW))) catch {
+            std.tasks.Cancelled {} => fail Invalid {}
+        }
+    }
     // The queue lease prevents filter replacement through queue commands.
     if share_address(sharing, queue_filter(root)?)? != address { fail Invalid {} }
+    let job_path = std.path.join(path, "job.json")
+    let status_path = std.path.join(path, "status.json")
+    let job_stamp = std.sys.Fs.lstat(job_path)?
+    let status_stamp = std.sys.Fs.lstat(status_path)?
+    check_local_seed_current(root, path, t, image, sharing, address)?
     if LocalSeedSocket.identity(fd, address)? != identity { fail Invalid {} }
     let observed = std.sys.Clock.now()
     // Acquire the budget before trying the nonblocking command lock. Quota
     // reservations cannot change the counter between its read and the send.
     budget.with { mut pool =>
         if pool.failed || pool.closing || std.sys.Clock.now() - observed >= LOCAL_SEED_FINAL_WINDOW { fail Invalid {} }
+        let (_, charged) = upload_counters(path)?
+        if allowance(payload_size(t), sharing.ratio_milli, charged) == 0 { fail Invalid {} }
         let lock = command_lock(root)?
         defer std.sys.close_quiet(move lock)
         check_local_seed_topics(root, topics)?
-        check_local_seed_current(root, path, t, image, sharing, address)?
-        let (_, charged) = upload_counters(path)?
-        if allowance(payload_size(t), sharing.ratio_milli, charged) == 0 ||
-            !local_seed_active(schedule, stopping, wire, record.id) ||
+        if std.sys.Fs.exists(std.path.join(root, "stop"))? ||
+            std.sys.Fs.lstat(job_path)? != job_stamp || std.sys.Fs.lstat(status_path)? != status_stamp ||
+            std.sys.Fs.lstat(std.path.join(path, "payload"))? != image.payload ||
+            std.sys.Fs.lstat(std.path.join(path, "meta.torrent"))? != image.metadata { fail Invalid {} }
+        if !local_seed_active(schedule, stopping, wire, record.id) ||
+            std.sys.Clock.now() < slot ||
             std.sys.Clock.now() - observed >= LOCAL_SEED_FINAL_WINDOW { fail Invalid {} }
         send_local_notice(fd, address, message)?
     }
 }
 
-priv fn available_local_seeds(root: str, address: std.sys.SocketAddr, adaptive: bool, stopping: std.sync.Atomic<bool>) -> Vec<str> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn available_local_seeds(root: str, address: std.sys.SocketAddr, adaptive: bool, stopping: std.sync.Atomic<bool>, ratio: u64 = 0) -> Vec<str> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let ids: Vec<str> = []
     for record in queue_list(root)? {
         if stopping.load(.Acquire) || std.sys.Fs.exists(std.path.join(root, "stop"))? { fail Invalid {} }
         if record.phase != "complete" || (adaptive && record.id.len() != 40) { continue }
         let eligible: Option<bool> = try {
-            let job = job_at(folder(root, record.id)?)?
-            job.id == record.id && job.revision == record.revision && local_seed_route(job, address)?
+            let path = folder(root, record.id)?
+            let job = job_at(path)?
+            let (_, charged) = if ratio != 0 { upload_counters(path)? } else { (0u64, 0u64) }
+            job.id == record.id && job.revision == record.revision && local_seed_route(job, address)? &&
+                allowance(record.total, ratio, charged) != 0
         }
         if eligible ?? false { ids.push(record.id.clone()) }
     }
@@ -237,22 +260,33 @@ priv fn next_local_seed_scan(rotation: LocalSeedRotation, now: u64) -> u64 {
     next
 }
 
+priv fn local_seed_slot(rotation: LocalSeedRotation, id: str) -> u64 {
+    let slot = rotation.next
+    for attempt in rotation.recent {
+        if attempt.id == id { slot = std.num.max(slot, attempt.until) }
+    }
+    slot
+}
+
 priv fn run_local_seeds(root: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, stopping: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, LocalSeedSocket, std.tasks.Tasks } {
     let rotation = LocalSeedRotation {}
+    let scan_at: u64 = 0
     while !stopping.load(.Acquire) && !schedule.with({ mut s => s.stopping }) {
         let now = std.sys.Clock.now()
-        if now >= rotation.next {
+        let horizon = local_seed_deadline(now, LOCAL_SEED_PREPARE)
+        if now >= scan_at && horizon >= rotation.next {
             let selected: Option<(std.sys.SocketAddr, Status)> = try {
                 let address = share_address(sharing, queue_filter(root)?)?
-                let ids = available_local_seeds(root, address, sharing.adaptive, stopping)?
-                let .Some(id) = choose_local_seed(rotation, ids, std.sys.Clock.now()) else { fail Invalid {} }
+                let ids = available_local_seeds(root, address, sharing.adaptive, stopping, sharing.ratio_milli)?
+                let .Some(id) = choose_local_seed(rotation, ids, horizon) else { fail Invalid {} }
                 (address, find_share(root, id)?)
             }
             if selected is .Some((address, record)) {
-                let _attempted: Option<()> = try publish_local_seed(root, record, sharing, address, schedule, budget, stopping)
-                record_local_seed_attempt(mut rotation, record.id, std.sys.Clock.now())
+                let slot = local_seed_slot(rotation, record.id)
+                let _attempted: Option<()> = try publish_local_seed(root, record, sharing, address, schedule, budget, stopping, slot)
+                record_local_seed_attempt(mut rotation, record.id, std.num.max(slot, std.sys.Clock.now()))
             } else {
-                rotation.next = next_local_seed_scan(rotation, std.sys.Clock.now())
+                scan_at = next_local_seed_scan(rotation, std.sys.Clock.now())
             }
         }
         std.tasks.sleep(std.time.millis(200)) catch { std.tasks.Cancelled {} => return }
