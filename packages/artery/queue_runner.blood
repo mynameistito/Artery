@@ -4,7 +4,8 @@ priv fn interrupted(root: str, path: str, revision: u64) -> bool needs { std.sys
     std.sys.Fs.exists(std.path.join(root, "stop"))? || job_at(path)?.revision != revision
 }
 
-priv fn monitor(root: str, path: str, mut record: Status, progress: std.sync.Mutex<Progress>, done: std.sync.Atomic<bool>, move cursor: Option<SampleCursor>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+priv fn monitor(root: str, path: str, mut record: Status, progress: std.sync.Mutex<Progress>, done: std.sync.Atomic<bool>, move cursor: Option<SampleCursor>, schedule: std.sync.Mutex<Scheduler>, startup: Option<u64>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let advertised = startup
     while !done.load(.Acquire) {
         if interrupted(root, path, record.revision)? { return }
         if std.mem.take(mut cursor) is .Some(current) {
@@ -13,6 +14,9 @@ priv fn monitor(root: str, path: str, mut record: Status, progress: std.sync.Mut
         }
         let (n, bytes) = progress.with { mut p => (p.verified, p.bytes) }
         if n != record.verified {
+            if advertised is .Some(previous) && n > previous {
+                advertised = .Some(publish_partial(schedule, record, progress, done, advertised))
+            }
             record.verified = n
             record.bytes = bytes
             publish(path, record)?
@@ -79,6 +83,9 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     } else if tracked.is_some() || discovery.is_some() || local.is_some() {
         ([], .None)
     } else { (allowed_peers(filter, endpoints(job.peers)?), .None) }
+    let partial = !peers.is_empty() &&
+        partial_worker(job, t, tracked.is_some() || route.is_some() || discovery.is_some() || exchange.is_some() || local.is_some()) &&
+        schedule.with { mut s => partial_active(s, record.id) }
     if !t.restricted && proxy.is_none() {
         schedule.with { mut s => if s.sharing { index_share(mut s.shares, t, job.id) } }
     }
@@ -98,8 +105,9 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
         try load_checkpoint(path, t, file, enabled)
     } else { .None }
     let (previous_pieces, previous_bytes) = if cached is .Some(previous) { (previous.verified, previous.bytes) } else { (0u64, 0u64) }
-    let used_checkpoint = job.action == "resume" && cached.is_some()
-    let state = if job.action == "resume" && cached is .Some(previous) { move previous } else {
+    // Partial upload authority comes from hashes verified in this attempt.
+    let used_checkpoint = !partial && job.action == "resume" && cached.is_some()
+    let state = if used_checkpoint && cached is .Some(previous) { move previous } else {
         let checked = empty_progress(t)
         if !inspect_image(root, path, job.revision, t, file, stat, mut checked, false)? { return }
         move checked
@@ -176,6 +184,8 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     let identity = if exchange.is_some() { peer_id()? } else { [] }
     let progress = std.sync.Mutex.new(move state)
     let done = std.sync.Atomic.new<bool>(false)
+    let attempt_id = if partial { record.attempt.clone() } else { "" }
+    defer { if partial { finish_partial(schedule, job.id, job.revision, attempt_id, done) } }
     let tracker_verified: Option<std.sys.Stat> = .None
     if tracked is .Some(approvals) {
         let share_port = schedule.with { mut s => sharing_port(s, job, t) }
@@ -185,17 +195,22 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     } else {
         // A worker may verify the first piece before the monitor gets a turn.
         let cursor: Option<SampleCursor> = try sample_cursor(root, peers, progress)
+        let advertised: Option<u64> = if partial { .Some(publish_partial(schedule, record, progress, done)) } else { .None }
         scope {
             let task = fork {
+                defer {
+                    if partial { finish_partial(schedule, job.id, job.revision, attempt_id, done) }
+                    else { done.store(true, .Release) }
+                }
                 if !identity.is_empty() {
                     let attempt = PexAttempt { root: root.clone(), path: path.clone(), revision: job.revision }
                     provide { PexPeerPoll(attempt) } { queue_pex_workers(peers, t, file, progress, filter, identity, received) }
                 }
                 else if job.transport == "utp" { utp_workers(peers, 0, t, file, progress, received) }
                 else { let _ = workers(peers, 0, t, file, progress, proxy, received) }
-                done.store(true, .Release)
             }
-            let outcome: Option<()> = try monitor(root, path, mut record, progress, done, move cursor)
+            let outcome: Option<()> = try monitor(root, path, mut record, progress, done, move cursor, schedule, advertised)
+            if partial { finish_partial(schedule, job.id, job.revision, attempt_id, done) }
             progress.with { mut p => p.stopping = true }
             let _ = std.tasks.Task.join_ok(move task)
             if outcome.is_none() { record.phase = "error" }
@@ -311,6 +326,7 @@ pub layer InterfaceAddresses.Unavailable: InterfaceAddresses {
 pub fn run_locked_with_local(lease: QueueLease, slots: u64, sharing: Sharing) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress, CompletionPlatform, LocalMembership, InterfaceAddresses } fails { Invalid, std.sys.IoError } {
     let root = lease.root
     if sharing.adaptive && (sharing.port == 0 || sharing.utp || sharing.private_seed.is_some()) { fail Invalid {} }
+    if sharing.share_verified && !sharing.adaptive { fail Invalid {} }
     if ((sharing.announce || sharing.utp || sharing.bind.is_some()) && sharing.port == 0) || slots == 0 || slots > 4 || sharing.ratio_milli > 1000000 || (sharing.port != 0 && sharing.port < 1024) { fail Invalid {} }
     let _ = rate_limit("${sharing.limit}")?
     let filter = queue_filter(root)?
@@ -320,6 +336,7 @@ pub fn run_locked_with_local(lease: QueueLease, slots: u64, sharing: Sharing) ne
     if sharing.reservation_lock is .Some(config) { state.reservation_lock = .Some(copy_reservation_lock(config)) }
     state.announce_port = sharing.port
     state.adaptive_sharing = sharing.adaptive
+    state.share_verified = sharing.share_verified
     state.seeds.enabled = sharing.announce || sharing.private_seed.is_some()
     if sharing.private_seed is .Some(selection) {
         if sharing.port == 0 || sharing.announce || sharing.utp { fail Invalid {} }

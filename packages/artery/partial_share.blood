@@ -1,0 +1,117 @@
+namespace artery
+
+priv struct PartialShare {
+    id: str
+    revision: u64
+    attempt: str
+    count: u64
+    bits: Vec<u8>
+}
+
+priv fn partial_worker(job: Job, t: Torrent, routed: bool) -> bool {
+    !routed && job.action == "resume" && job.transport == "tcp" &&
+        job.private_tracker.is_none() && job.tracker_approvals.is_none() &&
+        !t.restricted && !t.hashes.is_empty() && t.count > 0 && t.count <= 400000
+}
+
+priv fn partial_active(s: Scheduler, id: str) -> bool {
+    s.share_verified && !s.stopping && s.active.contains(id)
+}
+
+priv fn partial_generation(snapshot: PartialShare, row: Status) -> bool {
+    snapshot.id == row.id && snapshot.revision == row.revision &&
+        snapshot.attempt == row.attempt && snapshot.count == row.pieces
+}
+
+priv fn partial_inventory(schedule: std.sync.Mutex<Scheduler>, row: Status) -> Option<PartialShare> {
+    if row.phase != "downloading" { return .None }
+    schedule.with { (mut s) -> Option<PartialShare> =>
+        if !partial_active(s, row.id) { return .None }
+        for snapshot in s.partial_shares {
+            if partial_generation(snapshot, row) {
+                return .Some(PartialShare {
+                    id: snapshot.id.clone(), revision: snapshot.revision,
+                    attempt: snapshot.attempt.clone(), count: snapshot.count,
+                    bits: snapshot.bits.slice(0, snapshot.bits.len())
+                })
+            }
+        }
+        .None
+    }
+}
+
+priv fn partial_current(schedule: std.sync.Mutex<Scheduler>, snapshot: PartialShare) -> bool {
+    schedule.with { mut s =>
+        if !partial_active(s, snapshot.id) { return false }
+        for current in s.partial_shares {
+            if current.id == snapshot.id && current.revision == snapshot.revision &&
+                current.attempt == snapshot.attempt && current.count == snapshot.count { return true }
+        }
+        false
+    }
+}
+
+priv fn partial_mask(index: u64) -> u8 {
+    128u8 >> (index % 8).to_u8()
+}
+
+priv fn partial_has(snapshot: PartialShare, index: u64) -> bool {
+    index < snapshot.count && index / 8 < snapshot.bits.len() &&
+        (snapshot.bits[index / 8] & partial_mask(index)) != 0
+}
+
+priv fn pack_partial(state: Progress, count: u64) -> Option<Vec<u8>> {
+    if state.stopping || count == 0 || count > 400000 || state.pieces.len() != count { return .None }
+    let bits = Vec.zeroed_u8((count + 7) / 8)
+    if state.order.is_empty() {
+        for i in 0..count { if state.pieces[i] == 2 { bits[i / 8] |= partial_mask(i) } }
+    } else {
+        for i in state.order {
+            if i >= count { return .None }
+            if state.pieces[i] == 2 { bits[i / 8] |= partial_mask(i) }
+        }
+    }
+    .Some(move bits)
+}
+
+priv fn publish_partial(schedule: std.sync.Mutex<Scheduler>, row: Status, progress: std.sync.Mutex<Progress>, done: std.sync.Atomic<bool>, after: Option<u64> = .None) -> u64 {
+    if row.phase != "downloading" || row.attempt.len() != 24 || !std.enc.is_lower_hex(row.attempt) { return after ?? 0 }
+    // Finish packing under the progress lock before entering the scheduler.
+    let (verified, packed) = progress.with { mut p =>
+        let packed: Option<Vec<u8>> = if after is .Some(n) && p.verified <= n { .None } else { pack_partial(p, row.pieces) }
+        (p.verified, move packed)
+    }
+    let .Some(bits) = packed else { return after ?? 0 }
+    schedule.with { mut s =>
+        if done.load(.Acquire) || !partial_active(s, row.id) { return }
+        for i in 0..s.partial_shares.len() {
+            if s.partial_shares[i].id != row.id { continue }
+            if partial_generation(s.partial_shares[i], row) { s.partial_shares[i].bits = move bits }
+            return
+        }
+        if s.partial_shares.len() < 4 {
+            s.partial_shares.push(PartialShare {
+                id: row.id.clone(), revision: row.revision, attempt: row.attempt.clone(),
+                count: row.pieces, bits: move bits
+            })
+        }
+    }
+    verified
+}
+
+priv fn revoke_partial(mut s: Scheduler, id: str, revision: u64, attempt: str) {
+    for i in 0..s.partial_shares.len() {
+        let current = s.partial_shares[i]
+        if current.id == id && current.revision == revision && current.attempt == attempt {
+            let _removed: Option<PartialShare> = try s.partial_shares.remove(i)
+            return
+        }
+    }
+}
+
+priv fn finish_partial(schedule: std.sync.Mutex<Scheduler>, id: str, revision: u64, attempt: str, done: std.sync.Atomic<bool>) {
+    schedule.with { mut s =>
+        done.store(true, .Release)
+        revoke_partial(mut s, id, revision, attempt)
+    }
+}
