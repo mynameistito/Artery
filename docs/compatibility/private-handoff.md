@@ -6,6 +6,20 @@ The tracker requires a single daemon `started`, then one `completed` with the or
 
 Build and run as described in [Private tracker transfers](../../benchmarks/README.md#private-tracker-transfers). Use the disposable Linux PID and network namespace with only loopback and fresh client profiles. Use `performance private-handoff BT DAEMON INTEROP QBIT TRANSMISSION` with the same absolute paths and namespace to run only these cases. Each `private,daemon-handoff,qbittorrent` row contains payload bytes, settled upload bytes and the destination SHA-256. The full `private-interop` invocation retains the existing cold daemon cases and standalone uploads.
 
+The opt-in `performance private-transmission-handoff BT DAEMON INTEROP QBIT TRANSMISSION`
+case uses two Transmission CLI 4.1.1 processes and one live Artery registration
+on a private v1 torrent.
+The UDP tracker and source referral use IPv4 loopback. Its receiver referral
+and TCP identity probe use `192.0.2.20` on the same isolated loopback device.
+Transmission runs TCP-only with DHT, PEX, local peer discovery and port
+forwarding disabled. The benchmark sends SIGINT to each client and requires
+both a clean exit and the appropriate stopped announce. A zero-left update
+can precede the explicit receiver completed event. The test requires that event
+along with both byte comparisons and both metainfo rechecks. A passing run
+emits a `private,daemon-handoff,transmission,v1` row with the same fields.
+See [ADR 0075](../adr/0075-private-transmission-handoff.md). The live
+Transmission trial awaits independent Linux verification.
+
 On 26 December 2026 the [isolated Debian 13 guest](ssh-gift.md) ran all three trials with qBittorrent-nox 5.1.4 and libtorrent 2.0.12. Each trial compared and rechecked two 1,680,021-byte files. The SHA-256 of every receiver copy was `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`.
 
 | Format | Receiver's first bytes left | Tracker and durable upload count | Secondary announces |

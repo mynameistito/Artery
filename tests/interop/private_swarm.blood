@@ -8,6 +8,7 @@ priv struct SwarmReport {
     scrapes: u64 = 0
     rejected: u64 = 0
     referred: u64 = 0
+    completion_events: u64 = 0
     completed: u64 = 0
     seed_stopped: u64 = 0
     client_stopped: u64 = 0
@@ -39,6 +40,10 @@ priv struct PrivateSwarm {
     first: SwarmCounts = SwarmCounts {}
     other: SwarmCounts = SwarmCounts {}
     report: SwarmReport = SwarmReport {}
+}
+
+priv fn swarm_seed_address(state: PrivateSwarm) -> u32 {
+    if state.alias { 0xc0000214 } else { 0x7f000001 }
 }
 
 @derive(Copy)
@@ -96,12 +101,12 @@ priv fn swarm_scrape(mut state: PrivateSwarm, data: [u8]) -> std.bytes.Bytes fai
 priv fn swarm_announce(mut state: PrivateSwarm, data: [u8]) -> std.bytes.Bytes fails { artery.Invalid } {
     if data.len() < 98 || data.len() > 1200 || std.bytes.load_u32_be(data, 8) != 1 { fail artery.Invalid {} }
     let wire = std.enc.hex_str(data[16..36])
-    let counts = swarm_counts(state, wire)?
     let event = std.bytes.load_u32_be(data, 80)
     let port = std.bytes.load_u16_be(data, 96)
     if port < 1024 || event > 3 { fail artery.Invalid {} }
     let left = std.bytes.load_u64_be(data, 64)
     if state.handoff.source != 0 { return handoff_announce(mut state, data, wire, event, port, left)? }
+    let counts = swarm_counts(state, wire)?
     let seed = port == state.seed
     if seed {
         if event == 3 { state.report.seed_stopped += 1 }
@@ -112,9 +117,12 @@ priv fn swarm_announce(mut state: PrivateSwarm, data: [u8]) -> std.bytes.Bytes f
     } else {
         if event == 3 { state.report.client_stopped += 1 }
         if event == 2 { state.report.started += 1 }
-        if event == 1 && left == 0 && !counts.finished {
-            counts.completed += 1
-            state.report.completed += 1
+        if event == 1 {
+            state.report.completion_events += 1
+            if left == 0 && counts.completed == 0 {
+                counts.completed += 1
+                state.report.completed += 1
+            }
         }
         counts.receiver = event != 3
         counts.finished = left == 0
@@ -125,7 +133,7 @@ priv fn swarm_announce(mut state: PrivateSwarm, data: [u8]) -> std.bytes.Bytes f
     reply.push_bytes(data[8..16])
     append_counts(mut reply, counts, false)
     if !seed && counts.seed && left > 0 && event != 3 && std.bytes.load_u32_be(data, 92) != 0 {
-        reply.push_u32_be(if state.alias { 0xc0000214 } else { 0x7f000001 })
+        reply.push_u32_be(swarm_seed_address(state))
         reply.push_u16_be(state.seed)
         state.report.referred += 1
     }
@@ -155,21 +163,24 @@ priv fn swarm_response(mut state: PrivateSwarm, mut tickets: Vec<TrackerTicket>,
 priv fn private_swarm(meta: str, dir: str, seed: str, mode: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let port = std.num.parse_u64(seed) ?? 0
     if port < 1024 || port > 65535 { fail artery.Invalid {} }
-    let source = if mode.starts_with("handoff:") { std.num.parse_u64(mode[8..mode.len()]) ?? 0 } else { 0 }
+    let alias = mode == "alias" || mode.starts_with("handoff-alias:")
+    let source = if mode.starts_with("handoff-alias:") { std.num.parse_u64(mode[14..mode.len()]) ?? 0 }
+        else if mode.starts_with("handoff:") { std.num.parse_u64(mode[8..mode.len()]) ?? 0 } else { 0 }
     if mode != "local" && mode != "alias" && (source < 1024 || source > 65535 || source == port) { fail artery.Invalid {} }
     let (t, tiers) = artery.load_with_trackers(meta)?
     if !t.restricted || tiers.len() != 1 || tiers[0].len() != 1 { fail artery.Invalid {} }
     if source != 0 && (t.length == 0 || t.length > std.u64.MAX / 2) { fail artery.Invalid {} }
     let address = artery.udp_tracker_endpoint(tiers[0][0])?
     if address != std.sys.SocketAddr.localhost(address.port()) || tiers[0][0] != "udp://127.0.0.1:${address.port()}/announce" { fail artery.Invalid {} }
-    if mode == "alias" {
+    if alias {
+        if source != 0 && (t.hashes.is_empty() || t.merkle.is_some()) { fail artery.Invalid {} }
         let local = std.sys.SocketAddr.parse_ip("192.0.2.20", 0) catch { std.Malformed { .. } => fail artery.Invalid {} }
         let proof = std.sys.bind_udp(local)?
         std.sys.Net.close_quiet(move proof)
     }
     let other = if !t.hashes.is_empty() && t.merkle is .Some(tree) { tree.digest[0..40].clone() } else { "" }
     if !other.is_empty() && other == std.enc.hex_str(t.hash) { fail artery.Invalid {} }
-    let state = PrivateSwarm { seed: port.to_u16(), alias: mode == "alias", primary: std.enc.hex_str(t.hash), secondary: move other,
+    let state = PrivateSwarm { seed: port.to_u16(), alias, primary: std.enc.hex_str(t.hash), secondary: move other,
         handoff: SwarmHandoff { source: source.to_u16(), size: t.length, padded: handoff_span(t.length, t.piece, t.merkle.is_some())? } }
     let fd = std.sys.bind_udp(address)?
     defer std.sys.Net.close_quiet(move fd)

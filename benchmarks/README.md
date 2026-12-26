@@ -55,6 +55,11 @@ Use the same namespace command and binaries, with `adaptive-interop` in place of
 
 Use the same namespace command as [independent queue seeding](#independent-queue-seeding), replacing `seed-interop` with `private-interop` and the outer timeout of 150 seconds with 490 seconds. Keep absolute paths and the isolated loopback routes. The suite starts with [live v1, v2 and hybrid handoffs](../docs/compatibility/private-handoff.md) between two qBittorrent processes through a single Artery daemon per trial. Select `private-handoff` with the same arguments to run only these three trials. Twelve additional cases cover daemon intake, dedicated daemon upload and standalone CLI upload for qBittorrent v1, hybrid and v2 and Transmission v1. Each receiver starts with an empty destination and a disposable profile. Transmission 4.1.1 uses [preferred_transports](https://github.com/transmission/transmission/blob/4.1.1/docs/Editing-Configuration-Files.md) to select TCP in this suite and uTP in the public one.
 
+Select `private-transmission-handoff` for the live v1 trial with Transmission
+CLI 4.1.1 at both ends. Select `private-transmission` for only the three
+Transmission v1 intake and cold upload cases. Both commands use the same
+five executable paths and namespace setup with the 150-second outer timeout.
+
 The fixture creates private metadata with a single approved UDP tracker on 127.0.0.1:49373. It advertises the registered complete seed only to requests for the same wire hash. There is no direct peer injection. Up to 32 connection IDs can be live for 120 seconds. The tracker stops after 256 datagrams, 75 seconds or a cooperative stop. It can answer a scrape of one or both known hashes. See [ADR 0036](../docs/adr/0036-private-interop.md).
 
 Each `testing` row identifies the direction from Artery's perspective, client and torrent format. A `private` row adds the source length, Artery's tracker byte counter and the destination SHA-256. A pass requires a referral, receiver completion and byte counters, exact file equality, a fresh `bt recheck`, and the corresponding Artery stop. Queue cases require the private job to be absent from the public queue. For qBittorrent the imported identities must match and the WebUI must report seeding. Final v2 padding can increase the sender's counter.
