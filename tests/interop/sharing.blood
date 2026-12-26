@@ -22,6 +22,40 @@ priv fn sharing_failure(reason: str) -> artery.Invalid needs { std.sys.Stdio } {
     artery.Invalid {}
 }
 
+priv fn await_share_refusal(fd: std.os.Fd) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if !choking_observe(fd, std.sys.Clock.now(), 2000000000)? { fail sharing_failure("Expected the sharing lane to process a complete greeting") }
+    let data = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(fd, mut data, 1)? != 0 { fail sharing_failure("Unexpected reply to an unknown torrent greeting") }
+}
+
+priv fn stop_with_partial_peers(mut service: std.sys.IoChild, root: str, port: u16, pass: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let held = Vec.new_linear<std.os.Fd>()
+    defer (move held).drain_with(|move fd| std.sys.Net.close_quiet(move fd))
+    let hello = choking_greeting(Vec.zeroed_u8(20), 0, false)?
+    for _ in 0..4u64 {
+        let fd = stalled_peer_socket(port)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, hello.view_range(0, 4))?
+        held.push_linear(move fd)
+    }
+    let probe = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move probe)
+    std.sys.Net.send(probe, hello)?
+    if choking_observe(probe, std.sys.Clock.now(), 500000000)? { fail sharing_failure("A fifth greeting was processed while all four sharing lanes were held") }
+    std.sys.Net.send(held.view_linear()[3], hello.view_range(4, 68))?
+    await_share_refusal(held.view_linear()[3])?
+    await_share_refusal(probe)?
+    let start = std.sys.Clock.now()
+    let bound: u64 = 5000000000
+    std.sys.write_text(std.path.join(root, "stop"), "")?
+    let spent = std.sys.Clock.now() - start
+    if spent >= bound || !(service.wait_within(bound - spent)? is .Some(.Code { code: 0 })) || std.sys.Clock.now() - start >= bound {
+        fail sharing_failure("Daemon shutdown with three open partial handshakes exceeded the bound or failed on pass $pass")
+    }
+    let elapsed = (std.sys.Clock.now() - start) / 1000000
+    std.sys.Stdio.write_out("Daemon stopped in ${elapsed}ms on pass $pass with three partial TCP handshakes held open.\n")?
+}
+
 priv fn active_tcp_senders(peers: Vec<artery.UploadPeer>, size: u64) -> u64 fails { artery.Invalid } {
     if peers.len() > 3 { fail artery.Invalid {} }
     let active: u64 = 0
@@ -97,15 +131,7 @@ priv fn share_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fai
             if !(blocked.wait_within(5000000000)? is .Some(.Code { code: 3 })) { fail sharing_failure("Expected a ratio refusal after restart") }
             if std.sys.Fs.lstat(std.path.join(dir, "blocked"))?.len != 0 { fail sharing_failure("Ratio refusal wrote payload") }
         }
-        let partial = stalled_peer_socket(port)?
-        defer std.sys.Net.close_quiet(move partial)
-        std.sys.Net.send(partial, [19, 66, 105, 116])?
-        std.sys.Clock.sleep(std.time.millis(300))
-        let stopping = std.sys.Clock.now()
-        std.sys.write_text(std.path.join(root, "stop"), "")?
-        if !(service.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail sharing_failure("Daemon shutdown with an open partial handshake failed on pass $pass") }
-        let elapsed = (std.sys.Clock.now() - stopping) / 1000000
-        std.sys.Stdio.write_out("Daemon stopped in ${elapsed}ms on pass $pass with a partial TCP handshake held open.\n")?
+        stop_with_partial_peers(mut service, root, port, pass)?
         let sent = artery.uploaded(root, id)?
         if sent != data.len() * 3 { fail sharing_failure("Saved $sent bytes on pass $pass, expected ${data.len() * 3}") }
         if artery.queue_uploads(root)?.is_some() || !artery.upload_peers(root, id)?.is_empty() { fail sharing_failure("Upload samples survived shutdown on pass $pass") }
