@@ -37,6 +37,13 @@ full resume hashes, and imports valid categories, tags, sequential selection
 and file ranks. It also imports first and last piece priority independently of
 sequential selection. SQLite must store the priority as integer 0 or 1.
 Rank 0 skips a file, 1–4 become normal, and 5–7 become high.
+Both SQLite and legacy fastresume imports preserve per-torrent static
+download and upload caps from 32,768 through 2,147,483,646 bytes per
+second. Absent fields and the libtorrent unlimited values (-1, 0 and
+2,147,483,647) leave that direction unlimited. A malformed or
+unrepresentable cap rejects the job. Caps are stored before the paused
+job is published.
+Inspect the imported rates with `bt queue ROOT job-limit ID`.
 Private torrents, incomplete magnet entries, malformed priority, invalid labels or ranks, and v2
 torrents without sufficient data to verify their piece layers are rejected.
 Source paths, renamed files, peer addresses, tracker settings, credentials,
