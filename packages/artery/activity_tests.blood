@@ -1,15 +1,30 @@
 namespace artery
 
-test "live download activity is cleared before a retry with the same revision" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("retry-live")?
+test "live activity attempt changes across runner retries with an unwritable sample path" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("retry-activity")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let path = dir.path()
-        let file = std.path.join(path, "live.json")
-        clear_download_activity(path)?
-        std.sys.Fs.write_atomic(file, "{\"revision\":7,\"verified_per_second\":10}")?
-        clear_download_activity(path)?
-        assert !std.sys.Fs.exists(file)?
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        std.sys.write_text(source, "payload")?
+        create(source, meta)?
+        let port = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.local_port(listener)?
+        }
+        queue_init(root)?
+        let id = enqueue(root, load(meta)?, "$port")?
+        queue_tick(root)?
+        let first = status(root, id)?
+        assert first.phase == "unavailable" || first.phase == "retrying"
+        assert first.attempt.len() == 24
+        std.sys.Fs.make_dir_all(std.path.join(folder(root, id)?, "live.json"))?
+        queue_tick(root)?
+        let second = status(root, id)?
+        assert second.phase == first.phase
+        assert second.revision == first.revision && second.attempt.len() == 24 && second.attempt != first.attempt
     }
 }
 
@@ -26,13 +41,17 @@ test "live peer inventory maps selected order to physical pieces and expires" {
     assert !view.peers[1].known && view.peers[1].advertised == 0
     assert view.bands[0].receiving == 1 && view.bands[1].selected == 0
     assert view.bands[2].available == 1 && view.bands[3].verified == 1
-    let row = Status { id: "", name: "", phase: "downloading", revision: 7, pieces: 4, verified: 2, bytes: 6144, total: 12288 }
+    let row = Status { id: "", name: "", phase: "downloading", attempt: root.clone(), revision: 7, pieces: 4, verified: 2, bytes: 6144, total: 12288 }
+    view.attempt = root.clone()
     assert valid_activity(view, row, root, 3000)
     assert !valid_activity(view, row, root, 6501) && !valid_activity(view, row, root, 2999)
     assert !valid_activity(view, row, "bbbbbbbbbbbbbbbbbbbbbbbb", 3200)
     row.revision = 8
     assert !valid_activity(view, row, root, 3200)
     row.revision = 7
+    row.attempt = "bbbbbbbbbbbbbbbbbbbbbbbb"
+    assert !valid_activity(view, row, root, 3200)
+    row.attempt = root.clone()
     view.bands[0].verified = 1
     assert !valid_activity(view, row, root, 3200)
 }
@@ -43,7 +62,8 @@ test "live inventory reports the filtered lane address" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.join("queue")?
         queue_init(root)?
-        start_activity(root)?
+        let ready = activity_lock(root)?
+        defer std.sys.close_quiet(move ready)
         let peers = allowed_peers(parse_filter("127.0.0.2/32")?, endpoints("127.0.0.2:51902,51901")?)
         let progress = std.sync.Mutex.new(Progress { pieces: [0] })
         defer { let _ = std.sync.Mutex.into_inner(move progress) }

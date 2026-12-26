@@ -19,6 +19,7 @@ pub struct PieceBand {
 
 @derive(std.Json)
 pub struct DownloadActivity {
+    pub attempt: str = ""
     pub run: str
     pub revision: u64
     pub sampled_ms: u64
@@ -99,25 +100,48 @@ priv fn start_activity(root: str) needs { std.sys.Fs, std.sys.Random } fails { I
     std.sys.Fs.write_atomic(std.path.join(root, "run-id"), std.enc.hex_str(random))?
 }
 
-priv fn clear_download_activity(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.remove(std.path.join(path, "live.json")) catch {
-        std.sys.IoError { kind: .NotFound, .. } => (),
-        _ => ?
+priv fn activity_lock(root: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteCreateNoFollow)?
+    errdefer std.sys.close_quiet(move fd)
+    // The queue lease serializes workers. Publish the identity before readiness.
+    start_activity(root)?
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    move fd
+}
+
+priv fn ready_run(root: str) -> Option<str> needs { std.sys.Fs } {
+    let run_file = std.path.join(root, "run-id")
+    let result: Option<str> = try {
+        let run = read_record(run_file)?
+        if run.len() != 24 || !std.enc.is_lower_hex(run) { fail Invalid {} }
+        let fd = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        let busy = false
+        // Concurrent readers can probe together without impersonating the worker.
+        std.sys.Fs.lock(fd, .SharedNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => busy = true,
+            _ => ?
+        }
+        if !busy || read_record(run_file)? != run { fail Invalid {} }
+        run
     }
+    result
 }
 
 priv fn sample_cursor(root: str, peers: Vec<std.sys.SocketAddr>, state: std.sync.Mutex<Progress>) -> SampleCursor needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
-    let run = read_record(std.path.join(root, "run-id"))?
+    let .Some(run) = ready_run(root) else { fail Invalid {} }
     let (order, bytes) = state.with { mut p => (p.order.clone(), p.bytes) }
     SampleCursor { run: move run, last: std.sys.Clock.now() / 1000000, bytes, order: move order, addresses: peers.clone() }
 }
 
-priv fn sample_download(path: str, revision: u64, state: std.sync.Mutex<Progress>, mut cursor: SampleCursor) needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+priv fn sample_download(path: str, record: Status, state: std.sync.Mutex<Progress>, mut cursor: SampleCursor) needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    if record.attempt.is_empty() { fail Invalid {} }
     let now = std.sys.Clock.now() / 1000000
     if now < cursor.last || now - cursor.last < 1000 { return }
     let (sample, sources) = state.with { mut p => (capture_inventory(p), p.pex_sources.clone()) }
     if !sources.is_empty() { cursor.addresses = move sources }
-    let view = summarize_inventory(sample, cursor, revision, now)?
+    let view = summarize_inventory(sample, cursor, record.revision, now)?
+    view.attempt = record.attempt.clone()
     view.piece_map = publish_live_pieces(path, sample, cursor) ?? ""
     cursor.last_map = view.piece_map.clone()
     cursor.last = now
@@ -128,7 +152,7 @@ priv fn sample_download(path: str, revision: u64, state: std.sync.Mutex<Progress
 }
 
 priv fn valid_activity(data: DownloadActivity, row: Status, run: str, now: u64) -> bool {
-    if data.run != run || run.len() != 24 || !std.enc.is_lower_hex(run) || data.revision != row.revision { return false }
+    if data.run != run || run.len() != 24 || !std.enc.is_lower_hex(run) || data.revision != row.revision || row.attempt.len() != 24 || !std.enc.is_lower_hex(row.attempt) || data.attempt != row.attempt { return false }
     if data.sampled_ms > now || now - data.sampled_ms > 3500 || data.bands.len() > 16 || data.peers.len() > 8 { return false }
     let first: u64 = 0
     let selected: u64 = 0
@@ -147,11 +171,11 @@ priv fn valid_activity(data: DownloadActivity, row: Status, run: str, now: u64) 
 
 pub fn download_activity(root: str, id: str) -> Option<DownloadActivity> needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let row = status(root, id)?
-    if row.phase != "downloading" || !running(root)? { return .None }
+    if row.phase != "downloading" { return .None }
     let path = folder(root, id)?
     let job = job_at(path)?
     if job.revision != row.revision || job.private_tracker.is_some() { return .None }
-    let run = read_record(std.path.join(root, "run-id"))?
+    let .Some(run) = ready_run(root) else { return .None }
     let file = std.path.join(path, "live.json")
     if !std.sys.Fs.exists(file)? { return .None }
     let text = read_record(file)?
