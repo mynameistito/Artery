@@ -76,4 +76,26 @@ retries recognized HTTP 409 piece hash errors within a ten-second ceiling.
 The deadline retains the last export error, and successful HTTP responses
 still go through metainfo validation.
 
-The three independent receiver transfers are pending guest verification.
+## Independent results
+
+On 26 December 2026 UTC the pinned qBittorrent receiver obtained the
+metadata at `2bdaaba` but stalled at zero of 33 pieces in all three cases.
+The v1 trace showed a new connection ID on the same UDP endpoint after
+the receiver closed its metadata stream. The single-session command had
+already exited. This motivated [one bounded reconnect](../adr/0098-utp-metadata-reconnect.md).
+
+Both `f4b3f50` and `97786e6` passed the three receiver cases on separate
+4-vCPU Debian 13 guests. Each case used a fresh IPv4 loopback namespace,
+qBittorrent-nox 5.1.4 with libtorrent 2.0.12.0 and uTP only. The export
+matched the original info dictionary and all 33 pieces arrived. The
+fixture compared every logical byte and ran `bt recheck`.
+
+| Topic | Info bytes | Payload bytes compared | qBittorrent downloaded bytes |
+| --- | ---: | ---: | ---: |
+| BTIH | 734 | 8,388,621 | 8,388,621 |
+| BTMH | 162 | 8,388,621 | 8,404,992 |
+| Hybrid | 851 | 8,388,621 | 8,388,621 |
+
+The v2 counter includes the rest of the final 16 KiB block. The comparison
+uses the declared file size. This covers the standalone opt-in command
+on IPv4 and leaves queue seeding policy unchanged.
