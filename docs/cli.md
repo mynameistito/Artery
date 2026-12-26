@@ -30,6 +30,14 @@ bt --queue /home/operator/private/jobs status FULL_JOB_ID --json
 
 Use `--json` for one JSON value on stdout. Errors go to stderr. A successful mutation records a request and the saved phase may lag until a runner applies it. List, status and stats omit configured peers and credentials. Keep credentials in private files. Supply public magnet links without credentials or private tracker tokens. Put `--` before a positional filename beginning with a dash, after all options.
 
+## Queue picker preferences
+
+`bt queue ROOT selection ID [rarest|sequential]` reads or sets the piece selection mode.
+
+`bt queue ROOT first-last-piece-priority ID [on|off]` reads or sets first/last-piece priority for an existing public job. Omit the value to query it. Both forms print the saved value as `on` or `off`. The default is `off`.
+
+This preference applies on the next download attempt and is independent of the selection mode.
+
 ## Outgoing network interface
 
 Put `--interface INDEX LOCAL_IP` before any other option. Use it on the metadata command and on the daemon separately. [Interface selection](protocol/interface-binding.md) constrains TCP and UDP, disallows host lookups and limits each process to one address family. A generated systemd service includes the prefix when provided.
