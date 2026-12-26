@@ -1,0 +1,144 @@
+namespace interop
+
+priv const INTERRUPTION_PIECE: u64 = 262144
+priv const INTERRUPTION_BYTES: u64 = 3 * INTERRUPTION_PIECE + 7
+priv const INTERRUPTION_OFFSET: u64 = INTERRUPTION_PIECE
+
+priv fn interruption_supported() -> bool {
+    std.os.windows() && std.os.host_arch_raw() == .Some(std.os.CpuArch.X86_64)
+}
+
+priv fn interruption_image() -> Vec<u8> {
+    let image = Vec.zeroed_u8(INTERRUPTION_BYTES)
+    image[0] = 1
+    image[INTERRUPTION_OFFSET] = 2
+    image[2 * INTERRUPTION_PIECE] = 3
+    image[INTERRUPTION_BYTES - 1] = 4
+    image
+}
+
+priv fn interruption_wait(path: str, signal: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..2500u64 {
+        let contents: Option<str> = try std.sys.Fs.read_text(path)
+        if contents is .Some(value) && value.lines().contains(signal) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, signal)
+}
+
+priv fn interruption_file(file: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let stat = std.sys.Fs.stat_fd(file)?
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.file_id().is_none() || stat.len != INTERRUPTION_BYTES { fail artery.Invalid {} }
+    stat
+}
+
+// The helper opens only a new, fixed leaf in a directory it creates exclusively.
+// All writes use that same handle, including after the parent moves the image.
+priv fn storage_interruption_writer(dir: str, cut: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if !interruption_supported() || (cut != "after-write" && cut != "after-stable") { fail artery.Invalid {} }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let file = std.sys.Fs.open(std.path.join(dir, "synthetic"), .ReadWriteCreateNew)?
+    defer std.sys.close_quiet(move file)
+    artery.store(file, 0, interruption_image())?
+    std.sys.Fs.sync(file, .Stable)?
+    let _ = interruption_file(file)?
+    std.sys.Stdio.write_out("image-ready\n")?
+    interruption_wait(std.path.join(dir, "overwrite"), "overwrite")?
+    let _ = interruption_file(file)?
+    artery.store(file, INTERRUPTION_OFFSET, Vec.zeroed_u8(INTERRUPTION_PIECE))?
+    if cut == "after-stable" { std.sys.Fs.sync(file, .Stable)? }
+    std.sys.Stdio.write_out("$cut\n")?
+    std.sys.Clock.sleep(std.time.millis(10000))
+    fail std.sys.io(.TimedOut, "waiting for writer termination")
+}
+
+priv fn interruption_no_checkpoint(root: str, job: str) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    if std.sys.Fs.exists(std.path.join(root, "fast-resume.key"))? ||
+        std.sys.Fs.exists(std.path.join(root, "fast-resume.key.pending"))? ||
+        std.sys.Fs.exists(std.path.join(job, "fast-resume"))? { fail artery.Invalid {} }
+}
+
+priv fn interruption_case(bt: str, daemon: str, dir: str, cut: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source")
+    let expected = interruption_image()
+    {
+        let file = std.sys.Fs.open(source, .CreateNew)?
+        defer std.sys.close_quiet(move file)
+        artery.store(file, 0, expected)?
+    }
+    let meta = std.path.join(dir, "test.torrent")
+    let root = std.path.join(dir, "queue")
+    artery.create(source, meta)?
+    artery.queue_init(root)?
+    // Reserve-mode admission requires local NTFS on Windows.
+    artery.set_storage_policy(root, "reserve", "$INTERRUPTION_BYTES")?
+    let cmd = std.sys.command(bt)
+    cmd.args = ["queue", root.clone(), "fast-resume-enable"]
+    std.sys.timeout(mut cmd, 10000000000)
+    if !(std.sys.Process.run_status(cmd)?.status is .Code { code: 3 }) { fail artery.Invalid {} }
+    let port = storage_port()?
+    let torrent = artery.load(meta)?
+    if torrent.count != 4 || artery.piece_size(torrent, 1)? != INTERRUPTION_PIECE { fail artery.Invalid {} }
+    let id = artery.enqueue(root, torrent, "$port")?
+    let job = std.path.join(root, id)
+    let payload = std.path.join(job, "payload")
+    interruption_no_checkpoint(root, job)?
+
+    let writer_dir = std.path.join(dir, "writer")
+    let writer_log = std.path.join(dir, "writer.log")
+    let original = {
+        let writer = storage_child(std.sys.Process.self_path()?, ["queue-storage-writer", writer_dir.clone(), cut.clone()], writer_log)?
+        defer std.sys.IoChild.abort(move writer)
+        interruption_wait(writer_log, "image-ready")?
+        let staged = std.path.join(writer_dir, "synthetic")
+        let before = std.sys.Fs.lstat(staged)?
+        if !(before.kind is .File) || before.nlink != 1 || before.file_id().is_none() { fail artery.Invalid {} }
+        std.sys.Fs.rename(staged, payload)?
+        let _ = storage_restart(daemon, root, id, "complete")?
+        let verified = std.sys.Fs.lstat(payload)?
+        if verified.file_id() != before.file_id() || !expected.view_of().eq(std.sys.Fs.read(payload)?) { fail artery.Invalid {} }
+        let trigger = std.sys.Fs.open(std.path.join(writer_dir, "overwrite"), .CreateNew)?
+        defer std.sys.close_quiet(move trigger)
+        std.sys.Fs.write_all(trigger, "overwrite\n")?
+        interruption_wait(writer_log, cut)?
+        if writer.wait_within(1000000)?.is_some() { fail artery.Invalid {} }
+        verified
+    }
+
+    {
+        let file = std.sys.Fs.open(payload, .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move file)
+        if interruption_file(file)?.file_id() != original.file_id() { fail artery.Invalid {} }
+        std.sys.Fs.set_times_fd(file, .Omit, .At { value: original.modified })?
+        let middle_end = INTERRUPTION_OFFSET + INTERRUPTION_PIECE
+        let damaged = artery.read_range(file, 0, INTERRUPTION_BYTES)?
+        if !damaged.view_range(0, INTERRUPTION_OFFSET).eq(expected.view_range(0, INTERRUPTION_OFFSET)) ||
+            !damaged.view_range(INTERRUPTION_OFFSET, middle_end).eq(Vec.zeroed_u8(INTERRUPTION_PIECE)) ||
+            !damaged.view_range(middle_end, INTERRUPTION_BYTES).eq(expected.view_range(middle_end, INTERRUPTION_BYTES)) { fail artery.Invalid {} }
+    }
+    if std.sys.Fs.lstat(payload)?.modified != original.modified { fail artery.Invalid {} }
+    interruption_no_checkpoint(root, job)?
+
+    let complete = artery.status(root, id)?
+    if complete.phase != "complete" || complete.revision != 1 || complete.bytes != INTERRUPTION_BYTES { fail artery.Invalid {} }
+    artery.control(root, id, "resume")?
+    let seed_log = std.path.join(dir, "seed.log")
+    let seed = storage_seed(bt, source, meta, port, seed_log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = storage_restart(daemon, root, id, "complete", complete.revision + 1)?
+    if !(seed.wait_within(2000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let sent = std.sys.Fs.read_text(seed_log) catch { std.Malformed { .. } => fail artery.Invalid {}, _ => ? }
+    if !sent.contains("Sent $INTERRUPTION_PIECE payload bytes (") ||
+        !expected.view_of().eq(std.sys.Fs.read(payload)?) { fail artery.Invalid {} }
+    interruption_no_checkpoint(root, job)?
+    std.sys.Stdio.write_out("$cut: retained ${INTERRUPTION_BYTES - INTERRUPTION_PIECE} bytes, refetched $INTERRUPTION_PIECE bytes, image matched\n")?
+}
+
+priv fn storage_interruption_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if !interruption_supported() { fail artery.Invalid {} }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    for cut in ["after-write", "after-stable"] {
+        interruption_case(bt, daemon, std.path.join(dir, cut), cut)?
+    }
+}
