@@ -1,0 +1,171 @@
+namespace performance
+
+priv struct PartialPrograms {
+    bt: str
+    interop: str
+    qbit: str
+}
+
+// The peer may only have the half-open interval [first, end).
+priv struct PartialSource {
+    dir: str
+    port: u64
+    web: u64
+    first: u64
+    end: u64
+}
+
+priv fn partial_map(raw: str, count: u64, peer: PartialSource) -> bool fails { Failure } {
+    if count > 513 || peer.first >= peer.end || peer.end > count || peer.end - peer.first == count {
+        fail rejection("Expected a nonempty partial piece range")
+    }
+    let states = std.json.decode<Vec<u64>>(raw) catch { std.json.Bad { .. } => fail rejection("Malformed qBittorrent piece map") }
+    if states.len() != count { return false }
+    for i in 0..count {
+        let expected: u64 = if i >= peer.first && i < peer.end { 2 } else { 0 }
+        if states[i] != expected { return false }
+    }
+    true
+}
+
+priv fn partial_settings(raw: str, port: u64) fails { Failure } {
+    let prefs = std.json.Cursor.new(raw)
+    for name in ["dht", "pex", "lsd", "upnp"] {
+        let enabled: Option<bool> = try { prefs.field(name)?.as_bool()? }
+        if enabled != .Some(false) { fail rejection("Expected $name disabled on port $port") }
+    }
+    if (prefs.u64_or("listen_port", 0) ?? 0) != port || (prefs.u64_or("bittorrent_protocol", 0) ?? 0) != 1 ||
+        (prefs.u64_or("encryption", 0) ?? 0) != 2 {
+        fail rejection("Expected plaintext TCP only on port $port")
+    }
+}
+
+priv fn partial_inventory(peer: PartialSource, t: artery.Torrent, deadline: u64, initial: bool) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let end = std.num.min(deadline, std.perf.now_ns() + DEADLINE_NS)
+    let state = "absent"
+    while std.perf.now_ns() < end {
+        let listing = run(qapi("torrents/info", [], peer.web), end)?
+        let row: Option<std.json.Cursor> = try std.json.Cursor.new(listing).index(0)
+        if row is .Some(value) {
+            let key = qbit_seed_key(value, t)?
+            state = value.str_or("state", "") ?? "unknown"
+            if state == "error" || state == "missingFiles" { fail rejection("External peer reported $state") }
+            let raw = run(qapi("torrents/pieceStates?hash=$key", [], peer.web), end)?
+            if (state == "stalledDL" || state == "downloading") && partial_map(raw, t.count, peer)? {
+                if initial {
+                    // Like the mixed trial, let the new session settle before connecting.
+                    // The first correct WebUI map can precede a usable peer listener.
+                    tick_before(end, 2_000_000_000)
+                    let check = run(qapi("torrents/pieceStates?hash=$key", [], peer.web), end)?
+                    if !partial_map(check, t.count, peer)? { fail rejection("Piece map changed during startup") }
+                }
+                let phase = if initial { "before" } else { "after" }
+                output("pieces,$phase,${peer.port},$key,${peer.first},${peer.end},${t.count},$state")?
+                return
+            }
+        }
+        if !initial { break }
+        tick_before(end, 100_000_000)
+    }
+    fail rejection("Unexpected piece map on port ${peer.port} in state $state")
+}
+
+priv fn partial_client(qbit: str, f: Fixture, t: artery.Torrent, peer: PartialSource, deadline: u64) -> std.sys.IoChild needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+    let cmd = qbit_command(qbit, peer.dir, peer.port, peer.web)?
+    cmd.timeout_ns = time_remaining(deadline, 100_000_000_000)?
+    cmd.stderr = .Inherit
+    let child = launch(cmd)?
+    errdefer std.sys.IoChild.abort(move child)
+    wait_listening(peer.web, "qBittorrent WebUI", "0100007F", deadline)?
+    let version = run(qapi("app/version", [], peer.web), deadline)?.trim()
+    let build = run(qapi("app/buildInfo", [], peer.web), deadline)?
+    let libtorrent = std.json.Cursor.new(build).str_or("libtorrent", "") ?? ""
+    if version != "v5.1.4" || libtorrent != "2.0.12.0" { fail rejection("Unexpected client version $version / $libtorrent") }
+    let settings = "json={\"bittorrent_protocol\":1,\"listen_port\":${peer.port},\"encryption\":2,\"dht\":false,\"pex\":false,\"lsd\":false,\"upnp\":false}"
+    let _ = run(qapi("app/setPreferences", ["--data", settings], peer.web), deadline)?
+    partial_settings(run(qapi("app/preferences", [], peer.web), deadline)?, peer.port)?
+    wait_listening(peer.port, "qBittorrent TCP", "0100007F", deadline)?
+    output("client,qbittorrent,$version,libtorrent,$libtorrent,tcp-only,127.0.0.1:${peer.port}")?
+    qbit_add(f, peer.dir, peer.web, deadline)?
+    partial_inventory(peer, t, deadline, true)?
+    move child
+}
+
+priv fn partial_stop(mut child: std.sys.IoChild, peer: PartialSource, deadline: u64) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let _ = run(qapi("app/shutdown", ["-X", "POST"], peer.web), deadline)?
+    if !(child.wait_within(time_remaining(deadline, 5_000_000_000)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("qBittorrent did not shut down cleanly on port ${peer.port}")
+    }
+}
+
+priv fn partial_payload_copy(f: Fixture, t: artery.Torrent, peer: PartialSource) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(peer.dir, 448)?
+    let data = std.sys.Fs.read(f.source)?
+    if t.count != 33 || t.piece != 262144 || data.len() != PAYLOAD_BYTES || t.length != data.len() {
+        fail rejection("Unexpected partial transfer fixture geometry")
+    }
+    for i in 0..t.count {
+        if i < peer.first || i >= peer.end {
+            let offset = i * t.piece
+            data[offset] = data[offset] ^ 1
+        }
+    }
+    std.sys.Fs.write("${peer.dir}/payload.bin", data)?
+}
+
+priv fn partial_payload_trial(bt: str, qbit: str, base: str, deadline: u64) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let f = create_fixture(base, .V2)?
+    let t = artery.load(f.torrent)?
+    let left = PartialSource { dir: "$base/left", port: PEER_PORT, web: WEB_PORT, first: 0, end: 16 }
+    let right = PartialSource { dir: "$base/right", port: PEER_PORT + 10, web: WEB_PORT + 10, first: 16, end: 33 }
+    partial_payload_copy(f, t, left)?
+    partial_payload_copy(f, t, right)?
+    let first = partial_client(qbit, f, t, left, deadline)?
+    defer first.abort()
+    let second = partial_client(qbit, f, t, right, deadline)?
+    defer second.abort()
+    let target = "$base/download.bin"
+    let peers = "127.0.0.1:${left.port},127.0.0.1:${right.port}"
+    let get = command(bt, ["get", f.torrent.clone(), target.clone(), peers])
+    get.timeout_ns = time_remaining(deadline, 60_000_000_000)?
+    let _ = run(get, deadline)?
+    check_copy(f, target)?
+    let _ = run(command(bt, ["recheck", f.torrent.clone(), target]), deadline)?
+    partial_inventory(left, t, deadline, false)?
+    partial_inventory(right, t, deadline, false)?
+    partial_stop(mut second, right, deadline)?
+    partial_stop(mut first, left, deadline)?
+    output("partial-v2,payload,$PAYLOAD_BYTES,${f.digest}")?
+}
+
+priv fn partial_proof_trial(programs: PartialPrograms, base: str, deadline: u64) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let peer = PartialSource { dir: "$base/source", port: PEER_PORT, web: WEB_PORT, first: 0, end: 512 }
+    let _ = run(command(programs.interop, ["partial-source", peer.dir.clone()]), deadline)?
+    let torrent = "${peer.dir}/partial.torrent"
+    let t = artery.load(torrent)?
+    if t.count != 513 || !t.hashes.is_empty() || t.merkle.is_none() { fail rejection("Expected 513 v2 pieces") }
+    let f = Fixture { source: "${peer.dir}/x", torrent, digest: artery.identifier(t) }
+    let client = partial_client(programs.qbit, f, t, peer, deadline)?
+    defer client.abort()
+    let _ = run(command(programs.interop, ["partial-proof", programs.bt.clone(), "$base/proof", "$PEER_PORT"]), deadline)?
+    let resolved = std.sys.Fs.read("$base/proof/resolved.torrent")?
+    if !resolved.view_of().eq(std.sys.Fs.read(f.torrent)?) {
+        fail rejection("Resolved metainfo differs from the original piece layer")
+    }
+    partial_inventory(peer, t, deadline, false)?
+    partial_stop(mut client, peer, deadline)?
+    output("partial-v2,proof,${t.count},${f.digest}")?
+}
+
+priv fn partial_v2(programs: PartialPrograms, kind: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    if !programs.bt.starts_with("/") || !programs.interop.starts_with("/") || !programs.qbit.starts_with("/") ||
+        (kind != "proof" && kind != "payload") {
+        fail rejection("Choose absolute paths for bt, interop and qbittorrent-nox and either proof or payload")
+    }
+    let deadline = std.perf.now_ns() + 100_000_000_000
+    verify_loopback(deadline)?
+    let temp = std.r#test.TempDir.with_prefix("artery-partial-v2")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    if kind == "proof" { partial_proof_trial(programs, temp.path(), deadline)? }
+    else { partial_payload_trial(programs.bt, programs.qbit, temp.path(), deadline)? }
+}
