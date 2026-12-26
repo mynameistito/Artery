@@ -9,7 +9,7 @@ arteryd --interface 1 127.0.0.1 queue jobs 2
 bt --interface 1 127.0.0.1 --queue /home/operator/jobs daemon service systemd /opt/artery/bt
 ```
 
-The application first opens and binds a TCP and a UDP socket. Invalid arguments exit with code 2. If the OS rejects the selection, startup exits with code 4. Each new outgoing socket gets its own interface check and source bind. A later failure follows the ordinary transfer error or queue retry path, with the same interface restriction. A partially written destination may remain after a failed transfer.
+At startup Artery binds both a TCP and a UDP socket. It requires the numeric source to belong to the selected interface, even where the kernel permits binding other local addresses. Invalid arguments exit with code 2. Startup validation failure exits with code 4. The CLI and daemon recheck the socket option and source ownership for new outbound sockets and before sending or receiving application data. A failed check revokes that socket. A later queue retry opens a fresh socket with the original binding. A partial destination may remain after a failed transfer.
 
 In this mode the resolver accepts numeric unicast addresses only. DNS names, multicast discovery, unspecified sources, scoped IPv6, link-local IPv6 and mapped IPv4 addresses are unsupported. Outgoing connections to a different address family are refused. Listening sockets for local services stay on loopback. On Windows the IPv4 index must fit in 24 bits. See [the socket policy](../adr/0027-interface-binding.md).
 
@@ -53,4 +53,10 @@ The daemon lease stayed held and verified bytes stayed at 262,144 during both ho
 
 A separate socket-level probe pinned already-open TCP and UDP sockets to loopback with `SO_BINDTOIFINDEX`. During removal, TCP accepted a one-byte write into the local socket while the peer read timed out. UDP returned `ENETUNREACH`. The same endpoints delivered data after restoration. A successful TCP write is therefore insufficient evidence of peer delivery.
 
-Artery checks the interface index and device name and asks the kernel to bind the source when it creates an outbound socket. It performs no continuous address-ownership check or established-socket revocation. The trial covered temporary loss of an IPv4 address on a device that stayed present. IPv6 address loss, adapter removal, index reuse, address migration between interfaces and established-socket behavior on Windows remain unverified.
+## Active sockets
+
+The earlier trial predates [ADR 0077](../adr/0077-interface-address-ownership.md). The current implementation requires the same Windows interface LUID and a preferred unicast address with a valid lifetime. On Linux it checks the interface name and a complete route netlink address dump for the same family, index and local endpoint. The dump accepts at most 64 datagrams of 32 KiB each. Each poll waits at most 10 ms. A result older than 640 ms is rejected. A system call waiting for a kernel lock can itself take longer.
+
+The daemon exempts only connections accepted by its designated loopback management listener. Uploads to peers accepted on a separate loopback listener require a fresh check of the selected source. The restriction applies at application I/O boundaries. It cannot retract a queued packet, interrupt a system call already in progress or detect every transient outage or instance of identifier reuse. Interface binding does not provide a machine-wide VPN kill switch.
+
+Live adapter removal, IPv6 address loss, index reuse, address migration between adapters and an established Windows connection losing its source still need controlled verification.
