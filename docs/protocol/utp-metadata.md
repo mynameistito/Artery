@@ -57,7 +57,10 @@ the watchdog has to kill a namespace. Save stdout and stderr outside it.
 Each format starts in a separate namespace. Each run
 requires PID 1, a single active loopback interface and empty IPv4 and IPv6
 main route tables. Each command gets a new qBittorrent process and private
-profile, and qBittorrent must report uTP-only traffic at the fixed peer port.
+profile. Before importing a torrent, the fixture sets the peer transport and
+port through the loopback WebUI and checks that `app/preferences` reports
+`bittorrent_protocol=2` and `listen_port=49371`. A missing or mismatched
+value stops the trial.
 The loopback WebUI manages the seed separately from the UDP peer endpoint.
 The synthetic torrent has no tracker and the magnet carries only the exact
 topics. Artery uses the explicit UDP endpoint for each peer session.
@@ -67,5 +70,8 @@ one for `utp-get`. The first reports the verified info dictionary size after
 a byte-for-byte comparison and identity check. The second reports the
 verified payload size after a byte-for-byte comparison and `bt recheck`.
 Both rows include the WebUI wire key and the exact topics, and each is
-emitted after qBittorrent exits successfully. Live independent-peer results
-are pending for all three formats.
+emitted after qBittorrent exits successfully.
+
+At `c692a07`, a disposable Debian 13 guest launched qBittorrent 5.1.4
+with libtorrent 2.0.12 for each format. The profile settings alone did
+not pass the combined transport and port check. No metadata was requested.
