@@ -1,0 +1,86 @@
+namespace artery
+
+priv layer RevokeDuringRead(root: str, id: str, readable: u64, polls: std.sync.Atomic<u64>): std.sys.Poll needs { std.sys.Poll, std.sys.Fs } {
+    fn wait(mut _poller: std.sys.Poller, mut _events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        assert (timeout ?? 0) > 0 && (timeout ?? 0) <= 100000000
+        let n = polls.fetch_add(1, .Relaxed)
+        if n < readable { return 1 }
+        assert n == readable
+        control(root, id, "pause") catch {
+            Invalid {} => fail std.sys.io(.Invalid, "pause during readable wait")
+            _ => ?
+        }
+        0
+    }
+    ..
+}
+
+priv fn read_until_queue_pause(seed: std.os.Fd, file: std.os.Fd, schedule: std.sync.Mutex<Scheduler>, target: ShareTarget, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, readable: u64, polls: std.sync.Atomic<u64>) needs { std.sys.Host } fails { std.sys.IoError } {
+    let ticket = UploadTicket {}
+    provide { PublicQueueUpload(schedule, target, policy.root.clone()), RevokeDuringRead(policy.root.clone(), target.id, readable, polls) } {
+        assert UploadAccess.active()
+        let revoked = try {
+            let _ = upload_blocks(seed, target.torrent, file, Negotiated { extended: false, fast: false }, policy, budget, mut ticket)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert revoked && !UploadAccess.active()
+    }
+    assert ticket.sent == 0
+}
+
+priv fn queue_read_pause(prefix: [u8], readable: u64) needs { std.sys.Host } fails { Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("queue-read-pause")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("queue")?
+    queue_init(root)?
+    let t = one_piece_torrent(b"data")?
+    let id = enqueue(root, t, "51420")?
+    let path = folder(root, id)?
+    let revision = job_at(path)?.revision
+    let source = std.path.join(path, "payload")
+    std.sys.write_text(source, "data")?
+    let file = std.sys.Fs.open(source, .Read)?
+    defer std.sys.close_quiet(move file)
+    let schedule = std.sync.Mutex.new(scheduler(1))
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    let budget = std.sync.Mutex.new(UploadBudget {})
+    defer { let _ = std.sync.Mutex.into_inner(move budget) }
+    let target = ShareTarget { id: id.clone(), revision, path: path.clone(), torrent: t, local: [], maximum: 64 }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move peer)
+    let seed = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move seed)
+    std.sys.Net.set_nonblocking(seed, true)?
+    if prefix.len() > 0 {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(prefix)
+        std.sys.Net.send(peer, bytes)?
+    }
+    let polls = std.sync.Atomic.new(0u64)
+    let policy = SharePolicy { root: root.clone(), path: path.clone(), revision }
+    read_until_queue_pause(seed, file, schedule, target, policy, budget, readable, polls)?
+    assert job_at(path)?.action == "pause"
+    assert polls.load(.Relaxed) == readable + 1
+    assert message(peer, target.torrent)?.view_of().eq([5, 128])
+}
+
+test "public queue TCP read observes a committed pause while the peer is silent" {
+    provide { std.sys.Host } { queue_read_pause([], 0)? }
+}
+
+test "public queue TCP read observes a committed pause in a partial header or body" {
+    provide { std.sys.Host } {
+        queue_read_pause([0, 0], 1)?
+        queue_read_pause([0, 0, 0, 5, 4, 0], 2)?
+    }
+}
+
+test "unqueued TCP seed accepts keepalive and clean EOF after serving a piece" {
+    provide { std.sys.Host } {
+        let upload = seed_after_peer_shutdown([0, 0, 0, 0])?
+        assert upload.is_some()
+        if upload is .Some(result) { assert result.bytes == 3 && !result.reset }
+    }
+}
