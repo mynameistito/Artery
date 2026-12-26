@@ -40,3 +40,66 @@ test "WebUI sequential toggle flips a pending public job and rejects invalid tar
         }
     }
 }
+
+test "WebUI file edges toggle is audited and reflected in sorted rows and sync" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-edges")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let meta = "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee"
+        let id = artery.enqueue(root, artery.parse(meta)?, "51411")?
+        let other = artery.enqueue(root, artery.parse(meta.replace("name1:x", "name1:y"))?, "51412")?
+        let removed = artery.enqueue(root, artery.parse(meta.replace("name1:x", "name1:z"))?, "51413")?
+        artery.control(root, id, "pause")?
+        artery.control(root, removed, "remove")?
+        let key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let host = "Host: 127.0.0.1:47809\r\n"
+        let headers = "${host}Authorization: Bearer $key\r\n"
+        let form = "${headers}Content-Type: application/x-www-form-urlencoded\r\n"
+        let route = "/api/v2/torrents/toggleFirstLastPiecePrio"
+        let sync = "/api/v2/sync/maindata"
+        for control in [false, true] {
+            let server = admin.Server { root: root.clone(), api: true, listener: true, control }
+            let config = Policy { port: 47809, key: key.clone(), server: move server, compat: true }
+            provide { Gateway(move config) } {
+                if !control {
+                    assert http.call(.Post, route, form, "hashes=$id").status == 403
+                    assert !artery.first_last_piece_priority(root, id)?
+                } else {
+                    assert http.call(.Post, route, host, "hashes=$id").status == 401
+                    for bad in ["", "hashes=all", "hashes=$removed", "hashes=$id%7C$other", "hashes=$id&hashes=$id", "hashes=$id&extra=true"] {
+                        assert http.call(.Post, route, form, bad).status == 400
+                    }
+                    let log = std.path.join(root, "audit")
+                    assert !std.sys.Fs.exists(log)?
+                    let original = http.call(.Get, "$sync?rid=0", headers)
+                    let initial = std.json.Cursor.new(original.body.as_bytes())
+                    assert !initial.field("torrents")?.field(id)?.field("f_l_piece_prio")?.as_bool()?
+                    let rid = initial.field("rid")?.as_u64()?
+                    let job = std.path.join(std.path.join(root, id), "job.json")
+                    let before = std.sys.Fs.read_text(job)?
+                    let response = http.call(.Post, route, form, "hashes=$id")
+                    assert response.status == 200 && response.body.is_empty()
+                    let changed = http.call(.Get, "$sync?rid=$rid", headers)
+                    let row = std.json.Cursor.new(changed.body.as_bytes()).field("torrents")?.field(id)?
+                    assert row.field("f_l_piece_prio")?.as_bool()? && !row.field("seq_dl")?.as_bool()?
+                    for reverse in [false, true] {
+                        let page = http.call(.Get, "/api/v2/torrents/info?sort=f_l_piece_prio&limit=1&reverse=$reverse", headers)
+                        let first = std.json.Cursor.new(page.body.as_bytes()).index(0)?
+                        assert first.field("hash")?.as_str()? == (if reverse { id } else { other })
+                        assert first.field("f_l_piece_prio")?.as_bool()? == reverse
+                    }
+                    assert http.call(.Post, route, form, "hashes=$id").status == 200
+                    assert !artery.first_last_piece_priority(root, id)? && !artery.first_last_piece_priority(root, other)?
+                    assert std.sys.Fs.read_text(job)? == before
+                    let entries = std.sys.Fs.list(log)?
+                    assert entries.len() == 2
+                    for entry in entries {
+                        assert std.sys.Fs.read_text(std.path.join(log, entry.name))?.contains("\"request\":\"toggle_file_edges\",\"id\":\"$id\"")
+                    }
+                }
+            }
+        }
+    }
+}
