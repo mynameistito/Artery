@@ -85,3 +85,33 @@ file untouched.
 For legacy backups, see the [`bt queue migrate` command](../../README.md#migrate-a-local-qbittorrent-backup).
 The [WSL2 compatibility run](../../docs/compatibility/qbittorrent-migration.md)
 covers both formats.
+
+## Use alternate caps in a UTC schedule
+
+With qBittorrent closed, copy its INI into a private local directory
+separate from the queue. Pass the UTC window you want Artery to use.
+
+```sh
+./artery-migrate ini-schedule-utc jobs offline/qBittorrent.conf sat,sun 22:00 06:00
+./bt queue jobs schedule
+```
+
+Use `daily` or a comma-separated list of `mon,tue,wed,thu,fri,sat,sun`.
+Times are UTC in `HH:MM`, with an inclusive start and exclusive end.
+Overnight windows belong to their start day. Success replaces the saved
+schedule. The static rates and upload ceiling retain their settings.
+
+The command reads both `Session\AlternativeGlobalDLSpeedLimit` and
+`Session\AlternativeGlobalUPSpeedLimit` under `[BitTorrent]` from the
+same UTF-8 copy of at most 1 MiB. Each cap must be an explicit decimal
+integer from 32 through 2,097,151 KiB/s. Missing, duplicate, ambiguous and
+unsupported cap values are refused before the schedule is written.
+Quoted multiline values and line continuations are also refused because
+they can obscure cap records. The source file stays untouched.
+
+qBittorrent saves its schedule times as Qt variants and evaluates them
+in local wall time with an inclusive end. Its saved days, times,
+scheduler enable flag and active rate mode are ignored by this command.
+Choose the UTC window yourself, including any day changes needed when
+crossing midnight. It stays fixed in UTC through local daylight-saving
+changes. [Decision and source references](../../docs/adr/0094-offline-qbittorrent-speed-schedule.md)
