@@ -2,7 +2,7 @@
 
 Artery can query an operator-controlled Torznab-compatible RSS endpoint using a
 local JSON configuration. A record authorizes one fixed endpoint. Search runs
-once against the named provider and uses the existing single-hop HTTP transport
+once against each explicitly selected provider and uses the single-hop HTTP transport
 and bounded feed XML parser. Results carry only BEP 9 magnet identities and
 display metadata. The configuration format accepts data records with a fixed
 schema.
@@ -57,6 +57,38 @@ Duplicate identities retain the first result in document order. The JSON
 response has a provider name and a results array. Each result has a title,
 an identity-only magnet, and optional size in bytes and seeder count.
 
+## Search multiple providers
+
+After adding each approved provider to the configuration, select two to four
+distinct names in the order you want them queried.
+
+```powershell
+bt search ./providers.json --providers=releases,archives 'public release' --json
+```
+
+Each selected provider receives the same query and its own configured
+categories. Artery validates the entire selection and query before connecting.
+It makes one request per selected provider in order, with up to 40 seconds
+of transport time across four providers. System DNS can extend the elapsed
+time. The per-provider limits bound aggregate RSS input to 1 MiB and output
+to at most 512 results, each with a title capped at 1,024 bytes before
+serialization.
+
+The JSON response has `providers` and `results` arrays. Each provider entry
+has a `provider` name, a `status` of `ok`, `request failed` or `invalid RSS`,
+and a `candidates` count before deduplication. An empty successful response
+has status `ok` and zero candidates. Exit status 7 indicates one or more
+provider failures, with results and status entries still emitted. Exit status
+0 indicates that all selected providers responded successfully.
+
+Each result entry has `providers` with the contributing names and `result`
+with the original result fields. The first matching row in selection and
+document order supplies its title, magnet and optional counts. A hybrid can
+connect matching v1 and v2 rows. If the resulting group contains different
+hashes for the same version, Artery omits the group. The text format also
+shows each provider's status and labels each result with its contributing
+names.
+
 Artery strips display names, trackers, web seeds and peer hints from magnets.
 It does not retrieve URLs mentioned in the response or queue any results. A
 magnet alone cannot establish whether the underlying torrent is public. To add
@@ -69,7 +101,9 @@ retrieved metainfo against the magnet and refuses private torrents.
 The Blood fixture starts an ephemeral IPv4 loopback listener and runs the
 CLI as a separate process. It checks request encoding and scope, both output
 formats, and refusal of redirects, oversized bodies, unsupported encodings,
-malformed RSS and a stalled response.
+malformed RSS and a stalled response. Multi-provider cases cover selection
+validation before I/O, ordered category requests, duplicate attribution,
+successful empty responses and partial results after HTTP or RSS failures.
 
 The fixture passed on Windows 11 x64 with both executables built in development
 mode using Blood 0.0.22.
