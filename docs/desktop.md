@@ -71,6 +71,10 @@ Open **Activity** after opening a queue. The newest events appear first, and up 
 
 **Queue bandwidth** has separate save actions for the download limit and the upload ceiling. Both use whole bytes per second. Enter 0 or a value from 32,768 through 1,099,511,627,776 without separators. The download limit applies on the next start or resume. The upload ceiling can take effect while the queue daemon is sharing. The daemon rechecks it on upload demand, with checks spaced at least 500 ms apart. A write already authorized may finish. Zero clears the extra ceiling. Stricter daemon, scheduled and per-transfer limits still apply. Preferences shows the saved settings and reports read or save failures. If the queue becomes unavailable, Preferences keeps your edits and retries the read before allowing a save. Both settings stay with the queue.
 
+Open **Preferences → Speed schedule** to view or edit the queue’s weekly alternate rates. Enter `daily` or comma-separated start days such as `mon,wed,fri`. Enter start and end times as `HH:MM` in UTC. The start is inclusive and the end is exclusive. An earlier end time continues into the next day. Equal times are invalid. For each rate, enter 0 for unlimited or 32768 through 1099511627776 bytes per second.
+
+Use Tab to move through the fields and Enter on **Save schedule** or **Disable schedule**. Escape returns to Preferences. Artery keeps drafts during read failures. If the saved schedule changes while you edit, use **Discard edits** to load the saved values before trying again. Restart the sharing daemon to load saved schedule changes. The queue upload ceiling and per-transfer caps still apply. See [queue bandwidth](protocol/bandwidth.md) for when downloads load the schedule.
+
 Preferences accepts one queue limit save at a time. Wait for it to finish before editing either limit, activating the other save, or leaving Preferences. Closing the window can interrupt a save that is still waiting for a refresh or for the worker to start. A write already in progress may finish. Reopen the queue to check the saved value.
 
 Preferences live in `Artery/desktop-preferences` under `%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS, and `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file contains display choices and notice preferences. On Windows x64, an [optional tray icon and silent completion notices](compatibility/tray.md) use separate settings, both disabled by default. Queue paths, torrent paths, peer addresses, transfer labels, search text and credentials are never saved in it. A missing file uses defaults. An unreadable file also uses defaults and reports the issue in Preferences. Saving replaces the file atomically, with the last save taking precedence when multiple windows use the same profile.
@@ -114,6 +118,8 @@ Run `frames --measure-transfers` without a queue path. The fixture renders the n
 ### Scaled transfer accessibility
 
 Run `frames --accessibility` to render a synthetic transfer at four effective scales. The fixture keeps the scene at 760 × 580 logical points and verifies the GPU readback dimensions. It checks the label filter controls, selects an assigned category by keyboard and verifies focus returns to the category button. It also checks the upload ceiling field and save button names, edits the field by pointer and keyboard, saves it with Tab and Enter, and reopens a temporary queue to verify the saved value.
+
+The same matrix opens a populated speed schedule from Preferences, checks the five field names and values, verifies that the fields and save and disable buttons fit, and checks that Escape returns focus to the schedule button.
 
 The same run checks the Pieces tab with 400,000 in-memory pieces. It checks semantic text for verification and availability, the jump to the final page, keyboard focus, compact layout, and the rendered change when observations become unknown.
 

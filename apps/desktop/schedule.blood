@@ -1,0 +1,185 @@
+namespace desktop
+
+@derive(Copy)
+priv enum ScheduleField { Days, Start, End, Download, Upload }
+
+priv struct ScheduleDraft {
+    base: Option<artery.SpeedSchedule> = .None
+    days: str = ""
+    start: str = ""
+    end: str = ""
+    download: str = "0"
+    upload: str = "0"
+}
+
+priv struct ScheduleEditor {
+    saved: Option<artery.SpeedSchedule> = .None
+    readable: bool = false
+    draft: Option<ScheduleDraft> = .None
+    note: str = ""
+}
+
+priv fn same_schedule(a: Option<artery.SpeedSchedule>, b: Option<artery.SpeedSchedule>) -> bool {
+    if a is .Some(left) && b is .Some(right) {
+        return left.days == right.days && left.start_minute == right.start_minute && left.end_minute == right.end_minute
+            && left.rates.download == right.rates.download && left.rates.upload == right.rates.upload
+    }
+    a.is_none() && b.is_none()
+}
+
+priv fn observe_schedule(mut editor: ScheduleEditor, read: Option<Option<artery.SpeedSchedule>>) {
+    editor.readable = read.is_some()
+    if read is .Some(saved) { editor.saved = saved }
+}
+
+priv fn clock_text(minute: u64) -> str {
+    let h = minute / 60
+    let m = minute % 60
+    let hour_pad = if h < 10 { "0" } else { "" }
+    let minute_pad = if m < 10 { "0" } else { "" }
+    "$hour_pad$h:$minute_pad$m"
+}
+
+priv fn schedule_form(saved: Option<artery.SpeedSchedule>) -> ScheduleDraft {
+    let .Some(rule) = saved else { return ScheduleDraft {} }
+    let days = ""
+    let names = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    for i in 0..names.len() {
+        if rule.days & (1u8 << i.to_u8()) == 0 { continue }
+        let separator = if days.is_empty() { "" } else { "," }
+        days = "$days$separator${names[i]}"
+    }
+    ScheduleDraft {
+        base: saved, days: if rule.days == 127 { "daily" } else { move days },
+        start: clock_text(rule.start_minute), end: clock_text(rule.end_minute),
+        download: "${rule.rates.download}", upload: "${rule.rates.upload}"
+    }
+}
+
+priv fn schedule_stale(editor: ScheduleEditor) -> bool {
+    editor.draft is .Some(draft) && !same_schedule(draft.base, editor.saved)
+}
+
+priv fn schedule_ready(s: State) -> bool {
+    s.screen == .Preferences && s.queue.opened && s.queue.read_error.is_empty()
+        && s.queue.schedule.readable && !busy(s)
+}
+
+priv fn edit_schedule(mut s: State, field: ScheduleField, move value: str) {
+    if s.screen != .Preferences || !s.queue.opened || s.active_work == .Some(.Schedule) { return }
+    let draft = std.mem.take(mut s.queue.schedule.draft) ?? schedule_form(s.queue.schedule.saved)
+    match field {
+        .Days => draft.days = move value
+        .Start => draft.start = move value
+        .End => draft.end = move value
+        .Download => draft.download = move value
+        .Upload => draft.upload = move value
+    }
+    s.queue.schedule.draft = .Some(move draft)
+    s.queue.schedule.note = ""
+}
+
+priv fn schedule_key() -> ui.Id { ui.key("app").child("schedule") }
+
+priv fn schedule_error(mut s: State, id: str, note: str, mut cmds: ui.Cmds<Msg>) {
+    s.queue.schedule.note = note.clone()
+    s.announcement = note.clone()
+    let group = if id == "start" || id == "end" { schedule_key().child("times") }
+        else if id == "download" || id == "upload" { schedule_key().child("rates") } else { schedule_key() }
+    cmds.focus(group.child(id).child("field"))
+}
+
+priv fn save_schedule(mut s: State, disable: bool, mut cmds: ui.Cmds<Msg>) {
+    if !schedule_ready(s) || schedule_stale(s.queue.schedule) { return }
+    let rule: Option<artery.SpeedSchedule> = .None
+    if disable {
+        if s.queue.schedule.saved.is_none() { return }
+    } else {
+        let .Some(draft) = s.queue.schedule.draft else { return }
+        // Use the shared parser for each input so validation can focus the field that needs attention.
+        let days = std.text.ascii_lower_str(draft.days.trim())
+        let start = draft.start.trim()
+        let end = draft.end.trim()
+        let parsed_days: Option<artery.SpeedSchedule> = try artery.speed_schedule(days, "00:00", "00:01", artery.JobRates {})
+        if parsed_days.is_none() {
+            schedule_error(mut s, "days", "Enter daily or unique day names such as mon,wed.", mut cmds)
+            return
+        }
+        let start_probe = if start == "00:00" { "00:01" } else { "00:00" }
+        let parsed_start: Option<artery.SpeedSchedule> = try artery.speed_schedule("daily", start, start_probe, artery.JobRates {})
+        if parsed_start.is_none() {
+            schedule_error(mut s, "start", "Enter a UTC start time from 00:00 to 23:59.", mut cmds)
+            return
+        }
+        let down: Option<u64> = try artery.rate_limit(draft.download.trim())
+        let .Some(download) = down else {
+            schedule_error(mut s, "download", "Enter 0 or a download rate from 32768 to 1099511627776.", mut cmds)
+            return
+        }
+        let up: Option<u64> = try artery.rate_limit(draft.upload.trim())
+        let .Some(upload) = up else {
+            schedule_error(mut s, "upload", "Enter 0 or an upload rate from 32768 to 1099511627776.", mut cmds)
+            return
+        }
+        rule = try artery.speed_schedule(days, start, end, artery.JobRates { download, upload })
+        if rule.is_none() {
+            schedule_error(mut s, "end", "Enter a UTC end time from 00:00 to 23:59, different from the start.", mut cmds)
+            return
+        }
+    }
+    submit(mut s, Request {
+        epoch: 0, kind: .Schedule, root: s.queue.root.clone(), schedule: rule,
+        previous_schedule: s.queue.schedule.saved
+    })
+    s.announcement = "Saving the queue schedule."
+}
+
+priv fn schedule_input(mut v: ui.View<Msg>, key: str, label: str, value: str, field: ScheduleField, ink: Ink) {
+    v.col(key, ui.Box { gap: 3.0 }) { mut v =>
+        v.text("label", label, ink.label)
+        v.field("field", label, value, ink.field) { move value => .EditSchedule(field, move value) }
+    }
+}
+
+priv fn draw_schedule(s: State, mut v: ui.View<Msg>, ink: Ink) {
+    let editor = s.queue.schedule
+    let form = editor.draft ?? schedule_form(editor.saved)
+    let ready = schedule_ready(s)
+    let stale = schedule_stale(editor)
+    v.scroll("schedule", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseSchedule)
+        v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("title", "Alternate speed schedule", .Fill, .Hug, ink.body)
+            v.button_styled("back", "Back to Preferences", ink.button, .CloseSchedule)
+        }
+        let note = if s.active_work == .Some(.Schedule) { "Saving the queue schedule…" } else { editor.note.clone() }
+        if !note.is_empty() && note != "Schedule disabled." { v.text_box("note", note, .Fill, .Hug, ink.label) }
+        if !editor.readable || !s.queue.read_error.is_empty() {
+            v.text("status", "Schedule unavailable. Artery will retry.", ink.label)
+        } else if editor.saved.is_some() {
+            if editor.draft.is_none() { v.text("status", "Schedule enabled.", ink.label) }
+            else {
+                let saved = schedule_form(editor.saved)
+                v.text_box("status", "Saved · ${saved.days} · ${saved.start}–${saved.end} UTC · ↓ ${saved.download} / ↑ ${saved.upload} bytes/s", .Fill, .Hug, ink.label)
+            }
+        } else { v.text("status", "Schedule disabled.", ink.label) }
+        if stale { v.text("stale", "Saved schedule changed. Discard edits to continue.", ink.label) }
+        schedule_input(mut v, "days", "Start days (daily or e.g. mon,wed)", form.days, .Days, ink)
+        v.row("times", ui.Box { gap: 8.0 }) { mut v =>
+            schedule_input(mut v, "start", "Start (HH:MM UTC)", form.start, .Start, ink)
+            schedule_input(mut v, "end", "End (HH:MM UTC)", form.end, .End, ink)
+        }
+        v.row("rates", ui.Box { gap: 8.0 }) { mut v =>
+            schedule_input(mut v, "download", "Download (bytes/s)", form.download, .Download, ink)
+            schedule_input(mut v, "upload", "Upload (bytes/s)", form.upload, .Upload, ink)
+        }
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            primary(mut v, "save", "Save schedule", ready && !stale && editor.draft.is_some(), ink, .SaveSchedule)
+            primary(mut v, "disable", "Disable schedule", ready && !stale && editor.saved.is_some(), ink, .DisableSchedule)
+            primary(mut v, "reset", "Discard edits", ready && editor.draft.is_some(), ink, .ResetSchedule)
+        }
+        v.text("overnight", "An earlier end time is on the next day.", ink.label)
+        v.text_box("rates-hint", "Use 0 for unlimited or 32768–1099511627776 bytes/s.", .Fill, .Hug, ink.label)
+        v.text_box("restart", "Restart the daemon to apply changes. The upload ceiling still applies.", .Fill, .Hug, ink.label)
+    }
+}
