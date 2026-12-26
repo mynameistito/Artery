@@ -61,3 +61,22 @@ for queries with little spare room.
 These observations used qBittorrent-nox 5.1.4 and libtorrent 2.0.12 in
 separate loopback-only namespaces on a shared Debian 13 guest with six
 online CPUs and 9,950 MiB RAM. A timeout fails the combined run.
+
+### Receiving with two IPv4 peers on one address
+
+At `b2b27c2`, the [disposable IPv4 profile](../adr/0117-ipv4-dht-receiver.md)
+allowed multiple connections per IP. The IPv6 profile kept its default.
+The receiver discovered the seed and saved an exact copy in all three
+trials, each with a new network namespace and profile.
+
+| Run | Loopback | Bytes compared | Reported receiver time |
+| --- | --- | ---: | ---: |
+| 1 | IPv4 | 8,388,621 | 5,445,926,959 ns |
+| 2 | IPv6 | 8,388,621 | 5,656,139,714 ns |
+| 3 | IPv4 | 8,388,621 | 5,386,296,973 ns |
+
+The shared ssh.gift guest ran Debian 13 x86-64 on KVM with an AMD EPYC
+9254, eight online CPUs and 9,950 MiB RAM. The receiver was
+qBittorrent-nox 5.1.4 with libtorrent 2.0.12. The IPv4 results apply to
+this setting. The reason earlier receivers did not connect remains
+unconfirmed. These timings describe loopback trials only.
