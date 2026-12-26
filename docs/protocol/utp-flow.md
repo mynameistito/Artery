@@ -96,6 +96,35 @@ reduced-credit trial also passed. Both files had SHA-256
 `aeda56c56a88cd07cd599ca313d65bcb7bb156302107970b844a3a8aa5ccec81`.
 The test covers a path that delivers IPv4 fragments.
 
+### Live IPv6 reduction to the minimum link MTU
+
+On 26 December 2026 the [Debian 13 x86-64 guest](../compatibility/ssh-gift.md)
+at `6ffd6e5` passed all 63 uTP tests. For the process run, follow the
+[namespace checks](#native-linux-mtu-reduction) above and confirm that
+`::1/128` is on `lo`. Use an `ip6` capture and a second one-packet
+trigger with this filter for UDP DATA with no extension header.
+
+```text
+ip6[6] = 17 and ip6[44:2] > 1052 and ip6[44:2] <= 1228 and ip6[48] = 1 and ip6[49] = 0
+```
+
+Start the unprivileged fixture with `ARTERY_UTP_IPV6=1` and
+`ARTERY_UTP_PATH_SHRINK=1`. On the first trigger run
+`ip link set dev lo mtu 1280` inside the same namespace. The 1,220-byte
+UDP payload triggered a change from 65,536 to 1,280. The relay forced
+a same-sequence v1 retry after promotion, a v2 probe loss and fallback,
+and a successful hybrid probe. The trace showed Linux restoring
+`IPV6_MTU_DISCOVER`. All three 700,013-byte copies matched the source
+and passed recheck. The capture recorded 9,101 packets, zero kernel
+drops and no packets with a Fragment header directly after the IPv6
+header.
+
+The 1,226-byte probe plus plain IPv6 and UDP headers fits within the
+[IPv6 minimum link MTU](https://www.rfc-editor.org/rfc/rfc8200.html#section-5)
+with six bytes to spare. The relay induced the loss. This run leaves
+fragment handling with additional headers and paths that drop fragments
+unverified.
+
 ### Initially small MTU
 
 In a disposable Linux network namespace with only loopback, lower the loopback MTU to 1,140 and set `ARTERY_UTP_REDUCED_MTU=1` for the fixture. This makes the 1,226-byte UDP candidate exceed the interface MTU after IPv4 and UDP headers. The relay checks that there is no padded datagram or promotion and verifies all three files.
