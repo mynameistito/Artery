@@ -5,6 +5,125 @@ priv fn deliver_utp_route(mut endpoint: UtpEndpoint, peer: std.sys.SocketAddr, k
     utp_route(mut endpoint, peer, header, utp_encode(header, b""))
 }
 
+test "queued uTP closes both routes if a send or a path probe loses its owner" {
+    provide { std.sys.Host, std.os.Libc, NativeUtpPathOptions } {
+        let current = std.sync.Shared.new_mutex(34u64)
+        defer std.sync.Shared.release_mutex(move current)
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let binding = network_binding("1", "127.0.0.1")?
+        provide { ObservedOwner(current) } {
+            let pin = verify_binding(binding)?
+            defer release_binding(move pin)
+            provide { InterfaceNetwork(pin) } {
+                for probe in [false, true] {
+                    let fd = std.sys.bind_udp(binding.source)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    let peer = binding.source.with_port(std.sys.Net.local_port(fd)?)
+                    let endpoint = std.sync.Mutex.new(UtpEndpoint { inboxes: [UtpInbox {}, UtpInbox {}] })
+                    defer { let _ = std.sync.Mutex.into_inner(move endpoint) }
+                    std.sync.Shared.with_mutex(current, { mut value => value = 0 })
+                    provide { SeedUtpWait(schedule, endpoint, 0) } {
+                        if probe {
+                            let sent: Option<bool> = try UtpWait.path_send(fd, peer, Vec.zeroed_u8(UTP_PATH_SIZE), false)
+                            assert sent.is_none()
+                        } else {
+                            let sent: Option<u64> = try UtpWait.send(fd, peer, b"x")
+                            assert sent.is_none()
+                        }
+                    }
+                    std.sync.Shared.with_mutex(current, { mut value => value = 34 })
+                    assert endpoint.with({ shared => shared.revoked && shared.closed && !shared.poisoned })
+                    provide { SeedUtpWait(schedule, endpoint, 1) } {
+                        let sent: Option<u64> = try UtpWait.send(fd, peer, b"y")
+                        assert sent.is_none()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn utp_wait_bound(pin: std.sync.Shared<std.sync.Mutex<NetworkPin>>, bound: bool) needs { std.sys.Clock } fails { Invalid } {
+    for _ in 0..300u64 {
+        if std.sync.Shared.with_mutex(pin, { mut p => !p.sockets.is_empty() }) == bound { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail Invalid {}
+}
+
+priv fn utp_test_revocation(idle: bool) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, UtpPathOptions, UtpWait } fails { std.sys.IoError, Invalid } {
+    let dir = std.r#test.TempDir.with_prefix("utp-rebind")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("queue")?
+    queue_init(root)?
+    let schedule = std.sync.Mutex.new(scheduler(1))
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}], sending: [Sending {}, Sending {}, Sending {}, Sending {}] })
+    defer { let _ = std.sync.Mutex.into_inner(move budget) }
+    let current = std.sync.Shared.new_mutex(34u64)
+    defer std.sync.Shared.release_mutex(move current)
+    let binding = network_binding("1", "127.0.0.1")?
+    let peer = std.sys.bind_udp(binding.source)?
+    defer std.sys.Net.close_quiet(move peer)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(peer, mut poll)?
+    provide { ObservedOwner(current) } {
+        let pin = verify_binding(binding)?
+        defer release_binding(move pin)
+        let (bound, address) = provide { InterfaceNetwork(pin) } {
+            let initial = std.sys.bind_udp(binding.source)?
+            errdefer std.sys.Net.close_quiet(move initial)
+            let addr = binding.source.with_port(std.sys.Net.local_port(initial)?)
+            let socket: Option<std.os.Fd> = .Some(move initial)
+            (move socket, addr)
+        }
+        let pending = std.sync.Mutex.new(move bound)
+        defer close_pending_udp(move pending)
+        let settings = Sharing { port: address.port(), utp: true }
+        std.sync.Shared.with_mutex(current, { mut owner => owner = 0 })
+        scope {
+            let seed = fork {
+                provide { InterfaceNetwork(pin) } {
+                    utp_share_listener(root, pending, settings, schedule, IpFilter.disabled(), budget)
+                }
+            }
+            let result: Option<()> = try {
+                if !idle { utp_emit(peer, address, UtpHeader { kind: UTP_SYN, id: 22, seq: 1, window: 8192 }, b"")? }
+                utp_wait_bound(pin, false)?
+                std.sync.Shared.with_mutex(current, { mut owner => owner = 35 })
+                let data = std.bytes.Bytes.new()
+                assert utp_recv(peer, mut poll, mut data, std.sys.Clock.now() + 400000000)?.is_none()
+                assert std.sync.Shared.with_mutex(pin, { mut p => p.sockets.is_empty() })
+                assert !schedule.with({ mut s => s.stopping })
+                if !idle {
+                    std.sync.Shared.with_mutex(current, { mut owner => owner = 34 })
+                    utp_wait_bound(pin, true)?
+                    let _ = utp_connect(peer, address, mut poll, 54)?
+                    assert !schedule.with({ mut s => s.stopping })
+                }
+            }
+            schedule.with { mut s => s.stopping = true }
+            assert std.tasks.Task.join_ok(move seed)
+            assert result.is_some()
+        }
+        assert std.sync.Shared.with_mutex(pin, { mut p => p.sockets.is_empty() })
+    }
+}
+
+test "queued uTP revokes a pinned listener and rebinds only to the original owner without stopping the queue" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, NativeUtpPathOptions, StandaloneUtpWait } {
+        utp_test_revocation(false)?
+    }
+}
+
+test "queued uTP revokes an idle pinned listener and exits during the outage" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, NativeUtpPathOptions, StandaloneUtpWait } {
+        utp_test_revocation(true)?
+    }
+}
+
 test "queued uTP admits disjoint connection pairs on the same tuple across ID wrap" {
     let endpoint = UtpEndpoint { inboxes: [UtpInbox {}, UtpInbox {}] }
     let peer = std.sys.SocketAddr.localhost(40001)
@@ -136,7 +255,7 @@ priv fn utp_test_quota_run(root: str, torrent: Torrent, capped: bool, restarted:
     let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
     let settings = Sharing { utp: true, ratio_milli: if capped { 1000 } else { 2000 } }
     scope {
-        let seed = fork { utp_share_group(root, listener, settings, schedule, IpFilter.disabled(), budget) }
+        let seed = fork { utp_share_group(root, listener, settings, schedule, IpFilter.disabled(), budget) == .Stopped }
         let result: Option<()> = try {
             if restarted { utp_test_restart_cap(address, torrent)? }
             else { utp_test_same_socket(address, torrent, capped)? }
