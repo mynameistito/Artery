@@ -135,6 +135,7 @@ Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.
 | events | Optional after integer | Up to 128 newer phase changes, cursor and reset flag. Refresh the queue when reset is true |
 | uploaded | id | Persisted upload bytes as an integer. Defaults to zero for jobs without a saved counter |
 | uploads | id | Up to four sampled incoming connections with `transport` set to `tcp` or `utp`, or an empty array |
+| adaptive_uploads | id | [Adaptive TCP counts](protocol/adaptive-diagnostics.md) for an active public job, including interested candidates, granted permits and the optimistic permit flag. Returns `null` when no current sample is available |
 | trackers | id | Redacted metadata tracker tiers and private flag |
 | tracker_status | id | For approved public tracker jobs, the revision, approval count and latest announce counters without addresses or URLs |
 | transport | id | Configured peer download transport |

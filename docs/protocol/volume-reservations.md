@@ -50,7 +50,9 @@ Windows releases the lock when its handle closes, including on process exit.
 For a public job, each reservation attempt emits one `reservation-wait`
 queue event when its first lock attempt reports contention. The job phase
 remains `checking` while it waits. Read the queue journal with a version of
-Artery that recognizes the new event.
+Artery that recognizes the new event. An older reader rejects the entire journal
+page if it contains this event. An older daemon starts a fresh activity
+history when it cannot read the previous journal.
 
 ### Windows process fixture
 
