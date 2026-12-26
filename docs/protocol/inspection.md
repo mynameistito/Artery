@@ -28,4 +28,4 @@ With `--compat` enabled, an authenticated `GET /api/v2/torrents/webseeds?hash=IN
 
 Artery inspects the [BEP 19 list](../adr/0133-web-seed-origins.md) in public metainfo at admission and saves distinct HTTP and HTTPS origins in `webseeds.json`. It drops credentials, IP literals, local names, paths, queries and fragments. Hostnames and nondefault ports remain visible. An older job without a saved record uses any origins available from its metainfo. A job with no usable origins returns `[]`. A malformed record fails the read.
 
-Use these values for inspection only. The request does not resolve the host or start a download.
+Internationalized domain suffixes supplied as ASCII labels such as `xn--p1ai` remain in that form. The inventory performs no Unicode conversion or registration checks. Use these values for inspection only. The request does not resolve the host or start a download.
