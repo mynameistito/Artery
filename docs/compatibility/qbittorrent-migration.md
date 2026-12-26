@@ -1,7 +1,7 @@
-# qBittorrent backup migration on WSL2
+# qBittorrent backup migration
 
 Use the [offline migration instructions](../../tools/migrate/README.md) for
-operator steps. This run used qBittorrent-nox 5.1.4 (`5.1.4-dmo1`) with
+operator steps. The original WSL2 run used qBittorrent-nox 5.1.4 (`5.1.4-dmo1`) with
 libtorrent 2.0.12.0, Ubuntu 26.04.1 LTS x86_64 and WSL2 kernel
 `6.18.58.1-microsoft-standard-WSL2`. The compiler was Blood 0.0.22
 (`#22a8a91f`), store `#97d9c993`, with Clang 21.1.8. The peer and Linux
@@ -76,7 +76,7 @@ launches qBittorrent and contacts its WebUI. The importer stays offline.
   loopback TCP. It checks the seeder's byte count, compares the received
   payload and runs another CLI recheck.
 
-## Results
+## Original five-torrent results
 
 Two consecutive runs completed in separate namespaces. In each run, both
 imports reported `{"added":5,"existing":0,"rejected":0}` and their repeats
@@ -105,4 +105,34 @@ resume file digests vary with profile paths and timestamps.
 
 The real-client run covers one qBittorrent build, schema v8 and trackerless
 v1, hybrid and v2-only torrents. Schema v10 is covered by Blood-generated
-database tests. Magnet-only backups remain unverified against a real client.
+database tests.
+
+## Magnet-only records on a disposable Linux host
+
+At `6f15399` the [isolated Debian 13 guest](ssh-gift.md) ran the same
+qBittorrent 5.1.4 and libtorrent 2.0.12 with Blood 0.0.22. Two separate
+trials added an unresolved magnet to each of the five-torrent profiles.
+qBittorrent reported `metaDL` for all four magnet submissions before
+shutdown. No peers or trackers supplied the missing metadata.
+
+Use the build commands above, a fresh private directory owned by the
+unprivileged runner for each trial, and the guest guide's resolver and
+peer-library setup. Run from the unprivileged account.
+
+```sh
+trial=$(mktemp -d "$out/magnet.XXXXXXXX")
+timeout 180s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
+  "$out/verify" "$out/bt" "$out/artery-migrate" "$qbit" "$trial" --magnet-only
+```
+
+| Format | First import | Repeat import | Unresolved magnet |
+| --- | --- | --- | --- |
+| Legacy | 5 added | 5 existing | The importer skipped the resume-only file. |
+| SQLite v8 | 5 added, 1 rejected | 5 existing, 1 rejected | The importer rejected the row without metainfo. |
+
+Neither queue gained a magnet job. Repeating the import preserved the
+queue contents, source payloads and the sentinel in the magnet save
+directory. The partial job again reused 262,144 valid bytes and fetched
+the last seven bytes over loopback. This verifies safe handling of
+unresolved magnets during offline import. Metadata retrieval is outside
+the importer.
