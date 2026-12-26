@@ -1,0 +1,77 @@
+namespace interop
+
+priv fn multicast_seed_started(root: str, after: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    for _ in 0..400u64 {
+        let page = artery.queue_events(root, after)?
+        for event in page.events {
+            if event.phase == "started" { return }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, "daemon seed startup")
+}
+
+priv fn daemon_multicast_seed(bt: str, daemon: str, dir: str, family: str, interface: str, membership: str, group: str) -> () needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let root = std.path.join(dir, "seed-$family")
+    let source = std.path.join(dir, "payload.bin")
+    let meta = std.path.join(dir, "hybrid.torrent")
+    let output = std.path.join(dir, "daemon-copy-$family")
+    artery.queue_init(root)?
+    let id = artery.enqueue_local(root, artery.load(meta)?, interface)?
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    let data = std.sys.Fs.read(source)?
+    std.sys.Fs.write_atomic(payload, data)?
+
+    let receiver = storage_child(bt, ["local-get", meta.clone(), output.clone(), interface.clone()], std.path.join(dir, "daemon-reader-$family.log"))?
+    defer std.sys.IoChild.abort(move receiver)
+    group_ready(membership, group)?
+    let ipv6 = family == "6"
+    let port = sharing_port(ipv6)?
+    {
+        let ordinary = if ipv6 { "[::1]:$port" } else { "127.0.0.1:$port" }
+        let cursor = artery.queue_events(root, 0)?.cursor
+        let runner = storage_child(daemon, ["queue", root.clone(), "1", ordinary], std.path.join(dir, "seed-off-$family.log"))?
+        defer std.sys.IoChild.abort(move runner)
+        multicast_seed_started(root, cursor)?
+        storage_phase(root, id, "complete")?
+        if runner.wait_within(500000000)?.is_some() || std.sys.Fs.exists(output)? { fail artery.Invalid {} }
+        group_ready(membership, group)?
+        private_stop(mut runner, root)?
+    }
+    let bind = local_address(ipv6, port)?.text()
+    let runner = storage_child(daemon, ["queue", root.clone(), "1", bind, "--local-seeds"], std.path.join(dir, "seed-on-$family.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    if !(receiver.wait_within(10000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    source_matches(output, source)?
+    private_stop(mut runner, root)?
+    local_group_gone(membership, group)?
+    std.sys.Stdio.write_out("IPv$family daemon multicast opt-in published a completed queue seed. Matched ${data.len()} bytes.\n")?
+}
+
+priv fn multicast_seed_fixture(bt: str, daemon: str, dir: str) -> () needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    check_isolation()?
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "payload.bin")
+    let meta = std.path.join(dir, "hybrid.torrent")
+    let data = std.buf.filled<u8>(540013, 0u8)
+    for i in 0..data.len() { data[i] = ((i * 97 + i / 65536) % 251).to_u8() }
+    std.sys.Fs.write_atomic(source, data.view_of())?
+    let _ = storage_command(bt, ["create-hybrid", source, meta])?
+    daemon_multicast_seed(bt, daemon, dir, "4", "127.0.0.1", "/proc/net/igmp", "8f98c0ef")?
+    daemon_multicast_seed(bt, daemon, dir, "6", "::1%1", "/proc/net/igmp6", "ff1500000000000000000000efc0988f")?
+}
+
+pub fn multicast_seed_entry() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("multicast-seeds BT DAEMON NEW_DIRECTORY (isolated Linux network namespace only)")
+        return 2
+    }
+    try {
+        multicast_seed_fixture(args[0], args[1], args[2])?
+        0
+    } catch {
+        artery.Invalid {} => { std.sys.Stdio.eprintln("Daemon multicast seed fixture failed"); 3 },
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 4 },
+    }
+}

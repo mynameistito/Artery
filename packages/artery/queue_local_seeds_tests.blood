@@ -1,0 +1,109 @@
+namespace artery
+
+test "local seed publication requires explicit compatible listener and job routes" {
+    let filter = IpFilter.disabled()
+    let address = endpoint("127.0.0.1:51223")?
+    assert !share_binding("127.0.0.1:51223")?.local_seeds
+    for value in ["51223", "0.0.0.0:51223", "239.192.152.143:51223", "[::1]:51223", "[::1%0]:51223"] {
+        assert (try share_binding(value, true)).is_err()
+    }
+    let settings = share_binding("127.0.0.1:51223", true)?
+    assert (try share_address(settings, parse_filter("127.0.0.1")?)).is_err()
+    assert (try share_address(Sharing { port: 51223, local_seeds: true }, filter)).is_err()
+    let job = Job { id: "seed", peers: "local=127.0.0.1", action: "resume", revision: 1 }
+    assert local_seed_route(job, address)?
+    assert !local_seed_route(job, endpoint("192.168.1.1:51223")?)?
+    job.peers = "local=::1%1"
+    assert local_seed_route(job, endpoint("[::1%1]:51223")?)?
+    assert !local_seed_route(job, endpoint("[::1%2]:51223")?)?
+    for route in ["", "127.0.0.1:51223", "dht=127.0.0.1:51223", "proxy=127.0.0.1:51223"] {
+        job.peers = route.clone()
+        assert !local_seed_route(job, address)?
+    }
+    job.peers = "local=127.0.0.1"
+    job.private_tracker = .Some("http://127.0.0.1:51224/announce")
+    assert !local_seed_route(job, address)?
+    job.private_tracker = .None
+    job.action = "pause"
+    assert !local_seed_route(job, address)?
+    job.action = "remove"
+    assert !local_seed_route(job, address)?
+}
+
+priv layer LocalSeedTestSocket(root: str, pause: str): LocalSeedSocket needs { std.sys.Net, std.sys.Fs } {
+    fn open(address: std.sys.SocketAddr) -> std.os.Fd fails { Invalid, std.sys.IoError } {
+        if !pause.is_empty() { control(root, pause, "pause")? }
+        std.sys.Net.socket(address.family(), .Datagram)?
+    }
+}
+
+priv shareable service LocalSeedPackets {
+    fn count() -> u64
+    fn record()
+}
+
+priv layer LocalSeedPackets.Counter(): LocalSeedPackets {
+    let sends: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn count() -> u64 { sends.load(.Relaxed) }
+    fn record() { let _ = sends.fetch_add(1, .Relaxed) }
+}
+
+priv layer LocalSeedTestNet(t: Torrent): std.sys.Net needs { std.sys.Net, LocalSeedPackets } {
+    fn send_to(_fd: std.os.Fd, address: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        assert address.text() == "239.192.152.143:6771"
+        let message = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "local notice") }
+        let port = announced_port(t, message, false) catch { Invalid {} => fail std.sys.io(.Invalid, "local notice") }
+        assert port == 51223
+        LocalSeedPackets.record()
+        bytes.len()
+    }
+    ..
+}
+
+test "local seed publication sends only a current verified share" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queue-local-seed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        let source = dir.join("source")?
+        let meta = dir.join("meta")?
+        queue_init(root)?
+        std.sys.write_text(source, "local seed")?
+        create_v2(source, meta, true)?
+        let t = load(meta)?
+        let id = enqueue_local(root, t, "127.0.0.1")?
+        let payload = std.path.join(folder(root, id)?, "payload")
+        std.sys.write_text(payload, "local seed")?
+        queue_tick(root)?
+        let record = find_share(root, id)?
+        let state = queue_scheduler(root, 1)
+        restore_shares(root, mut state)?
+        let schedule = std.sync.Mutex.new(move state)
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let settings = share_binding("127.0.0.1:51223", true)?
+        let address = share_address(settings, IpFilter.disabled())?
+        let stopping = std.sync.Atomic.new<bool>(false)
+        provide { std.sys.Clock.Fixed, LocalSeedPackets.Counter(), LocalSeedTestNet(t), LocalSeedTestSocket(root, "") } {
+            publish_local_seed(root, record, settings, address, schedule, stopping)?
+            assert LocalSeedPackets.count() == 1
+            settings.local_seeds = false
+            let off: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
+            assert off.is_none()
+            settings.local_seeds = true
+            std.sys.write_text(payload, "wrong seed")?
+            let corrupt: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
+            assert corrupt.is_none()
+            std.sys.write_text(payload, "local seed")?
+            stopping.store(true, .Release)
+            let retired: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
+            assert retired.is_none()
+            stopping.store(false, .Release)
+            provide { LocalSeedTestSocket(root, id) } {
+                let paused: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
+                assert paused.is_none()
+            }
+            assert job_at(folder(root, id)?)?.action == "pause"
+            assert LocalSeedPackets.count() == 1
+        }
+    }
+}

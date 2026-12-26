@@ -1,0 +1,147 @@
+namespace artery
+
+priv const LOCAL_SEED_INTERVAL: u64 = 60000000000
+priv const LOCAL_SEED_VERIFY_TIME: u64 = 20000000000
+
+priv shareable service LocalSeedSocket {
+    fn open(address: std.sys.SocketAddr) -> std.os.Fd from {} fails { Invalid, std.sys.IoError }
+}
+
+priv layer LocalSeedSocket.Native: LocalSeedSocket needs { std.sys.Net, std.os.Libc } {
+    fn open(address: std.sys.SocketAddr) -> std.os.Fd fails { Invalid, std.sys.IoError } {
+        local_seed_socket(address)?
+    }
+}
+
+priv fn local_seed_route(job: Job, address: std.sys.SocketAddr) -> bool fails { Invalid } {
+    if job.private_tracker.is_some() || job.tracker_approvals.is_some() || job.transport != "tcp" ||
+        (job.action != "resume" && job.action != "recheck") { return false }
+    let .Some(local) = queued_local(job.peers)? else { return false }
+    local_sender(local)? == local_sender(address)?
+}
+
+priv fn local_seed_socket(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.bind_udp(local_sender(address)?)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    if std.sys.Net.native_fd(fd).is_none() { fail Invalid {} }
+    let windows = std.os.target() is .Windows
+    // The multicast interface option takes a network-order IPv4 address or a host-order IPv6 index.
+    let options: (i32, i32, i32) = match address {
+        .V4 { ip, .. } => (0, if windows { 9 } else { 32 }, std.os.htonl(ip.bits()).to_i32()),
+        .V6 { scope_id, .. } => (41, if windows { 9 } else { 17 }, scope_id.to_i32()),
+    }
+    let (level, option, value) = options
+    std.os.set_option(fd, level, option, value) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "local seed multicast interface")
+    }
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+priv struct LocalSeedImage {
+    revision: u64
+    payload: std.sys.Stat
+    metadata: std.sys.Stat
+}
+
+priv fn local_seed_active(schedule: std.sync.Mutex<Scheduler>, stopping: std.sync.Atomic<bool>, wire: str, id: str) -> bool {
+    !stopping.load(.Acquire) && schedule.with({ mut s => !s.stopping && s.shares.get_cloned(wire) == .Some(id.clone()) })
+}
+
+priv fn check_local_seed_current(root: str, path: str, t: Torrent, image: LocalSeedImage, sharing: Sharing, address: std.sys.SocketAddr) -> () needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if !sharing.local_seeds || std.sys.Fs.exists(std.path.join(root, "stop"))? ||
+        share_address(sharing, queue_filter(root)?)? != address { fail Invalid {} }
+    let id = identifier(t)
+    let job = job_at(path)?
+    let record = find_share(root, id)?
+    if t.restricted || job.id != id || job.revision != image.revision || record.revision != image.revision ||
+        record.total != payload_size(t) || record.pieces != t.count || !local_seed_route(job, address)? ||
+        std.sys.Fs.lstat(std.path.join(path, "payload"))? != image.payload ||
+        std.sys.Fs.lstat(std.path.join(path, "meta.torrent"))? != image.metadata { fail Invalid {} }
+    let (_, charged) = upload_counters(path)?
+    if allowance(record.total, sharing.ratio_milli, charged) == 0 { fail Invalid {} }
+}
+
+priv fn verify_local_seed(root: str, path: str, revision: u64, t: Torrent, file: std.os.Fd, stopping: std.sync.Atomic<bool>) -> () needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    for i in 0..t.count {
+        if stopping.load(.Acquire) || std.sys.Clock.now() - start >= LOCAL_SEED_VERIFY_TIME ||
+            interrupted(root, path, revision)? { fail Invalid {} }
+        let data = read_range(file, i * t.piece, piece_size(t, i)?)?
+        verify(t, i, data)?
+    }
+    if std.sys.Clock.now() - start >= LOCAL_SEED_VERIFY_TIME { fail Invalid {} }
+}
+
+priv fn publish_local_seed(root: str, record: Status, sharing: Sharing, address: std.sys.SocketAddr, schedule: std.sync.Mutex<Scheduler>, stopping: std.sync.Atomic<bool>) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Net, LocalSeedSocket } fails { Invalid, std.sys.IoError } {
+    if !sharing.local_seeds || stopping.load(.Acquire) { fail Invalid {} }
+    let path = folder(root, record.id)?
+    let job = job_at(path)?
+    if job.id != record.id || job.revision != record.revision || !local_seed_route(job, address)? { fail Invalid {} }
+    let metadata = std.sys.Fs.lstat(std.path.join(path, "meta.torrent"))?
+    if !(metadata.kind is .File) || metadata.nlink != 1 { fail Invalid {} }
+    let t = load_queue_torrent(path, job)?
+    if sharing.adaptive && t.hashes.is_empty() { fail Invalid {} }
+    let wire = std.enc.hex_str(t.hash)
+    let message = local_message(t, address.port(), address.is_v6())?
+    if !local_seed_active(schedule, stopping, wire, record.id) { fail Invalid {} }
+    let file = share_file(path, t)?
+    defer std.sys.close_quiet(move file)
+    let image = LocalSeedImage { revision: job.revision, payload: std.sys.Fs.stat_fd(file)?, metadata }
+    if image.payload.nlink != 1 || image.payload.len != t.length { fail Invalid {} }
+    check_local_seed_current(root, path, t, image, sharing, address)?
+    verify_local_seed(root, path, image.revision, t, file, stopping)?
+    let fd = LocalSeedSocket.open(address)?
+    defer std.sys.Net.close_quiet(move fd)
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    check_queue_topics(root, wire, "")?
+    check_local_seed_current(root, path, t, image, sharing, address)?
+    if !local_seed_active(schedule, stopping, wire, record.id) { fail Invalid {} }
+    send_local_notice(fd, address, message)?
+}
+
+priv fn next_local_seed(root: str, address: std.sys.SocketAddr, after: str, adaptive: bool, stopping: std.sync.Atomic<bool>) -> Option<Status> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    for record in queue_list(root)? {
+        if stopping.load(.Acquire) || std.sys.Fs.exists(std.path.join(root, "stop"))? { return .None }
+        if !(record.id.cmp(after) is .Greater) || record.phase != "complete" || (adaptive && record.id.len() != 40) { continue }
+        let eligible: Option<bool> = try {
+            let job = job_at(folder(root, record.id)?)?
+            job.id == record.id && job.revision == record.revision && local_seed_route(job, address)?
+        }
+        if eligible ?? false { return .Some(record.clone()) }
+    }
+    .None
+}
+
+priv fn run_local_seeds(root: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, ready: std.sync.Atomic<bool>, stopping: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, LocalSeedSocket, std.tasks.Tasks } {
+    let after = ""
+    let next: u64 = 0
+    let last: u64 = 0
+    while !stopping.load(.Acquire) && !schedule.with({ mut s => s.stopping }) {
+        let now = std.sys.Clock.now()
+        if now >= next && ready.load(.Acquire) {
+            let selected: Option<(std.sys.SocketAddr, Option<Status>)> = try {
+                let address = share_address(sharing, queue_filter(root)?)?
+                (address, next_local_seed(root, address, after, sharing.adaptive, stopping)?)
+            }
+            next = now + std.num.min(5000000000, std.u64.MAX - now)
+            if selected is .Some((address, candidate)) {
+                if candidate is .Some(record) {
+                    let _attempted: Option<()> = try publish_local_seed(root, record, sharing, address, schedule, stopping)
+                    after = record.id.clone()
+                    last = std.sys.Clock.now()
+                    next = last + std.num.min(LOCAL_SEED_INTERVAL, std.u64.MAX - last)
+                } else if !after.is_empty() {
+                    after = ""
+                    next = last + std.num.min(LOCAL_PERIOD, std.u64.MAX - last)
+                }
+            }
+        }
+        std.tasks.sleep(std.time.millis(200)) catch { std.tasks.Cancelled {} => return }
+    }
+}
+
+priv fn local_seed_publication(root: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, ready: std.sync.Atomic<bool>, stopping: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, std.tasks.Tasks } {
+    provide { LocalSeedSocket.Native } { run_local_seeds(root, sharing, schedule, ready, stopping) }
+}

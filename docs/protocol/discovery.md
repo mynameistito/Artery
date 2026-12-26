@@ -50,18 +50,29 @@ bt --queue ROOT --json add-local TORRENT IPV4|IPV6%INDEX
 bt queue ROOT add-local TORRENT IPV4|IPV6%INDEX
 ```
 
-Choose one trusted local interface, such as `192.168.1.20` or `fe80::2%3`. The daemon and foreground runner listen only for explicitly selected public torrent files. They do not announce these jobs. A magnet, tracker list, proxy, peer exchange or uTP cannot be combined with this source. An outbound `--interface` restriction prevents a join, including on restart. Socket failures follow normal queue retry limits.
+Choose one trusted local interface, such as `192.168.1.20` or `fe80::2%3`. The daemon and foreground runner listen only for explicitly selected public torrent files. A magnet, tracker list, proxy, peer exchange or uTP cannot be combined with this source. An outbound `--interface` restriction prevents a join, including on restart. Socket failures follow normal queue retry limits.
 
 A job in `discovering` waits without a download slot. The WebUI compatibility state is `stalledDL`. The daemon opens at most one receiver per address family. Up to 10,000 interests can share 16 configured interface addresses. With several interfaces of one family, the receiver rotates every 17 seconds and can miss announcements on inactive interfaces. Each open receiver processes up to 128 datagrams per second. Notices are limited to 1,400 bytes and 48 lines. Only the UDP sender and its advertised unprivileged port can become a candidate. Up to eight distinct addresses wait for dispatch per job and expire together 330 seconds after the first accepted notice.
 
 The queue applies its IP filter before scheduling and before dialing. Pause, removal and restart discard these candidate addresses. On restart the daemon restores the interface request for unfinished jobs and waits for a new announcement. A matching prefix and wire identifier do not authenticate a sender. After discovery, transfers use the ordinary TCP verification and queue storage paths.
 
+## Publish completed local queue seeds
+
+```text
+arteryd queue ROOT SLOTS 192.168.1.20:51378 --local-seeds
+arteryd queue ROOT SLOTS [fe80::2%3]:51378 --local-seeds
+```
+
+On Windows and Linux, the daemon can send the wire identifier and listening TCP port to the fixed BEP 14 group on the selected interface. Publication is off by default. It requires an explicit numeric TCP listener and a completed, shareable public `add-local` job configured with exactly the same address and IPv6 scope. A daemon started with `--interface` or dedicated private seeding refuses this option. Use it on trusted networks.
+
+The daemon attempts at most one announcement per minute. It rotates through completed jobs and waits at least five minutes before retrying a job. Each attempt reads and verifies the entire image within a 20-second verification window, checked between pieces. A failed check skips the announcement. Pause, removal, a changed revision, exhausted upload allowance, a changed image or metainfo, and shutdown prevent future sends. A notice already sent can remain in the receiver's cache. See [ADR 0084](../adr/0084-daemon-local-seed-publication.md).
+
 ## Isolated test
 
-Build `bt`, `arteryd` and `interop` in the current directory on Linux. Set `RUNNER_TEMP` to a writable temporary directory, then run the isolated fixture. It requires a disposable network namespace and refuses to start with any non-loopback interface. The local route on Linux delivers site-local IPv6 multicast to `lo`.
+Build `bt`, `arteryd` and `interop` in the current directory on Linux. Build the daemon publication fixture with `blood build interop.multicast_seed.main -o multicast-seeds`. Set `RUNNER_TEMP` to a writable temporary directory. The fixtures require a disposable network namespace and refuse to start with any non-loopback interface. The local route on Linux delivers site-local IPv6 multicast to `lo`.
 
 ```sh
-export daemon="$PWD/arteryd" bt="$PWD/bt" interop="$PWD/interop"
+export daemon="$PWD/arteryd" bt="$PWD/bt" interop="$PWD/interop" seeds="$PWD/multicast-seeds"
 trial=$(mktemp -d "$RUNNER_TEMP/multicast.XXXXXX")
 export trial
 timeout 90 unshare --user --map-root-user --net bash -s <<'ISOLATED'
@@ -77,6 +88,7 @@ export HOME="$trial/home" XDG_CONFIG_HOME="$trial/config" XDG_CACHE_HOME="$trial
 mkdir -m700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
 cd "$trial"
 "$interop" multicast "$bt" "$trial/test" "$daemon"
+"$seeds" "$bt" "$daemon" "$trial/seed-test"
 ISOLATED
 ```
 
@@ -84,4 +96,4 @@ ISOLATED
 
 On Ubuntu 26.04.1 WSL2 with Blood 0.0.22 (`#22a8a91f`), the independent `ARFIX1` Blood fixture introduced an IPv6 seeder over IPv4 and an IPv4 seeder over IPv6. Each `pex-get` output matched all 131,102 source bytes. An IPv6 `pex-seed` served the same payload to a separate CLI process. The fixture is available as `interop pex TORRENT LOOPBACK_BIND LOOPBACK_TARGET`.
 
-An IPv4 receiver started after the first multicast announcement and downloaded an identical 40-byte file immediately after the five-minute refresh. The dual-stack fixture transferred 540,013 bytes of nonuniform data per family, compared the images byte for byte, rechecked the hybrid torrent and verified membership cleanup in `/proc/net/igmp` and `/proc/net/igmp6`. The queue fixture checked filtered notices and denied membership under a pinned interface in both families. With one download slot and two public jobs on one group, a pure v2 torrent completed first. The restarted foreground runner then recovered the waiting hybrid job and matched all 540,013 bytes. Windows group delivery and real LAN traffic remain unverified.
+An IPv4 receiver started after the first multicast announcement and downloaded an identical 40-byte file immediately after the five-minute refresh. The dual-stack fixture transferred 540,013 bytes of nonuniform data per family, compared the images byte for byte, rechecked the hybrid torrent and verified membership cleanup in `/proc/net/igmp` and `/proc/net/igmp6`. The queue fixture checked filtered notices and denied membership under a pinned interface in both families. With one download slot and two public jobs on one group, a pure v2 torrent completed first. The restarted foreground runner then recovered the waiting hybrid job and matched all 540,013 bytes. The daemon publication extension starts an independent receiver and checks receipt and transfer after an opt-in restart for each family. That extension, Windows group delivery and real LAN traffic remain unverified.
