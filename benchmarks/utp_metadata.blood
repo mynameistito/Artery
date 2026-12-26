@@ -38,31 +38,46 @@ priv fn check_utp_ipv6_preferences(raw: str) fails { Failure } {
     }
 }
 
-priv fn utp_ipv6_bound(table: str, port_hex: str) -> bool {
+priv fn utp_ipv6_inode(table: str, port_hex: str) -> Option<u64> {
+    let result: Option<u64> = .None
     for line in table.lines() {
         let words = fields(line)
-        // Linux procfs prints the IPv6 address as four native-endian words.
-        if words.len() >= 4 && words[2] == "00000000000000000000000000000000:0000" && words[3] == "07" {
-            if words[1] == "00000000000000000000000001000000:$port_hex" ||
-                words[1] == "00000000000000000000000000000001:$port_hex" { return true }
+        // Linux x86-64 procfs prints the IPv6 address as little-endian words.
+        if words.len() >= 10 && words[1] == "00000000000000000000000001000000:$port_hex" &&
+            words[2] == "00000000000000000000000000000000:0000" && words[3] == "07" {
+            if result.is_some() { return .None }
+            let inode = std.num.parse_u64(words[9]) ?? 0
+            if inode == 0 { return .None }
+            result = .Some(inode)
         }
+    }
+    result
+}
+
+priv fn owns_utp_ipv6(pid: u32, inode: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "/proc/$pid/fd"
+    for entry in std.sys.Fs.list(dir)? {
+        let target: Option<str> = try std.sys.Fs.read_link("$dir/${entry.name}")
+        if target is .Some(link) && link == "socket:[$inode]" { return true }
     }
     false
 }
 
-priv fn wait_utp_ipv6(deadline: u64) needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError, std.Malformed } {
+priv fn wait_utp_ipv6(pid: u32, deadline: u64) needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError, std.Malformed } {
     let hex = std.bytes.Bytes.new()
     hex.push_hex(PEER_PORT, 4, .Upper)
     let port = hex.to_str()?
     let end = std.num.min(deadline, std.perf.now_ns() + DEADLINE_NS)
     while std.perf.now_ns() < end {
-        if utp_ipv6_bound(std.sys.Fs.read_text("/proc/net/udp6")?, port) { return }
+        if utp_ipv6_inode(std.sys.Fs.read_text("/proc/net/udp6")?, port) is .Some(inode) {
+            if owns_utp_ipv6(pid, inode)? { return }
+        }
         tick_before(end)
     }
-    fail rejection("Timed out waiting for qBittorrent UDP bind on [::1]:$PEER_PORT")
+    fail rejection("Could not verify qBittorrent PID $pid owns the UDP bind on [::1]:$PEER_PORT")
 }
 
-priv fn utp_metadata_seed_ready(f: Fixture, dir: str, t: artery.Torrent, ipv6: bool, deadline: u64) -> str needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+priv fn utp_metadata_seed_ready(f: Fixture, dir: str, t: artery.Torrent, ipv6_pid: Option<u32>, deadline: u64) -> str needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
     wait_listening(WEB_PORT, "qBittorrent WebUI", "0100007F", deadline)?
     let version = run(qapi("app/version", []), deadline)?.trim()
     if version != "v5.1.4" { fail rejection("Expected qBittorrent v5.1.4, found $version") }
@@ -73,16 +88,18 @@ priv fn utp_metadata_seed_ready(f: Fixture, dir: str, t: artery.Torrent, ipv6: b
     let _ = run(qapi("app/setPreferences", ["--data", settings]), deadline)?
     let preferences = run(qapi("app/preferences", []), deadline)?
     check_utp_endpoint(preferences)?
-    if ipv6 {
-        check_utp_ipv6_preferences(preferences)?
-        wait_utp_ipv6(deadline)?
-    }
     qbit_add(f, dir, WEB_PORT, deadline)?
     let key = wait_import(t, "seeding", deadline)?
     let imported = f.clone()
     imported.digest = key.clone()
     qbit_wait(imported, "seeding", WEB_PORT, deadline)?
-    let endpoint = if ipv6 { "[::1]:$PEER_PORT" } else { "127.0.0.1:$PEER_PORT" }
+    let endpoint = if ipv6_pid is .Some(pid) {
+        let current = run(qapi("app/preferences", []), deadline)?
+        check_utp_endpoint(current)?
+        check_utp_ipv6_preferences(current)?
+        wait_utp_ipv6(pid, deadline)?
+        "[::1]:$PEER_PORT"
+    } else { "127.0.0.1:$PEER_PORT" }
     output("client,qbittorrent,$version,libtorrent,$libtorrent,utp-only,$endpoint")?
     key
 }
@@ -107,7 +124,8 @@ priv fn utp_metadata_trial(bt: str, qbit: str, format: artery.TorrentFormat, kin
     cmd.stderr = .Inherit
     let client = launch(cmd)?
     defer client.abort()
-    let key = utp_metadata_seed_ready(f, dir, expected, ipv6, deadline)?
+    let ipv6_pid: Option<u32> = if ipv6 { .Some(client.pid()) } else { .None }
+    let key = utp_metadata_seed_ready(f, dir, expected, ipv6_pid, deadline)?
     let fetch = peer_profile(command(bt, [mode.clone(), magnet.clone(), target.clone(), endpoint]), dir)
     fetch.stderr = .Capture
     let _ = run(fetch, deadline)?

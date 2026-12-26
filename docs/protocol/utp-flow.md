@@ -28,7 +28,7 @@ Set `ARTERY_UTP_IPV6=1` on native Linux or Windows to run the same relay and bot
 
 Run the following once per format, substituting `v2` and `hybrid` for `v1` in
 separate namespaces. Use absolute executable paths and a disposable Linux
-workspace.
+x86-64 workspace.
 
 ```sh
 timeout 180s unshare --user --map-root-user --mount --pid --fork --kill-child --mount-proc --net \
@@ -37,7 +37,8 @@ timeout 180s unshare --user --map-root-user --mount --pid --fork --kill-child --
 ```
 
 The fixture checks qBittorrent-nox 5.1.4 with libtorrent 2.0.12.0, the uTP-only
-setting and the `[::1]:49371` UDP bind. Its WebUI uses `127.0.0.1:49372`.
+setting and ownership of the `[::1]:49371` UDP socket after seeding begins.
+Its WebUI uses `127.0.0.1:49372`.
 Each format runs separate metadata resolution and magnet transfer trials with
 fresh profiles. Resolution compares the original info dictionary and torrent
 identities. Transfer compares the entire 8,388,621-byte payload and runs
