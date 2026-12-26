@@ -1,0 +1,62 @@
+# Queued DHT seed lifetime
+
+Run this opt-in fixture on Linux, including Ubuntu under WSL2, with the pinned
+Blood 0.0.22 compiler and matching standard library store. Allow 37 minutes
+after building. The regular interop selection does not run this fixture.
+
+Use a fresh private checkout and a copy of the offline package cache. Set
+`HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and
+`XDG_STATE_HOME` to dedicated directories. Keep the compiler and its store
+together and put the compiler on `PATH`. Run the compiler commands serially.
+
+```sh
+export BLOOD_JOBS=1 BLOOD_THREADS=1
+unshare -Urn blood pkg fetch
+blood build interop.main -o interop
+blood build bt.main -o bt
+blood build daemon.main -o arteryd
+unshare -Urn sh -ec '
+  ip link set lo up
+  test "$(ip -o link show | wc -l)" -eq 1
+  test -z "$(ip route show table main)$(ip -6 route show table main)"
+  exec timeout 37m ./interop dht-seed-lifetime "$PWD/bt" "$PWD/arteryd" "$PWD/lifetime"
+'
+```
+
+The fixture prepares a synthetic 180,003-byte image in a completed queue
+job. After the initial announcement, it replaces the DHT node on the same
+UDP endpoint with a fresh snapshot. The publisher keeps running with the
+same queue and TCP listener. The replacement must have a different identity
+and return no peer. Near minute five, the fixture sends one lookup at a time
+at least 500 ms apart and records the last negative and first positive
+observation. A valid reply must identify the replacement node and, when a
+peer is present, return the exact queued endpoint. The fixture uses
+[`get_peers` and `ping`](https://www.bittorrent.org/beps/bep_0005.html)
+to observe the node without publishing peer data.
+
+A separate `bt` process downloads the image using the replacement node.
+The fixture compares the bytes, runs `bt recheck`, pauses the queue job and
+verifies that discovery still returns the endpoint but a fresh transfer
+fails. The publisher remains running with the job paused. The fixture
+requires the peer to remain visible immediately before the earliest
+possible 30-minute expiry and to be absent immediately after the latest
+possible expiry. The node must give a valid empty lookup and answer a ping
+with its original replacement identity. The output reports monotonic time
+bounds derived from the lookup observations.
+
+## Observed run
+
+The real-time run used Ubuntu 26.04.1 LTS x86-64 under WSL2. The CLI
+and daemon were built from Artery `41ea517` with Blood 0.0.22
+(`#22a8a91f`, store `#97d9c993`).
+
+| Observation | Elapsed time |
+| --- | --- |
+| Initial endpoint visible | 1.007 s after publisher start |
+| Fresh announcement on replacement node | Between 301.003 and 301.503 s after publisher start |
+| Endpoint expiry on replacement node | Between 1,797.627 and 1,801.502 s after the fresh announcement |
+
+The independent download passed `bt recheck` and `cmp` matched all 180,003
+bytes. The paused download failed and left a zero-byte file. After expiry,
+the replacement node returned a valid peerless lookup and answered a ping
+with the same identity.
