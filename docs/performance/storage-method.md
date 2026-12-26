@@ -30,10 +30,11 @@ header is printed.
 
 The CSV header is `sample,bytes,write_sync_ns,read_ns,v1_verify_ns`. Each row
 contains the one-based sample number, the exact payload length, and three
-monotonic elapsed times in integer nanoseconds:
+monotonic elapsed times in integer nanoseconds.
 
-- `write_sync_ns` covers sequential positioned writes through `artery.store`
-  and one Blood `Fs.sync(.Stable)` call after the last write.
+- `write_sync_ns` covers sequential positioned writes through `artery.store`.
+  Each 256 KiB piece and any short tail request a stable sync inside that
+  production function. A 32 MiB sample includes 128 syncs.
 - `read_ns` covers the bounded positioned read through `artery.read_range`,
   including allocation of the returned buffer.
 - `v1_verify_ns` covers in-memory verification of every piece through

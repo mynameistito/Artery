@@ -138,6 +138,12 @@ TMPDIR=/dev/shm timeout 220s unshare --user --map-root-user --net --pid --fork -
 
 Columns give the workload name, slots, jobs, startup to first pause acknowledgement in ns, idle observation in ns, process CPU ticks, resident KiB, second pause acknowledgement in ns and shutdown in ns. Each pause must change the visible revision. Acknowledgement includes polling in 10 ms intervals. Idle measurement starts 1.5 seconds after the first acknowledgement and lasts about 3 seconds. The last job in ID order receives the commands. Each measured process must exit cleanly.
 
+## Storage throughput
+
+Run `performance storage 33554432 3` in a private temporary directory on the
+filesystem under test. The [measurement method](../docs/performance/storage-method.md)
+separates piece writes with stable sync, readback and in-memory v1 verification.
+
 ## Queue listing and native microbenchmarks
 
 Run the queue workload and native Blood benchmarks separately. The queue workload uses the production enqueue and list functions. `TMPDIR=/dev/shm` measures warmed tmpfs and keeps the writes off the host disk. Omit it to measure your normal temporary filesystem instead. The harness removes its temporary paths on success and reported failures.
