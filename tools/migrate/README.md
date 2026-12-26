@@ -77,6 +77,8 @@ This imports `Session\GlobalUPSpeedLimit` from `[BitTorrent]`. Pass
 [the pinned qBittorrent source](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/base/bittorrent/sessionimpl.cpp), in `globalUploadSpeedLimit()` and `altGlobalUploadSpeedLimit()`.
 The importer accepts 32 through 2,097,151 KiB/s and prints the resulting
 bytes per second. Zero, missing, duplicate and invalid values are refused.
+The upload importer recognizes Qt escapes and the [reserved General section](https://github.com/qt/qtbase/blob/v6.10.2/src/corelib/io/qsettings.cpp#L1543-L1550).
+Because [INI key case depends on the source platform](https://doc.qt.io/qt-6/qsettings.html#section-and-key-syntax), the selected upload key must use qBittorrent's exact capitalization. A case-only variant also prevents importing a conflicting value.
 Each command updates only its selected queue ceiling and leaves the source
 file untouched.
 
