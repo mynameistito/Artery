@@ -1,6 +1,6 @@
 namespace bt
 
-priv const SEARCH_USAGE: str = "bt search CONFIG --list | bt search CONFIG PROVIDER QUERY [--json] | bt search CONFIG --providers=NAME,NAME QUERY [--json]"
+priv const SEARCH_USAGE: str = "bt search CONFIG --list | bt search CONFIG {PROVIDER | --providers=NAME,NAME} QUERY [--json] [--min-seeders=N] [--min-bytes=N] [--max-bytes=N]"
 priv const SEARCH_PROVIDER_PREFIX: str = "--providers="
 
 @derive(Copy)
@@ -33,6 +33,58 @@ priv struct SelectedSearch {
     target: artery.SearchTarget
 }
 
+@derive(Copy)
+priv struct SearchOptions {
+    json: bool = false
+    min_seeders: Option<u64> = .None
+    min_bytes: Option<u64> = .None
+    max_bytes: Option<u64> = .None
+}
+
+priv fn search_limit(arg: str, prefix: str, previous: Option<u64>) -> Option<u64> fails { Usage } {
+    let digits = arg[prefix.len()..arg.len()]
+    if previous.is_some() || digits.is_empty() { fail Usage {} }
+    for i in 0..digits.len() {
+        let byte = digits.byte(i)
+        if byte < 48 || byte > 57 { fail Usage {} }
+    }
+    let value = std.num.parse_u64(digits) catch { _ => fail Usage {} }
+    .Some(value)
+}
+
+priv fn parse_search_options(args: Vec<str>) -> SearchOptions fails { Usage } {
+    if args.len() < 4 || args.len() > 8 || args[2] == "--list" { fail Usage {} }
+    let options = SearchOptions {}
+    for i in 4..args.len() {
+        let arg = args[i]
+        if arg == "--json" && !options.json {
+            options.json = true
+        } else if arg.starts_with("--min-seeders=") {
+            options.min_seeders = search_limit(arg, "--min-seeders=", options.min_seeders)?
+        } else if arg.starts_with("--min-bytes=") {
+            options.min_bytes = search_limit(arg, "--min-bytes=", options.min_bytes)?
+        } else if arg.starts_with("--max-bytes=") {
+            options.max_bytes = search_limit(arg, "--max-bytes=", options.max_bytes)?
+        } else {
+            fail Usage {}
+        }
+    }
+    if (options.min_bytes ?? 0) > (options.max_bytes ?? std.u64.MAX) { fail Usage {} }
+    options
+}
+
+priv fn search_matches(result: artery.SearchResult, options: SearchOptions) -> bool {
+    if options.min_seeders is .Some(minimum) {
+        let .Some(count) = result.seeders else { return false }
+        if count < minimum { return false }
+    }
+    if options.min_bytes.is_some() || options.max_bytes.is_some() {
+        let .Some(size) = result.size_bytes else { return false }
+        if size < (options.min_bytes ?? 0) || size > (options.max_bytes ?? std.u64.MAX) { return false }
+    }
+    true
+}
+
 priv fn fetch_search(url: str) -> Vec<u8> needs { http.Client } fails { SearchRequestFailed } {
     let request = http.ClientRequest.get(url)
         .with_max_response_bytes(artery.SEARCH_BYTES)
@@ -62,10 +114,10 @@ priv fn fetch_search_target(target: artery.SearchTarget) -> Vec<u8> needs { std.
     }
 }
 
-priv fn search_provider(provider: artery.SearchProvider, query: str) -> SearchReport needs { std.sys.Host } fails { artery.Invalid, SearchRequestFailed, SearchResponseInvalid } {
+priv fn search_provider(provider: artery.SearchProvider, query: str, options: SearchOptions) -> SearchReport needs { std.sys.Host } fails { artery.Invalid, SearchRequestFailed, SearchResponseInvalid } {
     let body = fetch_search_target(artery.search_target(provider, query)?)?
     let results = artery.parse_search_results(body) catch { artery.Invalid {} => fail SearchResponseInvalid {} }
-    SearchReport { provider: provider.name.clone(), results: move results }
+    SearchReport { provider: provider.name.clone(), results: results.filter { hit => search_matches(hit, options) } }
 }
 
 priv fn append_search_result(mut text: str, result: artery.SearchResult) {
@@ -118,7 +170,7 @@ priv fn multi_search_text(report: MultiSearchReport) -> str {
     text
 }
 
-priv fn run_multi_search(args: Vec<str>) -> u8 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv fn run_multi_search(args: Vec<str>, options: SearchOptions) -> u8 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let providers = artery.load_search_config(args[1])?
     let selection = args[2][SEARCH_PROVIDER_PREFIX.len()..args[2].len()].clone()
     let selected = select_search_targets(providers, selection, args[3])?
@@ -143,8 +195,9 @@ priv fn run_multi_search(args: Vec<str>) -> u8 needs { std.sys.Host } fails { ar
         statuses.push(SearchProviderStatus { provider: selection.name.clone(), status: "ok", candidates: artery.search_batch_count(batch) })
         batches.push(move batch)
     }
-    let report = MultiSearchReport { providers: move statuses, results: artery.merge_search_batches(batches)? }
-    let output = if args.len() == 5 { "${std.json.encode(report)}\n" } else { multi_search_text(report) }
+    let results = artery.merge_search_batches(batches)?
+    let report = MultiSearchReport { providers: move statuses, results: results.filter { hit => search_matches(hit.result, options) } }
+    let output = if options.json { "${std.json.encode(report)}\n" } else { multi_search_text(report) }
     std.sys.Stdio.write_out(output)?
     exit_code
 }
@@ -155,13 +208,13 @@ priv fn run_search(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Usage, a
         for provider in providers { std.sys.Stdio.write_out("${provider.name}\n")? }
         return 0
     }
-    if args.len() != 4 && !(args.len() == 5 && args[4] == "--json") { fail Usage {} }
-    if args[2].starts_with(SEARCH_PROVIDER_PREFIX) { return run_multi_search(args)? }
+    let options = parse_search_options(args)?
+    if args[2].starts_with(SEARCH_PROVIDER_PREFIX) { return run_multi_search(args, options)? }
     let providers = artery.load_search_config(args[1])?
     for provider in providers {
         if provider.name != args[2] { continue }
-        let report = search_provider(provider, args[3])?
-        let output = if args.len() == 5 { "${std.json.encode(report)}\n" } else { search_text(report) }
+        let report = search_provider(provider, args[3], options)?
+        let output = if options.json { "${std.json.encode(report)}\n" } else { search_text(report) }
         std.sys.Stdio.write_out(output)?
         return 0
     }

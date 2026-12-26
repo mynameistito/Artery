@@ -57,6 +57,26 @@ Duplicate identities retain the first result in document order. The JSON
 response has a provider name and a results array. Each result has a title,
 an identity-only magnet, and optional size in bytes and seeder count.
 
+## Filter results locally
+
+```powershell
+bt search ./providers.json releases 'public release' --min-seeders=5 --min-bytes=1024 --max-bytes=1048576
+bt search ./providers.json --providers=releases,archives 'public release' --json --min-seeders=5
+```
+
+Both output formats accept these optional flags after the query, in any order
+with `--json`. Each flag accepts one unsigned 64-bit value written with ASCII
+decimal digits. The bounds are inclusive and all supplied bounds must match.
+A missing seeder count or size excludes a result when that field has a bound,
+including a minimum of zero. Duplicate flags, invalid numbers, a minimum size
+above the maximum, and flags appended to `--list` cause a usage error before
+any requests.
+
+Filtering runs after identity validation and deduplication. The first result
+in the group supplies the metadata used for filtering, even when a later
+duplicate would match. The filters leave the query, provider categories and
+request count unchanged.
+
 ## Search multiple providers
 
 After adding each approved provider to the configuration, select two to four
@@ -76,10 +96,11 @@ serialization.
 
 The JSON response has `providers` and `results` arrays. Each provider entry
 has a `provider` name, a `status` of `ok`, `request failed` or `invalid RSS`,
-and a `candidates` count before deduplication. An empty successful response
-has status `ok` and zero candidates. Exit status 7 indicates one or more
+and a `candidates` count before deduplication and local filtering. An empty
+successful response has status `ok` and zero candidates. Exit status 7 indicates one or more
 provider failures, with results and status entries still emitted. Exit status
-0 indicates that all selected providers responded successfully.
+0 indicates that all selected providers responded successfully, including when
+filters leave zero results.
 
 Each result entry has `providers` with the contributing names and `result`
 with the original result fields. The first matching row in selection and
@@ -105,6 +126,8 @@ malformed RSS and a stalled response. Multi-provider cases cover selection
 validation before I/O, ordered category requests, duplicate attribution,
 successful empty responses, partial results after HTTP or RSS failures, and
 the exit statuses for selections where all providers succeed or all fail.
+Filter cases cover inclusive bounds, missing metadata, duplicate precedence,
+unchanged request targets and usage errors before any connection.
 
 The fixture passed on Windows 11 x64 with both executables built in development
 mode using Blood 0.0.22.
