@@ -31,7 +31,7 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 | GET app/version, app/webapiVersion | Product identifier and protocol family |
 | GET app/preferences | Saved queue limits in `dl_limit` and `up_limit`, in bytes per second |
 | POST app/setPreferences | A single `json` field containing one [saved rate preference](adr/0086-webui-rate-preferences.md). For example, `json=%7B%22dl_limit%22%3A65536%7D` sets the queue download limit to 65,536 bytes per second |
-| GET transfer/downloadLimit, transfer/uploadLimit | Saved queue limits in bytes per second. The upload route returns decimal text |
+| GET transfer/downloadLimit, transfer/uploadLimit | No parameters. Returns the saved queue limit as decimal text in bytes per second |
 | GET transfer/info | Saved queue limits in `dl_rate_limit` and `up_rate_limit` and, when a sharing sample is available, session payload sent and current upload speed |
 | GET torrents/info | Optional `hashes` separated by pipes, `category`, `tag`, `filter`, `private`, `sort`, `reverse`, signed `offset`, `limit`, `includeFiles` and `includeTrackers` |
 | GET torrents/tags | No parameters. Returns a sorted JSON array of distinct saved tag names on visible torrents |
@@ -45,8 +45,7 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 | GET torrents/pieceAvailability | One hash. Returns the number of connected peers known to have each physical piece when all inventories and the full selection are available |
 | GET sync/maindata | Poll with rid=0, then the last rid. Returns a full queue and limit snapshot when changed, otherwise just the ID. The content-derived 30-bit ID can collide. Refresh with zero periodically |
 | GET sync/torrentPeers | hash and optional rid. Returns observed download peers, with progress only for known, full-selection inventories |
-| POST transfer/setDownloadLimit | limit in bytes per second |
-| POST transfer/setUploadLimit | One `limit` in bytes per second. Zero and −1 clear the saved ceiling. Returns an empty body on success |
+| POST transfer/setDownloadLimit, transfer/setUploadLimit | One `limit` in bytes per second. Zero and −1 [clear the saved ceiling](adr/0091-webui-queue-rate-commands.md). Returns an empty body on success |
 | POST torrents/setDownloadLimit, torrents/setUploadLimit | Exactly one `hashes` value and a `limit`. Zero and −1 clear that direction |
 | POST torrents/add | urls must be a magnet matching the single pre-approved identifier. Tracker and peer hints are ignored |
 | POST torrents/start, resume, stop, pause, recheck | hashes must name exactly one job |
