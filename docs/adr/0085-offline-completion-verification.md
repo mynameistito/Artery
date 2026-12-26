@@ -12,3 +12,8 @@ the check. Recheck the publication and queue records before reporting success.
 A successful check describes the bytes read during this invocation. It grants
 no authority to move or remove data and supplies no guarantee about later
 filesystem changes.
+
+Queue preflight starts after the no-follow root walk and uses only the pinned
+queue handle. Literal-name lookup caches bounded directory memberships so a
+wide directory needs one traversal during payload verification. The final
+record and publication checks scan their directories again with a fresh cache.

@@ -38,9 +38,14 @@ bytes and implicit zero padding. The packed queue image is unnecessary for this
 check. Success prints JSON with `verified: true` and the checked revision. A
 refusal exits nonzero. Queue records and exported bytes are only read. The result
 describes this invocation, and a later filesystem change can invalidate it.
-Lookups require the literal directory entry name in a bounded scan and fail
-closed when the filesystem or platform cannot provide safe traversal. The
-check covers the metainfo's logical paths.
+Queue preflight reads the marker, daemon lock and restore state relative to the
+queue handle after opening every root component without following links.
+Verification caches literal directory entry names from one scan per directory.
+The final publication check uses a fresh cache. Each cache is limited to
+320,032 directories, 350,000 entries and 16 MiB of name bytes, plus bounded
+index overhead and a 16 KiB scan buffer. Entries outside the metainfo can
+consume this budget. Verification fails closed if it exceeds a limit or safe
+traversal is unavailable. The check covers the metainfo's logical paths.
 
 On Windows x64 build 26300 with Blood 0.0.22, a separate queue process published
 a 524,544-byte synthetic v1 file. The CLI refused while the queue was running,
