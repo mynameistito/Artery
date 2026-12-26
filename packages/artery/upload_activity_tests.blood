@@ -1,5 +1,10 @@
 namespace artery
 
+priv layer UploadTestClock(ms: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { ms * 1000000 }
+    ..
+}
+
 priv fn sender_fixture() -> UploadBudget {
     let pool = UploadBudget {}
     let id = "ffffffffffffffffffffffffffffffffffffffff"
@@ -90,10 +95,22 @@ test "upload activity disappears on a control revision and a new daemon identity
         for i in 1..UPLOAD_SLOTS { pool.sending[i] = Sending {} }
         sent_block(mut pool, 0, 3)
         let sample = measure_senders(mut pool, run, std.sys.Clock.now() / 1000000)
+        sample.adaptive_jobs.push(AdaptiveUploadJob {
+            id: id.clone(), revision, counts: AdaptiveUploadCounts { active: 2, interested: 1 }
+        })
         std.sys.Fs.write_atomic(std.path.join(root, "uploads.json"), std.json.encode(sample))?
         assert upload_peers(root, id)?.len() == 1
+        let .Some(counts) = adaptive_uploads(root, id)? else { fail Invalid {} }
+        assert counts.active == 2 && counts.interested == 1 && counts.granted == 0
+        sample.peers.clear()
+        std.sys.Fs.write_atomic(std.path.join(root, "uploads.json"), std.json.encode(sample))?
+        provide { UploadTestClock(sample.sampled_ms + 3501) } {
+            let .Some(expired) = queue_uploads(root)? else { fail Invalid {} }
+            assert expired.sent == 3 && expired.adaptive_jobs.is_empty()
+        }
         control(root, id, "pause")?
         assert upload_peers(root, id)?.is_empty()
+        assert adaptive_uploads(root, id)?.is_none()
         assert queue_uploads(root)?.is_some()
         std.sys.Fs.lock(ready, .Unlock)?
         std.sys.Fs.lock(lock.lock, .Unlock)?
@@ -103,6 +120,78 @@ test "upload activity disappears on a control revision and a new daemon identity
         let next = activity_lock(root)?
         defer std.sys.close_quiet(move next)
         assert queue_uploads(root)?.is_none()
+    }
+}
+
+test "adaptive diagnostics rejects impossible counts and preserves the upload record bound" {
+    let run = "aaaaaaaaaaaaaaaaaaaaaaaa"
+    let sample = std.json.decode<UploadActivity>("{\"run\":\"$run\",\"sampled_ms\":8,\"sent\":0}")?
+    assert sample.adaptive_jobs.is_empty()
+    assert fresh_upload_sample(8, 3508) && !fresh_upload_sample(8, 3509) && !fresh_upload_sample(8, 7)
+    sample.sent = std.u64.MAX
+    sample.sampled_ms = std.u64.MAX
+    for i in 0..CHOKE_CANDIDATES {
+        let id = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff$i"
+        let counts = AdaptiveUploadCounts { active: 1, interested: 1, granted: if i < UPLOAD_SLOTS { 1 } else { 0 }, optimistic: i == 0 }
+        sample.adaptive_jobs.push(AdaptiveUploadJob { id: id.clone(), revision: std.u64.MAX, counts })
+        sample.adaptive_progress.push(AdaptiveUploadProgress { id: id.clone(), first_at: std.u64.MAX, handoff_at: std.u64.MAX })
+        if i >= UPLOAD_SLOTS { continue }
+        sample.peers.push(UploadPeer {
+            id, revision: std.u64.MAX, slot: i + 1, ip: .Some("255.255.255.255"), sent: 13421772832766,
+            bytes_per_second: 13421772832766000, connected_ms: std.u64.MAX, v2: false, fast: false
+        })
+    }
+    assert valid_uploads(sample, run, std.u64.MAX)
+    assert valid_adaptive_jobs(sample.adaptive_jobs)
+    assert std.json.encode(sample).len() <= 4096
+    sample.adaptive_jobs[1].counts.optimistic = true
+    assert !valid_adaptive_jobs(sample.adaptive_jobs)
+    sample.adaptive_jobs[1].counts.optimistic = false
+    sample.adaptive_jobs[0].counts.optimistic = false
+    assert !valid_adaptive_jobs(sample.adaptive_jobs)
+    sample.adaptive_jobs[0].counts.optimistic = true
+    sample.adaptive_jobs[1].counts.active = std.u64.MAX
+    assert !valid_adaptive_jobs(sample.adaptive_jobs)
+    sample.adaptive_jobs[1].counts.active = 1
+    sample.adaptive_jobs[1].id = sample.adaptive_jobs[0].id.clone()
+    assert !valid_adaptive_jobs(sample.adaptive_jobs)
+}
+
+test "adaptive diagnostics discards a private job forged into the upload record" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("adaptive-private")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let endpoint = "http://127.0.0.1:54102/announce"
+        std.sys.write_text(source, "abc")?
+        create_file(source, meta, AuthorOptions { restricted: true, trackers: [endpoint.clone()] })?
+        queue_init(root)?
+        let id = enqueue_private(root, meta, endpoint)?
+        let path = folder(root, id)?
+        let lock = acquire_queue(root)?
+        defer release_queue(move lock)
+        let ready = activity_lock(root)?
+        defer std.sys.close_quiet(move ready)
+        let row = status(root, id)?
+        row.phase = "complete"
+        row.revision = job_at(path)?.revision
+        row.bytes = row.total
+        row.verified = row.pieces
+        publish(path, row)?
+        assert current_upload(root, id, row.revision)?
+        let run = read_record(std.path.join(root, "run-id"))?
+        let sample = UploadActivity {
+            run, sampled_ms: std.sys.Clock.now() / 1000000, sent: 0,
+            adaptive_jobs: [AdaptiveUploadJob {
+                id: id.clone(), revision: row.revision, counts: AdaptiveUploadCounts { active: 1 }
+            }]
+        }
+        std.sys.Fs.write_atomic(std.path.join(root, "uploads.json"), std.json.encode(sample))?
+        let .Some(current) = queue_uploads(root)? else { fail Invalid {} }
+        assert current.adaptive_jobs.is_empty()
+        assert !std.json.encode(current).contains(id)
     }
 }
 
