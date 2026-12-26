@@ -152,10 +152,15 @@ priv fn remap_finish(fd: std.os.Fd, mut peer: RemapPeer) needs { std.sys.Clock, 
         remap_datagram(fd, peer, 1, b"")?
         return
     }
+    // The TCP resolver sends a final not-interested message before closing.
+    let closing = endgame_read(fd, 5, peer.start)?
+    if !closing.view_of().eq([0, 0, 0, 1, 3]) {
+        fail std.sys.io(.Invalid, "expected TCP not interested after the final metadata block")
+    }
     let extra = std.bytes.Bytes.new()
     loop {
         remap_ready(fd, peer.start)?
-        let size = std.sys.Net.recv_upto(fd, mut extra, 1) catch {
+        let size = std.sys.Net.recv_upto(fd, mut extra, 64) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => continue,
             _ => ?
         }
@@ -164,7 +169,9 @@ priv fn remap_finish(fd: std.os.Fd, mut peer: RemapPeer) needs { std.sys.Clock, 
     }
 }
 
-priv fn remap_exchange(fd: std.os.Fd, mut peer: RemapPeer, torrent: artery.Torrent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+priv fn remap_exchange(fd: std.os.Fd, mut peer: RemapPeer, torrent: artery.Torrent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "peer handshake"
+    errdefer std.sys.Stdio.eprintln("Metadata remap failed during $stage")
     let hello = remap_read(fd, mut peer, 68)?
     if !hello.view_range(1, 20).eq("BitTorrent protocol") || hello.view_of()[0] != 19 ||
         hello.view_of()[25] & 16 == 0 || !hello.view_range(28, 48).eq(torrent.hash) { fail artery.Invalid {} }
@@ -176,21 +183,24 @@ priv fn remap_exchange(fd: std.os.Fd, mut peer: RemapPeer, torrent: artery.Torre
     // One payload piece is available before the first extension handshake.
     reply.push_bytes([0, 0, 0, 2, 5, 128])
     remap_send(fd, mut peer, reply)?
+    stage = "extension handshake"
     remap_expect(fd, mut peer, 0, "d1:md11:ut_metadatai1eee")?
 
     let size = torrent.info.len()
+    stage = "piece zero request on ID 7"
     remap_send(fd, mut peer, remap_packet(0, "d1:md11:ut_metadatai7ee13:metadata_sizei${size}ee", b""))?
     remap_expect(fd, mut peer, 7, "d8:msg_typei0e5:piecei0ee")?
 
     // Remap before replying to piece zero. Omission preserves the updated ID.
+    stage = "remap with piece zero outstanding"
     remap_send(fd, mut peer, remap_packet(0, "d1:md11:ut_metadatai13eee", b""))?
     remap_send(fd, mut peer, remap_packet(0, "d1:md6:ut_pexi3eee", b""))?
     remap_send(fd, mut peer, remap_packet(1, "d8:msg_typei9e5:piecei0ee", b""))?
     remap_pending(fd, mut peer)?
     remap_send(fd, mut peer, remap_packet(1, "d8:msg_typei1e5:piecei0e10:total_sizei${size}ee", torrent.info.view_range(0, REMAP_BLOCK)))?
+    stage = "piece one request on ID 13"
     remap_expect(fd, mut peer, 13, "d8:msg_typei0e5:piecei1ee")?
     remap_send(fd, mut peer, remap_packet(1, "d8:msg_typei1e5:piecei1e10:total_sizei${size}ee", torrent.info.view_range(REMAP_BLOCK, size)))?
-    remap_finish(fd, mut peer)?
 }
 
 priv fn remap_cli(bt: str, root: str, torrent: artery.Torrent, udp: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
@@ -202,18 +212,30 @@ priv fn remap_cli(bt: str, root: str, torrent: artery.Torrent, udp: bool) needs 
     let output = std.path.join(root, "$mode.torrent")
     let cli = storage_child(bt, [mode.clone(), uri, output.clone(), "$port"], std.path.join(root, "$mode.log"))?
     defer std.sys.IoChild.abort(move cli)
+    let stage = "transport setup"
+    errdefer std.sys.Stdio.eprintln("$mode failed during $stage")
     let peer = RemapPeer { start: std.sys.Clock.now() }
     if udp {
         remap_syn(listener, mut peer)?
+        stage = "metadata exchange"
         remap_exchange(listener, mut peer, torrent)?
+        stage = "uTP close after piece one"
+        remap_finish(listener, mut peer)?
+        stage = "CLI exit"
+        if !(cli.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     } else {
         remap_ready(listener, peer.start)?
         let socket = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move socket)
         std.sys.Net.set_nonblocking(socket, true)?
+        stage = "metadata exchange"
         remap_exchange(socket, mut peer, torrent)?
+        stage = "CLI exit"
+        if !(cli.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+        stage = "TCP EOF after piece one"
+        remap_finish(socket, mut peer)?
     }
-    if !(cli.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    stage = "output comparison"
     let actual = artery.load(output)?
     let expected = artery.envelope(torrent.info)
     if !actual.hash.eq(torrent.hash) || !actual.info.view_of().eq(torrent.info.view_of()) ||
