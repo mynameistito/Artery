@@ -11,44 +11,59 @@ priv layer FailFinalPayloadSync(payload: std.sys.Stat): std.sys.Fs needs { std.s
     ..
 }
 
-test "queue resume and recheck require a durable final payload piece" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
-        let dir = std.r#test.TempDir.with_prefix("queue-payload-flush")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let root = dir.join("queue")?
-        queue_init(root)?
-        let info = std.bytes.Bytes.new()
-        info.push_str("d6:lengthi6e4:name1:x12:piece lengthi3e6:pieces40:")
-        info.push_bytes(std.crypto.sha1("abc"))
-        info.push_bytes(std.crypto.sha1("def"))
-        info.push_byte(101)
-        let t = parse(envelope(info))?
-        let id = enqueue(root, t, "51501")?
-        let path = std.path.join(folder(root, id)?, "payload")
-        let stamp = std.sys.Fs.lstat(path)?
-        provide { FailFinalPayloadSync(stamp) } {
-            {
-                let file = std.sys.Fs.open(path, .ReadWriteNoFollow)?
-                defer std.sys.close_quiet(move file)
-                store(file, 0, b"abc")?
-                let state = empty_progress(t)
-                let result = try store_download(mut state, file, 3, b"def")
-                assert result.err() == .Some(std.sys.io(.Other { code: std.os.ENOSPC }, "fixture final payload sync"))
-                assert read_range(file, 0, 6)?.view_of().eq(b"abcdef")
-            }
-            for action in ["resume", "recheck"] {
-                control(root, id, action)?
-                queue_tick(root)?
-                let blocked = status(root, id)?
-                assert blocked.phase == "storage-full"
-                assert blocked.verified < 2
-            }
+priv fn check_queue_payload_flush(full: bool) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Invalid, std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("queue-payload-flush")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("queue")?
+    queue_init(root)?
+    let info = std.bytes.Bytes.new()
+    info.push_str(if full { "d6:lengthi6e4:name1:x12:piece lengthi3e6:pieces40:" } else { "d6:lengthi9e4:name1:x12:piece lengthi3e6:pieces60:" })
+    info.push_bytes(std.crypto.sha1("abc"))
+    info.push_bytes(std.crypto.sha1("def"))
+    if !full { info.push_bytes(std.crypto.sha1("ghi")) }
+    info.push_byte(101)
+    let t = parse(envelope(info))?
+    let id = enqueue(root, t, "51501")?
+    let path = std.path.join(folder(root, id)?, "payload")
+    let stamp = std.sys.Fs.lstat(path)?
+    {
+        let file = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move file)
+        store(file, 0, b"abc")?
+    }
+    control(root, id, "recheck")?
+    queue_tick(root)?
+    assert status(root, id)?.verified == 1
+    provide { FailFinalPayloadSync(stamp) } {
+        {
+            let file = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move file)
+            let state = empty_progress(t)
+            let result = try store_download(mut state, file, 3, b"def")
+            assert result.err() == .Some(std.sys.io(.Other { code: std.os.ENOSPC }, "fixture final payload sync"))
+            assert read_range(file, 0, 6)?.view_of().eq(b"abcdef")
         }
-        control(root, id, "resume")?
-        queue_tick(root)?
-        let recovered = status(root, id)?
-        assert recovered.phase == "complete" && recovered.verified == 2 && recovered.bytes == 6
-        assert std.sys.Fs.read_text(path)? == "abcdef"
+        for action in ["resume", "recheck"] {
+            control(root, id, action)?
+            queue_tick(root)?
+            let blocked = status(root, id)?
+            assert blocked.phase == "storage-full"
+            // The changed stamp invalidates the previously published count.
+            assert blocked.verified == 0 && blocked.bytes == 0
+        }
+    }
+    control(root, id, "recheck")?
+    queue_tick(root)?
+    let recovered = status(root, id)?
+    assert recovered.phase == (if full { "complete" } else { "incomplete" })
+    assert recovered.verified == 2 && recovered.bytes == 6
+    assert std.sys.Fs.read_text(path)? == "abcdef"
+}
+
+test "queue resume and recheck require durable partial and complete payloads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        check_queue_payload_flush(true)?
+        check_queue_payload_flush(false)?
     }
 }
 
