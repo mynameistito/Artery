@@ -107,7 +107,24 @@ priv layer SeedUtpWait(schedule: view std.sync.Mutex<Scheduler>, endpoint: view 
     }
 }
 
-priv fn utp_share_connection(root: str, fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut state: UtpState, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+priv fn check_utp_share_payload(path: str, stamp: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current: Option<bool> = try share_payload_current(path, .Some(stamp))
+    if !(current ?? false) { fail std.sys.io(.Invalid, path) }
+}
+
+priv layer UtpSharePayload(path: str, stamp: std.sys.Stat): UtpWait needs { std.sys.Fs, UtpWait } {
+    fn send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> u64 fails { std.sys.IoError } {
+        check_utp_share_payload(path, stamp)?
+        UtpWait.send(fd, peer, data)?
+    }
+    fn path_send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8], fragment: bool) -> bool fails { std.sys.IoError } {
+        check_utp_share_payload(path, stamp)?
+        UtpWait.path_send(fd, peer, data, fragment)?
+    }
+    ..
+}
+
+priv fn utp_share_connection(root: str, fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut state: UtpState, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
     try {
         let other = utp_read_hello(fd, peer, mut poll, mut state)?
         let target = share_target(root, other, settings, schedule)?
@@ -116,8 +133,8 @@ priv fn utp_share_connection(root: str, fd: std.os.Fd, peer: std.sys.SocketAddr,
         let rate_slot = attach_upload_rate(budget, target.path)?
         defer detach_upload_rate(budget, rate_slot)
         let (hello, negotiated) = seed_response(target.torrent, other, target.local, false)?
+        let stamp = std.sys.Fs.stat_fd(file)?
         if interrupted(root, target.path, target.revision)? { fail Invalid {} }
-        utp_write(fd, peer, mut poll, mut state, hello, false)?
         let ipv4: Option<u32> = match peer {
             .V4 { ip, .. } => .Some(ip.bits()),
             .V6 { .. } => .None,
@@ -131,7 +148,10 @@ priv fn utp_share_connection(root: str, fd: std.os.Fd, peer: std.sys.SocketAddr,
         defer detach_sender(budget, lane)
         let ticket = UploadTicket {}
         defer finish_upload(budget, target.path, ticket)
-        let _ = utp_upload(fd, peer, mut poll, mut state, target.torrent, file, negotiated, policy, budget, mut ticket)?
+        provide { UtpSharePayload(target.path.clone(), stamp) } {
+            utp_write(fd, peer, mut poll, mut state, hello, false)?
+            let _ = utp_upload(fd, peer, mut poll, mut state, target.torrent, file, negotiated, policy, budget, mut ticket)?
+        }
     } catch {
         std.sys.IoError { kind, path } => {
             if path != UTP_PATH_RESTORE { utp_share_reset(fd, peer, state) }
@@ -150,7 +170,7 @@ priv fn utp_share_reset(fd: std.os.Fd, peer: std.sys.SocketAddr, state: UtpState
     let _sent: Option<()> = try utp_emit(fd, peer, header, b"")
 }
 
-priv fn utp_share_worker(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, endpoint: std.sync.Mutex<UtpEndpoint>, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpPathOptions } fails { Invalid, std.sys.IoError } {
+priv fn utp_share_worker(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, endpoint: std.sync.Mutex<UtpEndpoint>, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpPathOptions } fails { Invalid, std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer { let _closed: Option<()> = try std.sys.Poll.close(mut poll) }
     let data = std.bytes.Bytes.new()
@@ -195,13 +215,13 @@ priv fn utp_share_dispatch(root: str, fd: std.os.Fd, schedule: std.sync.Mutex<Sc
     }
 }
 
-priv fn utp_share_task(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, endpoint: std.sync.Mutex<UtpEndpoint>, budget: std.sync.Mutex<UploadBudget>, lane: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpPathOptions } {
+priv fn utp_share_task(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, endpoint: std.sync.Mutex<UtpEndpoint>, budget: std.sync.Mutex<UploadBudget>, lane: u64) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpPathOptions } {
     let served: Option<()> = try utp_share_worker(root, fd, settings, schedule, endpoint, budget, lane)
     if served.is_none() { endpoint.with { mut shared => shared.closed = true } }
     served.is_some()
 }
 
-priv fn utp_share_group(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, budget: std.sync.Mutex<UploadBudget>) -> UtpShareExit needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpPathOptions, std.tasks.Tasks } {
+priv fn utp_share_group(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, budget: std.sync.Mutex<UploadBudget>) -> UtpShareExit needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpPathOptions, std.tasks.Tasks } {
     let endpoint = std.sync.Mutex.new(UtpEndpoint { inboxes: [UtpInbox {}, UtpInbox {}] })
     defer { let _ = std.sync.Mutex.into_inner(move endpoint) }
     scope {
@@ -227,7 +247,7 @@ priv fn close_pending_udp(move pending: std.sync.Mutex<Option<std.os.Fd>>) needs
 
 // A revoked descriptor and its routes cannot be revived. Both workers must exit
 // before closing it and asking the same network provider for a new binding.
-priv fn utp_share_listener(root: str, pending: std.sync.Mutex<Option<std.os.Fd>>, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, budget: std.sync.Mutex<UploadBudget>) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpPathOptions, std.tasks.Tasks } {
+priv fn utp_share_listener(root: str, pending: std.sync.Mutex<Option<std.os.Fd>>, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, budget: std.sync.Mutex<UploadBudget>) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpPathOptions, std.tasks.Tasks } {
     let stop = std.path.join(root, "stop")
     let address = share_address(settings, filter) catch { Invalid {} => return false }
     while !schedule.with({ mut s => s.stopping }) {

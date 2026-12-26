@@ -86,7 +86,7 @@ priv fn index_share(mut index: std.BTreeMap<str, str>, t: Torrent, id: str) {
 priv fn restore_shares(root: str, mut schedule: Scheduler) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     schedule.sharing = true
     for record in queue_rows(root, false)? {
-        if record.phase != "complete" { continue }
+        if !complete_share(record) { continue }
         if std.sys.Fs.exists(std.path.join(root, "stop"))? { return }
         let path = std.path.join(root, record.id)
         let job: Option<Job> = try job_at(path)
@@ -94,8 +94,14 @@ priv fn restore_shares(root: str, mut schedule: Scheduler) needs { std.sys.Fs } 
         if saved.private_tracker.is_some() || saved.peers.starts_with(PROXY_PREFIX) { continue }
         let meta: Option<Torrent> = try load(std.path.join(path, "meta.torrent"))
         if meta is .Some(t) && !t.restricted && identifier(t) == record.id {
+            if saved.id != record.id || saved.revision != record.revision ||
+                (saved.action != "resume" && saved.action != "recheck") ||
+                record.total != payload_size(t) || record.pieces != t.count { continue }
+            let stamp: Option<std.sys.Stat> = try queue_payload_stamp(path)
+            let .Some(image) = stamp else { continue }
+            if !(image.kind is .File) || image.nlink != 1 || image.len != t.length { continue }
             index_share(mut schedule.shares, t, record.id)
-            if saved.revision == record.revision && saved.id == record.id { request_seed(mut schedule.seeds, saved) }
+            request_seed(mut schedule.seeds, saved)
         }
     }
 }
@@ -171,24 +177,34 @@ priv fn share_target(root: str, other: std.bytes.Bytes, settings: Sharing, sched
     ShareTarget { id: move id, revision: job.revision, path: move path, torrent: move t, local: move local, maximum, metadata, partial: move partial }
 }
 
-priv fn share_file(path: str, t: Torrent, partial: bool = false) -> std.os.Fd needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    let file = std.sys.Fs.open(std.path.join(path, "payload"), .ReadNonBlockNoFollow)?
+priv fn share_file(path: str, t: Torrent, partial: bool = false) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if partial && payload_move(path)?.is_some() { fail Invalid {} }
+    let file = open_seed_payload(path, t)?
     errdefer std.sys.close_quiet(move file)
     let stat = std.sys.Fs.stat_fd(file)?
     if !(stat.kind is .File) || stat.nlink != 1 { fail Invalid {} }
     if stat.len != t.length && (!partial || stat.len == 0 || stat.len > t.length) { fail Invalid {} }
+    if partial {
+        if payload_move(path)?.is_some() { fail Invalid {} }
+    } else if queue_payload_stamp(path)? != stat { fail Invalid {} }
     move file
 }
 
-priv layer PublicQueueUpload(schedule: view std.sync.Mutex<Scheduler>, target: view ShareTarget, root: str): UploadAccess needs { std.sys.Fs } {
+priv fn share_payload_current(path: str, stamp: Option<std.sys.Stat>) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if stamp is .Some(expected) { return queue_payload_stamp(path)? == expected }
+    payload_move(path)?.is_none()
+}
+
+priv layer PublicQueueUpload(schedule: view std.sync.Mutex<Scheduler>, target: view ShareTarget, root: str, stamp: Option<std.sys.Stat>): UploadAccess needs { std.sys.Fs } {
     fn active() -> bool {
         let stopped: Option<bool> = try interrupted(root, target.path, target.revision)
-        !(stopped ?? true) && choke_current(schedule, target.partial)
+        let current: Option<bool> = try share_payload_current(target.path, stamp)
+        !(stopped ?? true) && (current ?? false) && choke_current(schedule, target.partial)
     }
     fn delivered(_size: u64) {}
 }
 
-priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SeedAddress } fails { Invalid, std.sys.IoError } {
+priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, SeedAddress } fails { Invalid, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let other = receive_share_handshake(fd, std.path.join(root, "stop"), schedule)?
     let target = share_target(root, other, settings, schedule)?
@@ -216,7 +232,8 @@ priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
         return
     }
     let (hello, negotiated) = seed_response(target.torrent, other, target.local)?
-    provide { PublicQueueUpload(schedule, target, root.clone()) } { send_upload_frame(fd, hello)? }
+    let stamp: Option<std.sys.Stat> = .Some(std.sys.Fs.stat_fd(file)?)
+    provide { PublicQueueUpload(schedule, target, root.clone(), stamp) } { send_upload_frame(fd, hello)? }
     let policy = SharePolicy {
         root: root.clone(), path: target.path.clone(), revision: target.revision, limit: settings.limit,
         rate_slot, lane, maximum: target.maximum, ipv4: SeedAddress.ipv4(fd),
@@ -226,7 +243,7 @@ priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
     defer detach_sender(budget, lane)
     let ticket = UploadTicket {}
     defer finish_upload(budget, target.path, ticket)
-    provide { PublicQueueUpload(schedule, target, root.clone()) } {
+    provide { PublicQueueUpload(schedule, target, root.clone(), stamp) } {
         let _ = upload_blocks(fd, target.torrent, file, negotiated, policy, budget, mut ticket)?
     }
 }

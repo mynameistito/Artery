@@ -1,6 +1,6 @@
 namespace artery
 
-priv fn restore_seed(root: str, id: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>) -> SeedRun needs { std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
+priv fn restore_seed(root: str, id: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>) -> SeedRun needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
     let path = folder(root, id)?
     let record = find_share(root, id)?
     let job = job_at(path)?
@@ -16,12 +16,13 @@ priv fn restore_seed(root: str, id: str, sharing: Sharing, schedule: std.sync.Mu
     let size = payload_size(torrent)
     let (sent, charged) = upload_counters(path)?
     if allowance(size, sharing.ratio_milli, charged) == 0 { fail Invalid {} }
-    let file = std.sys.Fs.open(std.path.join(path, "payload"), .ReadNonBlockNoFollow)?
+    let file = open_seed_payload(path, torrent)?
     defer std.sys.close_quiet(move file)
     let stamp = std.sys.Fs.stat_fd(file)?
     if !(stamp.kind is .File) || stamp.nlink != 1 || stamp.len != torrent.length { fail Invalid {} }
     let state = empty_progress(torrent)
     if !inspect_image(root, path, job.revision, torrent, file, stamp, mut state, false)? || state.verified != torrent.count { fail Invalid {} }
+    if queue_payload_stamp(path)? != stamp { fail Invalid {} }
     let nonce = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => fail Invalid {} }
     let identity = TrackerIdentity { port: sharing.port, key: std.bytes.load_u32_be(nonce, 0), bounded: true }
     let session = QueueTrackerSession {
@@ -74,7 +75,6 @@ priv fn update_seed_bytes(mut run: SeedRun, schedule: std.sync.Mutex<Scheduler>,
 priv fn maintain_seed(mut run: SeedRun, id: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>) needs { TrackerHttp, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
     let path = run.session.path
     let root = run.session.root
-    let image = std.path.join(path, "payload")
     let restricted = sharing.private_seed.is_some()
     if !restricted { run.session.report.phase = "seeding" }
     defer {
@@ -108,10 +108,11 @@ priv fn maintain_seed(mut run: SeedRun, id: str, sharing: Sharing, schedule: std
         let job = job_at(path)?
         if job.id != id || !same_seed_approval(job, run.session) { return }
         if sharing.private_seed is .Some(selection) {
+            if payload_move(path)?.is_some() { return }
             if !selected_job(selection, job) || !selected_session(selection, id, run.hash, run.session) { return }
             if metadata != .Some(std.sys.Fs.lstat(meta_path)?) { return }
         }
-        if std.sys.Fs.lstat(image)? != run.stamp { return }
+        if queue_payload_stamp(path)? != run.stamp { return }
         let sent = update_seed_bytes(mut run, schedule, id, restricted)?
         if allowance(run.size, sharing.ratio_milli, sent) == 0 { return }
         if restricted && schedule.with({ mut s => private_quota_spent(s, id, path, run.size, sharing.ratio_milli)? }) { return }
@@ -122,6 +123,7 @@ priv fn maintain_seed(mut run: SeedRun, id: str, sharing: Sharing, schedule: std
             let hash = run.hash
             let stats = run.stats
             let acknowledgements = run.session.report.started + run.session.report.regular
+            if queue_payload_stamp(path)? != run.stamp { return }
             refresh_announcement(mut run.session, hash, restricted, stats, IpFilter.disabled(), schedule)?
             if interrupted(root, path, run.session.report.revision)? || schedule.with({ mut s => s.stopping }) { return }
             if restricted && run.session.retry { return }
@@ -130,7 +132,7 @@ priv fn maintain_seed(mut run: SeedRun, id: str, sharing: Sharing, schedule: std
             if run.session.due == std.u64.MAX || missed >= 3 { return }
         }
         if restricted && !admitted {
-            if interrupted(root, path, run.session.report.revision)? || std.sys.Fs.lstat(image)? != run.stamp { return }
+            if interrupted(root, path, run.session.report.revision)? || queue_payload_stamp(path)? != run.stamp { return }
             if metadata != .Some(std.sys.Fs.lstat(meta_path)?) || !same_seed_approval(job_at(path)?, run.session) { return }
             let .Some(checked_meta) = metadata else { return }
             admitted = schedule.with { mut s => admit_private(mut s, id, mut run, checked_meta) }
@@ -141,7 +143,7 @@ priv fn maintain_seed(mut run: SeedRun, id: str, sharing: Sharing, schedule: std
     }
 }
 
-priv fn run_seed_worker(root: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>) needs { TrackerHttp, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } {
+priv fn run_seed_worker(root: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>) needs { std.os.Libc, TrackerHttp, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } {
     loop {
         let (stopping, request) = schedule.with { mut s => (s.stopping, next_seed(mut s)) }
         let .Some(work) = request else {
@@ -157,7 +159,7 @@ priv fn run_seed_worker(root: str, sharing: Sharing, schedule: std.sync.Mutex<Sc
     }
 }
 
-priv fn seed_workers(root: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, slots: u64) needs { TrackerHttp, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } {
+priv fn seed_workers(root: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, slots: u64) needs { std.os.Libc, TrackerHttp, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } {
     if slots == 1 { return run_seed_worker(root, sharing, schedule) }
     scope {
         let task = fork { run_seed_worker(root, sharing, schedule) }
