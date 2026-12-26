@@ -4,6 +4,8 @@ The Linux verification job uses the SHA-256-verified Blood 0.0.22 release and it
 
 Both x64 verification jobs run the five-job tracker saturation fixture after the tracked queue fixture. Each uses fresh synthetic files, one loopback tracker and independent CLI and daemon processes. The fixture checks that the waiting fifth job acquires a registration after a pause and that all five uploads match their sources.
 
+Both x64 jobs also exercise reserve-mode recovery, adaptive TCP upload permits, DHT publication and partial-peer layer resolution. Linux creates isolated networks for the multicast and private HTTPS fixtures. The hosted runner refused the user namespace UID map on its first run. The workflow now uses the [runner's passwordless sudo](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#administrative-privileges) for namespace setup, then runs the Blood programs as the invoking account with no supplementary groups, an empty capability bounding set and `no_new_privs`.
+
 ## Security scan
 
 Before `blood pkg fetch`, the job builds `tools/distribution/quality.blood` in an isolated directory with a minimal manifest and no dependencies. It reads the Git index inventory and scans the tracked UTF-8 files in the clean checkout. Findings identify the file and rule with matching contents redacted.
