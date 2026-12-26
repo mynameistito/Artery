@@ -12,11 +12,10 @@ priv fn send_extension(fd: std.os.Fd, id: u8, header: str, payload: [u8]) needs 
     send_peer(fd, extension_packet(id, header, payload))?
 }
 
-priv fn metadata_id(header: [u8]) -> u8 fails { Invalid } {
-    validate(header)?
-    let .Some(map) = field(header, "m")? else { return 0 }
+priv fn metadata_id(header: [u8], previous: u8) -> u8 fails { Invalid } {
+    let .Some(map) = field(header, "m")? else { return previous }
     let codes = header[map.start..map.end]
-    if field(codes, "ut_metadata")?.is_none() { return 0 }
+    if field(codes, "ut_metadata")?.is_none() { return previous }
     let id = natural(codes, "ut_metadata")?
     if id > 255 { fail Invalid {} }
     id.to_u8()
@@ -31,7 +30,8 @@ priv fn metadata_reply(t: Torrent, frame: [u8], mut remote: u8, mut budget: u64)
     if frame.len() < 3 { fail Invalid {} }
     let header = frame[2..frame.len()]
     if frame[1] == 0 {
-        remote = metadata_id(header)?
+        validate(header)?
+        remote = metadata_id(header, remote)?
         return .None
     }
     if frame[1] != 1 { return .None }
@@ -57,6 +57,45 @@ priv fn metadata_block(frame: [u8], index: u64, size: u64, mut out: std.bytes.By
     if natural(header, "msg_type")? != 1 || natural(header, "piece")? != index || natural(header, "total_size")? != size { fail Invalid {} }
     if out.len() >= size || frame.len() - pos != std.num.min(16384, size - out.len()) { fail Invalid {} }
     out.push_bytes(frame[pos..frame.len()])
+}
+
+@derive(Copy)
+priv struct MetadataDownload {
+    remote: u8 = 0
+    size: u64 = 0
+    pending: bool = false
+    ignored: u64 = 0
+}
+
+priv fn metadata_ignore(mut download: MetadataDownload) fails { Invalid } {
+    download.ignored += 1
+    if download.ignored >= 64 { fail Invalid {} }
+}
+
+priv fn metadata_next(mut download: MetadataDownload, frame: [u8], mut info: std.bytes.Bytes) -> Option<std.bytes.Bytes> fails { Invalid } {
+    if frame.len() < 2 || frame[0] != 20 || frame[1] > 1 {
+        metadata_ignore(mut download)?
+        return .None
+    }
+    let payload = frame[2..frame.len()]
+    if frame[1] == 0 {
+        metadata_ignore(mut download)?
+        validate(payload)?
+        let remote = metadata_id(payload, download.remote)?
+        if field(payload, "metadata_size")?.is_some() {
+            let size = natural(payload, "metadata_size")?
+            if size == 0 || size > 8388600 || (download.size != 0 && download.size != size) { fail Invalid {} }
+            download.size = size
+        }
+        download.remote = remote
+    } else {
+        if download.remote == 0 || !download.pending { fail Invalid {} }
+        metadata_block(payload, info.len() / 16384, download.size, mut info)?
+        download.pending = false
+    }
+    if download.remote == 0 || download.pending || info.len() == download.size { return .None }
+    download.pending = true
+    .Some(extension_packet(download.remote, "d8:msg_typei0e5:piecei${info.len() / 16384}ee", b""))
 }
 
 pub fn envelope(info: [u8]) -> std.bytes.Bytes {
@@ -116,37 +155,26 @@ priv fn resolve_magnet_stream(fd: std.os.Fd, mut stream: MagnetStream, v1: str, 
 
 priv fn receive_metadata(fd: std.os.Fd, mut stream: MagnetStream, v2_session: bool, until: Option<u64>) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Poll, std.sys.Net, UtpWait } fails { Invalid, std.sys.IoError } {
     send_hash_frame(fd, mut stream, extension_packet(0, "d1:md11:ut_metadatai1eee", b""), until)?
-    let remote: u8 = 0
-    let size: u64 = 0
-    let index: u64 = 0
+    let download = MetadataDownload {}
     let info = std.bytes.Bytes.new()
-    let ignored: u64 = 0
-    while ignored < 64 {
-        let start = std.sys.Clock.now()
-        let frame = if until.is_some() { read_frame_by(fd, 50001, start, proof_timeout(until, start)?)? } else { magnet_read(fd, mut stream, start)? }
+    let start = std.sys.Clock.now()
+    let timeout = proof_timeout(until, start)?
+    loop {
+        if std.sys.Clock.now() >= start + timeout { fail Invalid {} }
+        let frame = if until.is_some() { read_frame_by(fd, 50001, start, timeout)? } else { magnet_read(fd, mut stream, start)? }
         let m = frame.view_of()
         if !m.is_empty() && (m[0] == 22 || m[0] == 23) { fail Invalid {} }
         if !m.is_empty() && m[0] == 21 {
             if !v2_session { fail Invalid {} }
             send_hash_frame(fd, mut stream, hash_reject(m)?, until)?
         }
-        if m.len() < 2 || m[0] != 20 || m[1] > 1 {
-            ignored += 1
-            continue
+        if metadata_next(mut download, m, mut info)? is .Some(request) {
+            send_hash_frame(fd, mut stream, request, until)?
+            if info.len() != 0 {
+                start = std.sys.Clock.now()
+                timeout = proof_timeout(until, start)?
+            }
         }
-        let payload = m[2..m.len()]
-        if m[1] == 0 {
-            if remote != 0 { fail Invalid {} }
-            remote = metadata_id(payload)?
-            size = natural(payload, "metadata_size")?
-            if remote == 0 || size == 0 || size > 8388600 { fail Invalid {} }
-        } else {
-            if remote == 0 { fail Invalid {} }
-            metadata_block(payload, index, size, mut info)?
-            if info.len() == size { return move info }
-            index += 1
-        }
-        send_hash_frame(fd, mut stream, extension_packet(remote, "d8:msg_typei0e5:piecei${index}ee", b""), until)?
+        if download.size != 0 && info.len() == download.size { return move info }
     }
-    fail Invalid {}
 }
