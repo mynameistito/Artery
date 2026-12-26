@@ -108,6 +108,9 @@ test "DHT response drops transient send errors and propagates persistent send er
         provide { DhtFault(.WouldBlock) } {
             dht_reply(fd, mut node, query, 100, 0, [])?
         }
+        provide { DhtFault(.Other { code: std.os.ENOBUFS }) } {
+            dht_reply(fd, mut node, query, 100, 0, [])?
+        }
         provide { DhtFault(.Denied) } {
             let result = try dht_reply(fd, mut node, query, 100, 0, [])
             assert result is .Err(error) && error.kind is .Denied
@@ -115,12 +118,44 @@ test "DHT response drops transient send errors and propagates persistent send er
     }
 }
 
-test "DHT dual retains a late referral until the next budgeted refresh" {
+test "DHT maintenance handles UDP send pressure within the current probe budget" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let own = dht_test_contact(51000, 0, 0)
+        let route = dht_test_contact(51001, 1, 1)
+        let walk = DhtWalk { target: own.id.clone() }
+        dht_add(mut walk, route, own.address)
+        let service = DhtService {
+            node: DhtNode { routing: dht_routing(own, 0), secret: [] },
+            maintenance: DhtMaintenance { walk: move walk, restoring: false },
+            saved_at: 0
+        }
+        provide { DhtFault(.Other { code: std.os.ENOBUFS }) } {
+            dht_tick(fd, mut service, "", .None, true)?
+        }
+        assert service.active.is_none()
+        assert service.maintenance.walk.queried == 1 && service.maintenance.walk.pending.is_empty()
+    }
+}
+
+test "DHT dual retains a late referral from a full walk until the next budgeted refresh" {
     let own = dht_test_contact(51000, 0, 0)
     let routing = dht_routing(own, 0)
-    let maintenance = DhtMaintenance { walk: DhtWalk { target: own.id.clone(), queried: DHT_ROUND }, restoring: false }
+    let maintenance = DhtMaintenance { walk: DhtWalk { target: own.id.clone() }, restoring: false }
+    for i in 0..DHT_CANDIDATES {
+        dht_add(mut maintenance.walk, dht_test_contact((52000 + i).to_u16(), 128, i.to_u8()), own.address)
+    }
+    let queried: Vec<std.sys.SocketAddr> = []
+    for _ in 0..DHT_ROUND {
+        let .Some(next) = dht_next(mut maintenance.walk, DHT_ROUND) else { assert false; return }
+        queried.push(next.address)
+    }
     let late = dht_test_contact(51001, 1, 1)
     dht_queue_referrals(mut maintenance.walk, own, [late.clone()])
+    assert maintenance.walk.seen.len() == DHT_CANDIDATES
+    assert maintenance.walk.pending.len() == DHT_CANDIDATES - DHT_ROUND
+    for address in queried { assert maintenance.walk.seen.contains(address) }
     assert dht_next(mut maintenance.walk, DHT_ROUND).is_none()
     provide { std.sys.Random.Fixed } {
         dht_refresh(mut routing, mut maintenance, .None, DHT_FRESH - 1)?
