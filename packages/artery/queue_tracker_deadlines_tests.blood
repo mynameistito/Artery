@@ -25,17 +25,15 @@ test "tracker terminal slices share remaining time and never start an expired ex
 
 // Deliver an already accepted registration only once cancellation reaches
 // the child. Its caller must still collect the reply and send Stopped.
-priv layer AcknowledgedOnStop(root: str, damage: bool, progress: std.sync.Mutex<Progress>): TrackerHttp needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+priv layer AcknowledgedOnStop(root: str, damage: bool): TrackerHttp needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     fn announce(url: str, hash: [u8], id: [u8], port: u16, key: u32, event: TrackerEvent, stats: TrackerStats) -> TrackerReply fails { Invalid } {
         if url != "http://localhost/b" || hash.len() != 20 || id.len() != 20 || id[7] != 111 ||
             port != 41111 || key != 1 || stats.left != 1 || stats.deadline_ns == 0 { fail Invalid {} }
-        if event == .Started {
+        if event == .Started || event == .Regular {
             let accepted = TrackerReply { interval: 90, peers: [std.sys.SocketAddr.localhost(41112)] }
             if damage {
-                if stats.downloaded != 0 { return move accepted }
+                if event == .Started && stats.downloaded != 0 { return move accepted }
                 std.sys.write_text(std.path.join(root, "speed-schedule"), "broken") catch { std.sys.IoError { .. } => fail Invalid {} }
-                let cached = read_schedule(root, std.sys.Clock.now())
-                progress.with { mut p => p.bandwidth.cached_schedule = move cached }
             } else {
                 std.sys.write_text(std.path.join(root, "stop"), "") catch { std.sys.IoError { .. } => fail Invalid {} }
             }
@@ -59,10 +57,9 @@ priv fn check_tracker_schedule_cancellation(root: str, progress: std.sync.Mutex<
     session.id[7] = 111
     session.tiers = [[TrackerChoice { url: "http://localhost/b" }]]
     session.report = QueueAnnounceStatus { revision: 3, port: 41111 }
-    session.report = QueueAnnounceStatus { revision: 3, port: 41111 }
     let hash = Vec.zeroed_u8(20)
     let stats = TrackerStats { left: 1 }
-    provide { AcknowledgedOnStop(root, damage, progress) } {
+    provide { AcknowledgedOnStop(root, damage) } {
         refresh_announcement(mut session, hash, damage, stats, IpFilter.disabled(), schedule, .Some(progress))?
         assert session.report.started == 1 && session.peers.is_empty()
         assert !session.retry && interrupted(root, root, 3)? == !damage
@@ -71,16 +68,24 @@ priv fn check_tracker_schedule_cancellation(root: str, progress: std.sync.Mutex<
 
         if !damage { return }
         set_queue_schedule(root, .None)?
-        let cached = read_schedule(root, std.sys.Clock.now())
-        progress.with { mut p => p.bandwidth.cached_schedule = move cached }
+        std.sys.Clock.sleep(std.time.nanos(RATE_REFRESH))
         session.tiers = [[TrackerChoice { url: "http://localhost/b" }]]
         stats.downloaded = 1
         refresh_announcement(mut session, hash, true, stats, IpFilter.disabled(), schedule, .Some(progress))?
         assert session.report.started == 2 && session.peers.len() == 1
+
+        // The last peer batch has drained before the regular announce stalls.
+        session.peers.clear()
+        session.tiers[0][0].next_regular = 0
+        refresh_announcement(mut session, hash, true, stats, IpFilter.disabled(), schedule, .Some(progress))?
+        assert session.report.regular == 1 && session.peers.is_empty()
+        assert !session.retry && session.report.failures == 0
+        send_terminal(mut session, hash, stats, .Stopped, schedule, tracker_cleanup_until(schedule, root))
+        assert session.report.stopped == 2
     }
 }
 
-test "tracker schedule damage cancels the in-flight announce and permits a repaired attempt" {
+test "tracker schedule damage cancels stalled started and regular announces and permits repair" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("tracker-schedule")?
         defer std.r#test.TempDir.close_quiet(move dir)
