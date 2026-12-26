@@ -10,6 +10,8 @@ The listener loads the ceiling at startup and checks for changes on demand every
 
 The schedule command returns `null` when disabled. An enabled schedule reports minutes since midnight and a day mask with Monday in bit 0 through Sunday in bit 6.
 
+The desktop compares its original schedule with the saved rule while holding the queue command lock. If another editor changed the rule, Save and Disable both leave the newer rule in place. Use **Discard edits** to reload the saved values.
+
 `bt queue ROOT job-limit ID [DOWN UP]` shows or sets the two rates for a job. Write `0 0` to clear both. All rates are bytes per second. Use `0` for unlimited or an integer from `32768` through `1099511627776`. Within a scheduled window the alternative rates replace the normal queue rates. The job cap still applies, even when the selected queue rate is unlimited.
 
 Downloads divide the selected queue cap across configured slots and apply the job cap to that slot. Downloads count requested blocks, including retries and duplicate requests. The four queue upload workers share one queue cap and one cap per job. A transfer can have previously requested blocks in flight at a boundary. Upload payload still counts toward the daemon's persistent ratio quota. Standalone transfers use their own settings.
