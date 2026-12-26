@@ -21,3 +21,20 @@ wire padding still apply. Keep authorization, rate pacing, byte
 reservation and settlement in the send path. See the pinned protocol
 references in [UPSTREAM](../UPSTREAM.md) and the partial-upload
 lifecycle in [ADR 0106](0106-verified-partial-uploads.md).
+
+## Exercising the cache
+
+Run `interop upload-cache BT DAEMON NEW_DIRECTORY` and
+`interop utp-cache BT DAEMON OTHER_NEW_DIRECTORY` with matching builds.
+The TCP trial runs with ordinary and adaptive scheduling, each with the
+cache disabled and enabled. The peer requests pieces 0, 1 and 0. With
+the cache enabled the fixture changes piece 0 in the adopted image after
+reading piece 1. The third block must still match the verified bytes.
+The peer then pauses with a request outstanding under a 32 KiB/s limit.
+The fixture checks socket closure, settlement and the final charge.
+
+On Windows x64 and isolated Debian 13 x64 with Blood 0.0.22, each TCP
+case settled exactly 12,288 bytes. The uTP case checked the same access
+pattern with an in-place change and settled 1,536 bytes. Both compare
+against an unchanged source. These are synthetic loopback checks. They
+do not measure storage throughput.
