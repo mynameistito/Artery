@@ -64,6 +64,10 @@ test "download session reader requires a fresh record from the ready worker" {
 }
 
 priv layer ObserveDownloadSamples(events: std.sync.Shared<std.sync.Channel<u8>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("run-id") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.open(path, how)?
+    }
     fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
         std.sys.Fs.rename_os(from, to)?
         if to.display_safe().ends_with("downloads.json") {
@@ -153,7 +157,7 @@ test "download session credits accepted pieces and excludes corrupt, private and
         defer std.sys.close_quiet(move file)
         let t = one_piece_torrent(b"abc")?
         let received = std.sync.Atomic.new(0u64)
-        for trial in 0..4u64 {
+        for trial in 0..5u64 {
             t.restricted = trial == 1
             let state = empty_progress(t)
             let peer = Availability { ready: true }
@@ -166,9 +170,63 @@ test "download session credits accepted pieces and excludes corrupt, private and
             defer { let _ = std.sync.Mutex.into_inner(move progress) }
             let accepted: Option<()> = if trial == 2 {
                 provide { FaultyDownloadFs(true) } { try verify_flight(t, file, progress, flight, received) }
+            } else if trial == 4 {
+                // A different lane has already latched the storage error.
+                progress.with { mut p =>
+                    p.stopping = true
+                    p.storage_error = .Some(std.sys.io(.BrokenPipe, "earlier lane"))
+                    try commit_download_piece(mut p, t, file, 0, b"xyz", received)
+                }
             } else { try verify_flight(t, file, progress, flight, received) }
             assert accepted.is_some() == (trial == 1 || trial == 3)
-            assert received.load(.Relaxed) == (if trial == 3 { 3u64 } else { 0u64 })
+            assert received.load(.Relaxed) == (if trial >= 3 { 3u64 } else { 0u64 })
         }
+        assert read_range(file, 0, 3)?.view_of().eq(b"abc")
+    }
+}
+
+priv fn selected_piece_credit(t: Torrent, ranks: str, file: std.os.Fd, move wire: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let state = empty_progress(t)
+    state.order = pick_order(t, ranks)?
+    let peer = Availability { ready: true }
+    init_rarity(mut state, 1)
+    record_inventory(mut state, 0, peer, true)
+    let .Some(flight) = pick_flight(mut state, t, peer, 0)? else { fail Invalid {} }
+    assert flight.index == 0
+    state.rarity.flights[flight.slot].data = move wire
+    let progress = std.sync.Mutex.new(move state)
+    defer { let _ = std.sync.Mutex.into_inner(move progress) }
+    let received = std.sync.Atomic.new(0u64)
+    verify_flight(t, file, progress, flight, received)?
+    received.load(.Relaxed)
+}
+
+test "download session counts wire padding and skipped file overlap in accepted pieces" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("download-wire-credit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let image = std.sys.Fs.open(dir.join("image")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move image)
+        let dest = std.sys.Fs.open(dir.join("payload")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move dest)
+        let files: Vec<FileEntry> = [
+            FileEntry { path: ["a"], offset: 0, length: 3, padding: false },
+            FileEntry { path: ["b"], offset: 0, length: 1, padding: false }
+        ]
+        let length = align_tree_hybrid(mut files)?
+        std.sys.Fs.truncate(image, length)?
+        store(image, 0, b"abc")?
+        store(image, TREE_V2_PIECE, b"x")?
+        let hybrid = parse(encode_tree_hybrid(image, files)?)?
+        assert selected_piece_credit(hybrid, "1000", dest, read_range(image, 0, TREE_V2_PIECE)?)? == TREE_V2_PIECE
+        std.sys.Fs.truncate(image, TREE_V2_PIECE + 1)?
+        let pure = parse(encode_tree_v2(image, files)?)?
+        assert selected_piece_credit(pure, "10", dest, read_range(image, 0, 3)?)? == 3
+        let overlap = one_piece_torrent(b"abcx")?
+        files[1].offset = 3
+        overlap.files = move files
+        let wire = std.bytes.Bytes.new()
+        wire.push_bytes(b"abcx")
+        assert selected_piece_credit(overlap, "10", dest, move wire)? == 4
     }
 }
