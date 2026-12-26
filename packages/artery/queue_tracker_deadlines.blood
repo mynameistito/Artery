@@ -1,0 +1,57 @@
+namespace artery
+
+priv const TRACKER_TERMINAL_NS: u64 = 2000000000
+priv const QUEUE_ANNOUNCE_NS: u64 = 5000000000
+
+priv fn tracker_cutoff(now: u64, duration: u64) -> u64 {
+    now + std.num.min(duration, std.u64.MAX - now)
+}
+
+// A job-local pause must not take time away from a later daemon shutdown.
+priv fn tracker_cleanup_limit(mut s: Scheduler, now: u64, stopped: bool) -> u64 {
+    let local = tracker_cutoff(now, TRACKER_TERMINAL_NS)
+    if !stopped && !s.stopping { return local }
+    if s.tracker_stop_deadline == 0 { s.tracker_stop_deadline = local }
+    s.tracker_stop_deadline
+}
+
+priv fn tracker_cleanup_until(schedule: std.sync.Mutex<Scheduler>, root: str) -> u64 needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let stopped: Option<bool> = try std.sys.Fs.exists(std.path.join(root, "stop"))
+    schedule.with { mut s => tracker_cleanup_limit(mut s, now, stopped ?? true) }
+}
+
+priv fn tracker_round_slice(now: u64, until: u64, outstanding: u64) -> Option<u64> {
+    if outstanding == 0 || now >= until { return .None }
+    let share = (until - now) / outstanding
+    if share < 1000000 { return .None }
+    .Some(now + share)
+}
+
+priv fn tracker_interrupted(schedule: std.sync.Mutex<Scheduler>, attempt: QueuePeerAttempt) -> bool needs { std.sys.Fs } {
+    if std.tasks.scope_cancelled() || schedule.with({ mut s => s.stopping }) { return true }
+    let stopped: Option<bool> = try interrupted(attempt.root, attempt.path, attempt.revision)
+    stopped ?? true
+}
+
+// This task owns only one request. Cancelling its scope must not cancel the
+// peer batch or the stopped round that runs after the request has joined.
+priv fn watched_announce(schedule: std.sync.Mutex<Scheduler>, attempt: QueuePeerAttempt, url: str, hash: [u8], id: [u8], identity: TrackerIdentity, event: TrackerEvent, stats: TrackerStats) -> Option<TrackerReply> needs { TrackerHttp, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if std.sys.Clock.now() >= stats.deadline_ns || tracker_interrupted(schedule, attempt) { return .None }
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let task = fork {
+            let reply: Option<TrackerReply> = try tracker_request(url, hash, id, identity, event, stats)
+            done.store(true, .Release)
+            move reply
+        }
+        while !done.load(.Acquire) {
+            if std.sys.Clock.now() >= stats.deadline_ns || tracker_interrupted(schedule, attempt) { break }
+            std.tasks.sleep(std.time.millis(25)) catch { std.tasks.Cancelled {} => break }
+        }
+        // The request may have accepted a Started reply just before the stop.
+        // Wake its socket wait and collect the outcome even in that race.
+        if !done.load(.Acquire) { std.tasks.scope_token().cancel() }
+        std.tasks.Task.join_ok(move task)
+    }
+}

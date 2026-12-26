@@ -1,0 +1,102 @@
+namespace artery
+
+test "tracker cleanup shares one shutdown deadline but gives a paused job its own window" {
+    let s = scheduler(1)
+    assert tracker_cleanup_limit(mut s, 1, false) == 2000000001
+    assert s.tracker_stop_deadline == 0
+    assert tracker_cleanup_limit(mut s, 3000000000, true) == 5000000000
+    s.stopping = true
+    assert tracker_cleanup_limit(mut s, 4500000000, false) == 5000000000
+    assert tracker_cleanup_limit(mut s, 6000000000, true) == 5000000000
+    let other = scheduler(1)
+    other.stopping = true
+    assert tracker_cleanup_limit(mut other, std.u64.MAX - 1, false) == std.u64.MAX
+}
+
+test "tracker terminal slices share remaining time and never start an expired exchange" {
+    assert tracker_round_slice(0, 2000000000, 4) == .Some(500000000)
+    assert tracker_round_slice(200000000, 2000000000, 3) == .Some(800000000)
+    assert tracker_round_slice(1999000000, 2000000000, 1) == .Some(2000000000)
+    assert tracker_round_slice(1999000001, 2000000000, 1).is_none()
+    assert tracker_round_slice(9, 9, 1).is_none() && tracker_round_slice(10, 9, 1).is_none()
+    assert tracker_round_slice(1, std.u64.MAX, 0).is_none()
+    assert tracker_round_slice(std.u64.MAX - 1000000, std.u64.MAX, 1) == .Some(std.u64.MAX)
+}
+
+// Deliver an already accepted registration only once cancellation reaches
+// the child. Its caller must still collect the reply and send Stopped.
+priv layer AcknowledgedOnStop(root: str): TrackerHttp needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    fn announce(url: str, hash: [u8], id: [u8], port: u16, key: u32, event: TrackerEvent, stats: TrackerStats) -> TrackerReply fails { Invalid } {
+        if url != "http://localhost/b" || hash.len() != 20 || id.len() != 20 || id[7] != 111 ||
+            port != 41111 || key != 1 || stats.left != 1 || stats.deadline_ns == 0 { fail Invalid {} }
+        if event == .Started {
+            let accepted = TrackerReply { interval: 90, peers: [std.sys.SocketAddr.localhost(41112)] }
+            std.sys.write_text(std.path.join(root, "stop"), "") catch { std.sys.IoError { .. } => fail Invalid {} }
+            for _ in 0..200u64 {
+                if std.tasks.scope_cancelled() { return move accepted }
+                std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled {} => return move accepted }
+            }
+            fail Invalid {}
+        }
+        if event != .Stopped || std.tasks.scope_cancelled() { fail Invalid {} }
+        TrackerReply { interval: 90, peers: [] }
+    }
+}
+
+test "private tracker cleanup cannot publish a final total while a delivery is outstanding" {
+    provide { std.sys.Clock.Test } {
+        let state = scheduler(1)
+        state.seeds.slots.push(SeedSlot { id: "seed", uploads: 1 })
+        let schedule = std.sync.Mutex.new(move state)
+        let start = std.sys.Clock.now()
+        assert !drain_private(schedule, "seed", start + 2000000000)
+        assert std.sys.Clock.now() == start + 2000000000
+        assert !drain_private(schedule, "seed", start)
+        assert std.sys.Clock.now() == start + 2000000000
+        schedule.with { mut s => s.seeds.slots[0].uploads = 0 }
+        assert drain_private(schedule, "seed", start)
+        let _ = std.sync.Mutex.into_inner(move schedule)
+    }
+}
+
+test "tracker shutdown keeps an accepted registration but admits no peer from a stopped request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("job.json")?, std.json.encode(seed_job("seed")))?
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let session = seed_session()
+        session.root = dir.path().clone()
+        session.path = dir.path().clone()
+        session.id[7] = 111
+        session.tiers = [[TrackerChoice { url: "http://localhost/b" }]]
+        session.report = QueueAnnounceStatus { revision: 3, port: 41111 }
+        let hash = Vec.zeroed_u8(20)
+        let stats = TrackerStats { left: 1 }
+        provide { AcknowledgedOnStop(dir.path()) } {
+            refresh_announcement(mut session, hash, false, stats, IpFilter.disabled(), schedule)?
+            assert session.tiers[0][0].started && session.report.started == 1
+            assert session.peers.is_empty() && session.report.allowed_peers == 0
+            let until = tracker_cleanup_until(schedule, dir.path())
+            send_terminal(mut session, hash, stats, .Stopped, schedule, until)
+            assert session.report.stopped == 1 && session.report.failures == 0
+        }
+    }
+}
+
+test "tracker reports retain a newer worker acknowledgement when an old seed closes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-report")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        save_announce_status(schedule, dir.path(), QueueAnnounceStatus { revision: 5, phase: "seeding" })
+        save_announce_status(schedule, dir.path(), QueueAnnounceStatus { revision: 6, started: 1, port: 49991 })
+        save_announce_status(schedule, dir.path(), QueueAnnounceStatus { revision: 5, stopped: 1, phase: "closed" })
+        let latest = read_announce_status(dir.path())?
+        assert latest.revision == 6 && latest.started == 1 && latest.port == 49991 && latest.phase == "discovering"
+        save_announce_status(schedule, dir.path(), QueueAnnounceStatus { revision: 6, phase: "closed" })
+        assert read_announce_status(dir.path())?.phase == "closed"
+    }
+}
