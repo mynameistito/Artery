@@ -56,6 +56,16 @@ The [disposable Debian 13 runs](docs/compatibility/ssh-gift.md#observations-on-2
 
 Follow the [native X11 build and verification guide](docs/compatibility/linux-ui.md). A headerless build can exit 2 at launch. The verified build uses system include paths in a private mount and a local Clang wrapper for the pinned UI library. On WSL2 the standalone desktop and the native frame checker compiled at 2aa62ec. Under Xvfb with Lavapipe the checker rendered distinct 1120×780 frames for all three views of a synthetic job. The loader could not open the hardware render nodes. Native Wayland and hardware acceleration remain unverified. Linux CI currently exercises headless tools.
 
+## Storage and tracker checks
+
+At `e1c5f82` Windows 11 x64 passed 865 tests (511 executed, 354 cached)
+and Linux x64 ran all 865 from a fresh checkout. Neither reported failures,
+skips or refusals. Both passed check, lint, 256 VM parser fuzz cases, HTTP
+and UDP queue tracker sessions, bounded tracker shutdown and schedule
+recovery. [The Linux record](docs/compatibility/ssh-gift.md#relocation-and-tracker-retries-on-26-december-2026-utc)
+distinguishes the ext4 and tmpfs relocation runs. Windows refuses payload
+relocation.
+
 ## Tooling
 
 Blood 0.0.22 rejects a local slice passed directly into a returning service call on both x86-64 hosts. The [minimal example and workaround](docs/compatibility/service-view.md) use an owned operation name.

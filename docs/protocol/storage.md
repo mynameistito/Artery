@@ -89,6 +89,7 @@ blood build bt.main --dev -o "$PWD/bt"
 blood build daemon.main --dev -o "$PWD/arteryd"
 blood build interop.main --dev -o "$PWD/interop"
 ./interop queue-storage "$PWD/bt" "$PWD/arteryd" "$PWD/storage-trial"
+./interop move-payload "$PWD/bt" "$PWD/arteryd" "$PWD/storage-move"
 mkdir -p "$PWD/storage-test-tmp"
 TMPDIR="$PWD/storage-test-tmp" blood test --timeout 30 -k 'fast resume'
 ```

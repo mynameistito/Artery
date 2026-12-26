@@ -148,3 +148,22 @@ identifies the source under test. The guests did not share build output.
 The failed batches exited nonzero. A passing rerun does not change
 those outcomes. Queue shutdown and rate limits retained their original
 deadlines and byte bounds.
+
+## Relocation and tracker retries on 26 December 2026 UTC
+
+A disposable x86-64 guest ran the relocation fixture on an ext4 volume
+under User-Mode Linux 6.12.113. Git tree `73279ef` passed the collision
+and live-queue refusals, same-inode move, repeated command, cold restart,
+recheck and byte comparison after reseeding. Removing the job retained the
+530,009-byte charge. A one-byte job could proceed only after the storage
+budget increased to 530,010 bytes.
+
+Tree `28d8bb0` (commit `e1c5f82`) includes the later interrupted-recheck
+and UDP retry fixes. The fresh Linux 6.12.96 x86-64 run executed and passed
+all 865 tests with no skips or refusals, check, lint, 256 VM fuzz cases
+and builds of the CLI, daemon and interop driver. Relocation ran on tmpfs
+in this batch. Tracked, private and five-job tracked queues passed. A
+second guest checked HTTP tiers, recovery and abort, a delayed UDP reply
+across a real retry, both queue tracker transports, shutdown, schedule
+recovery and sharing. Each process trial used only loopback. These runs
+do not establish power-loss safety or coverage of XFS and Btrfs.
