@@ -146,6 +146,47 @@ TMPDIR=/dev/shm timeout 220s unshare --user --map-root-user --net --pid --fork -
 
 Columns give the workload name, slots, jobs, startup to first pause acknowledgement in ns, idle observation in ns, process CPU ticks, resident KiB, second pause acknowledgement in ns and shutdown in ns. Each pause must change the visible revision. Acknowledgement includes polling in 10 ms intervals. Idle measurement starts 1.5 seconds after the first acknowledgement and lasts about 3 seconds. The last job in ID order receives the commands. Each measured process must exit cleanly.
 
+## Active TCP download queue
+
+Build `arteryd` and `performance` as above. Run each size in its own
+disposable Linux namespace. With the binaries already built, the three
+watchdogs allow at most 12 minutes and 15 seconds combined. Use a temporary
+filesystem with at least 100 MiB free for the largest run.
+
+```sh
+set -e -o pipefail
+getconf CLK_TCK
+for jobs in 1 10 100; do
+  timeout -k 5s 240s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
+    bash -euc 'umask 077; ip link set dev lo up; exec "$@"' bash \
+    "$out/performance" active-queue "$out/arteryd" "$jobs" \
+    | tee "$out/active-queue-$jobs.csv"
+done
+```
+
+Each run prepares distinct 256 KiB trackerless v1 jobs. A separate Artery
+seed daemon serves the adopted images from a kernel-selected loopback port.
+The receiver uses four download slots and a 1 MiB/s queue download limit.
+Both daemons use fresh profiles and queue roots. Timing starts before
+receiver launch and ends at observed completion or the 180-second transfer
+deadline. Seed setup, payload comparison and shutdown fall outside that time.
+
+The `active_queue` row contains job count, configured slots, elapsed ns,
+byte-verified payload bytes, failed jobs, peak sampled `downloading` jobs,
+peak established receiver-to-seed TCP connections, peak established
+connections with queued jobs in the same polling pass, receiver CPU ticks
+since process launch, final receiver RSS in KiB, receiver clean exit and
+seed clean exit. Unavailable CPU or RSS values appear as `na`. Queue and TCP
+samples are sequential, roughly 25 ms apart plus scan time. Their peaks
+describe observed concurrency and can miss short-lived overlap. The rate cap
+helps expose contention, so these results characterize the paced workload.
+
+Require zero failed jobs, `jobs × 262144` verified bytes and two `true`
+shutdown fields. A backlog concurrency value above one shows observed TCP
+overlap while work was queued. The runner exits nonzero on workload failure
+and prints a summary when it reaches verification. Setup and infrastructure
+errors can exit before a summary is available.
+
 ## Storage throughput
 
 Run `performance storage 33554432 3` in a private temporary directory on the
