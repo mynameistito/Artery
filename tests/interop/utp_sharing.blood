@@ -116,6 +116,39 @@ priv fn utp_seed_restart(bt: str, daemon: str, dir: str, root: str, meta: str, i
     std.sys.Stdio.write_out("uTP refused a transfer above the saved ratio and stopped with a stalled handshake.\n")?
 }
 
+priv fn occupied_udp_diagnostic(address: std.sys.SocketAddr) -> str needs { std.sys.Net } fails { artery.Invalid, std.sys.IoError } {
+    let unexpected = std.sys.bind_udp(address) catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EADDRINUSE =>
+            return std.sys.IoKind.Other { code }.message(),
+        _ => ?,
+    }
+    std.sys.Net.close_quiet(move unexpected)
+    fail artery.Invalid {}
+}
+
+priv fn reject_occupied_udp(daemon: str, root: str, port: u16, source: str, id: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "reserve only the UDP port"
+    errdefer { std.sys.Stdio.eprintln("queue-sharing uTP failed during $stage") }
+    let address = std.sys.SocketAddr.localhost(port)
+    let occupied = std.sys.bind_udp(address)?
+    defer std.sys.Net.close_quiet(move occupied)
+    let diagnostic = occupied_udp_diagnostic(address)?
+    let before = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4 })?
+    std.sys.Net.close_quiet(move before)
+    stage = "verify occupied UDP produces exit 4 and the address-in-use diagnostic"
+    let cmd = std.sys.command(daemon)
+    cmd.args = ["queue", root.clone(), "1", "$port", "--utp-seeds"]
+    std.sys.timeout(mut cmd, 8000000000)
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 4 }) || result.stderr.trim() != diagnostic { fail artery.Invalid {} }
+    stage = "verify the bind failure did not disclose queue data"
+    if result.stdout.contains(source) || result.stderr.contains(source)
+        || result.stdout.contains(id) || result.stderr.contains(id) { fail artery.Invalid {} }
+    stage = "rebind TCP while UDP remains occupied"
+    let after = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4 })?
+    std.sys.Net.close_quiet(move after)
+}
+
 priv fn utp_sharing_fixture(bt: str, daemon: str, dir: str, source: str, meta: str, data: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let stage = "adopt a verified uTP queue job"
     errdefer { std.sys.Stdio.eprintln("queue-sharing uTP failed during $stage") }
@@ -129,14 +162,8 @@ priv fn utp_sharing_fixture(bt: str, daemon: str, dir: str, source: str, meta: s
     let before = artery.queue_events(root, 0)?.cursor
     stage = "reject uTP with no sharing bind"
     private_rejected(daemon, ["queue", root.clone(), "1", "--utp-seeds"], source, id)?
-    {
-        stage = "reserve a UDP port for the failed-bind check"
-        let port = sharing_port()?
-        let occupied = std.sys.bind_udp(std.sys.SocketAddr.localhost(port))?
-        defer std.sys.Net.close_quiet(move occupied)
-        stage = "reject a conflicting UDP bind"
-        private_rejected(daemon, ["queue", root.clone(), "1", "$port", "--utp-seeds"], source, id)?
-    }
+    stage = "reject a conflicting UDP bind"
+    reject_occupied_udp(daemon, root, sharing_port()?, source, id)?
     // The activity lock can record a run ID before either listener binds.
     stage = "verify rejected startups published no queue events"
     if artery.queue_events(root, 0)?.cursor != before { fail artery.Invalid {} }
