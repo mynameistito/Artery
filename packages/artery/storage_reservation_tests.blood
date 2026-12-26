@@ -126,6 +126,95 @@ priv layer ReservationSyncFull: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+priv layer ContendedReservation(available: std.sync.Shared<std.sync.Atomic<u64>>): CompletionPlatform needs { CompletionPlatform } {
+    fn payload_volume_key(_file: std.os.Fd) -> str { "contended" }
+    fn payload_volume(_file: std.os.Fd, length: u64) -> PayloadVolume {
+        PayloadVolume { key: "contended", demand: .Some(length), available: .Some(available.with({ value => value.load(.Acquire) })) }
+    }
+    fn reserve(_file: std.os.Fd, _length: u64) fails { std.os.Errno } {}
+    ..
+}
+
+priv layer HoldReservationSync(events: std.sync.Shared<std.sync.Channel<u64>>, finish: std.sync.Shared<std.sync.Channel<u64>>, available: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_file: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        assert events.with({ channel => channel.try_send(1) }) is .Ok(_)
+        assert finish.with({ channel => reservation_event(channel) }) == 1
+        available.with { value => value.store(0, .Release) }
+    }
+    ..
+}
+
+priv layer ObserveReservationWait(events: std.sync.Shared<std.sync.Channel<u64>>, retry: std.sync.Shared<std.sync.Channel<u64>>, checks: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if path.ends_with("/stop") || path.ends_with("\\stop") {
+            if checks.with({ value => value.fetch_add(1, .Relaxed) }) == 0 {
+                assert events.with({ channel => channel.try_send(2) }) is .Ok(_)
+                assert retry.with({ channel => reservation_event(channel) }) == 1
+            }
+        }
+        std.sys.Fs.exists(path)?
+    }
+    ..
+}
+
+priv fn check_scheduled_reservation_contention(stopping: bool) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("reservation-contention")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.path()
+    std.sys.write_text(std.path.join(path, "job.json"), std.json.encode(Job { id: "", peers: "", action: "resume", revision: 1 }))?
+    let first = std.sys.Fs.open(std.path.join(path, "first"), .ReadWriteCreateNew)?
+    defer std.sys.close_quiet(move first)
+    let second = std.sys.Fs.open(std.path.join(path, "second"), .ReadWriteCreateNew)?
+    defer std.sys.close_quiet(move second)
+    let schedule = std.sync.Mutex.new(scheduler(2))
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    let available = std.sync.Shared.new_atomic<u64>(1)
+    defer std.sync.Shared.release_atomic(move available)
+    let checks = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move checks)
+    let events = std.sync.Shared.new(std.sync.Channel.new<u64>(2))
+    defer std.sync.Shared.release_with(move events, { move channel => std.sync.Channel.release(move channel) })
+    let finish = std.sync.Shared.new(std.sync.Channel.new<u64>(1))
+    defer std.sync.Shared.release_with(move finish, { move channel => std.sync.Channel.release(move channel) })
+    let retry = std.sync.Shared.new(std.sync.Channel.new<u64>(1))
+    defer std.sync.Shared.release_with(move retry, { move channel => std.sync.Channel.release(move channel) })
+    let reserve = StoragePolicy { allocation: "reserve", max_image_bytes: 0 }
+    provide { CompletionPlatform.Unavailable, ContendedReservation(available) } {
+        scope {
+            let owner = fork {
+                provide { HoldReservationSync(events, finish, available) } {
+                    let phase: Option<str> = try allocate_scheduled_image(reserve, first, path, 1, schedule)
+                    phase ?? "fixture-error"
+                }
+            }
+            assert events.with({ channel => reservation_event(channel) }) == 1
+            assert schedule.with({ s => s.payload_volumes.contains("contended") })
+            let waiter = fork {
+                provide { ObserveReservationWait(events, retry, checks) } {
+                    let phase: Option<str> = try allocate_scheduled_image(reserve, second, path, 1, schedule, .Some((path.clone(), 1)))
+                    phase ?? "fixture-error"
+                }
+            }
+            assert events.with({ channel => reservation_event(channel) }) == 2
+            if stopping { schedule.with { mut s => s.stopping = true } }
+            assert finish.with({ channel => channel.try_send(1) }) is .Ok(_)
+            assert std.tasks.Task.join_ok(move owner) == ""
+            assert retry.with({ channel => channel.try_send(1) }) is .Ok(_)
+            let expected = if stopping { "checking" } else { "storage-full" }
+            assert std.tasks.Task.join_ok(move waiter) == expected
+        }
+    }
+    assert schedule.with({ s => s.payload_volumes.is_empty() })
+}
+
+test "scheduled reservation contention resamples capacity and respects scheduler shutdown" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        check_scheduled_reservation_contention(false)?
+        check_scheduled_reservation_contention(true)?
+    }
+}
+
 test "scheduled reservation releases its volume after rejection and allocator errors" {
     if !(std.os.target() is .Windows) { return }
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, CompletionPlatform.Unavailable } {
