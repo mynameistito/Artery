@@ -4,7 +4,13 @@
 
 Support an explicit offline operation on native Linux local filesystems.
 `bt queue ROOT move-payload ID ABSOLUTE_FILE` names a new regular file in
-an existing private directory on the same filesystem. The operator chooses
+an existing private directory on the same filesystem. Check the held
+directories against the [Linux filesystem identifiers](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/magic.h)
+for the ext family, XFS, Btrfs and tmpfs. Require the kernel and filesystem
+to support [no-replace rename](https://man7.org/linux/man-pages/man2/rename.2.html)
+and directory sync. The filesystem type cannot prove the backing device
+is local. Operators must exclude remotely backed volumes. A tmpfs move
+survives a process restart only while the mount exists. The operator chooses
 the full destination, including its leaf. No torrent name or peer input
 selects a write location. The command keeps the queue directory, job ID,
 metadata, revision and transfer settings. No daemon or remote control can
@@ -38,7 +44,11 @@ materialize directory trees.
    Revalidate the source entry against the held file. Use the existing
    Linux `renameat2` binding with the two directory handles and
    `RENAME_NOREPLACE`. Never copy across volumes, replace a destination,
-   or delete a conflicting entry.
+   or delete a conflicting entry. If the kernel refuses the call as
+   unsupported, remove only a preparation created by this invocation.
+   First verify the unchanged source, absent target, directory identities
+   and exact prepared record. Sync the source directory after removal.
+   Preserve all ambiguous outcomes for recovery.
 3. Confirm that only the destination names the held file. Sync the
    destination and source directories before durably committing the record.
    Repeating the same command after interruption must check identities,
@@ -47,10 +57,14 @@ materialize directory trees.
    the journal digest to the post-rename change time. A journal without a
    receipt is prepared. A receipt without a matching journal is damaged.
    A completed retry is idempotent. Neither stale status nor a restarted
-   daemon may authorize a different destination.
-4. Only `bt queue ROOT cancel-move ID` may abandon a prepared move while
+   daemon may authorize a different destination. A new completion root
+   blocks a conflicting rename. It cannot prevent finishing a rename
+   that already took place, since recovery writes only in the job folder.
+4. Use `bt queue ROOT cancel-move ID` to abandon a prepared move while
    the original verified file still occupies the source. Remove just the
-   prepared record and sync its parent. Never undo a completed rename.
+   prepared record and sync its parent. A retry without either record
+   rechecks the intact source and repeats the directory sync. Never undo a
+   completed rename.
    Leave missing or ambiguous identities intact for operator recovery.
 
 A pending or malformed record blocks ordinary payload access and reuse.

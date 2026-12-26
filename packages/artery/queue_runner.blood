@@ -62,6 +62,32 @@ priv fn sync_completion_image(file: std.os.Fd, stamp: std.sys.Stat) -> bool need
     true
 }
 
+// A relocated job never enters the allocation, fast-resume or peer dial paths.
+priv fn verify_relocated_job(root: str, path: str, job: Job, t: Torrent, moved: PayloadMove, mut record: Status, schedule: std.sync.Mutex<Scheduler>) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    record.attempt = ""
+    record.verified = 0
+    record.bytes = 0
+    record.pieces = t.count
+    record.total = t.length
+    if moved.location.revision > job.revision { fail Invalid {} }
+    let file = open_moved_payload(path, t, moved)?
+    defer std.sys.close_quiet(move file)
+    let stamp = std.sys.Fs.stat_fd(file)?
+    record.phase = "checking"
+    publish_phase(root, path, record, schedule, true)?
+    let state = empty_progress(t)
+    if !inspect_image(root, path, job.revision, t, file, stamp, mut state, false)? { return }
+    if interrupted(root, path, job.revision)? { return }
+    if state.verified != t.count || state.bytes != t.length || queue_payload_stamp(path)? != stamp { fail Invalid {} }
+    save_verified_pieces(path, job.id, stamp, state)
+    if !job.peers.starts_with(PROXY_PREFIX) {
+        schedule.with { mut s => if s.sharing { index_share(mut s.shares, t, job.id) } }
+    }
+    record.verified = state.verified
+    record.bytes = state.bytes
+    record.phase = "complete"
+}
+
 priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, received: std.sync.Atomic<u64>) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, CompletionPlatform } fails { ScheduleBlocked, Invalid, std.sys.IoError } {
     if job.id != record.id { fail Invalid {} }
     record.revision = job.revision
@@ -71,6 +97,9 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     }
     if job.action != "resume" && job.action != "recheck" { fail Invalid {} }
     let t = load_queue_torrent(path, job)?
+    if payload_move(path)? is .Some(moved) {
+        return verify_relocated_job(root, path, job, t, moved, mut record, schedule)?
+    }
     let tracked = queue_tracker_policy(job, t)?
     let route = queued_proxy(job.peers)?
     let discovery = queued_dht(job.peers)?

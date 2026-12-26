@@ -1,0 +1,212 @@
+namespace artery
+
+priv fn require_move_platform() needs { std.sys.Fs, CompletionPlatform } fails { Invalid } {
+    if !std.os.linux() || !completion_supported() { fail Invalid {} }
+}
+
+priv fn write_move_record(path: str, text: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if adoption_stat(path)?.is_some() { fail Invalid {} }
+    let file = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 384)?
+    let written: Result<(), std.sys.IoError> = try std.sys.AtomicFile.write_all(file, text)
+    if written is .Err(error) {
+        std.sys.AtomicFile.abort(move file)
+        fail error
+    }
+    std.sys.AtomicFile.commit_with(move file, .Some(.Stable))?
+}
+
+priv fn move_job(path: str, id: str) -> Job needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let job = job_at(path)?
+    if job.id != id || job.private_tracker.is_some() || job.revision == 0 || adoption_pending(path)? { fail Invalid {} }
+    job
+}
+
+priv fn require_completed_move(path: str, job: Job, t: Torrent) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if job.action != "resume" && job.action != "recheck" { fail Invalid {} }
+    let snapshot = snapshot_at(path, job.id)?
+    if snapshot.phase != "complete" || snapshot.revision != job.revision ||
+        snapshot.verified != t.count || snapshot.pieces != t.count || snapshot.bytes != t.length ||
+        snapshot.total != t.length { fail Invalid {} }
+}
+
+priv fn move_destination(root: str, parent: str, queue: std.os.DirFd, finishing: bool) -> std.os.DirFd needs { std.os.Libc, CompletionPlatform, std.sys.Fs } fails { Invalid, std.os.Errno, std.sys.IoError } {
+    let destination = export_dir(parent, .Some(export_dir_stat(queue)?))?
+    errdefer std.os.DirFd.close_quiet(move destination)
+    let anchor = private_export_dir(destination)?
+    // Finishing a recorded rename writes only to the job directory. A
+    // later change of export policy cannot authorize a new rename.
+    if finishing { return move destination }
+    let policy = queue_completion(root)?
+    if policy.directory != "" {
+        let output = export_dir(policy.directory)?
+        defer std.os.DirFd.close_quiet(move output)
+        let excluded = export_dir_stat(output)?
+        if std.sys.stat_dev(excluded) != policy.device || std.sys.stat_ino(excluded) != policy.inode { fail Invalid {} }
+        let verified = export_dir(parent, .Some(excluded))?
+        defer std.os.DirFd.close_quiet(move verified)
+        if std.sys.stat_meta(private_export_dir(verified)?).file_id() != std.sys.stat_meta(anchor).file_id() { fail Invalid {} }
+    }
+    move destination
+}
+
+priv fn move_entry(job: Job, target: str, from: std.sys.Stat, to: std.sys.Stat, image: std.sys.Stat) -> PayloadLocation fails { Invalid } {
+    if from.dev != to.dev || from.dev != image.dev || from.inode == 0 || to.inode == 0 || from.inode == to.inode ||
+        from.inode_hi != 0 || to.inode_hi != 0 || image.inode == 0 || image.inode_hi != 0 || image.mode & 18 != 0 { fail Invalid {} }
+    PayloadLocation {
+        version: 1, id: job.id.clone(), revision: job.revision, target: target.clone(), dev: image.dev,
+        source: from.inode, destination: to.inode, inode: image.inode, length: image.len, modified: image.modified.ns,
+    }
+}
+
+priv fn verify_move_file(t: Torrent, file: std.os.Fd, stamp: std.sys.Stat) needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if !(stamp.kind is .File) || stamp.len != t.length || stamp.nlink != 1 ||
+        !resume_owner(file) || std.sys.Fs.stat_fd(file)? != stamp { fail Invalid {} }
+    recheck(t, file)?
+    sync_queue_image(file, stamp)?
+}
+
+priv fn finish_payload_move(path: str, source: std.os.DirFd, dest: std.os.DirFd, file: std.os.Fd, leaf: str, entry: PayloadLocation, t: Torrent, committed: bool) needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError, std.os.Errno } {
+    if export_stat(source, "payload")?.is_some() { fail Invalid {} }
+    let stamp = std.sys.Fs.stat_fd(file)?
+    if !location_file(entry, stamp) || std.sys.stat_meta(dest.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?) != stamp { fail Invalid {} }
+    CompletionPlatform.move_barrier(dest)?
+    CompletionPlatform.move_barrier(source)?
+    if !location_directory(std.sys.Fs.lstat(path)?, entry.dev, entry.source) ||
+        !location_directory(std.sys.Fs.lstat(std.path.parent(entry.target) ?? "")?, entry.dev, entry.destination) ||
+        std.sys.Fs.lstat(entry.target)? != stamp { fail Invalid {} }
+    if !committed {
+        let receipt = PayloadReceipt { journal: std.enc.hex_str(std.crypto.sha256(std.json.encode(entry))), changed: stamp.changed.ns }
+        write_move_record(std.path.join(path, "payload-moved"), std.json.encode(receipt))?
+    }
+    if queue_payload_stamp(path)? != stamp { fail Invalid {} }
+    // Renaming changes ctime. Rebuild the complete view from the new stamp.
+    let progress = empty_progress(t)
+    progress.verified = t.count
+    progress.bytes = t.length
+    save_verified_pieces(path, entry.id, stamp, progress)
+}
+
+priv fn relocate_locked(root: str, path: str, job: Job, target: str, queue: std.os.DirFd, source: std.os.DirFd) needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError, std.os.Errno } {
+    let t = export_torrent(source, job.id)?
+    if !movable_image(t) { fail Invalid {} }
+    let prior = payload_move(path)?
+    if prior is .Some(saved) {
+        if saved.location.target != target || saved.location.revision > job.revision { fail Invalid {} }
+    } else { require_completed_move(path, job, t)? }
+    let parent = std.path.parent(target) ?? ""
+    let leaf = std.path.file_name(target) ?? ""
+    let old = export_stat(source, "payload")?
+    let dest = move_destination(root, parent, queue, prior.is_some() && old.is_none())?
+    defer std.os.DirFd.close_quiet(move dest)
+    // Refuse unsupported volumes before publishing either record.
+    CompletionPlatform.move_barrier(source)?
+    CompletionPlatform.move_barrier(dest)?
+    let from = std.sys.stat_meta(private_export_dir(source)?)
+    let to = std.sys.stat_meta(private_export_dir(dest)?)
+    let current = export_stat(dest, leaf)?
+    // Exactly one name must exist. A destination on its own never authorizes
+    // adoption without a matching prepared record and a full hash check.
+    if old.is_some() == current.is_some() { fail Invalid {} }
+    let stamp = if old is .Some(original) { std.sys.stat_meta(original) } else {
+        let .Some(moved) = current else { fail Invalid {} }
+        if prior.is_none() { fail Invalid {} }
+        std.sys.stat_meta(moved)
+    }
+    if !(stamp.kind is .File) || stamp.nlink != 1 || stamp.len != t.length { fail Invalid {} }
+    let committed = false
+    let entry = move_entry(job, target, from, to, stamp)?
+    if prior is .Some(previous) {
+        entry.revision = previous.location.revision
+        if std.json.encode(entry) != std.json.encode(previous.location) { fail Invalid {} }
+        if previous.receipt is .Some(receipt) {
+            if old.is_some() || receipt.changed != stamp.changed.ns { fail Invalid {} }
+            committed = true
+        }
+    }
+    let held = if old.is_some() { open_export_source(source, "payload")? } else { open_export_source(dest, leaf)? }
+    defer std.os.close_quiet(move held)
+    verify_move_file(t, held, stamp)?
+    if old.is_some() {
+        if prior.is_none() {
+            write_move_record(std.path.join(path, "payload-location.json"), std.json.encode(entry))?
+        }
+        // A previous journal publication may have failed its directory sync.
+        CompletionPlatform.move_barrier(source)?
+        if std.sys.stat_meta(source.fstatat("payload", std.os.AT_SYMLINK_NOFOLLOW)?) != stamp ||
+            std.sys.Fs.stat_fd(held)? != stamp || !location_directory(std.sys.Fs.lstat(parent)?, entry.dev, entry.destination) ||
+            !location_directory(std.sys.Fs.lstat(path)?, entry.dev, entry.source) { fail Invalid {} }
+        let renamed: Result<(), std.os.Errno> = try CompletionPlatform.relocate(source, dest, leaf)
+        if renamed is .Err(error) {
+            // Some local mounts support directory sync but reject NOREPLACE.
+            // Undo only this invocation's preparation on a definitive refusal.
+            if prior.is_none() && (error.code == std.os.ENOSYS || error.code == std.os.ENOTSUP || error.code == std.os.EINVAL) &&
+                export_stat(dest, leaf)?.is_none() && std.sys.Fs.stat_fd(held)? == stamp &&
+                std.sys.stat_meta(source.fstatat("payload", std.os.AT_SYMLINK_NOFOLLOW)?) == stamp &&
+                location_directory(std.sys.Fs.lstat(path)?, entry.dev, entry.source) &&
+                location_directory(std.sys.Fs.lstat(parent)?, entry.dev, entry.destination) {
+                let .Some(saved) = payload_move(path)? else { fail Invalid {} }
+                if saved.receipt.is_some() || std.json.encode(saved.location) != std.json.encode(entry) { fail Invalid {} }
+                std.sys.Fs.remove(std.path.join(path, "payload-location.json"))?
+                CompletionPlatform.move_barrier(source)?
+            }
+            fail error
+        }
+    }
+    finish_payload_move(path, source, dest, held, leaf, entry, t, committed)?
+}
+
+pub fn move_payload(root: str, id: str, target: str) needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    require_move_platform()?
+    if !valid_id(id) || !relocation_target(target) { fail Invalid {} }
+    try {
+        let queue = export_dir(root)?
+        defer std.os.DirFd.close_quiet(move queue)
+        let _ = private_export_dir(queue)?
+        let lease = acquire_queue(root)?
+        defer release_queue(move lease)
+        let commands = command_lock(root)?
+        defer std.sys.close_quiet(move commands)
+        let path = folder(root, id)?
+        let source = queue.open_dir_at_nofollow(id)?
+        defer std.os.DirFd.close_quiet(move source)
+        relocate_locked(root, path, move_job(path, id)?, target, queue, source)?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, root), _ => ? }
+}
+
+pub fn cancel_payload_move(root: str, id: str) needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    require_move_platform()?
+    if !valid_id(id) { fail Invalid {} }
+    try {
+        let queue = export_dir(root)?
+        defer std.os.DirFd.close_quiet(move queue)
+        let _ = private_export_dir(queue)?
+        let lease = acquire_queue(root)?
+        defer release_queue(move lease)
+        let commands = command_lock(root)?
+        defer std.sys.close_quiet(move commands)
+        let path = folder(root, id)?
+        let job = move_job(path, id)?
+        let prior = payload_move(path)?
+        if prior is .Some(state) {
+            if state.receipt.is_some() || state.location.revision > job.revision { fail Invalid {} }
+        }
+        let source = queue.open_dir_at_nofollow(id)?
+        defer std.os.DirFd.close_quiet(move source)
+        CompletionPlatform.move_barrier(source)?
+        let dir = std.sys.stat_meta(private_export_dir(source)?)
+        let t = export_torrent(source, id)?
+        if !movable_image(t) { fail Invalid {} }
+        let stamp = std.sys.stat_meta(source.fstatat("payload", std.os.AT_SYMLINK_NOFOLLOW)?)
+        if prior is .Some(state) {
+            if !location_directory(dir, state.location.dev, state.location.source) || !location_file(state.location, stamp) { fail Invalid {} }
+        }
+        let file = open_export_source(source, "payload")?
+        defer std.os.close_quiet(move file)
+        verify_move_file(t, file, stamp)?
+        if std.sys.stat_meta(source.fstatat("payload", std.os.AT_SYMLINK_NOFOLLOW)?) != stamp { fail Invalid {} }
+        // Unlink may have succeeded before a failed directory sync. A retry
+        // still verifies the original image and completes that sync.
+        if prior.is_some() { std.sys.Fs.remove(std.path.join(path, "payload-location.json"))? }
+        CompletionPlatform.move_barrier(source)?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, root), _ => ? }
+}

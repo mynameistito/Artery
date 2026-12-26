@@ -1,0 +1,248 @@
+namespace artery
+
+priv layer StopAtMove(after: bool, code: i32): CompletionPlatform needs { CompletionPlatform } {
+    fn relocate(source: std.os.DirFd, destination: std.os.DirFd, leaf: str) fails { std.os.Errno } {
+        if after { CompletionPlatform.relocate(source, destination, leaf)? }
+        fail std.os.Errno { code }
+    }
+    ..
+}
+
+priv fn move_refused(root: str, id: str, target: str) -> bool needs { std.sys.Fs, std.os.Libc, CompletionPlatform } {
+    let outcome: Option<()> = try move_payload(root, id, target)
+    outcome.is_none()
+}
+
+test "offline payload move requires complete verified bytes and an absent private destination" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("payload-move")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("files")?
+        let target = std.path.join(output, "海岸.bin")
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        let id = complete_fixture(root, dir.join("src")?, dir.join("file.torrent")?, "abcdef")?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        assert move_refused(root, id, target)
+        tick_with_completion(root)?
+        assert status(root, id)?.phase == "complete"
+        if !std.os.linux() || !completion_supported() {
+            assert move_refused(root, id, target)
+            let cancelled: Option<()> = try cancel_payload_move(root, id)
+            assert cancelled.is_none() && std.sys.Fs.read_text(payload)? == "abcdef"
+            return
+        }
+        assert move_refused(root, id, std.path.join(path, "other"))
+        assert move_refused(root, id, std.path.join(root, "outside"))
+        set_queue_completion(root, output)?
+        assert move_refused(root, id, target)
+        set_queue_completion(root, "")?
+        std.sys.write_text(target, "preserve")?
+        assert move_refused(root, id, target)
+        assert std.sys.Fs.read_text(target)? == "preserve"
+        std.sys.Fs.remove(target)?
+        let alias = dir.join("alias")?
+        std.sys.Fs.symlink(output, alias)?
+        assert move_refused(root, id, std.path.join(alias, "leaf"))
+        std.sys.Fs.remove(alias)?
+        std.os.link(payload, alias)?
+        assert move_refused(root, id, target)
+        std.sys.Fs.remove(alias)?
+        std.sys.write_text(payload, "abcdeg")?
+        assert move_refused(root, id, target)
+        assert payload_move(path)?.is_none() && !std.sys.Fs.exists(target)?
+        std.sys.write_text(payload, "abcdef")?
+        for marker in ["adopting", "adopting-stage"] {
+            let blocked = std.path.join(path, marker)
+            std.sys.write_text(blocked, "1")?
+            assert move_refused(root, id, target)
+            std.sys.Fs.remove(blocked)?
+        }
+        let original = std.sys.Fs.lstat(payload)?
+        for code in [std.os.ENOSYS, std.os.ENOTSUP, std.os.EINVAL] {
+            provide { StopAtMove(false, code) } { assert move_refused(root, id, target) }
+            assert payload_move(path)?.is_none() && !std.sys.Fs.exists(target)?
+            assert queue_payload_stamp(path)? == original && std.sys.Fs.read_text(payload)? == "abcdef"
+        }
+        move_payload(root, id, target)?
+        assert !std.sys.Fs.exists(payload)? && std.sys.Fs.read_text(target)? == "abcdef"
+        assert std.sys.Fs.lstat(target)?.file_id() == original.file_id()
+        assert std.sys.Fs.lstat(target)?.mode == original.mode
+        move_payload(root, id, target)?
+        assert move_refused(root, id, std.path.join(output, "other.bin"))
+        let cancelled: Option<()> = try cancel_payload_move(root, id)
+        assert cancelled.is_none()
+        // Recover a lost status through the read-only rehash path.
+        std.sys.Fs.remove(std.path.join(path, "status.json"))?
+        tick_with_completion(root)?
+        assert status(root, id)?.phase == "complete"
+        assert std.sys.Fs.lstat(target)?.file_id() == original.file_id()
+        assert !std.sys.Fs.exists(payload)?
+        let old_dir = dir.join("holding")?
+        std.sys.Fs.rename(output, old_dir)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        std.sys.write_text(target, "abcdef")?
+        assert move_refused(root, id, target)
+        let stamp: Option<std.sys.Stat> = try queue_payload_stamp(path)
+        assert stamp.is_none()
+        assert std.sys.Fs.read_text(std.path.join(old_dir, "海岸.bin"))? == "abcdef"
+    }
+}
+
+// Preflight source and destination, then prepared source, renamed
+// destination and renamed source. Cancellation syncs before and after unlink.
+priv layer MoveBarrierFailure(calls: std.sync.Shared<std.sync.Atomic<u64>>, point: u64): CompletionPlatform needs { CompletionPlatform } {
+    fn move_barrier(dir: std.os.DirFd) fails { std.os.Errno } {
+        let ordinal = calls.with({ value => value.fetch_add(1, .Relaxed) })
+        if ordinal == point {
+            if point < 2 { fail std.os.Errno { code: std.os.ENOTSUP } }
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        CompletionPlatform.move_barrier(dir)?
+    }
+    ..
+}
+
+priv layer MoveRecordFailure(published: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(file: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
+        if !published { fail std.sys.io(.Other { code: std.os.ENOSPC }, "record sync") }
+        std.sys.Fs.sync(file, mode)?
+    }
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.EIO }, "record directory")
+    }
+    ..
+}
+
+test "offline payload move record failures distinguish file and directory sync" {
+    provide { std.sys.Host } {
+        if !std.os.linux() { return }
+        let dir = std.r#test.TempDir.with_prefix("move-record")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for name in ["payload-location.json", "payload-moved"] {
+            let path = dir.join(name)?
+            for published in [false, true] {
+                provide { MoveRecordFailure(published) } {
+                    let result: Option<()> = try write_move_record(path, "record")
+                    assert result.is_none()
+                }
+                assert std.sys.Fs.exists(path)? == published
+                if published {
+                    assert read_record(path)? == "record" && std.sys.Fs.lstat(path)?.mode & 511 == 384
+                }
+            }
+        }
+    }
+}
+
+test "payload relocation recognizes only the reviewed local volume types" {
+    assert local_move_volume(0xef53) && local_move_volume(0x01021994)
+    assert local_move_volume(0x58465342) && local_move_volume(0x9123683e)
+    assert !local_move_volume(0) && !local_move_volume(0x6969) && !local_move_volume(0x65735546)
+}
+
+test "offline payload move refuses unsupported volumes and retries directory barriers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !std.os.linux() || !completion_supported() { return }
+        for point in 0..5u64 {
+            let dir = std.r#test.TempDir.with_prefix("move-barrier")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = dir.join("queue")?
+            let output = dir.join("files")?
+            let target = std.path.join(output, "target")
+            queue_init(root)?
+            std.sys.Fs.create_dir_mode(output, 448)?
+            let id = complete_fixture(root, dir.join("src")?, dir.join("file.torrent")?, "abcdef")?
+            tick_with_completion(root)?
+            let path = folder(root, id)?
+            let payload = std.path.join(path, "payload")
+            let identity = std.sys.Fs.lstat(payload)?.file_id()
+            let calls = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move calls)
+            provide { MoveBarrierFailure(calls, point) } { assert move_refused(root, id, target) }
+            assert calls.with({ value => value.load(.Relaxed) }) == point + 1
+            let moved = point >= 3
+            assert std.sys.Fs.exists(target)? == moved && std.sys.Fs.exists(payload)? != moved
+            assert std.sys.Fs.exists(std.path.join(path, "payload-location.json"))? == (point >= 2)
+            assert !std.sys.Fs.exists(std.path.join(path, "payload-moved"))?
+            move_payload(root, id, target)?
+            assert queue_payload_stamp(path)?.file_id() == identity && std.sys.Fs.read_text(target)? == "abcdef"
+        }
+    }
+}
+
+test "offline payload move recovers either side of a no-replace rename" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !std.os.linux() || !completion_supported() { return }
+        for after in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("move-rename")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = dir.join("queue")?
+            let output = dir.join("files")?
+            let target = std.path.join(output, "target")
+            queue_init(root)?
+            std.sys.Fs.create_dir_mode(output, 448)?
+            let id = complete_fixture(root, dir.join("src")?, dir.join("file.torrent")?, "abcdef")?
+            tick_with_completion(root)?
+            let path = folder(root, id)?
+            let payload = std.path.join(path, "payload")
+            let identity = std.sys.Fs.lstat(payload)?.file_id()
+            provide { StopAtMove(after, std.os.EIO) } { assert move_refused(root, id, target) }
+            let .Some(saved) = payload_move(path)? else { fail Invalid {} }
+            assert saved.receipt.is_none() && std.sys.Fs.exists(target)? == after && std.sys.Fs.exists(payload)? != after
+            let blocked: Option<std.sys.Stat> = try queue_payload_stamp(path)
+            assert blocked.is_none()
+            assert move_refused(root, id, std.path.join(output, "other"))
+            if after {
+                let cancelled: Option<()> = try cancel_payload_move(root, id)
+                assert cancelled.is_none()
+                std.sys.write_text(payload, "planted")?
+                assert move_refused(root, id, target)
+                assert std.sys.Fs.read_text(payload)? == "planted" && std.sys.Fs.read_text(target)? == "abcdef"
+                std.sys.Fs.remove(payload)?
+                set_queue_completion(root, output)?
+                move_payload(root, id, target)?
+                move_payload(root, id, target)?
+                assert queue_payload_stamp(path)?.file_id() == identity
+                set_queue_completion(root, "")?
+            } else {
+                set_queue_completion(root, output)?
+                assert move_refused(root, id, target)
+                set_queue_completion(root, "")?
+                provide { StopAtMove(false, std.os.ENOTSUP) } { assert move_refused(root, id, target) }
+                let .Some(unchanged) = payload_move(path)? else { fail Invalid {} }
+                assert unchanged.receipt.is_none()
+                std.sys.write_text(target, "collision")?
+                assert move_refused(root, id, target)
+                let calls = std.sync.Shared.new_atomic<u64>(0)
+                defer std.sync.Shared.release_atomic(move calls)
+                provide { MoveBarrierFailure(calls, 1) } {
+                    let cancelled: Option<()> = try cancel_payload_move(root, id)
+                    assert cancelled.is_none()
+                }
+                assert payload_move(path)?.is_none()
+                provide { MoveBarrierFailure(calls, 2) } {
+                    let cancelled: Option<()> = try cancel_payload_move(root, id)
+                    assert cancelled.is_none()
+                }
+                assert calls.with({ value => value.load(.Relaxed) }) == 3
+                cancel_payload_move(root, id)?
+                assert std.sys.Fs.read_text(target)? == "collision" && std.sys.Fs.read_text(payload)? == "abcdef"
+                assert payload_move(path)?.is_none()
+                std.sys.Fs.remove(target)?
+                provide { StopAtMove(false, std.os.EIO) } { assert move_refused(root, id, target) }
+            }
+            move_payload(root, id, target)?
+            assert queue_payload_stamp(path)?.file_id() == identity
+            assert std.sys.Fs.read_text(target)? == "abcdef" && !std.sys.Fs.exists(payload)?
+            let marker = std.path.join(path, "payload-moved")
+            std.sys.Fs.remove(marker)?
+            let withheld: Option<std.sys.Stat> = try queue_payload_stamp(path)
+            assert withheld.is_none()
+            move_payload(root, id, target)?
+            assert queue_payload_stamp(path)?.file_id() == identity
+        }
+    }
+}
