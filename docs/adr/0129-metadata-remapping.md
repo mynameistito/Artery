@@ -22,3 +22,5 @@ same active deadline for writes on either transport. Data received while
 disabled or without an outstanding request is
 invalid. After a valid block, the next request uses the latest enabled ID.
 Existing block validation and metadata identity verification still apply.
+Unknown BEP 9 message types consume the applicable frame allowance and
+leave the request, reply budget and deadline intact.
