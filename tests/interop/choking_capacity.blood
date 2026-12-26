@@ -21,10 +21,12 @@ priv fn choking_capacity_need(frame: [u8]) -> u64 fails { artery.Invalid } {
     size + 4 - frame.len()
 }
 
-priv fn choking_capacity_excess(grants: u64, now: u64, since: Option<u64>) -> Option<u64> fails { artery.Invalid } {
+priv fn choking_capacity_excess(grants: u64, elapsed: u64, since: Option<u64>) -> Option<u64> fails { artery.Invalid } {
+    let start = since ?? elapsed
+    if elapsed - start >= 300000000 { fail artery.Invalid {} }
     if grants <= 4 { return .None }
-    let start = since ?? now
-    if now - start >= 300000000 { fail artery.Invalid {} }
+    // Until the first four-second turn can expire, there is no handoff to reconcile.
+    if elapsed < 4000000000 { fail artery.Invalid {} }
     .Some(start)
 }
 
@@ -52,7 +54,7 @@ priv fn choking_capacity_frame(mut peer: ChokeCapacityPeer, frame: [u8], data: [
         peer.pending = false
         peer.recovered = peer.recovered || peer.choked
         peer.bytes += 4096
-        peer.offset = peer.bytes % 12288
+        peer.offset = peer.bytes % 8192
     } else {
         fail artery.Invalid {}
     }
@@ -63,6 +65,7 @@ priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.o
     let events: Vec<std.sys.PollEvent> = []
     let frames: Vec<std.bytes.Bytes> = []
     for _ in 0..sockets.len() { frames.push(std.bytes.Bytes.new()) }
+    for i in 0..sockets.len() { std.sys.Net.send(sockets.view_linear()[i], [0, 0, 0, 1, 2])? }
     let peak: u64 = 0
     let wire_peak: u64 = 0
     let excess: Option<u64> = .None
@@ -87,7 +90,7 @@ priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.o
         let now = std.sys.Clock.now()
         if now - start >= 24000000000 { break }
         // Different sockets can expose the two sides of a handoff out of order.
-        excess = choking_capacity_excess(grants, now, excess)?
+        excess = choking_capacity_excess(grants, now - start, excess)?
         if excess.is_none() { wire_peak = std.num.max(wire_peak, grants) }
         draining = draining || (peak == 4 && wire_peak == 4 && served == sockets.len() && recovered != 0 && probe_verified)
         let quiet = draining && pending == 0 && excess.is_none()
@@ -105,17 +108,22 @@ priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.o
                 if received == 0 { fail artery.Invalid {} }
                 if choking_capacity_need(frames[i].view_of())? != 0 { continue }
                 let frame = frames[i].view_range(4, frames[i].len())
+                let had_grant = peers[i].ready
                 choking_capacity_frame(mut peers[i], frame, data) catch {
                     artery.Invalid {} => {
                         std.sys.Stdio.eprintln("Capacity peer $i received unexpected opcode ${frame[0]}")
                         fail artery.Invalid {}
                     }
                 }
+                if had_grant != peers[i].ready {
+                    if had_grant { grants -= 1 } else { grants += 1 }
+                    excess = choking_capacity_excess(grants, std.sys.Clock.now() - start, excess)?
+                }
                 frames[i].clear()
                 if peers[i].probing && !peers[i].pending {
                     probe_verified = true
                     peers[i].probing = false
-                    peers[i].offset = peers[i].bytes % 12288
+                    peers[i].offset = peers[i].bytes % 8192
                     std.sys.Net.send(sockets.view_linear()[i], [0, 0, 0, 1, 2])?
                 }
             }
@@ -134,8 +142,9 @@ priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.o
             if !probe_started && peer.fast && peer.choked && !peer.ready && !peer.pending {
                 // Withdraw interest before the probe to prevent a cross-socket regrant from serving it.
                 std.sys.Net.send(sockets.view_linear()[i], [0, 0, 0, 1, 3])?
-                choking_request(sockets.view_linear()[i], 12288)?
-                peers[i].offset = 12288
+                // Neither regular payload nor a late startup reject matches this tuple.
+                choking_request(sockets.view_linear()[i], 8192)?
+                peers[i].offset = 8192
                 peers[i].probing = true
                 peers[i].pending = true
                 probe_started = true
@@ -174,7 +183,6 @@ priv fn choking_capacity(daemon: str, root: str, dir: str, hash: [u8], id: str, 
         peers.push(ChokeCapacityPeer { fast })
         std.sys.Poll.register_fd(mut poller, sockets.view_linear()[i].borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))?
     }
-    for i in 0..sockets.len() { std.sys.Net.send(sockets.view_linear()[i], [0, 0, 0, 1, 2])? }
     let peak = choking_capacity_exchange(mut poller, sockets, mut peers, root, id, data)?
     private_stop(mut service, root)?
     let bytes: u64 = 0
@@ -187,5 +195,5 @@ priv fn choking_capacity(daemon: str, root: str, dir: str, hash: [u8], id: str, 
     }
     let settled = artery.uploaded(root, id)?
     if settled != bytes { fail artery.Invalid {} }
-    std.sys.Stdio.write_out("Eight interested peers verified and settled $bytes bytes. Peak $peak wire grants, $recovered peers recovered after choke and $rejects Fast requests rejected during contention, plus four startup rejects.\n")?
+    std.sys.Stdio.write_out("Eight interested peers verified and settled $bytes bytes. Peak $peak reconciled wire grants, $recovered peers recovered after choke and $rejects Fast requests rejected during contention, plus four startup rejects.\n")?
 }
