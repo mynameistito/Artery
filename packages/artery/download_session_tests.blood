@@ -1,0 +1,174 @@
+namespace artery
+
+test "download session rejects incomplete and expired windows and preserves measured zero" {
+    let run = "aaaaaaaaaaaaaaaaaaaaaaaa"
+    let sample = DownloadWindow { run: run.clone(), started_ms: 1000, sampled_ms: 1500, before: 40, received: 40 }
+    let .Some(idle) = download_window(sample, run, 1500) else { fail Invalid {} }
+    assert idle.received == 40 && idle.bytes_per_second == 0
+    assert download_window(sample, run, 1499).is_none()
+    assert download_window(sample, run, 5001).is_none()
+    assert download_window(sample, "bbbbbbbbbbbbbbbbbbbbbbbb", 1500).is_none()
+    sample.received = 39
+    assert download_window(sample, run, 1500).is_none()
+    sample.received = std.u64.MAX
+    assert download_window(sample, run, 1500).is_none()
+    sample.received = 41
+    sample.started_ms = 1001
+    assert download_window(sample, run, 1500).is_none()
+}
+
+test "download session counter retains concurrent credits and disables on overflow" {
+    provide { std.tasks.PoolTasks } {
+        let received = std.sync.Atomic.new(0u64)
+        scope {
+            let other = fork { for _ in 0..1024u64 { record_received(received, 3) } }
+            for _ in 0..1024u64 { record_received(received, 5) }
+            std.tasks.Task.join_ok(move other)
+        }
+        assert received.load(.Relaxed) == 8192
+        received.store(DOWNLOAD_SESSION_MAX - 1, .Relaxed)
+        record_received(received, 1)
+        assert received.load(.Relaxed) == DOWNLOAD_SESSION_MAX
+        record_received(received, 1)
+        record_received(received, 1)
+        assert received.load(.Relaxed) == std.u64.MAX
+    }
+}
+
+test "download session reader requires a fresh record from the ready worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("download-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let ready = activity_lock(root)?
+        defer std.sys.close_quiet(move ready)
+        let .Some(run) = ready_run(root) else { fail Invalid {} }
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            let now = std.sys.Clock.now() / 1000000
+            let path = std.path.join(root, "downloads.json")
+            assert queue_download_session(root).is_none()
+            std.sys.Fs.write_atomic(path, "{\"run\":\"$run\"}")?
+            assert queue_download_session(root).is_none()
+            let sample = DownloadWindow { run: move run, started_ms: now - 500, sampled_ms: now, before: 100, received: 112 }
+            std.sys.Fs.write_atomic(path, std.json.encode(sample))?
+            let .Some(view) = queue_download_session(root) else { fail Invalid {} }
+            assert view.received == 112 && view.bytes_per_second == 24
+            std.sys.Fs.lock(ready, .Unlock)?
+            assert queue_download_session(root).is_none()
+            start_activity(root)?
+            std.sys.Fs.lock(ready, .ExclusiveNonBlocking)?
+            assert queue_download_session(root).is_none()
+        }
+    }
+}
+
+priv layer ObserveDownloadSamples(events: std.sync.Shared<std.sync.Channel<u8>>): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(from, to)?
+        if to.display_safe().ends_with("downloads.json") {
+            events.with { channel => let _ = channel.try_send(1) }
+        }
+    }
+    ..
+}
+
+test "managed download session counts TCP and uTP payload but excludes an existing image" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("managed-download-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let tcp_source = dir.join("tcp-source")?
+        let tcp_meta = dir.join("tcp.torrent")?
+        std.sys.write_text(tcp_source, "abc")?
+        create(tcp_source, tcp_meta)?
+        let tcp_torrent = load(tcp_meta)?
+        let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move tcp)
+        let tcp_id = enqueue(root, tcp_torrent, "${std.sys.Net.local_port(tcp)?}")?
+        let utp_source = dir.join("utp-source")?
+        let utp_meta = dir.join("utp.torrent")?
+        std.sys.write_text(utp_source, "defgh")?
+        create(utp_source, utp_meta)?
+        let utp_torrent = load(utp_meta)?
+        let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp)
+        let utp_id = enqueue(root, utp_torrent, "${std.sys.Net.local_port(udp)?}")?
+        set_queue_transport(root, utp_id, "utp")?
+        let existing = dir.join("existing")?
+        let existing_meta = dir.join("existing.torrent")?
+        std.sys.write_text(existing, "already present")?
+        create(existing, existing_meta)?
+        let existing_id = enqueue(root, load(existing_meta)?, "51401")?
+        std.sys.write_text(std.path.join(folder(root, existing_id)?, "payload"), "already present")?
+        control(root, existing_id, "recheck")?
+        let events = std.sync.Shared.new(std.sync.Channel.new<u8>(1))
+        defer std.sync.Shared.release_with(move events, { move channel => std.sync.Channel.release(move channel) })
+        scope {
+            let tcp_seed = fork { let sent: Option<()> = try fast_retry_peer(tcp, tcp_torrent); sent }
+            let utp_seed = fork { utp_seed_test(udp, utp_torrent, utp_source) ?? 0 }
+            let worker = fork {
+                provide { ObserveDownloadSamples(events) } {
+                    let outcome: Option<()> = try run_parallel(root, 2)
+                    outcome
+                }
+            }
+            let sampled = false
+            let deadline = std.sys.Clock.now() + 10000000000
+            while std.sys.Clock.now() < deadline {
+                let remaining = deadline - std.num.min(deadline, std.sys.Clock.now())
+                if events.with({ channel => channel.recv_timeout(remaining) }).is_err() { break }
+                if queue_download_session(root) is .Some(view) {
+                    if view.received == 8 && view.bytes_per_second == 0 {
+                        let complete: Option<bool> = try {
+                            status(root, tcp_id)?.phase == "complete" &&
+                            status(root, utp_id)?.phase == "complete" &&
+                            status(root, existing_id)?.phase == "complete"
+                        }
+                        if complete ?? false { sampled = true; break }
+                    }
+                }
+            }
+            let stopped: Option<()> = try std.sys.write_text(std.path.join(root, "stop"), "")
+            assert std.tasks.Task.join_ok(move worker).is_some()
+            assert std.tasks.Task.join_ok(move tcp_seed).is_some()
+            assert std.tasks.Task.join_ok(move utp_seed) == 5
+            assert stopped.is_some() && sampled
+        }
+        assert queue_download_session(root).is_none()
+        assert status(root, tcp_id)?.phase == "complete"
+        assert status(root, utp_id)?.phase == "complete"
+        assert status(root, existing_id)?.phase == "complete"
+        assert std.sys.Fs.read_text(std.path.join(folder(root, tcp_id)?, "payload"))? == "abc"
+        assert std.sys.Fs.read_text(std.path.join(folder(root, utp_id)?, "payload"))? == "defgh"
+    }
+}
+
+test "download session credits accepted pieces and excludes corrupt, private and unsynced pieces" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("download-session-accept")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.sys.Fs.open(dir.join("payload")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move file)
+        let t = one_piece_torrent(b"abc")?
+        let received = std.sync.Atomic.new(0u64)
+        for trial in 0..4u64 {
+            t.restricted = trial == 1
+            let state = empty_progress(t)
+            let peer = Availability { ready: true }
+            init_rarity(mut state, 1)
+            record_inventory(mut state, 0, peer, true)
+            let .Some(flight) = pick_flight(mut state, t, peer, 0)? else { fail Invalid {} }
+            state.rarity.flights[flight.slot].data.clear()
+            state.rarity.flights[flight.slot].data.push_bytes(if trial == 0 { b"bad" } else { b"abc" })
+            let progress = std.sync.Mutex.new(move state)
+            defer { let _ = std.sync.Mutex.into_inner(move progress) }
+            let accepted: Option<()> = if trial == 2 {
+                provide { FaultyDownloadFs(true) } { try verify_flight(t, file, progress, flight, received) }
+            } else { try verify_flight(t, file, progress, flight, received) }
+            assert accepted.is_some() == (trial == 1 || trial == 3)
+            assert received.load(.Relaxed) == (if trial == 3 { 3u64 } else { 0u64 })
+        }
+    }
+}

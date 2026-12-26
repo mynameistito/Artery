@@ -1,0 +1,7 @@
+# Public download session activity
+
+ADR 0072 defines per-job verified download rates. At the pinned qBittorrent revision, transfer info and main sync expose session payload totals and rates as `dl_info_data` and `dl_info_speed`. [Transfer controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/transfercontroller.cpp#L70-L81) · [Sync controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/synccontroller.cpp#L164-L165)
+
+Artery counts public queue payload at the point a received piece has passed verification and storage and is accepted by the picker. The managed worker owns one atomic counter across jobs and attempts. Recovered or rechecked data, duplicates, failed pieces and private transfers contribute nothing. A piece newly accepted on a later attempt counts as a new transfer event. Standalone fetches and one-shot queue ticks are outside the managed session.
+
+The worker samples every 500 milliseconds and refreshes an unchanged idle observation every two seconds. Its atomic record contains two cumulative readings and their monotonic timestamps. Readers cap the record at 256 bytes, require a sample no older than 3.5 seconds and check the same ready worker before and after reading. Both API fields come from that record. An idle window measures zero speed, and missing, malformed, expired or overflowed observations omit both fields. Restart begins a new counter. Publication and reads are independent of transfer progress and limits.
