@@ -5,9 +5,57 @@ priv layer SpeedModeClock(ns: i64): std.sys.Clock needs { std.sys.Clock } {
     ..
 }
 
-priv fn speed_mode_policy(root: str, key: str) -> Policy {
-    let server = admin.Server { root: root.clone(), api: true, listener: true }
-    Policy { port: 47809, key: key.clone(), server: move server, compat: true }
+priv fn speed_mode_policy(root: str, key: str, control: bool = false, compat: bool = true) -> Policy {
+    let server = admin.Server { root: root.clone(), api: true, listener: true, control }
+    Policy { port: 47809, key: key.clone(), server: move server, compat }
+}
+
+test "WebUI speed mode writes require control and validate the full form before auditing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("webui-manual-speed-mode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let host = "Host: 127.0.0.1:47809\r\n"
+        let form = "${host}Content-Type: application/x-www-form-urlencoded\r\n"
+        let headers = "${form}Authorization: Bearer $key\r\n"
+        let set = "/api/v2/transfer/setSpeedLimitsMode"
+        let toggle = "/api/v2/transfer/toggleSpeedLimitsMode"
+        provide { Gateway(speed_mode_policy(root, key)) } {
+            assert http.call(.Post, set, headers, "mode=0").status == 403
+        }
+        provide { Gateway(speed_mode_policy(root, key, true, false)) } {
+            assert http.call(.Post, toggle, headers).status == 404
+        }
+        provide { SpeedModeClock(82799999999999), Gateway(speed_mode_policy(root, key, true)) } {
+            assert http.call(.Post, set, form, "mode=1").status == 401
+            assert http.call(.Get, toggle, headers).status == 404
+            for body in ["", "mode=2", "mode=01", "mode=%", "mode=1&%6dode=0", "mode=1&extra=0"] {
+                assert http.call(.Post, set, headers, body).status == 400
+            }
+            assert http.call(.Post, toggle, headers, "mode=1").status == 400
+            assert http.call(.Post, "$toggle?mode=1", headers).status == 400
+            assert http.call(.Post, toggle, headers).status == 400
+            assert http.call(.Post, set, headers, "mode=1").status == 400
+            let audit = std.path.join(root, "audit")
+            assert !std.sys.Fs.exists(audit)?
+            assert http.call(.Post, set, headers, "mode=0").status == 200
+            let rule = artery.speed_schedule("thu", "23:00", "01:00", artery.JobRates { download: 65536 })?
+            artery.set_queue_schedule(root, .Some(rule))?
+            let response = http.call(.Post, set, headers, "mode=1")
+            assert response.status == 200 && response.body.as_bytes().is_empty()
+            let mode = "/api/v2/transfer/speedLimitsMode"
+            assert std.text.from_utf8_slice(http.call(.Get, mode, headers).body.as_bytes())? == "1"
+            let sync = http.call(.Get, "/api/v2/sync/maindata", headers)
+            let state = std.json.Cursor.new(sync.body.as_bytes()).field("server_state")?
+            assert state.field("use_alt_speed_limits")?.as_bool()?
+            assert state.field("dl_rate_limit")?.as_u64()? == 65536
+            assert http.call(.Post, toggle, headers).status == 200
+            assert std.text.from_utf8_slice(http.call(.Get, mode, headers).body.as_bytes())? == "0"
+            assert std.sys.Fs.list(audit)?.len() == 3
+        }
+    }
 }
 
 test "WebUI speed mode follows the UTC window and reports selected rates" {
