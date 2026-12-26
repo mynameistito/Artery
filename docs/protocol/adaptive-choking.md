@@ -10,7 +10,7 @@ The listener supports v1 torrents and the v1 identity of hybrid torrents. The ha
 
 The daemon accepts up to [twelve TCP candidates](../adr/0104-adaptive-candidate-limit.md) across public jobs and requests an operating-system listen backlog of four. Peers start choked and become eligible when they send Interested. The listener offers no Allowed Fast pieces because a choked connection has no upload permit. It answers valid choked Fast requests with Reject Request and discards valid choked requests from base peers. Each accepted request is completed synchronously, so a Cancel read after a Piece or Reject Request generates no additional response.
 
-Up to three regular permits favor peers that delivered the most bytes on their previous turn, with longer-waiting peers winning ties. The fourth permit favors the longest-waiting interested candidate. Under contention the regular and optimistic turns are eligible for rotation after six and four seconds respectively. A response being paced or written can finish before the choke is sent. The daemon closes a peer that makes no progress during a turn instead of leaving it in the rotation.
+Up to three regular permits favor peers that delivered the most bytes on their previous turn, with longer-waiting peers winning ties. The fourth permit favors the longest-waiting eligible candidate. Once an eligible candidate has waited ten seconds, the oldest eligible waiter takes priority on any free permit. Waiting starts on a transition to Interested or release of the previous permit. A repeated Interested message leaves the timestamp unchanged. Under contention the regular and optimistic turns are eligible for rotation after six and four seconds respectively. A response being paced or written can finish before the choke is sent. The daemon closes a peer that makes no progress during a turn instead of leaving it in the rotation.
 
 Candidates that are draining queued requests or waiting for the rest of a partial frame stay out of permit selection. A worker rejoins selection only after observing an idle socket at a frame boundary.
 
@@ -46,3 +46,56 @@ The startup probes check matched Fast rejections and silent drops for base peers
 Two runs on Windows 11 x64 with Blood 0.0.22 (`#bf91a928`, store `#97d9c993`) and the bundled synthetic `-AC0001-` peers each verified and settled 569,344 bytes across six receivers. Each run observed nine unchokes, three chokes and a peak of four upload slots. The last receiver got its first block at 8,145 ms and 8,221 ms respectively. Both stalled sockets closed. After each restart with a lower ratio cap, the daemon refused a new seed handshake and preserved the settled total.
 
 On the same platform, a separate `bt get` process fetched the full 524,288-byte source from the adaptive listener. The two files had the same SHA-256 digest.
+
+## Admission across jobs
+
+Run `interop adaptive-admission BT DAEMON NEW_DIRECTORY 12` with the
+same builds. The fixture opens one socket per completed public job.
+It waits for a common activity sample showing every candidate, sends a
+thirteenth handshake and checks for 500 ms of silence. After one held
+socket closes, the queued connection must complete its handshake and
+deliver a matching 4,096-byte block. The fixture requests cooperative
+shutdown, checks socket closure, settled bytes per job and removal of
+live activity.
+
+### Observations on 26 December 2026
+
+At tree `ba948601b720a8486853d39b542a102da7213408` the single-job
+full-capacity run timed out once on Windows and twice on Linux. All three
+runs observed twelve interested candidates and four permits. With only
+the optimistic lane serving newcomers, eight waiters could need 32 seconds.
+The [ten-second priority rule](../adr/0104-adaptive-candidate-limit.md#long-waits)
+keeps the same 24-second fixture deadline and 30-second inactivity limit.
+
+At `0374264`, the same fixture passed twice on Windows 11 x64
+(372,736 bytes each) and three times on Linux x86-64 (372,736,
+372,736 and 286,720 bytes). Every run checked all twelve recipients,
+recovered at least one choked peer and settled all verified bytes.
+Both systems also passed the six-peer run. On Windows the distinct-job
+trial stopped in 348 ms with the expected 4,096 bytes settled.
+
+The Linux measurements used separate [ssh.gift](../compatibility/ssh-gift.md)
+Debian 13 KVM guests on shared hardware, kernel 6.12.96+deb13-amd64,
+AMD EPYC 9254, four available CPUs and 7,946 MiB RAM. Blood 0.0.22
+built the CLI, daemon and fixture with `--dev`. Each row uses the first
+daemon sample after the fixture printed its PID at saturation. The high
+water column is the maximum observed `VmHWM` through shutdown. Sample
+`/proc/PID/status` and count links in `/proc/PID/fd` at roughly 70 ms
+intervals while the executable matches the test daemon.
+
+| Candidates | Threads | Open descriptors | RSS KiB | High water KiB | Stop ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 14 | 54 | 11,516 | 11,608 | 870 |
+| 8 | 14 | 54 | 11,360 | 11,516 | 888 |
+| 8 | 14 | 54 | 11,488 | 11,712 | 882 |
+| 12 | 18 | 78 | 12,228 | 12,324 | 890 |
+| 12 | 18 | 78 | 11,788 | 14,116 | 889 |
+| 12 | 18 | 78 | 11,912 | 12,072 | 890 |
+
+The eight-candidate comparison used the admission fixture from `8da88bd`
+on `51e9568`, tree `2248966dfa69e7ca83361515be9ddc6840d1c7b2`.
+The sampler failed to open the second output log after the first
+successful run. Precreating each log on a replacement guest completed
+the two remaining trials. Every completed trial settled 4,096 bytes.
+These small, idle jobs exercise socket admission and shutdown. The
+measurements exclude large metainfo and four active piece caches.
