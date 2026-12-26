@@ -16,6 +16,10 @@ test "local seed publication requires explicit compatible listener and job route
     job.peers = "local=::1%1"
     assert local_seed_route(job, endpoint("[::1%1]:51223")?)?
     assert !local_seed_route(job, endpoint("[::1%2]:51223")?)?
+    let .Some(ula) = local_seed_binding(endpoint("[fd00::1%2]:51223")?) else { assert false; return }
+    assert ula.index == 2 && ula.source.text() == "[fd00::1]:0"
+    let .Some(link) = local_seed_binding(endpoint("[fe80::1%2]:51223")?) else { assert false; return }
+    assert link.index == 2 && link.source.text() == "[fe80::1%2]:0"
     for route in ["", "127.0.0.1:51223", "dht=127.0.0.1:51223", "proxy=127.0.0.1:51223"] {
         job.peers = route.clone()
         assert !local_seed_route(job, address)?
@@ -30,10 +34,15 @@ test "local seed publication requires explicit compatible listener and job route
     assert !local_seed_route(job, address)?
 }
 
-priv layer LocalSeedTestSocket(root: str, pause: str): LocalSeedSocket needs { std.sys.Net, std.sys.Fs } {
+priv layer LocalSeedTestSocket(root: str, pause: str, lose_owner: bool): LocalSeedSocket needs { std.sys.Net, std.sys.Fs } {
+    let checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     fn open(address: std.sys.SocketAddr) -> std.os.Fd fails { Invalid, std.sys.IoError } {
         if !pause.is_empty() { control(root, pause, "pause")? }
         std.sys.Net.socket(address.family(), .Datagram)?
+    }
+    fn identity(_fd: std.os.Fd, _address: std.sys.SocketAddr) -> Option<InterfaceStamp> fails { std.sys.IoError } {
+        if lose_owner && checks.fetch_add(1, .Relaxed) != 0 { fail lost_binding() }
+        .None
     }
 }
 
@@ -74,6 +83,11 @@ test "local seed publication sends only a current verified share" {
         let id = enqueue_local(root, t, "127.0.0.1")?
         let payload = std.path.join(folder(root, id)?, "payload")
         std.sys.write_text(payload, "local seed")?
+        std.sys.write_text(source, "next local seed")?
+        let next_meta = dir.join("next-meta")?
+        create_v2(source, next_meta, true)?
+        let next_id = enqueue_local(root, load(next_meta)?, "127.0.0.1")?
+        std.sys.write_text(std.path.join(folder(root, next_id)?, "payload"), "next local seed")?
         queue_tick(root)?
         let record = find_share(root, id)?
         let state = queue_scheduler(root, 1)
@@ -83,7 +97,12 @@ test "local seed publication sends only a current verified share" {
         let settings = share_binding("127.0.0.1:51223", true)?
         let address = share_address(settings, IpFilter.disabled())?
         let stopping = std.sync.Atomic.new<bool>(false)
-        provide { std.sys.Clock.Fixed, LocalSeedPackets.Counter(), LocalSeedTestNet(t), LocalSeedTestSocket(root, "") } {
+        let first = next_local_seed(root, address, "", false, stopping)?
+        let .Some(first_record) = first else { assert false; return }
+        let .Some(next_record) = next_local_seed(root, address, first_record.id, false, stopping)? else { assert false; return }
+        assert first_record.id.cmp(next_record.id) is .Less
+        assert next_local_seed(root, address, next_record.id, false, stopping)?.is_none()
+        provide { LocalSeedPackets.Counter(), LocalSeedTestNet(t), LocalSeedTestSocket(root, "", false) } {
             publish_local_seed(root, record, settings, address, schedule, stopping)?
             assert LocalSeedPackets.count() == 1
             settings.local_seeds = false
@@ -94,16 +113,69 @@ test "local seed publication sends only a current verified share" {
             let corrupt: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
             assert corrupt.is_none()
             std.sys.write_text(payload, "local seed")?
+            provide { LocalSeedTestSocket(root, "", true) } {
+                let lost: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
+                assert lost.is_none()
+            }
             stopping.store(true, .Release)
             let retired: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
             assert retired.is_none()
             stopping.store(false, .Release)
-            provide { LocalSeedTestSocket(root, id) } {
+            provide { LocalSeedTestSocket(root, id, false) } {
                 let paused: Option<()> = try publish_local_seed(root, record, settings, address, schedule, stopping)
                 assert paused.is_none()
             }
             assert job_at(folder(root, id)?)?.action == "pause"
             assert LocalSeedPackets.count() == 1
         }
+    }
+}
+
+test "local seed rotation paces consecutive attempts and wraparound" {
+    let rotation = LocalSeedRotation {}
+    let first: u64 = 10
+    advance_local_seeds(mut rotation, .Some("first"), first)
+    assert rotation.after == "first"
+    assert rotation.next == first + 60000000000
+    let failed = rotation.next + 123
+    // A failed attempt advances the cursor and starts the same cooldown.
+    advance_local_seeds(mut rotation, .Some("second"), failed)
+    assert rotation.after == "second"
+    assert rotation.next == failed + 60000000000
+    advance_local_seeds(mut rotation, .None, rotation.next)
+    assert rotation.after == ""
+    assert rotation.next == failed + 300000000000
+    assert local_seed_deadline(std.u64.MAX - 1, LOCAL_PERIOD) == std.u64.MAX
+}
+
+priv layer PauseDuringLocalSeedScan(root: str, id: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("meta.torrent") {
+            control(root, id, "pause") catch { Invalid {} => fail std.sys.io(.Invalid, path), _ => ? }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "local seed collision scan allows queue commands and rejects a stale result" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-topic-guard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        let path = dir.join("source")?
+        let meta = dir.join("meta")?
+        queue_init(root)?
+        std.sys.write_text(path, "topic guard")?
+        create_v2(path, meta, true)?
+        let t = load(meta)?
+        let id = enqueue_local(root, t, "127.0.0.1")?
+        let wire = std.enc.hex_str(t.hash)
+        let topics = provide { PauseDuringLocalSeedScan(root, id) } { scan_local_seed_topics(root, wire)? }
+        assert job_at(folder(root, id)?)?.action == "pause"
+        let lock = command_lock(root)?
+        defer std.sys.close_quiet(move lock)
+        let stale: Option<()> = try check_local_seed_topics(root, topics)
+        assert stale.is_none()
     }
 }
