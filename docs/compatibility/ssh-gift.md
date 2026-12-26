@@ -95,6 +95,8 @@ independent-client guest reported 15,998 MiB and a 12 GiB root filesystem.
 | `f6735bf` | Tracked and private queues, adaptive TCP, five public seed registrations across four slots, simulated uTP path reduction | Five independent receivers exceeded the original combined setup and transfer deadline |
 | `095e0b9` | RSS and Atom lifecycle and payload checks, reduced receive credit and [live IPv4 MTU reduction](../protocol/utp-flow.md#native-linux-mtu-reduction) | SSH exit 0 on the 8 GiB guest |
 | Git tree `d8ef0cfe4498dc76dde02e8d70b09be1832f82bd` | Nine focused tests, [independent five-client contention](adaptive-clients.md#independent-contention-result) and the separate qBittorrent case | The separate Transmission case failed at daemon shutdown on the 12 GiB guest |
+| Git tree `9964b4b162735b5f1e4aafa506f95523933fe895` | Public PEX rotation, delayed dispatch, queue recovery and live v1 private handoff | The v2 receiver announced the piece-aligned length and the tracker rejected it |
+| Git tree `2609bb7fd2fdee763bfe1e895954597751b57349` | Six private tracker tests, [live v1, v2 and hybrid handoffs](private-handoff.md), standalone adaptive TCP with qBittorrent and Transmission | SSH exit 0 on the 10 GiB guest |
 
 The first peer batch saw a qBittorrent shutdown failure, a WebUI timeout
 and a missing TCP delivery. The completed single-client and private cases

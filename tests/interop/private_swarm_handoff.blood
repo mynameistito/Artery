@@ -3,10 +3,19 @@ namespace interop
 priv struct SwarmHandoff {
     source: u16 = 0
     size: u64 = 0
+    padded: u64 = 0
     source_id: str = ""
     daemon_id: str = ""
     daemon_key: u32 = 0
     receiver_id: str = ""
+}
+
+priv fn handoff_span(size: u64, piece: u64, merkle: bool) -> u64 fails { artery.Invalid } {
+    if size == 0 || piece == 0 { fail artery.Invalid {} }
+    if !merkle || size % piece == 0 { return size }
+    let extra = piece - size % piece
+    if extra > std.u64.MAX - size { fail artery.Invalid {} }
+    size + extra
 }
 
 priv fn handoff_violation(mut state: PrivateSwarm) fails { artery.Invalid } {
@@ -65,7 +74,9 @@ priv fn handoff_external(mut state: PrivateSwarm, data: [u8], id: str, event: u3
     }
     if id == state.handoff.source_id || state.report.seed_stopped != 0 { handoff_violation(mut state)? }
     if state.handoff.receiver_id.is_empty() {
-        if event != 2 || left != state.handoff.size { handoff_violation(mut state)? }
+        // libtorrent can count the implicit tail of the final v2 piece.
+        state.report.receiver_left = left
+        if event != 2 || left == 0 || (left != state.handoff.size && left != state.handoff.padded) { handoff_violation(mut state)? }
         state.handoff.receiver_id = id.clone()
     }
     if state.handoff.receiver_id != id || state.report.client_stopped != 0 { handoff_violation(mut state)? }
@@ -84,12 +95,22 @@ priv fn handoff_external(mut state: PrivateSwarm, data: [u8], id: str, event: u3
 }
 
 priv fn handoff_announce(mut state: PrivateSwarm, data: [u8], wire: str, event: u32, port: u16, left: u64) -> std.bytes.Bytes fails { artery.Invalid } {
-    if wire != state.primary || (port != state.seed && port != state.handoff.source) { handoff_violation(mut state)? }
+    if port != state.seed && port != state.handoff.source { handoff_violation(mut state)? }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(data[8..16])
+    if wire != state.primary {
+        // A hybrid external client can announce both keys. Its second swarm
+        // must never learn a peer or advance the primary handoff.
+        if port != state.handoff.source || state.secondary.is_empty() || wire != state.secondary {
+            handoff_violation(mut state)?
+        }
+        state.report.secondary_announces += 1
+        append_counts(mut reply, SwarmCounts {}, false)
+        return reply
+    }
     let id = std.enc.hex_str(data[36..56])
     if port == state.seed { handoff_daemon(mut state, data, id, event, left)? }
     else { handoff_external(mut state, data, id, event, left)? }
-    let reply = std.bytes.Bytes.new()
-    reply.push_bytes(data[8..16])
     let counts = swarm_counts(state, wire)?
     append_counts(mut reply, counts, false)
     if left > 0 && event != 3 && std.bytes.load_u32_be(data, 92) != 0 {
