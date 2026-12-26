@@ -1,0 +1,114 @@
+namespace interop
+
+priv fn schedule_download_waiting(record: artery.Status) -> bool {
+    (record.phase == "queued" || record.phase == "downloading" || record.phase == "retrying") &&
+        record.bytes == 0 && record.verified == 0
+}
+
+priv fn schedule_fixture_seed(bt: str, root: str, meta: str, source: str, port: u16) -> str needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let id = artery.enqueue(root, artery.load(meta)?, "$port")?
+    artery.control(root, id, "pause")?
+    let _ = storage_command(bt, ["queue", root.clone(), "adopt", id.clone(), source.clone()])?
+    artery.control(root, id, "resume")?
+    id
+}
+
+priv fn schedule_refused_block(port: u16, hash: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    choking_hello(fd, hash, 42)?
+    std.sys.Net.send(fd, [0, 0, 0, 1, 2])?
+    if !choking_frame(fd)?.view_of().eq([1]) { fail artery.Invalid {} }
+    choking_request(fd, 0)?
+    if !choking_observe(fd, std.sys.Clock.now(), 1250000000)? { return }
+    let data = std.bytes.Bytes.new()
+    let received = std.sys.Net.recv_upto(fd, mut data, 1) catch {
+        std.sys.IoError { kind: .Other { code }, path } => {
+            if code == std.os.ECONNRESET { return }
+            fail std.sys.io_of(code, path)
+        }
+        _ => ?
+    }
+    if received != 0 {
+        std.sys.Stdio.eprintln("Damaged schedule allowed a reply to a payload request")
+        fail artery.Invalid {}
+    }
+}
+
+priv fn schedule_charge_clear(root: str, id: str) -> bool needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let charge = std.path.join(std.path.join(root, id), "upload-charge")
+    if artery.uploaded(root, id)? != 0 { return false }
+    if !std.sys.Fs.exists(charge)? { return true }
+    let amount = std.sys.Fs.read_text(charge) catch {
+        std.Malformed { .. } => fail artery.Invalid {}
+        _ => ?
+    }
+    amount == "0"
+}
+
+priv fn schedule_recovery(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "queue")
+    let origin = std.path.join(dir, "origin")
+    let source = std.path.join(dir, "source.bin")
+    let source_meta = std.path.join(dir, "source.torrent")
+    let share = std.path.join(dir, "share.bin")
+    let share_meta = std.path.join(dir, "share.torrent")
+    let data = Vec.zeroed_u8(65537)
+    for i in 0..data.len() { data[i] = (1 + i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, source_meta)?
+    data[0] = 252
+    std.sys.Fs.write(share, data)?
+    artery.create(share, share_meta)?
+    artery.queue_init(root)?
+    artery.queue_init(origin)?
+    let (origin_port, port) = {
+        let held = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move held)
+        (std.sys.Net.local_port(held)?, storage_port()?)
+    }
+    let source_id = schedule_fixture_seed(bt, origin, source_meta, source, origin_port)?
+    let share_id = schedule_fixture_seed(bt, root, share_meta, share, port)?
+    let download_id = artery.enqueue(root, artery.load(source_meta)?, "$origin_port")?
+    // The initial queued snapshot has revision zero until revision one is dispatched.
+    let download_revision: u64 = 1
+    std.sys.write_text(std.path.join(root, "speed-schedule"), "{invalid")?
+
+    let upstream = storage_child(daemon, ["queue", origin.clone(), "1", "$origin_port"], std.path.join(dir, "origin.log"))?
+    defer std.sys.IoChild.abort(move upstream)
+    wait_queue_started(origin, 0)?
+    let service = storage_child(daemon, ["queue", root.clone(), "2", "$port"], std.path.join(dir, "daemon.log"))?
+    defer std.sys.IoChild.abort(move service)
+    wait_queue_started(root, 0)?
+    storage_phase(root, share_id, "complete")?
+    let torrent = artery.load(share_meta)?
+    for _ in 0..2u64 {
+        schedule_refused_block(port, torrent.hash)?
+        std.sys.Clock.sleep(std.time.millis(600))
+        let waiting = artery.status(root, download_id)?
+        if !schedule_download_waiting(waiting) || waiting.revision > download_revision ||
+            !schedule_charge_clear(root, share_id)? || !schedule_charge_clear(origin, source_id)? {
+            std.sys.Stdio.eprintln("Damaged schedule: phase=${waiting.phase}, verified bytes=${waiting.bytes}")
+            fail artery.Invalid {}
+        }
+    }
+
+    artery.set_queue_schedule(root, .None)?
+    storage_phase(root, download_id, "complete", download_revision)?
+    let done = artery.status(root, download_id)?
+    let image = std.path.join(std.path.join(root, download_id), "payload")
+    if done.revision != download_revision || !std.sys.Fs.read(image)?.view_of().eq(std.sys.Fs.read(source)?) {
+        fail artery.Invalid {}
+    }
+    let receiver = share_get(bt, share_meta, dir, port, "repaired-copy")?
+    defer std.sys.IoChild.abort(move receiver)
+    if !(receiver.wait_within(10000000000)? is .Some(.Code { code: 0 })) ||
+        !std.sys.Fs.read(std.path.join(dir, "repaired-copy"))?.view_of().eq(data) { fail artery.Invalid {} }
+    private_stop(mut service, root)?
+    private_stop(mut upstream, origin)?
+    if artery.uploaded(root, share_id)? != data.len() || artery.uploaded(origin, source_id)? != data.len() {
+        fail artery.Invalid {}
+    }
+    std.sys.Stdio.write_out("The daemon answered two peer handshakes while the schedule was damaged and charged no payload. A schedule-only repair restored two byte-exact ${data.len()}-byte transfers.\n")?
+}
