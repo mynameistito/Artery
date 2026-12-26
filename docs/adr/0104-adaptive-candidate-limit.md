@@ -26,3 +26,19 @@ and six [Fast](https://github.com/bittorrent/bittorrent.org/blob/7b7b41f46d57ff1
 connections. Check simultaneous interest, the permit ceiling, rotation,
 choked requests, recovery and exact settled bytes. Private, uTP and
 nonadaptive listeners keep their existing limits.
+
+## Long waits
+
+The full-capacity trial hit its 24-second deadline on both Windows and
+Linux even with four permits in use. If returning peers win every
+regular turn, the eighth waiting peer needs eight four-second optimistic
+turns. That exceeds the 30-second inactivity limit.
+
+Keep the four-second optimistic turn and six-second regular terms.
+When an eligible peer has waited at least ten seconds, give the oldest
+eligible waiter priority on any free permit. Otherwise use the previous
+turn's delivered bytes on regular permits and waiting order on the
+optimistic permit. Measure from new interest or release. Repeating
+Interested cannot change queue position. A partial frame still blocks
+selection. This is local scheduling policy, with no guaranteed deadline
+for a paced or blocked connection.
