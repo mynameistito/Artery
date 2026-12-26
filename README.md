@@ -145,6 +145,8 @@ Append `--dht-seeds BOOTSTRAP` with an explicit loopback TCP sharing bind to [pu
 
 Append `--utp-seeds` to reserve two of the four upload slots for [uTP](docs/protocol/utp-queue.md) and two for TCP. Both listeners share the same address, port, IP filter and upload budget. This option serves eligible public jobs and is mutually exclusive with adaptive choking and dedicated private seeding. `arteryd queue jobs 2 51381 2000 524288 --utp-seeds --announce-seeds` keeps public tracker registrations active and accepts uTP peers.
 
+For completed public uploads, `arteryd queue jobs 2 51381 --upload-cache-bytes 4194304` lets each active sender keep one [additional verified piece](docs/adr/0136-upload-read-cache.md). The default is zero. The limit is 4 MiB per sender and 16 MiB across four senders. This also works with uTP and adaptive TCP. A partial upload keeps only its current piece. A dedicated private listener rejects the option.
+
 Append `--adaptive-choking` to let more TCP peers wait on an explicit public seed listener while up to four upload. See the [adaptive choking guide](docs/protocol/adaptive-choking.md) for supported torrents and how to reproduce the contention test.
 
 Add `--share-verified` alongside `--adaptive-choking` to [upload verified pieces during a public download](docs/protocol/adaptive-choking.md#share-verified-pieces-during-a-download). This discloses the pieces already available to the connected peers. The default listener waits for the job to complete.
