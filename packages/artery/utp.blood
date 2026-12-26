@@ -139,6 +139,7 @@ priv struct UtpState {
     payload_limit: u64 = UTP_PAYLOAD
     path_ready: bool = false
     path_seq: Option<u16> = .None
+    path_promoted: bool = false
     reply_delay: u32 = 0
     syn: Option<u16> = .None
     send: Vec<UtpOutbound> = []
@@ -294,6 +295,7 @@ priv fn utp_ack(mut s: UtpState, h: UtpHeader, now: u64) {
             if s.path_seq == .Some(s.send[i].seq) {
                 s.path_seq = .None
                 s.payload_limit = UTP_PAYLOAD
+                s.path_promoted = true
             } else if !s.send[i].probed && s.send[i].retries == 0 && now > s.send[i].sent {
                 let sample = (now - s.send[i].sent).to_i64()
                 utp_update_rtt(mut s, sample)
@@ -361,7 +363,7 @@ priv service UtpWait {
     fn send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> u64 fails { std.sys.IoError }
     fn recv(fd: std.os.Fd, mut poll: std.sys.Poller, mut data: std.bytes.Bytes, until: u64) -> Option<std.sys.SocketAddr> fails { std.sys.IoError }
     fn until(now: u64, deadline: u64) -> u64 fails { Invalid }
-    fn path_send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> bool fails { std.sys.IoError }
+    fn path_send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8], fragment: bool) -> bool fails { std.sys.IoError }
 }
 
 priv layer StandaloneUtpWait: UtpWait needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
@@ -372,7 +374,7 @@ priv layer StandaloneUtpWait: UtpWait needs { std.sys.Clock, std.sys.Net, std.sy
         utp_recv(fd, mut poll, mut data, until)?
     }
     fn until(_now: u64, deadline: u64) -> u64 { deadline }
-    fn path_send(_fd: std.os.Fd, _peer: std.sys.SocketAddr, _data: [u8]) -> bool { false }
+    fn path_send(_fd: std.os.Fd, _peer: std.sys.SocketAddr, _data: [u8], _fragment: bool) -> bool { false }
 }
 
 priv layer NativeUtpWait: UtpWait needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } {
@@ -383,8 +385,8 @@ priv layer NativeUtpWait: UtpWait needs { std.sys.Net, std.os.Libc, std.sys.Cloc
         utp_recv(fd, mut poll, mut data, until)?
     }
     fn until(_now: u64, deadline: u64) -> u64 { deadline }
-    fn path_send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> bool fails { std.sys.IoError } {
-        utp_path_send(fd, peer, data)?
+    fn path_send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8], fragment: bool) -> bool fails { std.sys.IoError } {
+        utp_path_send(fd, peer, data, fragment)?
     }
 }
 
@@ -473,6 +475,34 @@ priv fn utp_pump(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poll
     }
 }
 
+priv fn utp_retry_packet(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, now: u64, timeout: bool) needs { UtpWait } fails { Invalid, std.sys.IoError } {
+    let h = utp_header(s, s.send[0].kind, s.send[0].seq, now)
+    utp_path_fallback(mut s, h.seq)
+    if !s.path_promoted || s.send[0].data.len() <= UTP_PATH_BASE {
+        utp_emit(fd, peer, h, s.send[0].data)?
+        return
+    }
+    if !timeout && s.payload_limit > UTP_PATH_BASE {
+        let sent = try {
+            utp_emit(fd, peer, h, s.send[0].data)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EMSGSIZE => false
+            _ => ?
+        }
+        if sent { return }
+    }
+    s.payload_limit = std.num.min(s.payload_limit, UTP_PATH_BASE)
+    let data = utp_encode(h, s.send[0].data)
+    let sent = UtpWait.path_send(fd, peer, data, true) catch {
+        std.sys.IoError { kind: .WouldBlock, path } if path != UTP_PATH_RESTORE => return
+        _ => ?
+    }
+    if !sent {
+        utp_emit(fd, peer, h, s.send[0].data)?
+    }
+}
+
 priv fn utp_retransmit(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, now: u64, until: u64) -> u64 needs { UtpWait } fails { Invalid, std.sys.IoError } {
     if s.send.is_empty() { return until }
     let resend = s.send[0].sent + s.rto * (1u64 << std.num.min(s.send[0].retries, 4).to_u8())
@@ -480,9 +510,7 @@ priv fn utp_retransmit(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState,
     if s.send[0].retries == 4 { fail Invalid {} }
     s.congestion = if now >= resend { 150 } else { std.num.max(s.congestion / 2, 150) }
     s.duplicates = 0
-    let h = utp_header(s, s.send[0].kind, s.send[0].seq, now)
-    utp_path_fallback(mut s, h.seq)
-    utp_emit(fd, peer, h, s.send[0].data)?
+    utp_retry_packet(fd, peer, mut s, now, now >= resend)?
     s.send[0].sent = now
     s.send[0].retries += 1
     std.num.min(until, now + s.rto * (1u64 << s.send[0].retries.to_u8()))
@@ -537,7 +565,7 @@ priv fn utp_send_data(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, 
         s.path_ready = false
         let seq = s.next
         let data = utp_encode(utp_header(s, UTP_DATA, seq, now), payload, true)
-        if UtpWait.path_send(fd, peer, data)? {
+        if UtpWait.path_send(fd, peer, data, false)? {
             s.path_seq = .Some(seq)
             utp_record_send(mut s, UTP_DATA, payload, now)
             return payload.len()
@@ -548,6 +576,7 @@ priv fn utp_send_data(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, 
             // The OS rejected the whole datagram. Its sequence is still unused.
             s.payload_limit = std.num.max(payload.len() / 2, UTP_MIN_PAYLOAD)
             s.path_ready = false
+            s.path_seq = .None
             return 0
         }
         _ => ?
@@ -561,9 +590,7 @@ priv fn utp_probe(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, rema
         utp_enqueue(fd, peer, mut s, UTP_DATA, remaining[0..1], now)?
         return 1
     }
-    let h = utp_header(s, s.send[0].kind, s.send[0].seq, now)
-    utp_path_fallback(mut s, h.seq)
-    utp_emit(fd, peer, h, s.send[0].data)?
+    utp_retry_packet(fd, peer, mut s, now, false)?
     s.send[0].sent = now
     s.send[0].probed = true
     s.duplicates = 0
