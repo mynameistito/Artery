@@ -1,5 +1,13 @@
 namespace artery
 
+priv layer NoDisplayRecordOpen(): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        assert !path.ends_with("display-name.json")
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
 test "display name validation rejects hostile text and counts UTF-8 bytes" {
     assert valid_display_name("Café / 2026")
     for name in ["", " ", " leading", "trailing ", "a\nb", "a\tb", "a\rb"] {
@@ -16,6 +24,36 @@ test "display name validation rejects hostile text and counts UTF-8 bytes" {
     assert valid_display_name(boundary)
     boundary.push("é")
     assert !valid_display_name(boundary)
+}
+
+test "display name duplicates do not change catalog identity or completion paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("display-targets")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = complete_fixture(root, dir.join("first")?, dir.join("first.torrent")?, "first payload")?
+        let other = complete_fixture(root, dir.join("second")?, dir.join("second.torrent")?, "second payload")?
+        set_labels(root, id, LabelInput { category: "", tags: other.clone() })?
+        set_display_name(root, id, other)?
+        set_display_name(root, other, other)?
+        let catalog = public_catalog(root)?
+        assert catalog.items.len() == 2
+        for item in catalog.items { assert item.row.name == other }
+        assert catalog.resolve(id) == .Some(id.clone())
+        assert catalog.resolve(other) == .Some(other.clone())
+        assert labels(root, id)?.tags[0] == other
+        set_display_name(root, id, "../display only")?
+        if !completion_supported() { return }
+        let output = dir.join("exports")?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        set_queue_completion(root, output)?
+        tick_with_completion(root)?
+        let published = std.path.join(output, id)
+        assert completion_status(root, id)?.phase == "exported"
+        assert std.sys.Fs.read_text(std.path.join(published, "files/payload.bin"))? == "first payload"
+        assert !std.sys.Fs.exists(dir.join("display only")?)?
+    }
 }
 
 test "display name is a public projection across snapshot recovery and worker refresh" {
@@ -50,28 +88,60 @@ test "display name is a public projection across snapshot recovery and worker re
         assert std.sys.Fs.read_text(command)? == command_before
         assert std.sys.Fs.read_text(snapshot)? == snapshot_before
         assert status(root, id)?.name == alias
+        let invisible = std.text.from_utf8_slice(b"A\xf0\x93\x90\xb0B")?
+        let refused: Option<()> = try set_display_name(root, id, invisible)
+        assert refused.is_none() && status(root, id)?.name == alias
+        std.sys.write_text(record, std.json.encode(invisible))?
+        assert status(root, id)?.name == original.name
+        assert public_catalog(root)?.items[0].row.name == original.name
+        set_display_name(root, id, alias)?
         assert queue_list(root)?[0].name == alias && public_queue_list(root)?[0].name == alias
         std.sys.write_text(snapshot, "{")?
         let catalog = public_catalog(root)?
         assert catalog.items[0].row.name == alias && catalog.resolve(id) == .Some(id.clone())
         assert status(root, id)?.name == alias
         control(root, id, "pause")?
-        queue_tick(root)?
+        provide { NoDisplayRecordOpen() } {
+            assert pending_jobs(root)?.contains(id)
+            queue_tick(root)?
+        }
         assert status(root, id)?.phase == "paused" && status(root, id)?.name == alias
         std.sys.write_text(std.path.join(path, "payload"), "abc")?
         control(root, id, "recheck")?
         queue_tick(root)?
         assert status(root, id)?.phase == "complete" && status(root, id)?.name == alias
+        provide { NoDisplayRecordOpen() } {
+            let state = queue_scheduler(root, 1)
+            restore_shares(root, mut state)?
+            assert find_share(root, id)?.name == original.name
+            let schedule = std.sync.Mutex.new(move state)
+            defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+            let sharing = share_binding("127.0.0.1:51223", true)?
+            let address = share_address(sharing, IpFilter.disabled())?
+            let stopping = std.sync.Atomic.new<bool>(false)
+            let _ = available_local_seeds(root, address, false, stopping)?
+            let _ = dht_seed_pass(root, sharing, address, schedule, Map.new(), stopping)?
+        }
         assert snapshot_at(path, id)?.name == original.name
         let backup = dir.join("settings")?
         backup_queue(root, backup)?
         assert !std.sys.Fs.read_text(backup)?.contains(alias)
+        restore_queue(root, backup)?
+        assert status(root, id)?.name == alias
         for malformed in ["{", "\" bad\"", "\"ok\" trailing"] {
             std.sys.write_text(record, malformed)?
             assert status(root, id)?.name == original.name
         }
         std.sys.Fs.remove(record)?
         assert status(root, id)?.name == original.name
+        let target = dir.join("linked-name")?
+        std.sys.write_text(target, std.json.encode("A linked name"))?
+        let linked: Option<()> = try std.sys.Fs.symlink(target, record)
+        if linked.is_some() {
+            assert status(root, id)?.name == original.name
+            assert public_catalog(root)?.items[0].row.name == original.name
+            std.sys.Fs.remove(record)?
+        }
         let escaped = ""
         for _ in 0..255 { escaped.push("\"") }
         set_display_name(root, id, escaped)?
