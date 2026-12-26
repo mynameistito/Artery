@@ -12,6 +12,8 @@ blood build desktop.main -o Artery.exe
 
 **Transfers** opens a private queue directory and refreshes it while the view is active. Start the daemon separately to run transfers. Select a row for file priorities, labels, pause or resume, recheck, and remove. **Select transfers** turns row activation into a toggle. **Select matches** selects every matching transfer, including rows beyond the viewport. Pause, resume and recheck apply to that selection. Changing the filter or search clears it. Removal takes an explicit confirmation and keeps the payload on disk.
 
+Use **All categories** and **All tags** to choose labels assigned in the open queue. **Unassigned** shows transfers without a category and **Untagged** shows transfers without any tags. A named choice matches the full label, including capitalization. Category, tag, state and search filters apply together. Search still matches partial names, hashes, categories and tags. Press Escape or choose **Back to transfers** to leave a picker without changing its filter. Choose **All categories** or **All tags** again to clear that filter. Refresh keeps the chosen filters and drops selections that no longer match.
+
 With a queue open, choose **Add transfer**. Select **Torrent file** and enter the path, or select **Magnet link** and paste the URI. Choose how to find peers.
 
 - **Explicit peers** accepts up to eight unique numeric IP:port peers separated by commas. Torrent files also accept bare ports for IPv4 loopback.
@@ -91,7 +93,7 @@ Run `frames --measure-transfers` without a queue path. The fixture renders the n
 
 ### Scaled transfer accessibility
 
-Run `frames --accessibility` to render a synthetic transfer at three effective scales. The fixture keeps the scene at 760 × 580 logical points and verifies the GPU readback dimensions. It also checks the upload ceiling field and save button names, edits the field by pointer and keyboard, saves it with Tab and Enter, and reopens a temporary queue to verify the saved value.
+Run `frames --accessibility` to render a synthetic transfer at three effective scales. The fixture keeps the scene at 760 × 580 logical points and verifies the GPU readback dimensions. It checks the label filter controls, selects an assigned category by keyboard and verifies focus returns to the category button. It also checks the upload ceiling field and save button names, edits the field by pointer and keyboard, saves it with Tab and Enter, and reopens a temporary queue to verify the saved value.
 
 The same run checks the Pieces tab with 400,000 in-memory pieces. It checks semantic text for verification and availability, the jump to the final page, keyboard focus, compact layout, and the rendered change when observations become unknown.
 
