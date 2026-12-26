@@ -64,6 +64,13 @@ peers, labels, receipts and existing queue jobs. It fails for unknown names,
 invalid arguments or a busy feed lock. The next poll or preview applies the
 new filters and still deduplicates releases against saved receipts.
 
+`bt feeds ROOT labels NAME CATEGORY TAGS` replaces the category and tags for
+future jobs from that subscription. Pass both arguments, using an empty string
+to clear either field. Separate tags with commas. The command runs offline under
+the feed lock and preserves approved URLs, peers, title and size rules, pause
+state, receipts and all existing jobs. Unknown names, invalid labels and a busy
+feed lock fail the edit.
+
 `bt feeds ./queue preview releases` checks one named subscription under the
 feed lock. A successful preview returns JSON with `paused` and `enclosures`.
 For example, `{"paused":false,"enclosures":[0]}` selects the first approved
@@ -159,6 +166,12 @@ poll should add one job and the second should make no enclosure request.
 `bt feeds ROOT list` should show a receipt for RSS GUID `1` or Atom ID
 `urn:local:1`, computed as the lowercase SHA-256 hex digest of the ID prefixed
 with `id:`.
+
+The same fixture can verify label edits. Set new labels before the first poll
+and use `bt queue ROOT labels ID` to check the published job. Edit the
+subscription again before the second poll. The second poll should add no
+jobs, the saved receipt should match the first poll's receipt, and the
+published job should retain the first edit's labels.
 
 Build `bt`, `arteryd` and `interop` from the same checkout to run the automated
 subscription controls exercise. On Windows, choose a new directory on a private
