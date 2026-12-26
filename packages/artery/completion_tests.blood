@@ -1,5 +1,10 @@
 namespace artery
 
+priv fn completion_refused(root: str, id: str) -> bool needs { std.sys.Fs, std.os.Libc, CompletionPlatform } {
+    let result: Option<u64> = try verify_completion(root, id)
+    result.is_none()
+}
+
 priv fn complete_fixture(root: str, source: str, meta: str, content: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     std.sys.write_text(source, content)?
     create(source, meta)?
@@ -38,6 +43,13 @@ test "completion export is opt-in and recovers the committed publication" {
         assert std.sys.Fs.read_text(leaf)? == "test payload"
         assert std.sys.Fs.read_text(std.path.join(path, "payload"))? == "test payload"
         let before = std.sys.Fs.lstat(leaf)?
+        assert verify_completion(root, id)? == record.revision
+        assert std.sys.Fs.lstat(leaf)? == before
+        let receipt_path = std.path.join(published, "receipt")
+        let ticket = std.sys.Fs.read_text(receipt_path)?
+        std.sys.write_text(receipt_path, "00000000000000000000000000000000")?
+        assert completion_refused(root, id)
+        std.sys.write_text(receipt_path, ticket)?
         // Model a daemon exit after publication and before the final status write.
         record.phase = "publishing"
         std.sys.Fs.write_durable(std.path.join(path, "completion.json"), std.json.encode(record), .Stable)?
@@ -58,9 +70,94 @@ test "completion export is opt-in and recovers the committed publication" {
         assert completion_status(root, id)?.phase == "exported"
         assert !std.sys.Fs.exists(stage)?
         assert std.sys.Fs.read_text(leaf)? == "test payload"
+        std.sys.write_text(leaf, "test payloae")?
+        assert completion_refused(root, id)
+        assert std.sys.Fs.read_text(leaf)? == "test payloae"
+        std.sys.write_text(leaf, "test payload")?
+        if std.os.linux() {
+            std.sys.Fs.remove(leaf)?
+            std.sys.Fs.symlink(dir.join("src")?, leaf)?
+            assert completion_refused(root, id)
+            std.sys.Fs.remove(leaf)?
+            std.sys.write_text(leaf, "test payload")?
+        }
+        if std.os.windows() {
+            let temporary = std.path.join(published, "files/other.bin")
+            let alias = std.path.join(published, "files/PAYLOAD.BIN")
+            std.sys.Fs.rename(leaf, temporary)?
+            std.sys.Fs.rename(temporary, alias)?
+            assert completion_refused(root, id)
+            std.sys.Fs.rename(alias, temporary)?
+            std.sys.Fs.rename(temporary, leaf)?
+        }
+        control(root, id, "pause")?
+        assert completion_refused(root, id)
         set_queue_completion(root, "")?
         assert completion_status(root, id)?.phase == "disabled"
         assert std.sys.Fs.read_text(leaf)? == "test payload"
+    }
+}
+
+test "completion verification reads v2 alignment gaps and trailing empty leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !completion_supported() { return }
+        let dir = std.r#test.TempDir.with_prefix("completion-v2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("output")?
+        let image_path = dir.join("image")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        set_queue_completion(root, output)?
+        let files: Vec<FileEntry> = [
+            FileEntry { path: ["a"], offset: 0, length: 3, padding: false },
+            FileEntry { path: ["b"], offset: 0, length: 5, padding: false },
+            FileEntry { path: ["empty"], offset: 0, length: 0, padding: false }
+        ]
+        let length = align_tree_v2(mut files)?
+        let torrent = {
+            let image = std.sys.Fs.open(image_path, .ReadWriteCreateNew)?
+            defer std.sys.close_quiet(move image)
+            std.sys.Fs.truncate(image, length)?
+            store(image, 0, "abc")?
+            store(image, TREE_V2_PIECE, "12345")?
+            parse(encode_tree_v2(image, files)?)?
+        }
+        let id = enqueue(root, torrent, "51501")?
+        control(root, id, "pause")?
+        let _ = adopt(root, id, image_path)?
+        control(root, id, "recheck")?
+        tick_with_completion(root)?
+        assert completion_status(root, id)?.phase == "exported"
+        assert verify_completion(root, id)? == status(root, id)?.revision
+        let leaf = std.path.join(output, "$id/files/empty")
+        assert std.sys.Fs.read_text(leaf)? == ""
+        std.sys.write_text(leaf, "x")?
+        assert completion_refused(root, id)
+    }
+}
+
+test "completion verification checks v1 pieces spanning files and padding" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !completion_supported() { return }
+        let dir = std.r#test.TempDir.with_prefix("completion-v1-tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("output")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        set_queue_completion(root, output)?
+        let meta = std.bytes.Bytes.new()
+        meta.push_str("d4:infod5:filesld6:lengthi1e4:pathl1:aeed4:attr1:p6:lengthi1e4:pathl3:padeed6:lengthi3e4:pathl1:bee")
+        meta.push_str("e4:name1:x12:piece lengthi3e6:pieces40:")
+        meta.push_bytes(std.crypto.sha1("a\0b"))
+        meta.push_bytes(std.crypto.sha1("cd"))
+        meta.push_str("ee")
+        let id = enqueue(root, parse(meta)?, "51501")?
+        std.sys.write_text(std.path.join(folder(root, id)?, "payload"), "a\0bcd")?
+        tick_with_completion(root)?
+        assert completion_status(root, id)?.phase == "exported"
+        assert verify_completion(root, id)? == status(root, id)?.revision
     }
 }
 
@@ -189,6 +286,9 @@ test "completion export restores a hybrid tree with padding and an empty leaf" {
         assert std.sys.Fs.read_text(std.path.join(tree, "nested/b"))? == "12345"
         assert std.sys.Fs.read_text(std.path.join(tree, "nested/empty"))? == ""
         assert std.sys.Fs.list(tree)?.len() == 2
+        assert verify_completion(root, id)? == status(root, id)?.revision
+        std.sys.write_text(std.path.join(tree, "nested/empty"), "x")?
+        assert completion_refused(root, id)
     }
 }
 

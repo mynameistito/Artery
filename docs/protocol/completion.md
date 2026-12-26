@@ -11,6 +11,7 @@ Configure exports while the queue is stopped. Create the output directory before
 bt queue ROOT completion /absolute/private/output
 bt queue ROOT completion
 bt queue ROOT completion-status ID
+bt queue ROOT completion-verify ID
 bt queue ROOT completion off
 ```
 
@@ -25,6 +26,27 @@ With Blood 0.0.22 and Artery peers built from the same source on WSL2 Linux 6.18
 Run `interop queue-completion BT DAEMON NEW_DIRECTORY` with absolute paths to repeat the independent-process fixture. On Windows 11 x64 and Ubuntu x86-64 under WSL2 with Blood 0.0.22 the daemon published a 530,009-byte v1 file and a hybrid tree with 530,012 content bytes, a Unicode filename and an empty leaf. The fixture rewrites the journal to the pre-publication state after stopping the daemon. After restart it checks the unchanged receipt, compares each file with the original and confirms that the packed image remains intact.
 
 The filesystem layer uses [explicit target guards](../compatibility/target-guards.md) to keep Windows-only calls out of Linux binaries.
+
+## Offline verification
+
+With the daemon stopped, run `bt queue ROOT completion-verify ID` for a currently
+exported public job. Keep the queue and export tree stable throughout the check.
+The command checks the current queue revision, configured output directory,
+publication identity and receipt. It checks the exact length of every logical
+file, including empty files, and checks each torrent piece using the exported
+bytes and implicit zero padding. The packed queue image is unnecessary for this
+check. Success prints JSON with `verified: true` and the checked revision. A
+refusal exits nonzero. Queue records and exported bytes are only read. The result
+describes this invocation, and a later filesystem change can invalidate it.
+Lookups require the literal directory entry name in a bounded scan and fail
+closed when the filesystem or platform cannot provide safe traversal. The
+check covers the metainfo's logical paths.
+
+On Windows x64 build 26300 with Blood 0.0.22, a separate queue process published
+a 524,544-byte synthetic v1 file. The CLI refused while the queue was running,
+verified the stopped queue's export after the packed image was overwritten,
+and refused a same-length change to the export. The successful check preserved
+the hashes of the export, receipt, packed image and job records.
 
 ## Queue payload budget
 

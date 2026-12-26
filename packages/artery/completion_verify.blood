@@ -1,0 +1,175 @@
+namespace artery
+
+pub fn verify_completion(root: str, id: str) -> u64 needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    if !completion_supported() { fail std.sys.io_of(std.os.ENOTSUP, root) }
+    if !valid_id(id) || running(root)? { fail Invalid {} }
+    require_no_pending_restore(root)?
+    try {
+        let queue = export_dir(root)?
+        defer std.os.DirFd.close_quiet(move queue)
+        let job_dir = exact_export_dir(queue, id)?
+        defer std.os.DirFd.close_quiet(move job_dir)
+        let job = completion_record_at<Job>(job_dir, "job.json", 65536)?
+        if job.id != id || job.revision == 0 || job.private_tracker.is_some() ||
+            (job.action != "resume" && job.action != "recheck") { fail Invalid {} }
+        check_job_transport(job, job.transport)?
+        let policy = completion_record_at<CompletionPolicy>(queue, "completion.json")?
+        if !export_absolute(policy.directory) || policy.directory.len() > 512 { fail Invalid {} }
+        let report = completion_record_at<CompletionReport>(job_dir, "completion.json")?
+        let destination = std.path.join(policy.directory, id)
+        if report.phase != "exported" || report.revision != job.revision ||
+            !same_destination(report, policy, destination) { fail Invalid {} }
+        let output = export_dir(policy.directory, .Some(export_dir_stat(queue)?))?
+        defer std.os.DirFd.close_quiet(move output)
+        let output_stat = private_export_dir(output)?
+        if std.sys.stat_dev(output_stat) != policy.device || std.sys.stat_ino(output_stat) != policy.inode { fail Invalid {} }
+        let published = exact_export_dir(output, id)?
+        defer std.os.DirFd.close_quiet(move published)
+        require_export_name(published, "receipt")?
+        if !export_receipt_matches(published, export_dir_stat(published)?, report)? { fail Invalid {} }
+        let tree = exact_export_dir(published, "files")?
+        defer std.os.DirFd.close_quiet(move tree)
+        require_export_name(job_dir, "meta.torrent")?
+        let t = export_torrent(job_dir, id)?
+        let status = completion_record_at<Status>(job_dir, "status.json")?
+        if status.id != id || status.phase != "complete" || status.revision != job.revision ||
+            status.total != payload_size(t) || status.bytes != status.total ||
+            status.pieces != t.count || status.verified != t.count { fail Invalid {} }
+        verify_export_tree(tree, t)?
+        if running(root)? { fail Invalid {} }
+        require_no_pending_restore(root)?
+        let current_queue = export_dir(root)?
+        defer std.os.DirFd.close_quiet(move current_queue)
+        let current_job = exact_export_dir(current_queue, id)?
+        defer std.os.DirFd.close_quiet(move current_job)
+        if !same_export_directory(current_queue, queue)? || !same_export_directory(current_job, job_dir)? ||
+            std.json.encode(completion_record_at<Job>(current_job, "job.json", 65536)?) != std.json.encode(job) ||
+            std.json.encode(completion_record_at<Status>(current_job, "status.json")?) != std.json.encode(status) ||
+            std.json.encode(completion_record_at<CompletionPolicy>(current_queue, "completion.json")?) != std.json.encode(policy) ||
+            std.json.encode(completion_record_at<CompletionReport>(current_job, "completion.json")?) != std.json.encode(report) { fail Invalid {} }
+        let current = export_dir(policy.directory, .Some(export_dir_stat(queue)?))?
+        defer std.os.DirFd.close_quiet(move current)
+        let current_stat = private_export_dir(current)?
+        if std.sys.stat_dev(current_stat) != policy.device || std.sys.stat_ino(current_stat) != policy.inode { fail Invalid {} }
+        let latest = exact_export_dir(current, id)?
+        defer std.os.DirFd.close_quiet(move latest)
+        require_export_name(latest, "receipt")?
+        if !export_receipt_matches(latest, export_dir_stat(latest)?, report)? { fail Invalid {} }
+        let latest_tree = exact_export_dir(latest, "files")?
+        defer std.os.DirFd.close_quiet(move latest_tree)
+        if !same_export_directory(latest_tree, tree)? { fail Invalid {} }
+        job.revision
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, id), _ => ? }
+}
+
+priv fn same_export_directory(a: std.os.DirFd, b: std.os.DirFd) -> bool needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+    let first = export_dir_stat(a)?
+    let second = export_dir_stat(b)?
+    std.sys.stat_dev(first) == std.sys.stat_dev(second) && std.sys.stat_ino(first) == std.sys.stat_ino(second)
+}
+
+priv fn completion_record_at<T: std.Json>(dir: std.os.DirFd, name: str, limit: u64 = 4096) -> T needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError, std.os.Errno } {
+    require_export_name(dir, name)?
+    let fd = open_export_source(dir, name)?
+    defer std.os.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > limit { fail Invalid {} }
+    let bytes = read_range(fd, 0, stat.len)?
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+    std.json.decode<T>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+}
+
+// Filesystem lookup can resolve short names or case aliases. Require the
+// literal name in a bounded scan before opening it.
+priv fn require_export_name(dir: std.os.DirFd, name: str) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+    let reader = dir.open_dir_at_nofollow(".")?
+    defer std.os.DirFd.close_quiet(move reader)
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    for _ in 0..1024u64 {
+        if !cursor.read_chunk(reader, mut buffer, 16384)? { break }
+        if cursor.chunk_has_name(buffer, name) { return }
+    }
+    fail Invalid {}
+}
+
+priv fn exact_export_dir(dir: std.os.DirFd, name: str) -> std.os.DirFd needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+    require_export_name(dir, name)?
+    dir.open_dir_at_nofollow(name)?
+}
+
+priv fn exact_export_leaf(dir: std.os.DirFd, parts: Vec<str>, index: u64) -> std.os.Fd needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+    let name = parts[index]
+    if !safe_component(name) { fail Invalid {} }
+    if index + 1 == parts.len() {
+        require_export_name(dir, name)?
+        return open_export_source(dir, name)?
+    }
+    let child = exact_export_dir(dir, name)?
+    defer std.os.DirFd.close_quiet(move child)
+    exact_export_leaf(child, parts, index + 1)?
+}
+
+priv struct CompletionRead {
+    pos: u64 = 0
+    verified: u64 = 0
+    piece: std.bytes.Bytes
+}
+
+priv fn finish_export_piece(t: Torrent, index: u64, mut state: CompletionRead) fails { Invalid } {
+    if state.piece.len() == piece_size(t, index)? {
+        if state.verified != index { fail Invalid {} }
+        verify(t, index, state.piece)?
+        state.verified += 1
+        state.piece.clear()
+    }
+}
+
+priv fn verify_export_gap(t: Torrent, end: u64, mut state: CompletionRead) fails { Invalid } {
+    while state.pos < end {
+        let index = state.pos / t.piece
+        let start = index * t.piece
+        let size = piece_size(t, index)?
+        let next = state.pos + std.num.min(end - state.pos, t.piece - (state.pos - start))
+        // v2-only alignment beyond the hashed data consumes no piece bytes.
+        if state.pos - start < size {
+            let count = std.num.min(next - state.pos, size - (state.pos - start))
+            for _ in 0..count { state.piece.push_byte(0) }
+            finish_export_piece(t, index, mut state)?
+        }
+        state.pos = next
+    }
+}
+
+priv fn verify_export_tree(tree: std.os.DirFd, t: Torrent) needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError, std.os.Errno } {
+    let state = CompletionRead { piece: std.bytes.Bytes.new() }
+    let files = logical_files(t.clone())?
+    for entry in files {
+        if entry.padding { continue }
+        if entry.path.is_empty() { fail Invalid {} }
+        if entry.length != 0 {
+            if entry.offset < state.pos || entry.offset > t.length || entry.length > t.length - entry.offset { fail Invalid {} }
+            verify_export_gap(t, entry.offset, mut state)?
+        }
+        let leaf = exact_export_leaf(tree, entry.path, 0)?
+        defer std.os.close_quiet(move leaf)
+        let stat = std.sys.Fs.stat_fd(leaf)?
+        if !(stat.kind is .File) || stat.nlink != 1 || stat.len != entry.length || stat.file_id().is_none() { fail Invalid {} }
+        if entry.length == 0 { continue }
+        let end = entry.offset + entry.length
+        while state.pos < end {
+            let index = state.pos / t.piece
+            let offset = state.pos % t.piece
+            let size = piece_size(t, index)?
+            if offset >= size || state.piece.len() != offset { fail Invalid {} }
+            let limit = std.num.min(std.num.min(size - offset, end - state.pos), 65536)
+            let count = std.sys.Fs.read_at(leaf, state.pos - entry.offset, limit, mut state.piece)?
+            if count == 0 { fail Invalid {} }
+            state.pos += count
+            finish_export_piece(t, index, mut state)?
+        }
+        if std.sys.Fs.stat_fd(leaf)? != stat { fail Invalid {} }
+    }
+    verify_export_gap(t, t.length, mut state)?
+    if state.verified != t.count || !state.piece.is_empty() { fail Invalid {} }
+}
