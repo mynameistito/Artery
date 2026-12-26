@@ -64,8 +64,8 @@ priv fn choke_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
     let total: u64 = 0
     while !reader.ended && !schedule.with({ mut s => s.stopping }) {
         if interrupted(root, target.path, target.revision)? || total >= 2 * t.length { return }
-        let wait = candidates.with { mut peers => peers[candidate] }
-        if choke_expired(wait, std.sys.Clock.now()) { return }
+        let expired = candidates.with { mut peers => choke_expired(peers[candidate], std.sys.Clock.now()) }
+        if expired { return }
         // A complete frame can still have more choked input queued behind it.
         if reader.started.is_some() || peer_readable(fd)? {
             candidates.with { mut peers => peers[candidate].ready = false }
@@ -140,15 +140,12 @@ priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: 
     let piece = std.bytes.Bytes.new()
     let yielded = false
     while !reader.ended {
-        let now = std.sys.Clock.now()
-        let state = candidates.with { mut peers => peers[candidate] }
-        if schedule.with({ mut s => s.stopping }) || interrupted(policy.root, policy.path, policy.revision)? || choke_expired(state, now) { fail Invalid {} }
-        let decision = candidates.with { mut peers =>
-            (choke_yield(peers, candidate, policy.lane, now), peers[candidate].interested)
-        }
-        if decision.0 {
-            if state.interested && state.delivered == 0 { fail Invalid {} }
-            yielded = decision.1
+        if schedule.with({ mut s => s.stopping }) || interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
+        let state = candidates.with { mut peers => choke_decision(peers, candidate, policy.lane, std.sys.Clock.now()) }
+        if state.expired { fail Invalid {} }
+        if state.relinquish {
+            if state.interested && state.first_block { fail Invalid {} }
+            yielded = state.interested
             break
         }
         let .Some(request) = choke_request(fd, t, candidates, candidate, mut reader, mut received)? else { continue }
@@ -159,7 +156,7 @@ priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: 
             cached = request.index
         }
         if !reserve_upload(budget, policy, mut ticket, request.length)? { fail Invalid {} }
-        provide { ChokePacing(std.num.max(state.granted, state.progress)) } { pace_upload(budget, policy, request.length)? }
+        provide { ChokePacing(state.active_since) } { pace_upload(budget, policy, request.length)? }
         if interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
         let reply = packet(7, 9 + request.length)
         reply.push_u32_be(request.index.to_u32())
@@ -170,7 +167,7 @@ priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: 
         ticket.sent = ticket.attempted
         budget.with { mut pool =>
             sent_block(mut pool, policy.lane, request.length)
-            if state.delivered == 0 { record_adaptive_progress(mut pool, target.id, state.rotated) }
+            if state.first_block { record_adaptive_progress(mut pool, target.id, state.rotated) }
         }
         candidates.with { mut peers =>
             peers[candidate].delivered = ticket.sent
