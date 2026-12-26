@@ -103,6 +103,22 @@ receivers use the configured peer port. The Artery intake case uses the
 port from its first announce. The fixture observes tracker withdrawal after
 the independent client shuts down through its normal stop path.
 
+For a short-lived guest, keep the same namespace wrapper and replace its
+command after `bash` with one of these invocations. Run them serially because
+they use fixed fixture ports.
+
+| Command after `bash` | Rows | Outer timeout (seconds) |
+| --- | --- | --- |
+| `"$out/performance" private-upload "$out/bt" "$out/arteryd" "$out/interop" "$qbit" "$transmission"` | All four standalone uploads | 330 |
+| `"$out/performance" private-upload "$out/bt" "$out/arteryd" "$out/interop" "$qbit" "$transmission" qbittorrent-v2` | One standalone upload | 90 |
+| `"$out/performance" private-daemon "$out/bt" "$out/arteryd" "$out/interop" "$qbit" "$transmission" qbittorrent-v2` | One download and its paired daemon upload | 165 |
+| `"$out/performance" private-daemon "$out/bt" "$out/arteryd" "$out/interop" "$qbit" "$transmission"` | All four download and daemon upload pairs | 650 |
+
+Either focused command accepts one of `qbittorrent-v1`,
+`qbittorrent-hybrid`, `qbittorrent-v2` or `transmission-v1`. Every run
+requires all five absolute paths and passes the same isolation preflight as
+the full suite. A successful run covers only the selected rows.
+
 The fixture creates private metadata with a single approved UDP tracker on 127.0.0.1:49373. It advertises the registered complete seed only to requests for the same wire hash. There is no direct peer injection. Up to 32 connection IDs can be live for 120 seconds. The tracker stops after 256 datagrams, 75 seconds or a cooperative stop. It can answer a scrape of one or both known hashes. See [ADR 0036](../docs/adr/0036-private-interop.md).
 
 Each `testing` row identifies the direction from Artery's perspective, client and torrent format. A `private` row adds the source length, Artery's tracker byte counter and the destination SHA-256. A pass requires a referral, receiver completion and byte counters, exact file equality, a fresh `bt recheck`, and the corresponding Artery stop. Queue cases require the private job to be absent from the public queue. For qBittorrent the imported identities must match and the WebUI must report seeding. Final v2 padding can increase the sender's counter.
