@@ -1,0 +1,9 @@
+# 0121. Rotate one choked peer in a full public PEX pool
+
+[ADR 0070](0070-public-pex-download-pool.md) can retire an exhausted peer as soon as a replacement is available. Eight peers that advertise useful pieces but keep us choked can still prevent a pending referral from getting a turn for the entire idle timeout.
+
+Give a peer with known inventory and negotiated PEX at least 60 continuous seconds of waiting while choked. This spans two typical [BEP 3](https://www.bittorrent.org/beps/bep_0003.html) optimistic unchoke periods and one [BEP 11](https://www.bittorrent.org/beps/bep_0011.html) update interval. Unchoking, disabling PEX, an assignment, outstanding requests including cancellations, or a [BEP 6](https://www.bittorrent.org/beps/bep_0006.html) Allowed Fast grant resets that wait. This is a local scheduling decision. The wire update interval and normal idle timeout stay unchanged.
+
+Allow one such reservation per minute across all eight connected lanes. Require a pending eligible referral, known inventories on every lane, outstanding demand, no active piece claim, and no wanted piece available solely from the candidate. Check completion, stopping and storage errors before reserving. Commit the choice and the timestamp together under the pool lock. Never hold the progress lock across a pool operation. Reuse normal cleanup, attempt charging, endpoint approval, source rotation and referral handling. Exhausted peers retain their separate immediate replacement rule. Keep the 32 endpoint budget and the prohibition on private PEX.
+
+Exercise the clock and inventory boundaries in deterministic tests. In independent processes, keep eight useful peers choked and advertise a ninth peer that can serve the file. Require a single delayed replacement, then verify the bytes through the direct and queued public paths.
