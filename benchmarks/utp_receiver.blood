@@ -1,0 +1,123 @@
+namespace performance
+
+priv const RECEIVER_NS: u64 = 80_000_000_000
+priv const RECEIVER_PEER: str = "127.0.0.1:$ARTERY_PORT"
+
+priv fn receiver_udp_bound(table: str, port_hex: str) -> bool {
+    for line in table.lines() {
+        let words = fields(line)
+        if words.len() >= 4 && words[1] == "0100007F:$port_hex" && words[2] == "00000000:0000" && words[3] == "07" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn receiver_wait_udp(port: u64, label: str, deadline: u64) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let hex = std.bytes.Bytes.new()
+    hex.push_hex(port, 4, .Upper)
+    let target = hex.to_str()?
+    let end = std.num.min(deadline, std.perf.now_ns() + DEADLINE_NS)
+    while std.perf.now_ns() < end {
+        if receiver_udp_bound(std.sys.Fs.read_text("/proc/net/udp")?, target) { return }
+        tick_before(end)
+    }
+    fail rejection("Timed out waiting for $label UDP bind on 127.0.0.1:$port")
+}
+
+priv fn receiver_settings(deadline: u64) needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+    wait_listening(WEB_PORT, "qBittorrent WebUI", "0100007F", deadline)?
+    let version = run(qapi("app/version", []), deadline)?.trim()
+    let build = run(qapi("app/buildInfo", []), deadline)?
+    let libtorrent = std.json.Cursor.new(build).str_or("libtorrent", "") ?? ""
+    if version != "v5.1.4" || libtorrent != "2.0.12.0" {
+        fail rejection("Expected qBittorrent v5.1.4 and libtorrent 2.0.12.0, got $version and $libtorrent")
+    }
+    let settings = "json={\"bittorrent_protocol\":$UTP_ONLY,\"listen_port\":$PEER_PORT,\"dht\":false,\"pex\":false,\"lsd\":false,\"upnp\":false}"
+    let _ = run(qapi("app/setPreferences", ["--data", settings]), deadline)?
+    check_utp_endpoint(run(qapi("app/preferences", []), deadline)?)?
+    receiver_wait_udp(PEER_PORT, "qBittorrent peer", deadline)?
+    output("client,qbittorrent,$version,libtorrent,$libtorrent,utp-only,127.0.0.1:$PEER_PORT")?
+}
+
+priv fn receiver_add_magnet(magnet: str, destination: str, expected: artery.Torrent, deadline: u64) -> str needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let result = run(qapi("torrents/add", ["--form-string", "urls=$magnet", "--form-string", "savepath=$destination",
+        "--form-string", "autoTMM=false", "--form-string", "contentLayout=Original"]), deadline)?
+    if result.trim() != "Ok." { fail rejection("qBittorrent refused the exact-topic magnet") }
+    wait_import(expected, "all", deadline)?
+}
+
+priv fn receiver_check_peer_reply(raw: str, key: str) fails { Failure } {
+    let result: Option<std.json.Cursor> = try std.json.Cursor.new(raw).field(key)
+    let .Some(row) = result else { fail rejection("qBittorrent omitted the magnet job from its addPeers reply") }
+    let added = row.u64_or("added", 0) ?? 0
+    let failed = row.u64_or("failed", 1) ?? 1
+    if added != 1 || failed != 0 {
+        fail rejection("qBittorrent refused the single loopback peer $RECEIVER_PEER (added $added, failed $failed)")
+    }
+}
+
+priv fn utp_receiver_trial(bt: str, qbit: str, format: artery.TorrentFormat, kind: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    output("testing,utp-receiver,$kind")?
+    let temp = std.r#test.TempDir.with_prefix("artery-qbit-utp-receiver")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path()
+    let receiver = "$dir/receiver"
+    let destination = "$receiver/download"
+    std.sys.Fs.make_dir_all(destination)?
+    let fixture = create_fixture(dir, format)?
+    let expected = artery.load(fixture.torrent)?
+    let magnet = utp_metadata_magnet(expected)
+
+    let deadline = std.perf.now_ns() + RECEIVER_NS
+    let cmd = qbit_command(qbit, receiver, PEER_PORT, WEB_PORT, "127.0.0.1", UTP_ONLY)?
+    cmd.timeout_ns = time_remaining(deadline, RECEIVER_NS)?
+    cmd.stderr = .Inherit
+    let client = launch(cmd)?
+    defer client.abort()
+    receiver_settings(deadline)?
+    let key = receiver_add_magnet(magnet, destination, expected, deadline)?
+    output("magnet,imported,$key")?
+
+    let seed_cmd = peer_profile(command(bt, ["utp-seed", fixture.torrent.clone(), fixture.source.clone(), RECEIVER_PEER]), dir)
+    seed_cmd.timeout_ns = time_remaining(deadline, RECEIVER_NS)?
+    seed_cmd.stderr = .Inherit
+    let seed = launch(seed_cmd)?
+    defer seed.abort()
+    receiver_wait_udp(ARTERY_PORT, "Artery uTP seed", deadline)?
+    let start = std.perf.now_ns()
+    let reply = run(qapi("torrents/addPeers", ["--data", "hashes=$key", "--data", "peers=$RECEIVER_PEER"]), deadline)?
+    receiver_check_peer_reply(reply, key)?
+    output("peer,added,$RECEIVER_PEER")?
+    let imported = fixture.clone()
+    imported.digest = key.clone()
+    qbit_wait(imported, "seeding", WEB_PORT, deadline)?
+    let elapsed = std.perf.now_ns() - start
+
+    let exported = "$receiver/exported.torrent"
+    let _ = run(qapi("torrents/export?hash=$key", ["--max-filesize", "8388608", "--output", exported.clone()]), deadline)?
+    check_utp_metadata(expected, artery.load(exported)?)?
+    let target = "$destination/payload.bin"
+    check_copy(fixture, target)?
+    let _ = run(peer_profile(command(bt, ["recheck", exported.clone(), target.clone()]), receiver), deadline)?
+    let _ = run(qapi("app/shutdown", ["-X", "POST"]), deadline)?
+    if !(client.wait_within(time_remaining(deadline, 5_000_000_000)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("qBittorrent did not shut down cleanly")
+    }
+    if !(seed.wait_within(time_remaining(deadline, 12_000_000_000)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("Artery uTP seeder did not exit cleanly")
+    }
+    output("utp-receiver,$kind,$elapsed,${expected.info.len()},$PAYLOAD_BYTES,$key,$magnet")?
+}
+
+priv fn utp_receiver_interop(bt: str, qbit: str, kind: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    if !bt.starts_with("/") || !qbit.starts_with("/") { fail rejection("Use absolute executable paths for bt and qBittorrent-nox") }
+    let format: artery.TorrentFormat = match kind {
+        "v1" => .V1,
+        "v2" => .V2,
+        "hybrid" => .Hybrid,
+        _ => fail rejection("Choose v1, v2 or hybrid")
+    }
+    verify_loopback()?
+    utp_receiver_trial(bt, qbit, format, kind)?
+}

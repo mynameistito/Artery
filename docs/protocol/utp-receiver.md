@@ -1,0 +1,56 @@
+# Receive an Artery uTP magnet in qBittorrent
+
+`performance utp-receiver BT QBIT v1|v2|hybrid` starts an independent
+qBittorrent receiver and the standalone Artery `bt utp-seed`. It imports
+only the exact topics of a trackerless synthetic torrent and uses
+`torrents/addPeers` to supply the single IPv4 loopback seed.
+
+Use the [pinned disposable Debian 13 guest environment](../compatibility/ssh-gift.md#independent-peers)
+with Blood 0.0.22, qBittorrent-nox 5.1.4 and libtorrent 2.0.12.0. Set
+`qbit` to the absolute qBittorrent-nox path and export the library and Qt
+plugin paths for the extracted packages. Use the guest guide's private
+HOME, XDG directories and loopback-only name resolution. Invoke from the
+repository root.
+
+```sh
+(
+  set -eu
+  umask 077
+  out=$(mktemp -d /tmp/artery-utp-receiver.XXXXXXXX)
+  trap 'status=$?; rm -rf -- "$out" || echo "Cleanup failed for $out" >&2; exit "$status"' EXIT
+  mkdir "$out/tmp"
+  export TMPDIR="$out/tmp" BLOOD_JOBS=1 BLOOD_THREADS=1
+  blood pkg fetch --offline
+  blood build bt.main --dev -o "$out/bt"
+  blood build performance.main --dev -o "$out/performance"
+  unset BLOOD_THREADS
+
+  for kind in v1 v2 hybrid; do
+    timeout -k 8s 100s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
+      bash -ec 'ip link set lo up; exec "$@"' bash \
+      "$out/performance" utp-receiver "$out/bt" "$qbit" "$kind"
+  done
+)
+```
+
+Each invocation requires PID 1, its own procfs, one active loopback
+interface and empty IPv4 and IPv6 main route tables. It creates a fresh
+profile and an empty receive directory. The WebUI on TCP 49372 must
+report uTP-only protocol 2 and peer port 49371. The fixture waits for the
+IPv4 loopback UDP binds on 49371 for qBittorrent and 49370 for Artery.
+The trial has an 80-second process budget after fixture creation. WebUI
+calls have a two-second timeout, readiness and completion polls have
+30-second ceilings, and final child waits have ceilings of five seconds
+for qBittorrent and twelve seconds for Artery within the trial budget.
+The outer watchdog covers namespace startup, fixture creation and cleanup.
+
+On success, expect one `utp-receiver` CSV row per invocation containing
+the format, elapsed nanoseconds from peer addition to observed completion,
+verified info dictionary bytes, verified payload bytes (8,388,621), the
+WebUI wire key and the exact-topic magnet. Before emitting the row the
+fixture checks the WebUI's torrent identities, compares the exported info
+dictionary and received payload byte for byte, runs `bt recheck` and
+observes zero exit status from both clients. Save stdout and stderr
+outside the temporary directory for diagnosis.
+
+The three independent receiver transfers are pending guest verification.
