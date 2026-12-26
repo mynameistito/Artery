@@ -79,6 +79,11 @@ priv fn utp_abort(fd: std.os.Fd, peer: std.sys.SocketAddr, s: UtpState) needs { 
     let _ = std.sys.Net.send_to(fd, peer, data) catch { std.sys.IoError { .. } => return }
 }
 
+priv fn utp_abort_io(fd: std.os.Fd, peer: std.sys.SocketAddr, s: UtpState, move error: std.sys.IoError) -> std.sys.IoError needs { std.sys.Clock, std.sys.Net } {
+    if error.path != UTP_PATH_RESTORE { utp_abort(fd, peer, s) }
+    move error
+}
+
 priv fn utp_finish(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
     let responding = s.eof
     utp_write(fd, peer, mut poll, mut s, b"", true)?
@@ -155,10 +160,17 @@ pub fn utp_get_filtered(peer: std.sys.SocketAddr, t: Torrent, dest: std.os.Fd, f
     provide { NativeUtpWait } {
         let s = utp_connect(fd, peer, mut poll, utp_nonce()?)?
         utp_path_enable(mut s, peer)
-        errdefer utp_abort(fd, peer, s)
-        utp_handshake(fd, peer, mut poll, mut s, t, true)?
-        let inventory = Availability {}
-        utp_download(fd, peer, mut poll, mut s, t, dest, mut inventory, t.hashes.is_empty() && t.merkle.is_some())?
+        try {
+            utp_handshake(fd, peer, mut poll, mut s, t, true)?
+            let inventory = Availability {}
+            utp_download(fd, peer, mut poll, mut s, t, dest, mut inventory, t.hashes.is_empty() && t.merkle.is_some())?
+        } catch {
+            std.sys.IoError { kind, path } => fail utp_abort_io(fd, peer, s, std.sys.IoError { kind, path })
+            Invalid {} => {
+                utp_abort(fd, peer, s)
+                fail Invalid {}
+            }
+        }
     }
 }
 
@@ -263,26 +275,35 @@ priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Po
 }
 
 /// The caller grants exclusive use of the UDP socket, including its options, for this call.
+/// On an IoError with path "restore uTP socket", close the socket without further use.
 pub fn utp_seed(fd: std.os.Fd, t: Torrent, file: std.os.Fd) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
     utp_seed_filtered(fd, t, file, IpFilter.disabled())?
 }
 
 /// The caller grants exclusive use of the UDP socket, including its options, for this call.
+/// On an IoError with path "restore uTP socket", close the socket without further use.
 pub fn utp_seed_filtered(fd: std.os.Fd, t: Torrent, file: std.os.Fd, filter: IpFilter) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
     if t.restricted { fail Invalid {} }
     let poll = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poll) }
     utp_setup(fd, mut poll)?
     let (peer, s) = utp_accept(fd, mut poll, utp_nonce()?, filter, std.sys.Clock.now() + 30 * UTP_SECOND)?
-    errdefer utp_abort(fd, peer, s)
-    utp_path_enable(mut s, peer)
-    provide { NativeUtpWait } {
-        let other = utp_read_hello(fd, peer, mut poll, mut s)?
-        let (hello, negotiated) = seed_response(t, other, peer_id()?, false)?
-        utp_write(fd, peer, mut poll, mut s, hello, false)?
-        let budget = std.sync.Mutex.new(UploadBudget {})
-        defer { let _ = std.sync.Mutex.into_inner(move budget) }
-        let ticket = UploadTicket {}
-        utp_upload(fd, peer, mut poll, mut s, t, file, negotiated, SharePolicy {}, budget, mut ticket)?
+    try {
+        utp_path_enable(mut s, peer)
+        provide { NativeUtpWait } {
+            let other = utp_read_hello(fd, peer, mut poll, mut s)?
+            let (hello, negotiated) = seed_response(t, other, peer_id()?, false)?
+            utp_write(fd, peer, mut poll, mut s, hello, false)?
+            let budget = std.sync.Mutex.new(UploadBudget {})
+            defer { let _ = std.sync.Mutex.into_inner(move budget) }
+            let ticket = UploadTicket {}
+            utp_upload(fd, peer, mut poll, mut s, t, file, negotiated, SharePolicy {}, budget, mut ticket)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail utp_abort_io(fd, peer, s, std.sys.IoError { kind, path })
+        Invalid {} => {
+            utp_abort(fd, peer, s)
+            fail Invalid {}
+        }
     }
 }

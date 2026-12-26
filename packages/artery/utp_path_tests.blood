@@ -49,6 +49,61 @@ test "uTP path fallback makes a late ACK ineligible for promotion" {
     assert s.path_seq.is_none() && s.flight == 0 && s.remote_ack == 0
 }
 
+test "uTP path promotes a pending probe on cumulative ACK across sequence wrap" {
+    let s = utp_test_path_state()
+    utp_record_send(mut s, UTP_DATA, b"next", 2)
+    assert s.path_seq == .Some(65535) && s.payload_limit == UTP_PATH_BASE
+    utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 0, window: 2400 }, 3)
+    assert s.payload_limit == UTP_PAYLOAD && s.path_seq.is_none()
+    assert s.send.is_empty() && s.flight == 0 && s.remote_ack == 0
+}
+
+priv layer RejectUtpRestore: UtpPathOptions {
+    fn get(_fd: std.os.Fd, _option: i32) -> i32 { 0 }
+    fn set(_fd: std.os.Fd, _option: i32, value: i32) fails { std.os.Errno } {
+        if value == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    }
+}
+
+priv layer RestoreTestUtpWait: UtpWait needs { std.sys.Net, UtpPathOptions } {
+    fn until(_now: u64, deadline: u64) -> u64 { deadline }
+    fn path_send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> bool fails { std.sys.IoError } {
+        utp_path_send_with(fd, peer, data)?
+    }
+}
+
+priv layer OnlyUtpProbe: std.sys.Net needs { std.sys.Net } {
+    fn send_to(_fd: std.os.Fd, _peer: std.sys.SocketAddr, bytes: [u8]) -> u64 {
+        // A fallback DATA or a cleanup RESET would violate the discard contract.
+        assert bytes.len() == UTP_PATH_SIZE
+        bytes.len()
+    }
+    ..
+}
+
+test "uTP path restore failure propagates without fallback or RESET" {
+    if utp_path_option().is_none() { return }
+    provide { std.sys.Host, OnlyUtpProbe, RejectUtpRestore, RestoreTestUtpWait } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        let s = UtpState { send_id: 9, recv_id: 8, next: 65535, ack: 12, remote_ack: 65534, remote_window: 2400 }
+        utp_path_enable(mut s, peer)
+        let discarded = try {
+            let _ = utp_send_data(fd, peer, mut s, Vec.zeroed_u8(UTP_PATH_BASE), 1)?
+            false
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let error = utp_abort_io(fd, peer, s, std.sys.IoError { kind, path })
+                error.path == UTP_PATH_RESTORE
+            }
+            Invalid {} => false
+        }
+        assert discarded
+        assert s.next == 65535 && s.send.is_empty() && s.path_seq.is_none()
+    }
+}
+
 priv layer NonNativeUtpSocket: std.sys.Net needs { std.sys.Net } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     fn send_to(_fd: std.os.Fd, _peer: std.sys.SocketAddr, _bytes: [u8]) -> u64 {
