@@ -59,6 +59,11 @@ Select `private-transmission-handoff` for the live v1 trial with Transmission
 CLI 4.1.1 at both ends. Select `private-transmission` for only the three
 Transmission v1 intake and cold upload cases. Both commands use the same
 five executable paths and namespace setup with the 150-second outer timeout.
+The cold cases require referral, explicit completion, payload accounting and
+withdrawal from the same receiver identity on one wire hash. External
+receivers use the configured peer port. The Artery intake case uses the
+port from its first announce. The fixture observes tracker withdrawal after
+the independent client shuts down through its normal stop path.
 
 The fixture creates private metadata with a single approved UDP tracker on 127.0.0.1:49373. It advertises the registered complete seed only to requests for the same wire hash. There is no direct peer injection. Up to 32 connection IDs can be live for 120 seconds. The tracker stops after 256 datagrams, 75 seconds or a cooperative stop. It can answer a scrape of one or both known hashes. See [ADR 0036](../docs/adr/0036-private-interop.md).
 
