@@ -74,7 +74,7 @@ To apply an upload limit, select `ini-upload`.
 This imports `Session\GlobalUPSpeedLimit` from `[BitTorrent]`. Pass
 `--alternate` after the input file to select
 `Session\AlternativeGlobalUPSpeedLimit`. Both keys store KiB/s in
-[the pinned qBittorrent source](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/base/bittorrent/sessionimpl.cpp#L3698-L3752).
+[the pinned qBittorrent source](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/base/bittorrent/sessionimpl.cpp), in `globalUploadSpeedLimit()` and `altGlobalUploadSpeedLimit()`.
 The importer accepts 32 through 2,097,151 KiB/s and prints the resulting
 bytes per second. Zero, missing, duplicate and invalid values are refused.
 Each command updates only its selected queue ceiling and leaves the source
