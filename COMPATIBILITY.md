@@ -48,7 +48,9 @@ magnet submission and the reduced-credit uTP relay passed.
 
 At `f2ad557`, Windows 11 x64 passed check, lint, 492 tests (320 executed, 172 cached, no skips or refusals), 256 VM parser cases and seven development builds. The offscreen and accessibility checks passed. Separate processes verified private admission and withdrawal, three tracker formats, adaptive TCP, mixed TCP and uTP, IPv6 path probes, DHT, peer rotation, queued PEX, authenticated management, feed edits and search filters. Both allocation policies recovered 33,554,439 identical bytes after interruption.
 
-The [disposable Debian 13 runs](docs/compatibility/ssh-gift.md#observations-on-26-december-2026-utc) include the 478-test suite at `795692f` and later process trials at `f2ad557`. The qBittorrent hybrid standalone upload timed out after the three live handoffs passed.
+At `ff72015`, Windows 11 x64 passed check, lint, 505 tests (318 executed and 187 cached, no skips or refusals), 256 VM parser cases and eight development builds. Independent processes exercised tracked and private queues, adaptive TCP with Fast negotiation, both storage recovery modes, authenticated management, the dual-stack DHT, peer rotation, peer exchange, IPv6 uTP, feed edits and search. The private daemon kept its tracker identity while handing off 540,013 verified bytes.
+
+The [disposable Debian 13 runs](docs/compatibility/ssh-gift.md#observations-on-26-december-2026-utc) include 505 uncached tests and 256 VM parser cases at `ff72015` and separate client trials at `f2ad557`. The qBittorrent hybrid standalone upload timed out after the three live handoffs passed.
 
 ## Linux desktop
 

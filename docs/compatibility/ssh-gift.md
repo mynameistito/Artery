@@ -77,7 +77,7 @@ directory for the peer run. Do not replace the system's libraries.
 
 ## Observations on 26 December 2026 UTC
 
-The guests exposed eight KVM virtual CPUs on an AMD EPYC 9254, Debian 13
+Most guests exposed eight KVM virtual CPUs on an AMD EPYC 9254, Debian 13
 amd64, Linux `6.12.96+deb13-amd64` and Clang 19.1.7. The 8 GiB guests
 reported 7,946 MiB of RAM and a 5.9 GiB root filesystem. The 10 and
 12 GiB guests reported 9,950 and 11,966 MiB of RAM with 7.3 and 8.8 GiB
@@ -108,6 +108,7 @@ independent-client guest reported 15,998 MiB and a 12 GiB root filesystem.
 | `65c5448` | Management remained authenticated during IPv4 address loss. TCP startup, outage and established traffic passed. | The IPv6 silence or port-release check failed. A separate uTP receiver verified all three pieces but did not report completion before timeout. |
 | `f2ad557` | IPv6 sharing recovery, uTP startup and established connection recovery, mixed sharing, management, RSS, Atom and search passed together with SSH exit 0. A separate client run passed 12 transfers, including qBittorrent v1, v2 and hybrid handoffs and the Transmission download and daemon upload. | The standalone hybrid upload to qBittorrent timed out. The remaining standalone cases did not run. |
 | `6704f69` | An ext4 guest with 1,536 MiB and two Blood threads passed `queue-storage-reserve` and recovered 33,554,439 matching bytes. Another guest passed IPv6 stream revocation, restoration and shutdown during address loss, five migration tests, nine queued uTP tests, three interface loss tests and the migration build. | Both SSH sessions exited 0. The ext4 result verifies recovery on a mounted image, without simulating a power cut. |
+| `ff72015` | All 505 tests ran uncached with no failures, skips or refusals. The input scan passed for 565 tracked files. A second guest with four online CPUs, 6,938 MiB of RAM and a 5.1 GiB root filesystem passed check, lint and 256 VM parser cases. Both sessions exited 0. | Two other sessions lost the SSH connection while building the process fixtures. A private-client build exceeded the session budget. None of these three attempts produced a passing client result. |
 
 The first peer batch saw a qBittorrent shutdown failure, a WebUI timeout
 and a missing TCP delivery. The completed single-client and private cases
