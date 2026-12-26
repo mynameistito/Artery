@@ -26,13 +26,15 @@ Paths below start with `/api/v2/`. The wire family is 2.0, with `X-Artery-Compat
 
 For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 value for v1 or the first 40 digits of the SHA-256 value for v2 and hybrid jobs. `infohash_v1` and `infohash_v2` carry the full hashes or an empty string when absent. `sync/maindata` uses the same short keys. Hash filters and single-job routes accept either verified full hash or the exact 20-byte v2 prefix. Private and removed jobs stay hidden. An ambiguous short key never selects a job. Native RPC and CLI IDs are unchanged.
 
+Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](adr/0095-webui-magnets.md) in `magnet_uri`. It carries only exact topics. A hybrid uses `magnet:?xt=urn:btih:V1&xt=urn:btmh:1220V2` with both full hexadecimal hashes. The link omits the name, tracker URLs, peers and web seeds. Adding it through this API still requires advance approval.
+
 | Request | Parameters and behavior |
 | --- | --- |
 | GET app/version, app/webapiVersion | Product identifier and protocol family |
 | GET app/preferences | Saved queue limits in `dl_limit` and `up_limit`, in bytes per second |
 | POST app/setPreferences | A single `json` field containing one [saved rate preference](adr/0086-webui-rate-preferences.md). For example, `json=%7B%22dl_limit%22%3A65536%7D` sets the queue download limit to 65,536 bytes per second |
 | GET transfer/downloadLimit, transfer/uploadLimit | No parameters. Returns the saved queue limit as decimal text in bytes per second |
-| GET transfer/info | Saved queue limits in `dl_rate_limit` and `up_rate_limit` and, when a sharing sample is available, session payload sent and current upload speed |
+| GET transfer/info | Saved queue limits in `dl_rate_limit` and `up_rate_limit` and fresh public session measurements in `dl_info_data`, `dl_info_speed`, `up_info_data` and `up_info_speed` when available |
 | GET torrents/info | Optional `hashes` separated by pipes, `category`, `tag`, `filter`, `private`, `sort`, `reverse`, signed `offset`, `limit`, `includeFiles` and `includeTrackers` |
 | GET torrents/tags | No parameters. Returns a sorted JSON array of distinct saved tag names on visible torrents |
 | GET torrents/categories | No parameters. Returns an object keyed by the distinct categories assigned to visible torrents. Each entry has its saved `name` and an empty `savePath` |
@@ -56,7 +58,7 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 
 `info` filters public jobs first. `private=true` always returns an empty array. Filters include all, downloading, seeding, completed, stopped, paused, checking, errored, stalled_uploading and stalled_downloading. A blank tag or category selects jobs without one. A negative offset counts from the end of the ordered results, clamped to the start. Offset accepts signed 32-bit values. Limit zero returns all remaining matches within the response budget. Boolean values accept true, false, 1 or 0.
 
-Following the [pinned controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L676-L770), `sort` names a scalar field. Supported fields are `hash`, `infohash_v1`, `infohash_v2`, `name`, `state`, `size`, `total_size`, `amount_left`, `completed`, `progress`, `num_leechs`, `upspeed`, `dlspeed`, `dl_limit`, `up_limit`, `seq_dl`, `uploaded`, `ratio`, `category`, `tags` and `private`. Equal values retain native ID order. Missing live upload measurements sort as zero. Ascending download-rate order places missing observations after measured values. Reverse applies only to the named column. File and tracker expansion uses the same padding exclusions, priorities and origin redaction as the individual routes.
+Following the [pinned controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L676-L770), `sort` names a scalar field. Supported fields are `hash`, `infohash_v1`, `infohash_v2`, `magnet_uri`, `name`, `state`, `size`, `total_size`, `amount_left`, `completed`, `progress`, `num_leechs`, `upspeed`, `dlspeed`, `dl_limit`, `up_limit`, `seq_dl`, `uploaded`, `ratio`, `category`, `tags` and `private`. Equal values retain native ID order. Missing live upload measurements sort as zero. Ascending download-rate order places missing observations after measured values. Reverse applies only to the named column. File and tracker expansion uses the same padding exclusions, priorities and origin redaction as the individual routes.
 
 `torrents/info` and `sync/maindata` report `dlspeed` as newly verified bytes per second for visible public downloads with a valid observation from the current daemon session and control revision. Zero is a measurement. The field is omitted when the observation is missing, invalid or more than 3.5 seconds old. Changes to the rendered rate, including expiry, change the sync snapshot. See [Web API download rates](adr/0072-webui-download-rates.md).
 
