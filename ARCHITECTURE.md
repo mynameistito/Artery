@@ -17,7 +17,7 @@ A queue worker takes jobs from the bounded [dispatch queue](docs/performance/dis
 
 With [continued tracker announcements](docs/adr/0031-queue-seed-announces.md) enabled, the scheduler hands the session to a separate worker after verifying the final piece and full image. A fixed set of four workers handles handoffs and cold starts. Each live slot retains its tracker tiers, identity, counters, revision and file stamp. The waiting list contains only deduplicated job IDs. The sharing listener looks up the registered peer ID by job and revision. Its own concurrency and byte limits apply independently.
 
-The [optional uTP upload worker](docs/adr/0032-queue-utp-seeding.md) owns its UDP socket and uses the fourth upload slot. It shares target selection, file validation, peer identity, rate scheduling and durable upload reservations with the TCP workers. Queue activation follows successful listener setup.
+With [uTP uploads](docs/adr/0063-concurrent-queue-utp.md) enabled, two TCP workers and two uTP workers share the four upload slots. One reader routes UDP packets to the two bounded inboxes by peer address and connection ID. Socket sends and path probes share a lock so a failed restore stops both UDP workers. Both transports share target selection, file validation, peer identity, rate scheduling and durable upload reservations. Queue activation follows successful listener setup.
 
 The [optional adaptive TCP listener](docs/adr/0052-adaptive-public-tcp.md) accepts up to eight public candidates across all jobs. A shared pool grants up to four upload permits. Each permit owner controls the wire choke state and holds the permit through its choke write and accounting cleanup.
 
