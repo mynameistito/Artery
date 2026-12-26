@@ -35,6 +35,8 @@ Choose **Create torrent** in Transfers or Inspector. Enter a local file or folde
 
 Click a column heading to sort and click again to reverse the order. The name column is always visible. The transfer and file lists mount only the rows intersecting the viewport. Use the wheel or scrollbar to browse. With a row focused, use Up and Down, Page Up and Page Down, or Home and End. Enter or Space activates a transfer row or changes the priority of a focused file. Padding files have no priority control.
 
+Opening transfer details moves focus to **Back to transfers**. Tab to **Files** and press Down to reach the first editable priority. Escape or **Back to transfers** returns focus to the transfer row, or to transfer search if the row is gone. File priority buttons expose their current priority and file path to accessibility tools.
+
 Choose **Actions** beside a transfer name, or press Shift+F10 with that row focused. The panel names the transfer and offers **Details**, **Pause** or **Resume** as applicable, **Recheck**, and **Remove**. These actions apply to that transfer alone, including while several transfers are selected. The panel follows the same transfer through sorting and refresh. **Close** or Escape returns focus to its Actions button if the row still matches the filter. Save or cancel any open label edits before opening Actions. On Windows, use the button or shortcut to open the panel.
 
 Open **Files** and select **Peers and pieces** for current download inventories and availability across up to 16 ranges. While seeding, this tab shows the incoming TCP and uTP connections, their IP addresses where available, protocol versions, connection ages, sent bytes and rates. **Seeding** in Transfers selects completed jobs with recent incoming connections. They remain visible under **Complete**. The graph uses the sharing daemon’s session counter when available so that closing a socket cannot add the same data twice. The tab keeps pending priority edits. Configured endpoints are shown separately. Changing views or closing the desktop leaves the daemon running.
@@ -95,13 +97,18 @@ Run `frames --measure-transfers` without a queue path. The fixture renders the n
 
 ### Scaled transfer accessibility
 
-Run `frames --accessibility` to render a synthetic transfer at three effective scales. The fixture keeps the scene at 760 × 580 logical points and verifies the GPU readback dimensions. It checks the label filter controls, selects an assigned category by keyboard and verifies focus returns to the category button. It also checks the upload ceiling field and save button names, edits the field by pointer and keyboard, saves it with Tab and Enter, and reopens a temporary queue to verify the saved value.
+Run `frames --accessibility` to render a synthetic transfer at four effective scales. The fixture keeps the scene at 760 × 580 logical points and verifies the GPU readback dimensions. It checks the label filter controls, selects an assigned category by keyboard and verifies focus returns to the category button. It also checks the upload ceiling field and save button names, edits the field by pointer and keyboard, saves it with Tab and Enter, and reopens a temporary queue to verify the saved value.
 
 The same run checks the Pieces tab with 400,000 in-memory pieces. It checks semantic text for verification and availability, the jump to the final page, keyboard focus, compact layout, and the rendered change when observations become unknown.
+
+The Files fixture checks focus on entry, Tab to **Files**, Down into the priority list and past padding, and End to the last editable file. It checks the file path, priority and unsaved state in the semantic tree after a keyboard edit. Escape returns focus to the transfer row without saving.
+
+All four headless configurations passed on Windows x64 with Blood 0.0.22 (`#bf91a928`, store `#97d9c993`).
 
 | Effective scale | Headless backing | Window UI scale | Readback pixels |
 | --- | --- | --- | --- |
 | 100% | 1× | 100% | 760 × 580 |
+| 125% | 1× | 125% | 950 × 725 |
 | 150% | 1× | 150% | 1140 × 870 |
 | 200% | 2× | 100% | 1520 × 1160 |
 
@@ -120,7 +127,7 @@ env -u WAYLAND_DISPLAY HOME="$run/home" XDG_CONFIG_HOME="$run/config" \
     "$run/bin/frames" --accessibility
 ```
 
-The three configurations passed under Ubuntu x86-64 on WSL2 with Mesa Lavapipe and Blood 0.0.22 (`#22a8a91f`, store `#97d9c993`). Xvfb was set to 96 DPI throughout. At [the pinned UI revision](UPSTREAM.md), `pkg/ui/linux/x11_linux.c` initializes X11 backing scale to 1×. The headless branch in `pkg/ui/linux/shell_linux.c` chooses 1× or 2× backing, and `blood_ui_set_ui_scale` clamps independent window zoom to 75%–160%. The checker changes those headless settings without changing desktop DPI. The Linux host compiles with `UI_LINUX_A11Y_ENABLED=0` and omits `CAP_A11Y`, so this run has no Linux AT-SPI tree to query. Windows uses `WM_GETOBJECT` for windowed UI Automation in `pkg/ui/win/shell_win.c`; its headless surface has no HWND. Windows UI Automation at multiple DPI settings and screen-reader narration remain unverified.
+The original 100%, 150% and 200% configurations passed under Ubuntu x86-64 on WSL2 with Mesa Lavapipe and Blood 0.0.22 (`#22a8a91f`, store `#97d9c993`). Xvfb was set to 96 DPI throughout. At [the pinned UI revision](UPSTREAM.md), `pkg/ui/linux/x11_linux.c` initializes X11 backing scale to 1×. The headless branch in `pkg/ui/linux/shell_linux.c` chooses 1× or 2× backing, and `blood_ui_set_ui_scale` clamps independent window zoom to 75%–160%. The checker changes those headless settings without changing desktop DPI. The Linux host compiles with `UI_LINUX_A11Y_ENABLED=0` and omits `CAP_A11Y`, so this run has no Linux AT-SPI tree to query. Windows uses `WM_GETOBJECT` for windowed UI Automation in `pkg/ui/win/shell_win.c`; its headless surface has no HWND. Windows UI Automation at multiple DPI settings and screen-reader narration remain unverified.
 
 For a complete desktop-to-runner restart test, pass the absolute frame checker path to `interop routed-magnet BT NEW_DIRECTORY 4|6 FRAMES`. Use a fresh directory for each address family. Windows 11 x64 and Ubuntu x64 under WSL2 (Xvfb with software Vulkan) both admitted a hybrid magnet through the native form, stopped during a silent lookup, and [recovered data from a different seed](protocol/dht.md#persistent-queue-jobs). Each copy matched all 870,015 bytes.
 
