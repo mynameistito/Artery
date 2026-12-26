@@ -15,7 +15,9 @@ a root-mapped user namespace, that `lo` is the only interface and that the
 IPv4 and IPv6 main routing tables are empty. Each storage format uses
 its own temporary HOME and XDG directories. Both use the same synthetic
 torrents. The clients bind to loopback and have DHT, PeX, local discovery
-and UPnP disabled.
+and UPnP disabled. The synthetic WebUI profile sets `WebUI\LocalHostAuth=false`,
+so requests from loopback inside the isolated namespace use qBittorrent's
+local authentication exemption.
 
 ## Reproduce
 
@@ -60,6 +62,12 @@ launches qBittorrent and contacts its WebUI. The importer stays offline.
   that a second import leaves the same records in place, and that the
   original and cold backup files retain identical bytes. It prints
   SHA-256 digests for the copied inputs.
+- Before shutdown, the driver sets the stopped job's per-torrent download
+  and upload caps to 65,536 and 131,072 bytes/s through the WebUI and
+  confirms both values in the torrent listing. It checks both rates with
+  `bt queue ROOT job-limit ID` while the job is paused and empty after
+  each import, including in the magnet-only trial. The historical results
+  below predate these assertions.
 - The INI run exercises primary and explicitly selected alternate rates
   of 65,536 and 131,072 bytes/s. The source also has a 98,304 bytes/s upload
   setting. Artery's INI command applies a single static download cap.
