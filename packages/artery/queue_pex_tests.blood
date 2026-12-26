@@ -61,3 +61,56 @@ test "queued PEX honors filters before authorization and on each daemon attempt"
         assert enqueue(root, t, "51213")? == id && configured_peers(root, id)? == "51213"
     }
 }
+
+priv layer CountPexDials(count: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = count.fetch_add(1, .Relaxed)
+        fail std.sys.io(.BrokenPipe, "synthetic dial")
+    }
+    ..
+}
+
+priv fn expect_pex_dial_error(expected: std.sys.IoKind) needs { std.sys.Net } {
+    let result = try {
+        let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(52401), .None)?
+        std.sys.Net.close_quiet(move socket)
+        false
+    } catch { std.sys.IoError { kind, .. } => kind == expected }
+    assert result
+}
+
+priv fn check_reserved_dials(attempt: PexAttempt, id: str, count: view std.sync.Atomic<u64>) needs { std.sys.Host } fails { Invalid, std.sys.IoError } {
+    let marker = std.path.join(attempt.root, "stop")
+    provide { CountPexDials(count) } {
+        provide { PexPeerDial(attempt) } {
+            expect_pex_dial_error(.BrokenPipe)
+            std.sys.write_text(marker, "")?
+            expect_pex_dial_error(.TimedOut)
+            std.sys.Fs.remove(marker)?
+            control(attempt.root, id, "pause")?
+            expect_pex_dial_error(.TimedOut)
+            std.sys.Fs.remove(std.path.join(attempt.path, "job.json"))?
+            expect_pex_dial_error(.TimedOut)
+        }
+    }
+}
+
+test "queued PEX rechecks the job and stop marker before a reserved dial" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pex-dial")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        let source = dir.join("file")?
+        let meta = dir.join("meta")?
+        std.sys.write_text(source, "synthetic")?
+        create_v2(source, meta, true)?
+        queue_init(root)?
+        let id = enqueue_pex(root, load(meta)?, "52400")?
+        let path = folder(root, id)?
+        let attempt = PexAttempt { root: root.clone(), path: path.clone(), revision: job_at(path)?.revision }
+        let count = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move count) }
+        check_reserved_dials(attempt, id, count)?
+        assert count.load(.Relaxed) == 1
+    }
+}
