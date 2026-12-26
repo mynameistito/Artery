@@ -45,6 +45,51 @@ test "queue reservation checks only additional backing and defers unknown eviden
     assert !payload_volume_full(PayloadVolume { available: .Some(0) })
 }
 
+priv fn reservation_event(events: std.sync.Channel<u64>) -> u64 {
+    let received: Option<u64> = try events.recv()
+    received ?? 0
+}
+
+test "queue reservation waiter samples after sync while another volume proceeds" {
+    provide { std.tasks.PoolTasks } {
+        let schedule = std.sync.Mutex.new(scheduler(3))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let events = std.sync.Channel.new<u64>(2)
+        defer std.sync.Channel.release(move events)
+        let finish_sync = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move finish_sync)
+        let retry = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move retry)
+        scope {
+            let first = fork {
+                with_payload_volume("same", schedule, { _ => false }, { _ =>
+                    assert events.try_send(1) is .Ok(_)
+                    assert reservation_event(finish_sync) == 1
+                    "synced"
+                })
+            }
+            assert reservation_event(events) == 1
+            let second = fork {
+                with_payload_volume("same", schedule, { _ =>
+                    assert events.try_send(2) is .Ok(_)
+                    reservation_event(retry) == 1
+                }, { _ =>
+                    assert events.try_send(3) is .Ok(_)
+                    "sampled"
+                })
+            }
+            assert reservation_event(events) == 2
+            assert with_payload_volume("other", schedule, { _ => false }, { _ => "allocated" }) == "allocated"
+            assert events.try_recv() is .Err(.Empty)
+            assert finish_sync.try_send(1) is .Ok(_)
+            assert std.tasks.Task.join_ok(move first) == "synced"
+            assert retry.try_send(1) is .Ok(_)
+            assert std.tasks.Task.join_ok(move second) == "sampled"
+            assert reservation_event(events) == 3
+        }
+    }
+}
+
 test "Linux reservation uses the opened file and defers ambiguous backing" {
     if !std.os.linux() { return }
     provide { std.sys.Host, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
@@ -55,6 +100,7 @@ test "Linux reservation uses the opened file and defers ambiguous backing" {
         defer std.sys.close_quiet(move file)
         let empty = CompletionPlatform.payload_volume(file, 32768)
         assert empty.key != "" && empty.demand == .Some(32768) && empty.available.is_some()
+        assert CompletionPlatform.payload_volume_key(file) == empty.key
         assert reserve_image(file, path, 32768)? == ""
         let backed = CompletionPlatform.payload_volume(file, 65536)
         assert backed.key == empty.key && backed.demand.is_none()
@@ -63,6 +109,7 @@ test "Linux reservation uses the opened file and defers ambiguous backing" {
 }
 
 priv layer ReservationFixture(demand: Option<u64>, code: i32): CompletionPlatform needs { CompletionPlatform } {
+    fn payload_volume_key(_file: std.os.Fd) -> str { "fixture" }
     fn payload_volume(_file: std.os.Fd, _length: u64) -> PayloadVolume {
         PayloadVolume { key: "fixture", demand, available: .Some(0) }
     }
@@ -104,6 +151,10 @@ test "scheduled reservation releases its volume after rejection and allocator er
         }
         provide { ReservationFixture(.Some(0), 0), ReservationSyncFull } {
             assert allocate_scheduled_image(reserve, file, path, 1, schedule)? == "storage-full"
+        }
+        std.sys.write_text(dir.join("stop")?, "")?
+        provide { ReservationFixture(.Some(0), std.os.EIO) } {
+            assert allocate_scheduled_image(reserve, file, path, 1, schedule, .Some((dir.path(), 1)))? == "checking"
         }
         assert schedule.with({ state => state.payload_volumes.is_empty() })
         assert std.sys.Fs.size(file)? == 0

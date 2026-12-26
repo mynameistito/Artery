@@ -9,8 +9,10 @@ reservations, and new reservations wait for it.
 When the additional space required exceeds the bytes available to the caller,
 the job enters `storage-full`. On supported Windows NTFS files, this compares
 the growth needed beyond the current allocation. On Linux, the early check
-applies to empty files with no backing blocks. For other Linux files, the OS
-determines what the requested range still needs, including any holes. If the
+applies to empty files with no backing blocks and uses total free blocks as
+an upper bound, including blocks reserved for privileged callers. For other
+Linux files, the OS determines what the requested range still needs, including
+any holes. If the
 measurement is unavailable, the existing OS allocator decides whether the
 reservation can proceed.
 
