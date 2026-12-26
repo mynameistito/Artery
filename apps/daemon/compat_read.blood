@@ -36,8 +36,13 @@ priv fn transfer_state(root: str, uploads: Option<artery.UploadActivity>) -> str
     state
 }
 
-priv fn compat_state(row: artery.Status, rate: SendingRate) -> str {
+priv fn known_progress(root: str, row: artery.Status) -> bool needs { std.sys.Fs } {
+    row.total == 0 || row.bytes < row.total || artery.complete_view_current(root, row)
+}
+
+priv fn compat_state(row: artery.Status, rate: SendingRate, known: bool = true) -> str {
     if rate.count > 0 { return if rate.speed > 0 { "uploading" } else { "stalledUP" } }
+    if !known && (row.phase == "complete" || row.phase == "paused") { return "unknown" }
     match row.phase {
         "complete" => "stoppedUP"
         "downloading" => "downloading"
@@ -47,18 +52,18 @@ priv fn compat_state(row: artery.Status, rate: SendingRate) -> str {
         "unavailable" => "stalledDL"
         "error" => "error"
         "damaged" => "error"
-        _ => if row.total > 0 && row.bytes == row.total { "stoppedUP" } else { "stoppedDL" }
+        _ => if known && row.total > 0 && row.bytes == row.total { "stoppedUP" } else { "stoppedDL" }
     }
 }
 
-priv fn matches(row: artery.Status, filter: str, rate: SendingRate) -> bool fails { artery.Invalid } {
-    let state = compat_state(row, rate)
+priv fn matches(row: artery.Status, filter: str, rate: SendingRate, known: bool = true) -> bool fails { artery.Invalid } {
+    let state = compat_state(row, rate, known)
     match filter {
         "all" => true
         "downloading" => state == "downloading" || (state.ends_with("DL") && state != "stoppedDL")
         "seeding" => rate.count > 0
         "stalled_uploading" => state == "stalledUP"
-        "completed" => row.total > 0 && row.bytes == row.total
+        "completed" => known && row.total > 0 && row.bytes == row.total
         "stopped" => state.starts_with("stopped")
         "paused" => state.starts_with("stopped")
         "checking" => state == "checkingDL"
@@ -72,23 +77,31 @@ priv fn compat_key(item: artery.QueueIdentity) -> str {
     if item.v2.is_empty() { item.v1.clone() } else { item.v2[0..40].clone() }
 }
 
-priv fn row_text(root: str, item: artery.QueueIdentity, view: ListingRow, details: ListingDetails) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+priv fn row_text(root: str, item: artery.QueueIdentity, view: ListingRow, details: ListingDetails) -> str needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
     let row = item.row
     let progress = info_fraction(row.bytes, row.total)
     let text = "{\"hash\":\"${view.key}\",\"infohash_v1\":\"${item.v1}\",\"infohash_v2\":\"${item.v2}\","
     text.push("\"name\":${std.json.encode(row.name)},\"state\":\"${view.state}\",\"private\":false,")
-    text.push("\"size\":${row.total},\"total_size\":${row.total},\"amount_left\":${row.total - row.bytes},")
-    text.push("\"completed\":${row.bytes},\"progress\":${std.json.encode(progress)},")
+    text.push("\"size\":${row.total},\"total_size\":${row.total},")
+    if view.known {
+        text.push("\"amount_left\":${row.total - row.bytes},\"completed\":${row.bytes},\"progress\":${std.json.encode(progress)},")
+    }
     if view.rate.count > 0 { text.push("\"num_leechs\":${view.rate.count},\"upspeed\":${view.rate.speed},") }
     let metrics = if view.metrics.loaded { view.metrics } else { listing_metrics(root, row)? }
     if metrics.loaded {
         text.push("\"dl_limit\":${metrics.caps.download},\"up_limit\":${metrics.caps.upload},\"seq_dl\":${metrics.sequential},")
-        let ratio = info_fraction(metrics.uploaded, row.bytes)
-        text.push("\"uploaded\":${metrics.uploaded},\"ratio\":${std.json.encode(ratio)},")
+        text.push("\"uploaded\":${metrics.uploaded},")
+        if view.known {
+            let ratio = info_fraction(metrics.uploaded, row.bytes)
+            text.push("\"ratio\":${std.json.encode(ratio)},")
+        }
     }
     text.push("\"category\":${std.json.encode(view.category)},\"tags\":${std.json.encode(view.tags)}")
     if details.files {
-        let files = torrent_info(root, row.id, "torrents/files")?
+        let files = torrent_files(root, row.id, .None, false) catch {
+            FileIndexConflict {} => fail artery.Invalid {},
+            _ => ?
+        }
         text.push(",\"files\":")
         text.push(files)
     }
@@ -184,7 +197,7 @@ priv fn main_data(root: str, f: Fields) -> str needs { std.sys.Fs, std.sys.Clock
         if !first { text.push(",") }
         first = false
         text.push("\"$key\":")
-        let view = listing_row(0, key, row, row_labels(root, row)?, sending_rate(uploads, row))
+        let view = listing_row(0, key, row, row_labels(root, row)?, sending_rate(uploads, row), known_progress(root, row))
         text.push(row_text(root, item, view, ListingDetails {})?)
         if text.len() > 16777000 { fail artery.Invalid {} }
     }
@@ -253,31 +266,88 @@ priv fn file_rank(file: artery.FileEntry, ranks: str, i: u64) -> u64 fails { art
     }
 }
 
-priv fn torrent_info(root: str, id: str, action: str) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+priv fn torrent_properties(root: str, id: str) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
     let t = compat_torrent(root, id)?
-    if action == "torrents/properties" {
-        let record = artery.status(root, id)?
-        let sent = artery.uploaded(root, id)?
-        let caps = artery.job_rates(root, id)?
-        let down = if caps.download == 0 { "-1" } else { "${caps.download}" }
-        let up = if caps.upload == 0 { "-1" } else { "${caps.upload}" }
-        return "{\"total_size\":${record.total},\"piece_size\":${t.piece},\"pieces_num\":${t.count},\"pieces_have\":${record.verified},\"total_uploaded\":$sent,\"dl_limit\":$down,\"up_limit\":$up}"
+    let record = artery.status(root, id)?
+    let sent = artery.uploaded(root, id)?
+    let caps = artery.job_rates(root, id)?
+    let down = if caps.download == 0 { "-1" } else { "${caps.download}" }
+    let up = if caps.upload == 0 { "-1" } else { "${caps.upload}" }
+    let counts = if known_progress(root, record) { ",\"pieces_have\":${record.verified}" } else { "" }
+    "{\"total_size\":${record.total},\"piece_size\":${t.piece},\"pieces_num\":${t.count}$counts,\"total_uploaded\":$sent,\"dl_limit\":$down,\"up_limit\":$up}"
+}
+
+@derive(Copy)
+priv struct FileIndexConflict {}
+
+priv fn file_index(raw: str) -> u64 fails { FileIndexConflict } {
+    let value = raw.trim()
+    let signed = value.starts_with("+") || value.starts_with("-")
+    let start: u64 = if signed { 1 } else { 0 }
+    if start == value.len() { fail FileIndexConflict {} }
+    for pos in start..value.len() {
+        if value.byte(pos) < 48 || value.byte(pos) > 57 { fail FileIndexConflict {} }
     }
+    let index = std.num.parse_u64(value[start..value.len()]) catch { _ => fail FileIndexConflict {} }
+    if index != 0 && value.starts_with("-") { fail FileIndexConflict {} }
+    index
+}
+
+priv fn file_indexes(view: artery.FileView, requested: Option<str>) -> Vec<u64> fails { FileIndexConflict } {
+    let indices: Vec<u64> = []
+    if requested is .Some(list) {
+        for raw in list.split("|") {
+            let i = file_index(raw)?
+            if i >= view.files.len() || indices.len() >= 10000 || view.files[i].entry.padding { fail FileIndexConflict {} }
+            indices.push(i)
+        }
+        if indices.is_empty() { fail FileIndexConflict {} }
+    } else {
+        for i in 0..view.files.len() {
+            if !view.files[i].entry.padding { indices.push(i) }
+        }
+    }
+    indices
+}
+
+// A priority change can precede the worker's next phase update.
+priv fn selected_files_complete(view: artery.FileView, ranks: str) -> bool fails { artery.Invalid } {
+    if !ranks.is_empty() && ranks.len() != view.files.len() { fail artery.Invalid {} }
+    let wanted = false
+    for i in 0..view.files.len() {
+        let file = view.files[i]
+        if file.entry.length == 0 || file_rank(file.entry, ranks, i)? == 0 { continue }
+        if file.progress != .Some(1.0) { return false }
+        wanted = true
+    }
+    wanted
+}
+
+priv fn torrent_files(root: str, id: str, requested: Option<str>, standalone: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { FileIndexConflict, artery.Invalid, std.sys.IoError } {
+    let t = compat_torrent(root, id)?
     let piece = t.piece
-    let files = artery.logical_files(move t)?
+    let view = artery.file_view(root, id, move t)?
+    let indices = file_indexes(view, requested)?
     let ranks = artery.priorities(root, id)?
+    let finished = standalone && selected_files_complete(view, ranks)?
     let result = "["
     let first = true
-    for i in 0..files.len() {
-        let file = files[i]
-        if file.padding { continue }
+    for i in indices {
+        let observed = view.files[i]
+        let file = observed.entry
         if !first { result.push(",") }
-        first = false
         let name = std.json.encode(std.text.join(file.path, "/"))
         let rank = file_rank(file, ranks, i)?
         result.push("{\"index\":$i,\"name\":$name,\"size\":${file.length},\"priority\":$rank")
-        if file.length > 0 {
-            let start = file.offset / piece
+        if first && standalone { result.push(",\"is_seed\":$finished") }
+        first = false
+        if observed.progress is .Some(progress) { result.push(",\"progress\":${std.json.encode(progress)}") }
+        let available = if observed.availability is .Some(n) { std.json.encode(n) } else { "-1" }
+        result.push(",\"availability\":$available")
+        let start = file.offset / piece
+        if file.length == 0 {
+            result.push(",\"piece_range\":[$start,${start.to_i64() - 1}]")
+        } else {
             let end = (file.offset + file.length - 1) / piece
             result.push(",\"piece_range\":[$start,$end]")
         }

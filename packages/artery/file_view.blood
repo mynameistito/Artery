@@ -1,0 +1,76 @@
+namespace artery
+
+pub struct ObservedFile {
+    pub entry: FileEntry
+    pub progress: Option<f64> = .None
+    pub availability: Option<f64> = .None
+}
+
+pub struct FileView {
+    pub files: Vec<ObservedFile> = []
+}
+
+priv struct FilePieces {
+    uniform: Option<f64> = .None
+    states: Vec<u8> = []
+    peers: Vec<u8> = []
+}
+
+priv fn file_pieces(root: str, row: Status) -> FilePieces needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    if row.phase == "checking" || row.phase == "damaged" || row.phase == "error" { return FilePieces {} }
+    let path = folder(root, row.id)?
+    if row.phase == "downloading" {
+        let .Some(sample) = download_activity(root, row.id)? else { return FilePieces {} }
+        // Both fractions must describe the same inventory, even if a new sample arrives during this read.
+        let data = live_piece_record(path, row.pieces, sample.piece_map)?
+        return FilePieces { states: unpack_live_pieces(data, .States)?, peers: unpack_live_pieces(data, .Availability)? }
+    }
+    if row.verified == 0 { return FilePieces { uniform: .Some(0.0) } }
+    if row.verified == row.pieces {
+        let _ = verified_piece_record(path, row)?
+        return FilePieces { uniform: .Some(1.0) }
+    }
+    FilePieces { states: read_verified_pieces(path, row)? }
+}
+
+priv fn observe_file(move entry: FileEntry, piece: u64, samples: FilePieces) -> ObservedFile fails { Invalid } {
+    let file = ObservedFile { entry: move entry, progress: samples.uniform }
+    let length = file.entry.length
+    if length == 0 {
+        file.progress = .Some(1.0)
+        if !samples.peers.is_empty() { file.availability = .Some(1.0) }
+        return file
+    }
+    if samples.states.is_empty() { return file }
+    let offset = file.entry.offset
+    if piece == 0 || length > std.u64.MAX - offset { fail Invalid {} }
+    let first = offset / piece
+    let end = (offset + length - 1) / piece + 1
+    if end > samples.states.len() || (!samples.peers.is_empty() && samples.peers.len() != samples.states.len()) { fail Invalid {} }
+    let remaining = length
+    let verified: u64 = 0
+    let available: u64 = 0
+    for i in first..end {
+        let within = if i == first { offset % piece } else { 0 }
+        let bytes = std.num.min(remaining, piece - within)
+        if samples.states[i] == 2 { verified += bytes }
+        if !samples.peers.is_empty() && samples.peers[i] > 0 { available += 1 }
+        remaining -= bytes
+    }
+    file.progress = .Some(verified.to_f64() / length.to_f64())
+    if !samples.peers.is_empty() { file.availability = .Some(available.to_f64() / (end - first).to_f64()) }
+    file
+}
+
+pub fn file_view(root: str, id: str, move t: Torrent) -> FileView needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    if t.restricted || identifier(t) != id || !public_queue_job(root, id) { fail Invalid {} }
+    let row = status(root, id)?
+    if row.phase == "removed" || row.pieces != t.count || row.total != payload_size(t) { fail Invalid {} }
+    let piece = t.piece
+    let samples = file_pieces(root, row) ?? FilePieces {}
+    let view = FileView {}
+    for file in move logical_files(move t)? {
+        view.files.push(observe_file(move file, piece, samples)?)
+    }
+    view
+}

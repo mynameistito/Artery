@@ -47,13 +47,17 @@ priv fn piece_record(path: str, leaf: str, expected: u64) -> std.bytes.Bytes nee
     read_range(fd, 0, stat.len)?
 }
 
-priv fn read_live_pieces(path: str, count: u64, digest: str, kind: PieceReport) -> Vec<u8> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn live_piece_record(path: str, count: u64, digest: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     if digest.len() != 64 || !std.enc.is_lower_hex(digest) { fail Invalid {} }
     let data = piece_record(path, "live-pieces", count)?
     if std.enc.hex_str(std.crypto.sha256(data)) != digest { fail Invalid {} }
-    let out = Vec.zeroed_u8(count)
-    for i in 0..count {
-        let value = data.view_of()[i]
+    data
+}
+
+priv fn unpack_live_pieces(data: [u8], kind: PieceReport) -> Vec<u8> fails { Invalid } {
+    let out = Vec.zeroed_u8(data.len())
+    for i in 0..data.len() {
+        let value = data[i]
         let peers = value >> 4
         let state = value & 15
         if state > 2 || (peers > 8 && peers != 15) { fail Invalid {} }
@@ -61,6 +65,11 @@ priv fn read_live_pieces(path: str, count: u64, digest: str, kind: PieceReport) 
         out[i] = if kind is .States { state } else { peers }
     }
     out
+}
+
+priv fn read_live_pieces(path: str, count: u64, digest: str, kind: PieceReport) -> Vec<u8> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let data = live_piece_record(path, count, digest)?
+    unpack_live_pieces(data, kind)?
 }
 
 priv fn verified_tag(id: str, stamp: std.sys.Stat, count: u64, verified: u64, bits: [u8]) -> [u8; 32] {
@@ -80,32 +89,46 @@ priv fn verified_tag(id: str, stamp: std.sys.Stat, count: u64, verified: u64, bi
     std.crypto.sha256(data)
 }
 
-priv fn save_verified_pieces(path: str, id: str, file: std.os.Fd, progress: Progress) needs { std.sys.Fs } {
+priv fn save_verified_pieces(path: str, id: str, stat: std.sys.Stat, progress: Progress) needs { std.sys.Fs } {
     let count = progress.pieces.len()
-    if count > VIEW_MAX || progress.verified == 0 || progress.verified >= count { return }
-    let stamp: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(file)
-    let .Some(stat) = stamp else { return }
+    if count > VIEW_MAX || progress.verified == 0 || progress.verified > count { return }
     if !(stat.kind is .File) || stat.nlink != 1 { return }
     let data = std.bytes.Bytes.new()
-    append_verified(mut data, progress.pieces)
+    if progress.verified != count { append_verified(mut data, progress.pieces) }
     let tag = verified_tag(id, stat, count, progress.verified, data)
     data.push_bytes(tag)
     let _saved: Option<()> = try std.sys.Fs.write_atomic(std.path.join(path, "verified-pieces"), data)
 }
 
-priv fn read_verified_pieces(path: str, row: Status) -> Vec<u8> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn verified_piece_record(path: str, row: Status) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     if row.pieces == 0 || row.pieces > VIEW_MAX || row.verified > row.pieces { fail Invalid {} }
-    let size = (row.pieces + 7) / 8
+    let size = if row.verified == row.pieces { 0 } else { (row.pieces + 7) / 8 }
     let data = piece_record(path, "verified-pieces", size + 32)?
     let stamp = std.sys.Fs.lstat(std.path.join(path, "payload"))?
     if !(stamp.kind is .File) || stamp.nlink != 1 { fail Invalid {} }
     let bits = data.view_range(0, size)
     let tag = verified_tag(row.id, stamp, row.pieces, row.verified, bits)
     if !data.view_range(size, size + 32).eq(tag) { fail Invalid {} }
+    data
+}
+
+// A complete display record is always 32 bytes. Avoid unpacking a piece map for a listing.
+pub fn complete_view_current(root: str, row: Status) -> bool needs { std.sys.Fs } {
+    if row.pieces == 0 || row.verified != row.pieces { return false }
+    let record: Option<std.bytes.Bytes> = try {
+        let path = folder(root, row.id)?
+        verified_piece_record(path, row)?
+    }
+    record.is_some()
+}
+
+priv fn read_verified_pieces(path: str, row: Status) -> Vec<u8> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let data = verified_piece_record(path, row)?
+    let bits = data.view_range(0, data.len() - 32)
     let pieces = Vec.zeroed_u8(row.pieces)
     let verified: u64 = 0
     for i in 0..row.pieces {
-        if bits[i / 8] & (1u8 << (i % 8).to_u8()) == 0 { continue }
+        if row.verified != row.pieces && bits[i / 8] & (1u8 << (i % 8).to_u8()) == 0 { continue }
         pieces[i] = 2
         verified += 1
     }
@@ -126,10 +149,5 @@ pub fn piece_report(root: str, id: str, kind: PieceReport) -> Vec<u8> needs { st
     }
     if kind is .Availability || row.phase == "checking" || row.phase == "damaged" || row.phase == "error" { return [] }
     if row.verified == 0 { return Vec.zeroed_u8(row.pieces) }
-    if row.verified == row.pieces {
-        let states = Vec.zeroed_u8(row.pieces)
-        for i in 0..row.pieces { states[i] = 2 }
-        return states
-    }
     read_verified_pieces(path, row) ?? []
 }

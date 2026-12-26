@@ -37,7 +37,8 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 | GET torrents/categories | No parameters. Returns an object keyed by the distinct categories assigned to visible torrents. Each entry has its saved `name` and an empty `savePath` |
 | GET torrents/trackers | One hash. Returns [redacted tracker origins](protocol/inspection.md) |
 | GET torrents/downloadLimit, torrents/uploadLimit | Up to 32 distinct public hashes separated by pipes in `hashes`. Returns a hash-to-bytes-per-second map. Unlimited is zero |
-| GET torrents/files, torrents/properties | One hash. File results skip padding indices |
+| GET torrents/files | One hash and optional pipe-separated `indexes`. Skips padding files |
+| GET torrents/properties | One hash |
 | GET torrents/pieceHashes | One hash. Returns SHA-1 piece hashes in order for v1 and hybrid jobs. A v2-only job has no SHA-1 piece hashes |
 | GET torrents/pieceStates | One hash. Returns a status per physical piece. Values are 0 for missing, 1 for an active request, 2 for verified |
 | GET torrents/pieceAvailability | One hash. Returns the number of connected peers known to have each physical piece when all inventories and the full selection are available |
@@ -64,6 +65,18 @@ The [pinned qBittorrent controller](https://github.com/qbittorrent/qBittorrent/b
 Tag names retain their saved spelling. A tag disappears when its last visible torrent loses it or is removed. The [pinned qBittorrent endpoint](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1992-L1998) reads a session-wide registry that can also contain unassigned tags.
 
 The [sequential toggle](adr/0055-webui-sequential-download.md) updates the preference shown by `seq_dl`. The worker uses it on the next start or resume. Two successful toggles restore the previous mode. Read `seq_dl` after an uncertain response before deciding whether to toggle again.
+
+### File observations
+
+For `torrents/files`, use the same physical indices as `filePrio`. Omit `indexes` to list every non-padding file, or request a subset such as `indexes=1%7C4%7C1`. The response preserves order and duplicates. Empty, invalid, out-of-range and padding indices return HTTP 409.
+
+The first file carries `is_seed`. It is true when every selected nonempty file is verified. The flag is false when verification is unknown and follows the current priorities even if the job is paused or the query selects a subset. It grants no upload permission. The nested files in `torrents/info?includeFiles=true` omit this flag.
+
+Both listings report [file progress](adr/0064-webui-file-observations.md) as verified bytes divided by file length, counting only the bytes inside each file on shared pieces. Empty files have progress 1 and an empty `piece_range` such as `[0,-1]`. Missing or stale maps omit `progress`. The `availability` field gives the fraction of covering pieces present at one or more reporting peers, or −1 when unknown.
+
+Complete and partially verified jobs use a display record tied to the payload's identity, size and timestamps. A changed image, a missing record or an older completed job without this record returns no verified locations. Rechecking the job refreshes both `progress` and `pieceStates`.
+
+When a saved completion lacks a matching display record, `torrents/info` and `sync/maindata` omit `progress`, `completed`, `amount_left` and `ratio`. The completed filter excludes the job and `torrents/properties` omits `pieces_have`. The saved worker counters remain available through native status queries.
 
 ### Piece observations
 
