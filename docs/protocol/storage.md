@@ -12,6 +12,8 @@ bt queue ROOT fast-resume-enable
 
 `reserve` asks the filesystem to allocate the image before writes. Blood 0.0.22 uses `posix_fallocate` on Linux. On macOS the first-party API can reserve the whole image only if the file is empty. Windows x64 uses the [local NTFS allocation boundary](../adr/0056-windows-queue-reservation.md) on regular, singly linked files. Sparse, compressed, offline and reparse-point files are refused. The Windows path extends EOF as needed so the allocation can survive close. The queue still verifies pieces independently. `bt queue ROOT storage-budget` reports available bytes on supported [Linux](../adr/0021-completion-filesystem.md) and [Windows](../adr/0025-windows-completion-filesystem.md) filesystems. An unavailable result is `null`. The reservation itself checks space with the OS, and writes also handle `ENOSPC`. A volume that has run out of space may be unable to publish a status record.
 
+[Reservation coordination](../adr/0076-volume-reservations.md) serializes simultaneous allocations on the same volume within a queue scheduler. Each waiting worker checks the stop marker and job revision. Once admitted, it checks space again and holds the claim through allocation and sync. A volume with unknown identity conflicts with every active claim. Windows uses volume GUIDs and NTFS allocation size. Linux uses the open file's device number and treats the demand as known only for zero length with zero allocated blocks. When the estimate is unavailable, the OS allocator still decides. Separate daemon processes, sparse writes and other programs can consume space independently.
+
 The queue reports `storage-limit`, `storage-full` or `storage-unsupported` when it stops for one of these conditions. After changing the policy or freeing space, issue `bt queue ROOT resume ID`. The storage policy and fast-resume key are local to the queue. Keep a separate copy of any configuration you need when rebuilding a queue.
 
 ## Adoption recovery
@@ -54,6 +56,8 @@ On WSL2 Linux 6.18.58.1 using ext4 and the Artery peer built from this checkout,
 A separate Linux test used a 1 MiB private tmpfs and requested reservation for the fixture's 32 MiB image. The queue reported `storage-full` before writing payload bytes. Fast resume refused the tmpfs queue.
 
 Run `interop queue-storage-rehash BT DAEMON NEW_DIRECTORY` on a tmpfs or another filesystem excluded from fast resume. It requires explicit refusal without a key or pending key. The fixture interrupts a real transfer, compares the recovered bytes, replaces the status with malformed data and checks that recovery rehashes the image without producing a checkpoint. The original Linux `queue-storage` and `queue-storage-reserve` trials still require a supported filesystem and check authenticated restart and rejection of a modified checkpoint.
+
+At `6704f69` the [disposable Linux run](../compatibility/ssh-gift.md) used an ext4 image in a loopback-only User-Mode Linux 6.12.113 guest. With `queue-storage-reserve` the first process stopped at 1,048,583 verified bytes. The fixture compared all 33,554,439 bytes after recovery and passed its fast restart, corrupted tag, full recheck and stale image checks. The guest used two Blood threads and 1,536 MiB of memory. This was a functional check on shared virtual hardware.
 
 ### Windows crash recovery
 

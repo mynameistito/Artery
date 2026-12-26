@@ -117,12 +117,16 @@ Use a private, offline Artery queue and a read-only copy of a bencoded qBittorre
 
 Replace ID with a returned job hash. Migration scans the top level for lowercase `.torrent` files. New jobs start paused. Matching `.fastresume` data supplies categories, tags, sequential preferences and supported file priorities. Files marked skipped stay skipped. Values 1–4 become normal and 5–7 become high. Unsupported or malformed pairs count as rejected. Existing and removed jobs are untouched. Missing v2 layers require enough hash data to reconstruct and validate each root. The separate [offline importer](tools/migrate/README.md) handles supported SQLite backups and selected INI limits. See [verification against qBittorrent 5.1.4](docs/compatibility/qbittorrent-migration.md).
 
-Adoption is optional. It copies only verified pieces from an explicit single-file or packed image into an empty paused job. Resume rechecks the copy. A saved completion flag never authorizes seeding. Retry the same command after interruption. A forced shutdown may leave a `.pending-N` sibling. These files consume space and are never reused as verified payload.
+Adoption is optional. It copies verified pieces from a single-file or packed image into an empty paused job. Resume rechecks the copy. A saved completion flag never authorizes seeding. If the copy is interrupted, [repeat the adoption command](docs/protocol/storage.md#adoption-recovery) before resuming. Artery verifies the journal and rehashes any recoverable bytes.
+
+Use the [standalone migration tool](tools/migrate/README.md) for SQLite backups or to import one static limit from an offline qBittorrent INI copy. `artery-migrate ini-upload jobs offline/qBittorrent.conf` sets the queue upload ceiling. Append `--alternate` to select the alternative value. The download command is `ini`.
 
 ## Automation and settings
 
 - With the daemon running, start `bt queue jobs watch incoming 51378` in another console. It scans every two seconds, requires two matching file observations and processes up to eight new torrents per pass. Keep the directory private with at most 1,024 entries. The watcher leaves files in place and exits when the daemon stops. It ignores resume sidecars.
 - Stop the daemon to [back up and recover settings](docs/protocol/settings-backup.md) with `bt queue jobs backup settings.json` and `bt queue jobs restore settings.json`. The backup includes selection, labels, priorities, bandwidth, schedule and storage limits. It omits private jobs, peer routes, tracker approvals, payloads and the completion destination.
+- Change a saved [RSS or Atom filter](docs/protocol/feeds.md) with `bt feeds jobs filter NAME INCLUDE [--exclude-title TEXT]`. Preview matching items with `bt feeds jobs preview NAME`. Editing the rule preserves previous receipts.
+- [Torznab search](docs/protocol/search.md) supports local minimum seeder and inclusive byte-size filters.
 - The desktop graph samples verified downloads and outgoing peer traffic. Short transfers can fall between samples. `bt queue jobs uploads ID` reports current connections. Saved upload totals settle after disconnect.
 
 ## Optional peer discovery

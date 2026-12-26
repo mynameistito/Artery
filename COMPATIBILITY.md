@@ -46,6 +46,10 @@ offscreen suite checked native transfer controls and the Pieces tab at
 direct peer rotation, delayed peer exchange, queue restart with a native
 magnet submission and the reduced-credit uTP relay passed.
 
+At `f2ad557`, Windows 11 x64 passed check, lint, 492 tests (320 executed, 172 cached, no skips or refusals), 256 VM parser cases and seven development builds. The offscreen and accessibility checks passed. Separate processes verified private admission and withdrawal, three tracker formats, adaptive TCP, mixed TCP and uTP, IPv6 path probes, DHT, peer rotation, queued PEX, authenticated management, feed edits and search filters. Both allocation policies recovered 33,554,439 identical bytes after interruption.
+
+The [disposable Debian 13 runs](docs/compatibility/ssh-gift.md#observations-on-26-december-2026-utc) include the 478-test suite at `795692f` and later process trials at `f2ad557`. The qBittorrent hybrid standalone upload timed out after the three live handoffs passed.
+
 ## Linux desktop
 
 Follow the [native X11 build and verification guide](docs/compatibility/linux-ui.md). A headerless build can exit 2 at launch. The verified build uses system include paths in a private mount and a local Clang wrapper for the pinned UI library. On WSL2 the standalone desktop and the native frame checker compiled at 2aa62ec. Under Xvfb with Lavapipe the checker rendered distinct 1120×780 frames for all three views of a synthetic job. The loader could not open the hardware render nodes. Native Wayland and hardware acceleration remain unverified. Linux CI currently exercises headless tools.
@@ -54,4 +58,4 @@ Follow the [native X11 build and verification guide](docs/compatibility/linux-ui
 
 Blood 0.0.22 rejects a local slice passed directly into a returning service call on both x86-64 hosts. The [minimal example and workaround](docs/compatibility/service-view.md) use an owned operation name.
 
-The parser owns its query string before splitting a borrowed slice. Tape properties take a leading seed. No compiler defect was established for those diagnostics. Check, lint, build, test, VM fuzz, bench and package fetch ran. The Windows CLI profiler reported wall time. First-party verify proved ownership and completion checks over 16 states and 128 transitions for two workers and two pieces. This bounded model uses the real claim and selection predicates and abstracts disk writes and failure handling. No standalone formatting command was established. UI accessibility, high DPI, long-run stability and large-queue response time are unmeasured.
+The parser owns its query string before splitting a borrowed slice. Tape properties take a leading seed. No compiler defect was established for those diagnostics. Check, lint, build, test, VM fuzz, bench and package fetch ran. The Windows CLI profiler reported wall time. First-party verify proved ownership and completion checks over 16 states and 128 transitions for two workers and two pieces. This bounded model uses the real claim and selection predicates and abstracts disk writes and failure handling. No standalone formatting command was established. [Offscreen checks](docs/desktop.md) cover keyboard navigation and effective scale factors through 200%. Screen-reader narration, physical monitor changes, long-run stability and large-queue interaction latency need further measurement.
