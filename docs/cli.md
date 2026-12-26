@@ -26,9 +26,21 @@ bt --queue /home/operator/private/jobs status FULL_JOB_ID --json
 | `config [show]` | Show the selected queue, its saved download and upload limits and its storage policy. |
 | `config limit [BYTES_PER_SECOND]` | Read or set the download limit. Use `0` for unlimited or `32768` through `1099511627776`. The value applies on start or resume. |
 | `config upload-limit [BYTES_PER_SECOND]` | Read or set the [queue upload ceiling](protocol/bandwidth.md). Active peers pick up the change. Use `0` to clear it or `32768` through `1099511627776`. The JSON field is `uploadLimit`. |
+| `config speed-mode [normal\|alternate\|toggle]` | Read or change the effective queue speed mode. |
 | `config storage [sparse\|reserve MAX_IMAGE_BYTES]` | Read or set the storage policy. Stop the runner before setting it. A zero image limit uses the metainfo ceiling. See [queue storage](protocol/storage.md) for supported filesystems and reservation requirements. |
 
 Use `--json` for one JSON value on stdout. Errors go to stderr. A successful mutation records a request and the saved phase may lag until a runner applies it. List, status and stats omit configured peers and credentials. Keep credentials in private files. Supply public magnet links without credentials or private tracker tokens. Put `--` before a positional filename beginning with a dash, after all options.
+
+## Queue speed mode
+
+```text
+bt --queue ROOT [--json] config speed-mode [normal|alternate|toggle]
+bt queue ROOT speed-mode [normal|alternate|toggle]
+```
+
+Omit the value to query the effective mode. Plain stdout contains `normal` or `alternate`. With `--json`, the config command returns one object such as `{"speedMode":"alternate"}`.
+
+Use `normal` or `alternate` to select a profile, or `toggle` to switch from the effective mode. A saved UTC schedule is required for alternate mode and for toggling. A manual selection applies until the schedule's next UTC transition. The saved schedule and its rates remain in effect for future transitions.
 
 ## Queue picker preferences
 
