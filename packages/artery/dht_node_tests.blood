@@ -66,7 +66,7 @@ priv layer DhtFault(kind: std.sys.IoKind): std.sys.Net needs { std.sys.Net } {
     ..
 }
 
-test "DHT dual receive survives a transient datagram error and returns a persistent socket failure" {
+test "DHT dual error-only poll events distinguish transient and persistent socket errors" {
     provide { std.sys.Net.Live, std.sys.Clock.Fixed } {
         let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move fd)
@@ -83,11 +83,16 @@ test "DHT dual receive survives a transient datagram error and returns a persist
             saved_at: 0
         }
         let data = std.bytes.Bytes.new()
+        let events = [
+            std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: false, writable: false, hangup: false, error: true },
+            std.sys.PollEvent { token: std.sys.Token { raw: 2 }, readable: true, writable: false, hangup: false, error: false }
+        ]
+        assert dht_poll_event(events, 2)
         provide { DhtFault(.Other { code: std.os.ECONNRESET }) } {
-            dht_dual_receive(fd, mut local, mut other, mut data)?
+            dht_dual_dispatch(fd, mut local, mut other, mut data, events, 1)?
         }
         provide { DhtFault(.Denied) } {
-            let result = try dht_dual_receive(fd, mut local, mut other, mut data)
+            let result = try dht_dual_dispatch(fd, mut local, mut other, mut data, events, 1)
             assert result is .Err(error) && error.kind is .Denied
         }
     }
@@ -110,13 +115,23 @@ test "DHT response drops transient send errors and propagates persistent send er
     }
 }
 
-test "DHT dual poll ignores error-only readiness without losing the other family" {
-    let events = [
-        std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: false, writable: false, hangup: true, error: true },
-        std.sys.PollEvent { token: std.sys.Token { raw: 2 }, readable: true, writable: false, hangup: false, error: false }
-    ]
-    assert !dht_readable(events, 1)
-    assert dht_readable(events, 2)
+test "DHT dual retains a late referral until the next budgeted refresh" {
+    let own = dht_test_contact(51000, 0, 0)
+    let routing = dht_routing(own, 0)
+    let maintenance = DhtMaintenance { walk: DhtWalk { target: own.id.clone(), queried: DHT_ROUND }, restoring: false }
+    let late = dht_test_contact(51001, 1, 1)
+    dht_queue_referrals(mut maintenance.walk, own, [late.clone()])
+    assert dht_next(mut maintenance.walk, DHT_ROUND).is_none()
+    provide { std.sys.Random.Fixed } {
+        dht_refresh(mut routing, mut maintenance, .None, DHT_FRESH - 1)?
+        assert dht_next(mut maintenance.walk, DHT_ROUND).is_none()
+        dht_refresh(mut routing, mut maintenance, .None, DHT_FRESH)?
+        assert maintenance.walk.queried == 0
+        let .Some(next) = dht_next(mut maintenance.walk, DHT_ROUND) else { assert false; return }
+        assert dht_same(next, late) && maintenance.walk.queried == 1
+        dht_refresh(mut routing, mut maintenance, .None, 2 * DHT_FRESH)?
+        assert dht_next(mut maintenance.walk, DHT_ROUND).is_none()
+    }
 }
 
 priv fn dht_answer(mut node: DhtNode, sender: std.sys.SocketAddr, data: [u8], now: u64) -> std.bytes.Bytes fails { Invalid } {
