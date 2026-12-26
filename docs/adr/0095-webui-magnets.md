@@ -15,3 +15,11 @@ Apply the existing visibility and ambiguity checks before rendering
 `torrents/info` or `sync/maindata`. Keep the response ceilings and
 existing add authorization. Sort by the rendered URI using the two
 fixed-width keys, without reopening metadata in the comparator.
+
+For `torrents/add`, require the configured public torrent and compare each
+supplied exact topic to the corresponding complete hash in that torrent.
+Reject conflicting, duplicate, unsupported or absent topics. A hybrid can
+be identified by either complete hash or both. The short v2 wire key
+cannot stand in for a full hash. Submit the locally derived native ID to
+the existing authorized, audited add operation. It uses only the metadata
+and peers supplied at startup. Never resolve the URI over the network.

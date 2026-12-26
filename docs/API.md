@@ -49,7 +49,7 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | GET sync/torrentPeers | hash and optional rid. Returns observed download peers, with progress only for known, full-selection inventories |
 | POST transfer/setDownloadLimit, transfer/setUploadLimit | One `limit` in bytes per second. Zero and −1 [clear the saved ceiling](adr/0091-webui-queue-rate-commands.md). Returns an empty body on success |
 | POST torrents/setDownloadLimit, torrents/setUploadLimit | Exactly one `hashes` value and a `limit`. Zero and −1 clear that direction |
-| POST torrents/add | urls must be a magnet matching the single pre-approved identifier. Tracker and peer hints are ignored |
+| POST torrents/add | Supply one magnet in `urls`. Every exact topic must match the public torrent approved at startup. A hybrid accepts its complete v1 hash, complete v2 hash or both. Duplicate, conflicting and unsupported topics fail before audit or enqueue. Only the configured peers are used. |
 | POST torrents/start, resume, stop, pause, recheck | hashes must name exactly one job |
 | POST torrents/delete | Requires one hashes value and explicit deleteFiles=false. Retains the entire job directory |
 | POST torrents/setCategory, addTags, removeTags | One hashes value, plus category or tags respectively |
