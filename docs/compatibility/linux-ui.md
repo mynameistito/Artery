@@ -13,6 +13,42 @@ priorities. A native X11 window opened at 1120 × 780, resized to 760 × 580
 and closed cleanly. This run did not exercise physical displays, AT-SPI
 or hardware rendering.
 
+A later X11 run with the adaptive counts panel in tree
+`4fca552029666e082e94fdcc5671c0f7ca67e2ec` passed the same four scale
+checks, offscreen rendering, transfer frame measurements and window resize.
+
+## Native Wayland on a headless compositor
+
+On 26 December 2026 UTC, `51e9568` opened an Artery queue under Sway
+1.10.1, wlroots 0.18.2 and libwayland-client 1.23.1. The Debian 13 x86-64
+guest used the pinned wgpu library and Mesa Vulkan through llvmpipe. Sway
+used one headless output with its pixman renderer. Xwayland was disabled
+and `DISPLAY` was unset.
+
+Use separate disposable HOME and XDG directories and the [loopback-only
+guest setup](ssh-gift.md). Start Sway as the unprivileged worker with
+`WLR_BACKENDS=headless`, `WLR_HEADLESS_OUTPUTS=1`, `WLR_RENDERER=pixman`
+and `WLR_LIBINPUT_NO_DEVICES=1`. Set `xwayland disable`, `default_border none`
+and `output * mode 1920x1200 scale 1` in its private configuration.
+Use the resulting Wayland display and Sway IPC socket for the following checks.
+
+1. Start `Artery queue jobs` with `WAYLAND_DEBUG=client` in an empty directory.
+   Match its PID to the visible `xdg_shell` window titled Artery in
+   `swaymsg -t get_tree`. Check surface attachment and commit in the trace.
+2. Enable floating for that container. Wait for the initial 1120 × 780
+   configure and acknowledgement before resizing. In the first attempt,
+   sending resize during the transition left the window at its original size.
+   The repeated run reached 880 × 640 and then 760 × 580.
+3. Change the output scale to two and back to one. The compositor reported
+   a 960 × 600 logical output at scale two. The window remained visible and
+   the client set its buffer scale to two and then one.
+4. Close the matching container through Sway. Require `xdg_toplevel.close`
+   and a successful application exit.
+
+This exercise covers window negotiation and presentation on a software
+renderer. Physical monitor changes, input methods and screen reader output
+still need device testing.
+
 ## Earlier Ubuntu run
 
 Artery at `f7eee21fc637e030ec21ec47c147face4e0db0c7` opened an X11 window under Ubuntu 26.04.1 LTS on WSL2 (`6.18.58.1-microsoft-standard-WSL2`). The build used Blood 0.0.22 (`#22a8a91f`, store `#97d9c993`), Clang 21.1.8 and the locked `ui` package at `0d07ddcf89721ce27cff19f8a346029fc0f28937`. wgpu-native v29.0.1.1 presented frames through Mesa 26.0.8 Lavapipe. The Vulkan loader selected `llvmpipe (LLVM 21.1.8, 256 bits)`.

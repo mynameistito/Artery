@@ -43,6 +43,12 @@ Choose **Actions** beside a transfer name, or press Shift+F10 with that row focu
 
 Open **Files** and select **Peers and pieces** for current download inventories and availability across up to 16 ranges. While seeding, this tab shows the incoming TCP and uTP connections, their IP addresses where available, protocol versions, connection ages, sent bytes and rates. **Seeding** in Transfers selects completed jobs with recent incoming connections. They remain visible under **Complete**. The graph uses the sharing daemon’s session counter when available so that closing a socket cannot add the same data twice. The tab keeps pending priority edits. Configured endpoints are shown separately. Changing views or closing the desktop leaves the daemon running.
 
+With [adaptive public seeding](protocol/adaptive-diagnostics.md) enabled,
+**Peers and pieces** also shows the selected job's incoming candidates,
+interested peers, granted permits and optimistic permit count. An interested
+peer can be waiting for a turn. The panel disappears when the sample is more
+than 3.5 seconds old, even if a background refresh is still running.
+
 Open **Pieces** in transfer details to inspect individual pieces in torrent order. **Previous pieces** and **Next pieces** show six rows at a time. With either button focused, use Left, Right, Page Up or Page Down to change pages, and Home or End to jump to either end. Each row reports verification or download state and the number of participating peers that advertise that piece when their inventories are known. Zero peers is an observation. Missing or expired observations appear as unknown. Verified states outside an active download come from the engine’s current verification record.
 
 Select **Trackers** in the transfer details to see the torrent’s saved tracker tiers. The standalone **Inspector** also shows tiers from the selected torrent file, including the private flag. Tracker addresses show the scheme, host and explicit port. For jobs with approved trackers, this tab also shows the last recorded announce counts, failures, returned and allowed peers and interval. Older revisions are labelled. These are aggregate counters. The inspector only reads metadata. [Tracker inspection](protocol/inspection.md)
@@ -147,4 +153,4 @@ Independent Windows CLI processes transferred a 700,013-byte fixture over IPv4 l
 
 On Windows 11 x64 build 26300 with Blood 0.0.22, the offscreen add form resolved a v1 magnet through a direct peer and a hybrid magnet through a separate Artery DHT fixture. The seeder and queue runner were separate Artery CLI processes from the same checkout. Both loopback transfers matched all 700,013 source bytes and passed recheck using the queued metainfo. Desktop tests created and verified v1, v2 and hybrid torrents from both file and directory sources, preserved existing output, and cancelled a stalled metadata handshake before it could try the next peer.
 
-Linux X11 was exercised under [Xvfb with software Vulkan](compatibility/linux-ui.md). Native Wayland, macOS, trackpad momentum and screen-reader narration remain unverified. Closing the window joins its worker and may wait for a filesystem call.
+On Linux, native windows opened, resized and closed under [X11 and Wayland with software Vulkan](compatibility/linux-ui.md). macOS, trackpad momentum and screen-reader narration remain unverified. Closing the window joins its worker and may wait for a filesystem call.
