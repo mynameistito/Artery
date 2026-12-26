@@ -14,6 +14,11 @@ even when the two profiles have identical caps. Report normal mode when
 no rule is configured. An invalid rule yields the existing compatibility
 error response without exposing its contents.
 
+Apply the saved upload ceiling to the active profile with the upload
+pacer's rule. A zero in either input leaves the other limit in force.
+Omit the rate if the ceiling cannot be read or validated. A missing
+ceiling record means zero, as it does for the pacer.
+
 Expose the mode and selected queue-level rates in transfer status. Keep
 the existing static rate setting endpoints. The schedule fields of
 qBittorrent preferences describe local time and a different day selector,
