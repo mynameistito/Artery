@@ -31,6 +31,9 @@ Append `--exclude-title 'preview'` after the last enclosure URL when adding a
 subscription to skip titles containing that text. Omit the option or pass an
 empty value to disable exclusion. Existing subscriptions without an exclusion
 continue to use their positive filter and saved receipts.
+When adding a subscription, give `--exclude-title` its own value. Another
+`--exclude-title` or a size option in that position fails before saving.
+To set a literal exclusion that looks like a size option, use `feeds filter`.
 
 Append `--min-bytes=N` or `--max-bytes=N` after the enclosure URLs to set
 inclusive bounds on total content bytes. Each bound takes unsigned decimal
