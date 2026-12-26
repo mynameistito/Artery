@@ -42,7 +42,11 @@ This is a rate-limited correctness trial.
 An earlier trial ran out of time when the 110-second transfer window also
 covered fixture setup. The subsequent one-receiver regression in the
 successful contention batch reported a daemon shutdown failure in the
-Transmission case. These outcomes are recorded separately.
+Transmission case. The repeat on tree
+`2609bb7fd2fdee763bfe1e895954597751b57349` passed both single-receiver
+runs with clean shutdown and 1,680,021 bytes each. The shutdown deadline
+remained five seconds. The earlier failure lacked an exit code or a timeout
+diagnostic, so its cause remains unresolved.
 
 ## WSL2 results
 
