@@ -3,6 +3,15 @@ namespace interop
 priv const LOSS_SOURCE: str = "192.0.2.10"
 priv const LOSS_PREFIX: str = "192.0.2.10/32"
 
+priv fn loss_cases(scope: str) -> Vec<str> fails { artery.Invalid } {
+    let cases: Vec<str> = ["tcp", "utp", "management", "sharing"]
+    if scope == "all" { return move cases }
+    for name in cases {
+        if scope == name { return [name.clone()] }
+    }
+    fail artery.Invalid {}
+}
+
 priv fn wait_binding_retries(root: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
     for _ in 0..1500u64 {
         let matches: u64 = 0
@@ -60,19 +69,33 @@ priv fn loss_peer(trial: BindingTrial, ip: str, root: str, kind: str) -> (str, s
 priv fn loss_transfer(trial: BindingTrial, ip: str, kind: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let utp = kind == "utp"
     let root = std.path.join(trial.dir, kind)
+    let stage = "creating the queue"
+    errdefer { std.sys.Stdio.eprintln("Interface-loss $kind failed while $stage") }
     artery.queue_init(root)?
     let _ = storage_command(ip, ["address", "add", LOSS_PREFIX, "dev", "lo"])?
+    stage = "checking refusal and silent retries"
     let (peer, id, daemon) = loss_peer(trial, ip, root, kind)?
     defer std.sys.IoChild.abort(move daemon)
+    errdefer {
+        let last: Option<artery.Status> = try artery.status(root, id)
+        if last is .Some(row) {
+            std.sys.Stdio.eprintln("Last $kind status was ${row.phase}, attempt ${row.attempt}, ${row.bytes} bytes, ${row.verified}/${row.pieces} pieces")
+        }
+    }
+    stage = "starting the replacement seed"
     let log = std.path.join(root, "seed.log")
     let seed = storage_child(trial.bt, [if utp { "utp-seed" } else { "seed" }, trial.meta.clone(), trial.source.clone(), peer.clone()], log)?
     defer std.sys.IoChild.abort(move seed)
     let _ = source_ready(log, if utp { "Listening for uTP" } else { "Listening on" })?
+    stage = "restoring the source address"
     let _ = storage_command(ip, ["address", "add", LOSS_PREFIX, "dev", "lo"])?
+    stage = "waiting for the resumed transfer"
     storage_phase(root, id, "complete")?
+    stage = "stopping the daemon and seed"
     let _ = storage_command(trial.bt, ["queue", root.clone(), "stop"])?
     if !(daemon.wait_within(5000000000)? is .Some(.Code { code: 0 })) ||
         !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    stage = "comparing and rechecking the payload"
     let output = std.path.join(std.path.join(root, id), "payload")
     source_matches(output, trial.source)?
     let _ = storage_command(trial.bt, ["recheck", trial.meta.clone(), output])?
@@ -80,7 +103,8 @@ priv fn loss_transfer(trial: BindingTrial, ip: str, kind: str) needs { std.sys.H
     std.sys.Stdio.write_out("Verified $kind startup refusal, silent retries and byte-identical recovery.\n")?
 }
 
-priv fn interface_loss_fixture(bt: str, daemon: str, dir: str, ip: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv fn interface_loss_fixture(bt: str, daemon: str, dir: str, ip: str, scope: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let cases = loss_cases(scope)?
     if !(std.os.target() is .Linux) { fail artery.Invalid {} }
     let links = storage_command(ip, ["-o", "link", "show"])?.trim()
     if !links.starts_with("1: lo:") || links.lines().len() != 1 { fail artery.Invalid {} }
@@ -95,10 +119,12 @@ priv fn interface_loss_fixture(bt: str, daemon: str, dir: str, ip: str) needs { 
     std.sys.Fs.write(source, bytes)?
     artery.create_v2(source, meta, true)?
     let trial = BindingTrial { bt: bt.clone(), daemon: daemon.clone(), dir: dir.clone(), source, meta }
-    for kind in ["tcp", "utp"] {
-        loss_transfer(trial, ip, kind)?
-        established_loss(trial, ip, kind)?
+    for kind in cases {
+        if kind == "management" { loss_management(trial, ip)? }
+        else if kind == "sharing" { loss_seed_sharing(trial, ip)? }
+        else {
+            loss_transfer(trial, ip, kind)?
+            established_loss(trial, ip, kind)?
+        }
     }
-    loss_management(trial, ip)?
-    loss_seed_sharing(trial, ip)?
 }

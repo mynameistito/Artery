@@ -41,6 +41,8 @@ env -i PATH=/usr/bin:/bin:/usr/sbin HOME="$run/home" \
   ' sh /absolute/interop /absolute/bt /absolute/arteryd "$run" /usr/sbin/ip
 ```
 
+With no final argument the fixture runs all cases. Append `tcp`, `utp`, `management` or `sharing` after the path to `ip` to diagnose one case. Use a fresh directory and network namespace for each run. Both transport cases check startup and established connections. The management case exercises loopback access during a source outage. The sharing case removes and restores the IPv6 seed address.
+
 On Ubuntu 26.04.1 x86-64 under WSL2 (Linux `6.18.58.1-microsoft-standard-WSL2`), the fixture passed for TCP and uTP against independent Artery CLI seeders built from `623787b`. It starts a daemon with `192.0.2.10/32` on loopback, removes the address before resuming a paused job and observes two zero-byte retry events. A fresh CLI invocation must exit with code 4, and a live loopback trap must receive no TCP connection or UDP datagram during the outage. The fixture then starts the seeder at the same endpoint, restores the source address and waits for the same daemon to complete its retry. It compares all 540,013 bytes and runs a fresh recheck.
 
 Linux controls whether an address is bindable. For example, the kernel can accept other addresses in `127.0.0.0/8` while the loopback route remains installed, so removing an alias can leave it bindable.
