@@ -33,6 +33,23 @@ deadline after comparison and worker teardown, including daemon shutdown when
 used.
 See [ADR 0118](../adr/0118-full-pex-pool.md).
 
+`--choked` exercises the delayed replacement described in
+[ADR 0121](../adr/0121-saturated-pex-rotation.md). Eight explicit IPv4 loopback
+peers advertise the same wanted piece, negotiate PEX and remain choked without
+Allowed Fast grants. After all eight handshakes, one peer advertises the ninth
+endpoint. The driver drains the bootstrap connections while watching for that
+dial. It requires the dial from 60 to under 120 seconds after the first
+bootstrap advertisement begins, leaving a margin before the 150-second idle
+timeout. It checks that exactly one bootstrap closed before the ninth peer
+serves the payload, then
+checks the child exit and compares the output bytes.
+
+```sh
+blood test --timeout 30 -k "choked peer pool fixture"
+./interop peer-pool --choked ./bt /path/to/new-choked-directory
+./interop peer-pool --choked ./bt ./arteryd /path/to/new-choked-queue-directory
+```
+
 On Windows NT 10.0.26300 with Blood 0.0.22 and synthetic peer ID
 `-ARPOOL-000000000001`, both direct and queued full-pool trials consumed all
 30 referrals. The source and both output images had SHA-256

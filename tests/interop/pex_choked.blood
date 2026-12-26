@@ -1,0 +1,230 @@
+namespace interop
+
+priv const CHOKED_BOOTSTRAPS: u64 = 8
+priv const CHOKED_SETUP: u64 = 15000000000
+priv const CHOKED_WAIT: u64 = 60000000000
+// Leave a full 30-second margin before the client's peer idle timeout.
+priv const CHOKED_DIAL_LIMIT: u64 = 120000000000
+
+@derive(Copy)
+priv struct ChokedObservation {
+    retired: u64 = 0,
+    dial: Option<u64> = .None,
+}
+
+priv fn choked_in_window(start: u64, now: u64) -> bool {
+    now >= start && now - start >= CHOKED_WAIT && now - start < CHOKED_DIAL_LIMIT
+}
+
+priv fn choked_retire(mut observed: ChokedObservation, start: u64, now: u64) fails { std.sys.IoError } {
+    if observed.retired != 0 || !choked_in_window(start, now) {
+        fail std.sys.io(.Invalid, "expected one delayed bootstrap retirement before payload")
+    }
+    observed.retired += 1
+}
+
+priv fn choked_dial(mut observed: ChokedObservation, start: u64, now: u64) fails { std.sys.IoError } {
+    if observed.dial.is_some() || !choked_in_window(start, now) {
+        fail std.sys.io(.Invalid, "ninth peer dial fell outside the delayed replacement window")
+    }
+    observed.dial = .Some(now - start)
+}
+
+priv fn choked_register(mut poller: std.sys.Poller, fd: std.os.Fd, slot: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))?
+}
+
+priv fn choked_accept(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    peer_pool_ready(listener)?
+    let peer = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(peer, true)?
+    move peer
+}
+
+priv fn choked_bootstrap(peer: std.os.Fd, t: artery.Torrent, slot: u64) -> (u8, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let hello = peer_pool_read(peer, 68)?
+    if !hello.view_range(1, 20).eq("BitTorrent protocol") || hello.view_of()[25] & 16 == 0 ||
+        !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(hello.view_range(0, 20))
+    reply.push_u64_be(0x100000)
+    reply.push_bytes(t.hash)
+    reply.push_str("-ARCHK0-00000000000$slot")
+    std.sys.Net.send(peer, reply)?
+    // Advertise the same useful piece, and stay in the initial choked state.
+    let advertised = std.sys.Clock.now()
+    std.sys.Net.send(peer, [0, 0, 0, 2, 5, 128])?
+    fixture_pex_send(peer, 0, "d1:md6:ut_pexi9eee")?
+    let header = peer_pool_read(peer, 4)?
+    let size = std.bytes.load_u32_be(header, 0).to_u64()
+    if size < 3 || size > 128 { fail artery.Invalid {} }
+    let frame = peer_pool_read(peer, size)?
+    if !frame.view_range(0, 2).eq([20, 0]) { fail artery.Invalid {} }
+    let ids = frame.view_range(2, size)
+    let mapping = artery.required(ids, "m")?
+    let code = artery.natural(ids[mapping.start..mapping.end], "ut_pex")?
+    if code == 0 || code > 255 { fail artery.Invalid {} }
+    if !peer_pool_read(peer, 5)?.view_of().eq([0, 0, 0, 1, 2]) { fail artery.Invalid {} }
+    (code.to_u8(), advertised)
+}
+
+priv fn choked_referral(peer: std.os.Fd, code: u8, port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let added = std.bytes.Bytes.new()
+    added.push_str("d5:added6:")
+    added.push_u32_be(0x7f000001)
+    added.push_u16_be(port)
+    added.push_byte(101)
+    fixture_pex_send(peer, code, added)?
+}
+
+priv fn choked_frame_remaining(buffer: [u8]) -> u64 fails { artery.Invalid } {
+    if buffer.len() < 4 { return 4 - buffer.len() }
+    let size = std.bytes.load_u32_be(buffer, 0).to_u64()
+    if size > 8194 || buffer.len() > size + 4 { fail artery.Invalid {} }
+    size + 4 - buffer.len()
+}
+
+priv fn choked_drain(peer: std.os.Fd, mut frame: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { artery.Invalid, std.sys.IoError } {
+    let remaining = choked_frame_remaining(frame.view_of())?
+    let received = std.sys.Net.recv_upto(peer, mut frame, remaining) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return true,
+        _ => ?
+    }
+    if received == 0 {
+        if frame.len() != 0 { fail artery.Invalid {} }
+        return false
+    }
+    if choked_frame_remaining(frame.view_of())? == 0 {
+        // A choked bootstrap must never receive a request.
+        if frame.len() > 4 && frame.view_of()[4] == 6 { fail artery.Invalid {} }
+        frame.clear()
+    }
+    true
+}
+
+priv fn choked_poll(mut poller: std.sys.Poller, peers: Vec<std.os.Fd>, mut frames: Vec<std.bytes.Bytes>, mut observed: ChokedObservation, start: u64, wait: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let count = std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
+    let now = std.sys.Clock.now()
+    for event in events {
+        let slot = event.token.raw
+        if slot == CHOKED_BOOTSTRAPS {
+            choked_dial(mut observed, start, now)?
+        } else {
+            let peer = peers.view_linear()[slot]
+            if !choked_drain(peer, mut frames[slot])? {
+                choked_retire(mut observed, start, now)?
+                std.sys.Poll.deregister_fd(mut poller, peer.borrow())?
+            }
+        }
+    }
+    count
+}
+
+priv fn choked_transfer(listeners: Vec<std.os.Fd>, t: artery.Torrent, data: [u8], failed: std.sync.Atomic<bool>) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let peers: Vec<std.os.Fd> = []
+    defer (move peers).drain_with(|move fd| std.sys.Net.close_quiet(move fd))
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let frames: Vec<std.bytes.Bytes> = []
+    let setup = std.sys.Clock.now()
+    let start: u64 = 0
+    let code: u8 = 0
+    provide { PeerPoolPoll(setup + CHOKED_SETUP, failed) } {
+        for slot in 0..CHOKED_BOOTSTRAPS {
+            let peer = choked_accept(listeners.view_linear()[slot])?
+            peers.push(move peer)
+            let connected = peers.view_linear()[slot]
+            let (negotiated, advertised) = choked_bootstrap(connected, t, slot)?
+            if slot == 0 {
+                start = advertised
+                code = negotiated
+            }
+            choked_register(mut poller, connected, slot)?
+            frames.push(std.bytes.Bytes.new())
+        }
+        for slot in 0..CHOKED_BOOTSTRAPS {
+            peer_pool_read_referral_reply(peers.view_linear()[slot])?
+        }
+    }
+    let listener = listeners.view_linear()[CHOKED_BOOTSTRAPS]
+    choked_register(mut poller, listener, CHOKED_BOOTSTRAPS)?
+    let observed = ChokedObservation {}
+    // All eight peers have negotiated and remain open before publishing the referral.
+    while choked_poll(mut poller, peers, mut frames, mut observed, start, 0)? != 0 {
+        let _ = peer_pool_remaining(setup + CHOKED_SETUP, failed)?
+    }
+    choked_referral(peers.view_linear()[0], code, std.sys.Net.local_port(listener)?)?
+    let deadline = start + CHOKED_DIAL_LIMIT
+    while observed.dial.is_none() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, "waiting for the ninth peer dial") }
+        let _ = choked_poll(mut poller, peers, mut frames, mut observed, start, deadline - now)?
+    }
+    std.sys.Poll.deregister_fd(mut poller, listener.borrow())?
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(peer, true)?
+    provide { PeerPoolPoll(deadline, failed) } {
+        peer_pool_hello(peer, t)?
+        std.sys.Net.send(peer, [0, 0, 0, 2, 5, 128, 0, 0, 0, 1, 1])?
+        let request = peer_pool_message(peer)?
+        if !request.view_of().eq([6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]) { fail artery.Invalid {} }
+        while choked_poll(mut poller, peers, mut frames, mut observed, start, 0)? != 0 {
+            let _ = peer_pool_remaining(deadline, failed)?
+        }
+        if observed.retired != 1 { fail std.sys.io(.Invalid, "no bootstrap retired before the first payload") }
+        endgame_piece(peer, request, data)?
+        if !peer_pool_message(peer)?.view_of().eq([3]) { fail artery.Invalid {} }
+    }
+    observed.dial ?? 0
+}
+
+priv fn pex_choked_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source")
+    let meta = std.path.join(dir, "source.torrent")
+    let data: Vec<u8> = [99]
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    let id = artery.identifier(t)
+    let root = std.path.join(dir, "jobs")
+    let target = if daemon.is_empty() { std.path.join(dir, "download") }
+    else { std.path.join(std.path.join(root, id), "payload") }
+    let listeners: Vec<std.os.Fd> = []
+    defer (move listeners).drain_with(|move fd| std.sys.Net.close_quiet(move fd))
+    let ports = ""
+    for slot in 0..CHOKED_BOOTSTRAPS + 1 {
+        let listener = dispatch_listener()?
+        listeners.push(move listener)
+        let port = std.sys.Net.local_port(listeners.view_linear()[slot])?
+        if slot < CHOKED_BOOTSTRAPS { ports = if slot == 0 { "$port" } else { "$ports,$port" } }
+    }
+    let log = std.path.join(dir, "download.log")
+    let child = if daemon.is_empty() { storage_child(bt, ["pex-get", meta, target.clone(), ports], log)? }
+    else {
+        artery.queue_init(root)?
+        let added = storage_command(bt, ["queue", root.clone(), "add-pex", meta, ports.clone()])?
+        if added.trim() != id || artery.configured_peers(root, id)? != "pex=$ports" { fail artery.Invalid {} }
+        storage_child(daemon, ["queue", root.clone()], log)?
+    }
+    defer std.sys.IoChild.abort(move child)
+    let failed = std.sync.Atomic.new(false)
+    defer { let _ = std.sync.Atomic.into_inner(move failed) }
+    let elapsed = choked_transfer(listeners, t, data, failed) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("Choked peer pool: $path")
+            fail std.sys.io(kind, path)
+        },
+        _ => ?
+    }
+    if !daemon.is_empty() {
+        storage_phase(root, id, "complete")?
+        std.sys.write_text(std.path.join(root, "stop"), "")?
+    }
+    if !(child.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    source_matches(target, source)?
+    std.sys.Stdio.write_out("Ninth peer dial after ${elapsed / 1000000} ms, one bootstrap retired before payload, verified ${data.len()} byte.\n")?
+}
