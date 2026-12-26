@@ -32,7 +32,7 @@ materialize directory trees.
    account, private ancestors and stable mounts required by
    [the storage policy](../../SECURITY.md).
 2. Flush the verified file. Persist a private bounded `payload-location.json`
-   in the job directory with its phase, job ID, starting revision, absolute
+   in the job directory with its job ID, starting revision, absolute
    target, both directory identities and file identity and length. Write
    the prepared record atomically with a file and parent directory barrier.
    Revalidate the source entry against the held file. Use the existing
@@ -43,8 +43,11 @@ materialize directory trees.
    destination and source directories before durably committing the record.
    Repeating the same command after interruption must check identities,
    rehash the surviving file and either retry the rename or finish the
-   barriers and commit. A completed retry is idempotent. Neither a stale
-   status nor a restarted daemon may authorize a different destination.
+   barriers and commit. A separate durable `payload-moved` receipt binds
+   the journal digest to the post-rename change time. A journal without a
+   receipt is prepared. A receipt without a matching journal is damaged.
+   A completed retry is idempotent. Neither stale status nor a restarted
+   daemon may authorize a different destination.
 4. Only `bt queue ROOT cancel-move ID` may abandon a prepared move while
    the original verified file still occupies the source. Remove just the
    prepared record and sync its parent. Never undo a completed rename.
