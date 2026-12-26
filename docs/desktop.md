@@ -27,6 +27,8 @@ With a queue open, choose **Add transfer**. Select **Torrent file** and enter th
 
 For DHT, enter `127.0.0.1:port` or `[::1]:port`. Use brackets for IPv6 and ports 1024–65535. The queue IP filter applies to magnet peers, peer exchange and DHT contacts. The URI supplies only the info hashes. Tracker URLs, web seeds and embedded peers grant no network access.
 
+With **Explicit peers** or **DHT once**, turn on **Add paused** to queue a new transfer that waits for **Resume**. Tab to the toggle and press Space to change it. Artery still contacts peers to resolve magnet metadata before adding the job. **DHT once** also queries the loopback node. If you switch to another peer mode, return to a supported mode and clear **Add paused** before submitting with that mode. Leaving the form resets the toggle. To reopen a removed job, use the regular add flow.
+
 A tracker review makes no network requests. Check the complete URLs in your trusted file. The review hides paths and queries, which may contain credentials. If either the torrent or selected URLs change, repeat the review. The [tracker rules](protocol/queue-trackers.md) apply when the daemon runs.
 
 Use public torrent identifiers. The metadata request discloses the info hash before Artery can learn whether the torrent is private. Verified private metadata stops resolution. The worker has a 30-second network budget and checks for cancellation during socket waits. **Cancel** is available until the queue write begins. The daemon receives the resolved metainfo and selected peer source through the regular queue.
