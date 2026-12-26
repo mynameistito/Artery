@@ -1,0 +1,129 @@
+namespace interop
+
+priv fn proof_churn_handshake(fd: std.os.Fd, info: [u8], metadata: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let hello = endgame_read(fd, 68, std.sys.Clock.now())?
+    if !hello.view_range(0, 20).eq(b"\x13BitTorrent protocol") || !hello.view_range(28, 48).eq(std.crypto.sha256(info)[0..20]) { fail artery.Invalid {} }
+    let response = std.bytes.Bytes.new()
+    response.push_bytes(hello.view_range(0, 20))
+    response.push_bytes([0, 0, 0, 0, 0, if metadata { 16 } else { 0 }, 0, 0])
+    response.push_bytes(hello.view_range(28, 48))
+    response.push_str("-ARTEST-ProofChurn00")
+    std.sys.Net.send(fd, response)?
+}
+
+priv fn proof_churn_metainfo(fd: std.os.Fd, info: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let hello = partial_frame(fd, 128)?
+    if hello.len() < 2 || !hello.view_range(0, 2).eq([20, 0]) { fail artery.Invalid {} }
+    let greeting = std.bytes.Bytes.new()
+    greeting.push_byte(0)
+    greeting.push_str("d1:md11:ut_metadatai1ee13:metadata_sizei${info.len()}ee")
+    partial_packet(fd, 20, greeting)?
+    if !partial_frame(fd, 128)?.view_of().eq(b"\x14\x01d8:msg_typei0e5:piecei0ee") { fail artery.Invalid {} }
+    let block = std.bytes.Bytes.new()
+    block.push_byte(1)
+    block.push_str("d8:msg_typei1e5:piecei0e10:total_sizei${info.len()}ee")
+    block.push_bytes(info)
+    partial_packet(fd, 20, block)?
+}
+
+priv fn proof_churn_tail_frame(request: [u8], corrupt: bool) -> std.bytes.Bytes fails { artery.Invalid } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(1 + 48 + 11 * 32)
+    frame.push_byte(22)
+    frame.push_bytes(request)
+    let node = partial_hex(PARTIAL_NODE)?
+    if corrupt { node[0] = 1 }
+    frame.push_bytes(node)
+    let padding = std.bytes.Bytes.zeroed(64)
+    for _ in 0..9u64 {
+        frame.push_bytes(padding.view_range(0, 32))
+        let parent = std.crypto.sha256(padding)
+        padding.copy_from_slice(0, parent, 0, 32)
+        padding.copy_from_slice(32, parent, 0, 32)
+    }
+    frame.push_bytes(partial_hex(PARTIAL_HEAD)?)
+    frame
+}
+
+priv fn proof_churn_departing(listener: std.os.Fd, info: [u8], target: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = mixed_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    proof_churn_handshake(fd, info, true)?
+    proof_churn_metainfo(fd, info)?
+    let head = partial_request(fd, 0, 512)?
+    let node = partial_hex(PARTIAL_NODE)?
+    for _ in 0..512u64 { head.push_bytes(node) }
+    head.push_bytes(partial_hex(PARTIAL_TAIL)?)
+    partial_packet(fd, 22, head)?
+    let tail = partial_request(fd, 512, 2)?
+    if std.sys.Fs.exists(target)? { fail artery.Invalid {} }
+    let frame = proof_churn_tail_frame(tail, false)?
+    // Leave after the first complete hash, before the remainder of the frame.
+    std.sys.Net.send(fd, frame.view_range(0, 85))?
+}
+
+priv fn proof_churn_corrupt(listener: std.os.Fd, info: [u8], target: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = mixed_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    proof_churn_handshake(fd, info, false)?
+    let tail = partial_request(fd, 512, 2)?
+    if std.sys.Fs.exists(target)? { fail artery.Invalid {} }
+    let frame = proof_churn_tail_frame(tail, true)?
+    std.sys.Net.send(fd, frame)?
+    // Keep this connection open until the resolver rejects the proof.
+    let start = std.sys.Clock.now()
+    let next: Option<std.bytes.Bytes> = try endgame_read(fd, 1, start)
+    if next.is_some() || std.sys.Clock.now() - start >= 5000000000 { fail artery.Invalid {} }
+}
+
+priv fn proof_churn_recover(listener: std.os.Fd, info: [u8], target: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = mixed_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    proof_churn_handshake(fd, info, true)?
+    let tail = partial_request(fd, 512, 2)?
+    if std.sys.Fs.exists(target)? { fail artery.Invalid {} }
+    std.sys.Net.send(fd, proof_churn_tail_frame(tail, false)?)?
+    if !partial_frame(fd, 1)?.view_of().eq([3]) { fail artery.Invalid {} }
+}
+
+priv fn proof_churn_case(bt: str, dir: str, info: [u8], expected: [u8], recover: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let mode = if recover { "recovered" } else { "exhausted" }
+    let target = std.path.join(dir, "$mode.torrent")
+    let log = std.path.join(dir, "$mode.log")
+    let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move second)
+    let third = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move third)
+    let peers = "${std.sys.Net.local_port(first)?},${std.sys.Net.local_port(second)?}"
+    if recover { peers.push(",${std.sys.Net.local_port(third)?}") }
+    let digest = std.enc.hex_str(std.crypto.sha256(info))
+    let cmd = std.sys.command(bt)
+    cmd.args = ["resolve", "magnet:?xt=urn:btmh:1220$digest", target.clone(), peers]
+    std.sys.timeout(mut cmd, 60000000000)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone() }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move child)
+    proof_churn_departing(first, info, target)?
+    proof_churn_corrupt(second, info, target)?
+    if recover { proof_churn_recover(third, info, target)? }
+    let status = child.wait_within(10000000000)?
+    let diagnostic = std.sys.Fs.read_text(log) catch { std.Malformed { .. } => fail artery.Invalid {}, _ => ? }
+    if recover {
+        if !(status is .Some(.Code { code: 0 })) || diagnostic.trim() != "Verified $digest" || !std.sys.Fs.read(target)?.view_of().eq(expected) { fail artery.Invalid {} }
+    } else {
+        if !(status is .Some(.Code { code: 3 })) || diagnostic.trim() != "Invalid or unsupported torrent, peer, address policy or file contents" || std.sys.Fs.exists(target)? { fail artery.Invalid {} }
+    }
+}
+
+priv fn proof_churn(bt: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if bt.is_empty() || dir.is_empty() { fail artery.Invalid {} }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let (info, expected) = partial_metainfo()?
+    proof_churn_case(bt, dir, info, expected, false)?
+    proof_churn_case(bt, dir, info, expected, true)?
+    std.sys.Stdio.write_out("Verified TCP proof disconnect, retained first window, corrupt tail refusal and exact metadata recovery.\n")?
+}
