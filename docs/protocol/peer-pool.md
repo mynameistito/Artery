@@ -6,11 +6,13 @@ When a connection fails, its lane can dial another eligible peer. A peer with a 
 
 The existing [queue PEX approval](../adr/0038-queue-pex.md) still governs destination addresses and the IP filter. The pool uses the same bootstrap syntax and is available only for opt-in public TCP PEX downloads. See [ADR 0070](../adr/0070-public-pex-download-pool.md).
 
-Build the CLI and interop driver using the repository's pinned Blood toolchain. Run the fixture with a new directory. It launches a separate CLI process, keeps a handshake open, serves an oversized frame and uses a chain of ephemeral IPv4 loopback referrals. It checks that the first and last piece come from different partial peers and compares the resulting bytes.
+Build the CLI, daemon and interop driver using the repository's pinned Blood toolchain. Use a new directory for each run. Both variants keep a handshake open, serve an oversized frame and use a chain of ephemeral IPv4 loopback referrals. The direct variant runs `pex-get` in a separate process. The queued variant admits the job with `add-pex`, waits for the daemon to mark it complete and stops the daemon. Both check that the first and last pieces come from different partial peers and compare the resulting bytes.
 
 ```sh
 blood test --timeout 30 -k PEX
 blood build bt.main -o bt
+blood build daemon.main -o arteryd
 blood build interop.main -o interop
 ./interop peer-pool ./bt /path/to/new-directory
+./interop peer-pool ./bt ./arteryd /path/to/new-queue-fixture-directory
 ```
