@@ -1,24 +1,70 @@
 namespace interop
 
-priv fn tracked_schedule_start(tracker: std.os.Fd, hash: [u8], stalled: u16, seed: u16) -> FixtureAnnounce needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+priv const TRACKED_SCHEDULE_CANCEL_NS: u64 = 3000000000
+
+priv fn tracked_schedule_start(tracker: std.os.Fd, hash: [u8], stalled: u16, seed: u16, interval: u64 = 300) -> FixtureAnnounce needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
     ready_socket(tracker)?
     let fd = std.sys.Net.accept(tracker)?
     defer std.sys.Net.close_quiet(move fd)
     let start = read_http_announce(fd, hash)?
     check_announce(start, announce_identity(start), 0, false, true)?
-    let body = "d8:intervali300e5:peersld2:ip9:127.0.0.14:porti${stalled}eed2:ip9:127.0.0.14:porti${seed}eeee"
-    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    if seed == 0 {
+        seed_http_reply(fd, interval, stalled)?
+    } else {
+        let body = "d8:intervali${interval}e5:peersld2:ip9:127.0.0.14:porti${stalled}eed2:ip9:127.0.0.14:porti${seed}eeee"
+        std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    }
     move start
 }
 
-priv fn tracked_schedule_retry(root: str, id: str, revision: u64, since: u64) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
-    while std.sys.Clock.now() - since < TRACKER_SHUTDOWN_NS {
+priv fn tracked_schedule_retry(root: str, id: str, revision: u64, since: u64, budget: u64 = TRACKER_SHUTDOWN_NS) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    while std.sys.Clock.now() - since < budget {
         let status = artery.status(root, id)?
         if status.revision != revision || status.bytes != 0 || status.verified != 0 { fail artery.Invalid {} }
         if status.phase == "retrying" { return }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     fail std.sys.io(.TimedOut, "damaged schedule did not promptly enter retrying")
+}
+
+priv fn tracked_schedule_regular(regular: FixtureAnnounce, start: FixtureAnnounce) -> bool {
+    regular.event == 0 && regular.port == start.port && regular.key == start.key
+        && regular.peer.view_of().eq(start.peer) && regular.left == start.left
+        && regular.downloaded == 0 && regular.uploaded == 0 && regular.want == start.want
+}
+
+priv fn tracked_schedule_damage_isolated(root: str, id: str, hash: [u8], tracker: std.os.Fd, stalled: std.os.Fd, renewal: bool) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    // The renewal case starts with an empty peer list, so no peer can refresh the cache.
+    let port = if renewal { 0u16 } else { std.sys.Net.local_port(stalled)? }
+    let start = tracked_schedule_start(tracker, hash, port, 0, if renewal { 1 } else { 300 })?
+    let silent = if renewal {
+        ready_socket(tracker)?
+        std.sys.Net.accept(tracker)?
+    } else {
+        ready_socket(stalled)?
+        std.sys.Net.accept(stalled)?
+    }
+    defer std.sys.Net.close_quiet(move silent)
+    if renewal {
+        if !tracked_schedule_regular(read_http_announce(silent, hash)?, start) { fail artery.Invalid {} }
+    } else {
+        if !fixture_recv(silent, 68)?.view_range(28, 48).eq(hash) { fail artery.Invalid {} }
+    }
+    let active = artery.status(root, id)?
+    if active.phase != "downloading" || active.revision == 0 || active.bytes != 0 || active.verified != 0 { fail artery.Invalid {} }
+
+    // Keep the greeting or renewal unanswered throughout cancellation.
+    let damaged = std.sys.Clock.now()
+    std.sys.write_text(std.path.join(root, "speed-schedule"), "{invalid")?
+    let stop = tracker_shutdown_stopped(tracker, damaged, hash, start)?
+    defer std.sys.Net.close_quiet(move stop)
+    seed_http_reply(stop, 300, 0)?
+    partial_upload_closed(silent, damaged, TRACKED_SCHEDULE_CANCEL_NS)?
+    tracked_schedule_retry(root, id, active.revision, damaged, TRACKED_SCHEDULE_CANCEL_NS)?
+    require_quiet(tracker)?
+    require_quiet(stalled)?
+    std.sys.Stdio.write_out("tracked-schedule stopped and retrying after ${(std.sys.Clock.now() - damaged) / 1000000} ms with zero payload\n")?
+    active.revision
 }
 
 priv fn tracked_schedule_damage(root: str, id: str, hash: [u8], tracker: std.os.Fd, stalled: std.os.Fd, seed: std.os.Fd) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
@@ -68,9 +114,9 @@ priv fn tracked_schedule_repair(root: str, hash: [u8], tracker: std.os.Fd, seed:
     }
 }
 
-priv fn tracked_schedule(bt: str, daemon: str, dir: str) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
+priv fn tracked_schedule_trial(bt: str, daemon: str, dir: str, trial: str) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
     let stage = "preparing the queue"
-    errdefer { std.sys.Stdio.eprintln("tracked-schedule failed while $stage") }
+    errdefer { std.sys.Stdio.eprintln("tracked-schedule $trial failed while $stage") }
     std.sys.Fs.create_dir_mode(dir, 448)?
     let tracker = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
     defer std.sys.Net.close_quiet(move tracker)
@@ -92,7 +138,9 @@ priv fn tracked_schedule(bt: str, daemon: str, dir: str) needs { std.sys.Host, s
     let child = storage_child(daemon, ["queue", root.clone(), "1"], std.path.join(dir, "daemon.log"))?
     defer std.sys.IoChild.abort(move child)
     stage = "interrupting the active tracker attempt"
-    let revision = tracked_schedule_damage(root, id, torrent.hash, tracker, stalled, seed)?
+    let revision = if trial == "two-peers" { tracked_schedule_damage(root, id, torrent.hash, tracker, stalled, seed)? }
+        else { tracked_schedule_damage_isolated(root, id, torrent.hash, tracker, stalled, trial == "renewal")? }
+    require_quiet(seed)?
     stage = "serving the recovered attempt"
     tracked_schedule_repair(root, torrent.hash, tracker, seed)?
     storage_phase(root, id, "complete", revision)?
@@ -104,5 +152,12 @@ priv fn tracked_schedule(bt: str, daemon: str, dir: str) needs { std.sys.Host, s
     private_stop(mut child, root)?
     require_quiet(tracker)?
     require_quiet(stalled)?
-    std.sys.Stdio.write_out("tracked-schedule recovered six exact bytes on unchanged revision $revision\n")?
+    std.sys.Stdio.write_out("tracked-schedule $trial recovered six exact bytes on unchanged revision $revision\n")?
+}
+
+priv fn tracked_schedule(bt: str, daemon: str, dir: str) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
+    tracked_schedule_trial(bt, daemon, dir, "two-peers")?
+    for trial in ["greeting", "renewal"] {
+        tracked_schedule_trial(bt, daemon, std.path.join(dir, trial), trial)?
+    }
 }
