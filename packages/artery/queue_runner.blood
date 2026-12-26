@@ -46,6 +46,19 @@ priv fn inspect_image(root: str, path: str, revision: u64, t: Torrent, file: std
     true
 }
 
+priv fn sync_queue_image(file: std.os.Fd, stamp: std.sys.Stat) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    std.sys.Fs.sync(file, .Stable)?
+    if std.sys.Fs.stat_fd(file)? != stamp { fail Invalid {} }
+}
+
+priv fn sync_completion_image(file: std.os.Fd, stamp: std.sys.Stat) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    sync_queue_image(file, stamp) catch {
+        std.sys.IoError { kind, .. } if storage_full(kind) => return false,
+        _ => ?
+    }
+    true
+}
+
 priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
     if job.id != record.id { fail Invalid {} }
     record.revision = job.revision
@@ -85,14 +98,21 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     let cached: Option<Progress> = if job.action == "resume" && key is .Some(enabled) {
         try load_checkpoint(path, t, file, enabled)
     } else { .None }
+    let used_checkpoint = cached.is_some()
     let state = if cached is .Some(previous) { move previous } else {
         let checked = empty_progress(t)
         if !inspect_image(root, path, job.revision, t, file, stat, mut checked, false)? { return }
-        // Failure to publish the cache does not discard directly verified pieces.
-        if key is .Some(enabled) {
-            let _saved: Option<()> = try save_checkpoint(path, t, file, enabled, stat, checked)
-        }
         move checked
+    }
+    let complete = state.verified == t.count
+    // Hash verification can see buffered data left by a failed piece sync.
+    if complete && !sync_completion_image(file, stat)? {
+        record.phase = "storage-full"
+        return
+    }
+    if !used_checkpoint && key is .Some(enabled) {
+        if complete { let _saved: Option<()> = try publish_checkpoint(path, t, file, enabled, stat, state) }
+        else { let _saved: Option<()> = try save_checkpoint(path, t, file, enabled, stat, state) }
     }
     let (order, high) = ranked_order(t, priorities(root, job.id)?)?
     state.order = move order
@@ -177,9 +197,14 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     if record.phase == "error" || interrupted(root, path, job.revision)? { return }
     let after = std.sys.Fs.stat_fd(file)?
     if result.verified == record.pieces {
-        if !(tracker_verified is .Some(checked) && checked == after) { recheck(t, file)? }
-        if std.sys.Fs.stat_fd(file)? != after { fail Invalid {} }
-        if key is .Some(enabled) { let _saved: Option<()> = try save_checkpoint(path, t, file, enabled, after, result) }
+        if !(tracker_verified is .Some(checked) && checked == after) {
+            recheck(t, file)?
+            if !sync_completion_image(file, after)? {
+                record.phase = "storage-full"
+                return
+            }
+        }
+        if key is .Some(enabled) { let _saved: Option<()> = try publish_checkpoint(path, t, file, enabled, after, result) }
     } else if key is .Some(enabled) {
         if after != stat && result.verified > 0 {
             // A partial transfer may have modified the image. Check every bit
