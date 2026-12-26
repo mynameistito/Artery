@@ -109,8 +109,8 @@ It disables the compiler daemon and reuses the verified
 toolchain and package downloads, fetches offline for the second build, and
 checks the lockfile before and after compiling in each checkout. One packager
 stages and verifies both binary sets and checks both extractions and portable
-installs. Distribution tests cover missing acknowledgement and mismatched
-archive sidecars. CI compares
+installs. The first pass also runs the portable installation fixture below.
+CI compares
 the full SHA-256 digests of every packaged binary and the archive. Machine
 paths, clock time and run IDs are
 excluded from generated metadata. Linker, SDK, sysroot or compiler changes can
@@ -142,6 +142,23 @@ If it fails after creation, treat the directory as incomplete and use a fresh
 destination on retry. Keep concurrent writers away from the package and
 destination. Run the executables directly when needed. The command makes no
 PATH, profile or service changes.
+
+### Exercise installer refusals
+
+Run the Blood process fixture on the target OS with the same inputs as the
+build above. Give it a new directory under the private parent. It stages its
+own copy, leaving the original package alone.
+
+```powershell
+$trial = Join-Path $root "portable-trial$suffix"
+& $blood build interop.portable.main --dev -o $trial
+& $trial $pack --controlled-test $target $revision $builder $bins.FullName $toolchain package.lock (Join-Path $privateParent install-trial)
+```
+
+Omitting the acknowledgement and changing one checksum digit must each
+leave the destination absent. After restoring the checksum the same install
+must succeed. A second install must fail and the installed stage must still
+pass verification.
 
 ## Software inventory
 
