@@ -1,0 +1,127 @@
+namespace performance
+
+priv const DHT_UNUSED_PORT: u64 = 49373
+priv const DHT_STARTUP_NS: u64 = 15_000_000_000
+
+priv fn dht_external_address(family: str) -> str fails { Failure } {
+    match family {
+        "ipv4" => "127.0.0.1",
+        "ipv6" => "::1",
+        _ => fail rejection("Choose ipv4 or ipv6 for dht-external"),
+    }
+}
+
+priv fn dht_external_endpoint(address: str, port: u64) -> str {
+    if address == "::1" { "[$address]:$port" } else { "$address:$port" }
+}
+
+priv fn dht_external_config(address: str) -> str {
+    // Leave the numeric bootstrap unused so qBittorrent is the sole DHT node.
+    let bootstrap = dht_external_endpoint(address, DHT_UNUSED_PORT)
+    // libtorrent excludes loopback endpoints expanded from device names from DHT.
+    let config = "[BitTorrent]\nSession\\Port=$PEER_PORT\nSession\\InterfaceAddress=$address\nSession\\DHTEnabled=true\nSession\\DHTBootstrapNodes=$bootstrap\nSession\\PeXEnabled=false\nSession\\LSDEnabled=false\n"
+    // qBittorrent uses one port forwarding switch for both UPnP and NAT-PMP.
+    config.push("[Network]\nPortForwardingEnabled=false\n[WebUI]\nEnabled=false\nUseUPnP=false\n")
+    config.push("[Preferences]\nConnection\\UPnP=false\nConnection\\ResolvePeerCountries=false\nWebUI\\Enabled=false\nWebUI\\UseUPnP=false\n")
+    config
+}
+
+priv fn dht_external_ready(bt: str, profile: str, endpoint: str, mut client: std.sys.IoChild) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let deadline = std.perf.now_ns() + DHT_STARTUP_NS
+    let probe = peer_profile(command(bt, ["dht-test", endpoint.clone()]), profile)
+    probe.timeout_ns = 3_000_000_000
+    while std.perf.now_ns() < deadline {
+        if client.try_wait()?.is_some() { fail rejection("DHT startup: qBittorrent exited") }
+        let ready: Option<str> = try run(probe, deadline)
+        if ready.is_some() { return }
+        tick_before(deadline, 200_000_000)
+    }
+    fail rejection("DHT startup: qBittorrent did not answer a ping at $endpoint")
+}
+
+priv fn dht_external_announced(mut seed: std.sys.IoChild) fails { Failure, std.Malformed } {
+    let deadline = std.perf.now_ns() + DEADLINE_NS
+    let line = std.bytes.Bytes.new()
+    while line.len() < 128 {
+        let remaining = time_remaining(deadline, DEADLINE_NS) catch {
+            Failure.Benchmark { .. } => fail rejection("DHT publication: timed out waiting for the seed"),
+        }
+        let received = seed.read_stdout_within(mut line, remaining) catch {
+            std.sys.IoError { kind, .. } => fail rejection("DHT publication: ${kind.message()}"),
+        }
+        if received == 0 { break }
+        let report = line.to_str()?
+        if report.contains("\n") {
+            if report.starts_with("Announced to 1 DHT nodes\n") { return }
+            break
+        }
+    }
+    fail rejection("DHT publication: seed did not acknowledge one announce")
+}
+
+priv fn dht_external_fetch_stage(destination_exists: bool) -> str {
+    // dht-fetch creates its exclusive output only after finding a peer.
+    if destination_exists { "transfer" } else { "lookup" }
+}
+
+priv fn dht_external(bt: str, qbit: str, family: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let address = dht_external_address(family)?
+    if !bt.starts_with("/") || !qbit.starts_with("/") { fail rejection("Use absolute executable paths for bt and qBittorrent-nox") }
+    verify_loopback()?
+    let temp = std.r#test.TempDir.with_prefix("artery-dht-external")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path()
+    let qbit_profile = std.r#test.TempDir.new_in(dir, "qbit")?
+    defer std.r#test.TempDir.close_quiet(move qbit_profile)
+    let seed_profile = std.r#test.TempDir.new_in(dir, "seed")?
+    defer std.r#test.TempDir.close_quiet(move seed_profile)
+    let receive_profile = std.r#test.TempDir.new_in(dir, "receive")?
+    defer std.r#test.TempDir.close_quiet(move receive_profile)
+    let qbit_home = qbit_profile.path()
+    let seed_home = seed_profile.path()
+    let receive_home = receive_profile.path()
+    let configs = "$qbit_home/config/qBittorrent"
+    std.sys.Fs.make_dir_all(configs)?
+    std.sys.write_text("$configs/qBittorrent.conf", dht_external_config(address))?
+    let fixture = create_fixture(dir)?
+    let node = dht_external_endpoint(address, PEER_PORT)
+    let peer = dht_external_endpoint(address, ARTERY_PORT)
+    let qbit_cmd = peer_profile(command(qbit, ["--confirm-legal-notice"]), qbit_home)
+    qbit_cmd.timeout_ns = 80_000_000_000
+    qbit_cmd.stderr = .Inherit
+    let client = launch(qbit_cmd)?
+    defer client.abort()
+    dht_external_ready(bt, receive_home, node, mut client)?
+    output("dht-external,$family,startup,$node")?
+
+    let publish = peer_profile(command(bt, ["dht-seed", fixture.torrent.clone(), fixture.source.clone(), peer.clone(), node.clone()]), seed_home)
+    publish.timeout_ns = 65_000_000_000
+    publish.stdout = .Capture
+    publish.stderr = .Inherit
+    let seed = launch(publish)?
+    defer seed.abort()
+    dht_external_announced(mut seed)?
+    output("dht-external,$family,published,$peer")?
+
+    let destination = "$receive_home/received.bin"
+    let fetch = peer_profile(command(bt, ["dht-fetch", fixture.torrent.clone(), destination.clone(), node.clone()]), receive_home)
+    fetch.stderr = .Capture
+    let start = std.perf.now_ns()
+    let _ = run(fetch) catch {
+        Failure.Benchmark { detail } => {
+            let stage = dht_external_fetch_stage(std.sys.Fs.exists(destination)?)
+            fail rejection("DHT $stage: $detail")
+        }
+        std.sys.IoError { kind, path } => {
+            let stage = dht_external_fetch_stage(std.sys.Fs.exists(destination)?)
+            fail rejection("DHT $stage: ${kind.message()} ($path)")
+        }
+    }
+    let elapsed = std.perf.now_ns() - start
+    output("dht-external,$family,lookup,$node")?
+    check_copy(fixture, destination)?
+    if !(seed.wait_within(5_000_000_000)? is .Some(.Code { code: 0 })) {
+        fail rejection("DHT transfer: seed did not exit cleanly")
+    }
+    output("dht-external,$family,verified,$PAYLOAD_BYTES,$elapsed")?
+}
