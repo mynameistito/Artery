@@ -6,7 +6,7 @@
 
 Use an explicit public seed bind. Place the switch before any API flags. It can run with `--announce-seeds`. The daemon rejects combinations with `--private-seed` or `--utp-seeds`. A bare port binds to IPv4 loopback.
 
-The listener supports v1 torrents and the v1 identity of hybrid torrents. The handshake advertises [BEP 6 Fast](https://www.bittorrent.org/beps/bep_0006.html). When both peers advertise Fast, the listener sends Have All as its initial availability message. Base [BEP 3](https://www.bittorrent.org/beps/bep_0003.html) peers receive a bitfield. Supply a torrent to the receiver. Pure v2 hashes and metadata exchange are outside this mode. Pure v2 jobs omit this listener from tracker announcements and take no publication slots when combined with [`--dht-seeds`](dht.md).
+The listener supports v1 torrents and the v1 identity of hybrid torrents. The handshake advertises [BEP 6 Fast](https://www.bittorrent.org/beps/bep_0006.html). For complete jobs where both peers advertise Fast, the listener sends Have All as its initial availability message. Base [BEP 3](https://www.bittorrent.org/beps/bep_0003.html) peers receive a bitfield. Supply a torrent to the receiver. Pure v2 hashes and metadata exchange are outside this mode. Pure v2 jobs omit this listener from tracker announcements and take no publication slots when combined with [`--dht-seeds`](dht.md).
 
 The daemon accepts up to [twelve TCP candidates](../adr/0104-adaptive-candidate-limit.md) across public jobs and requests an operating-system listen backlog of four. Peers start choked and become eligible when they send Interested. The listener offers no Allowed Fast pieces because a choked connection has no upload permit. It answers valid choked Fast requests with Reject Request and discards valid choked requests from base peers. Each accepted request is completed synchronously, so a Cancel read after a Piece or Reject Request generates no additional response.
 
@@ -15,6 +15,52 @@ Up to three regular permits favor peers that delivered the most bytes on their p
 Candidates that are draining queued requests or waiting for the rest of a partial frame stay out of permit selection. A worker rejoins selection only after observing an idle socket at a frame boundary.
 
 Handshake input and individual writes have two-second deadlines. A peer that remains uninterested or unproductive has a five-second allowance, and an interested candidate can wait up to 30 seconds for another turn. Started frames keep the existing ten-second frame deadline. Each upload uses verified pieces and the existing queue and job rate controls, durable ratio reservations and cooperative stop checks. Completed TCP writes count toward the selection score and upload counters. TCP writes alone cannot establish that a receiver saved the bytes.
+
+## Share verified pieces during a download
+
+```powershell
+./arteryd.exe queue jobs 2 51381 2000 524288 --adaptive-choking --share-verified
+```
+
+The default listener serves complete jobs only. The extra switch allows
+a public v1 or hybrid queue download with explicit TCP peers to share
+pieces from its current attempt. Peers learn which pieces this listener
+already has. The switch does not add discovery sources or announce the
+incomplete job as a seed. Private, tracker, proxy, DHT, PEX, local
+discovery and uTP download routes are excluded.
+
+The worker hashes existing data again at startup even if a fast-resume
+checkpoint is available. It publishes up to four in-memory inventories,
+one for each eligible worker. Each takes at most 50,000 bytes for 400,000
+pieces. The inventory includes only wanted, verified pieces. Pieces span
+file boundaries, so a selected piece can include bytes from adjacent
+files.
+
+The first message after the handshake is a Bitfield, including on Fast
+connections. A connection keeps that subset until it closes. Reconnect
+to see newly verified pieces. A Fast request outside the advertised
+subset receives Reject Request. A base peer making that request loses
+the connection. The sender checks the whole piece before serving from
+its one-piece cache.
+
+Pause, removal, shutdown and the end of the download attempt revoke
+access. A stalled write rechecks access before each retry. A short
+write retains the block's full quota charge. The delivered counter
+advances only for complete block frames. Bytes already accepted by the
+socket can still reach a receiver. See [ADR 0106](../adr/0106-verified-partial-uploads.md).
+
+Use a fresh directory for each trial.
+
+```powershell
+$partial = Join-Path ([System.IO.Path]::GetTempPath()) ("artery-partial-" + [guid]::NewGuid())
+./interop.exe partial-upload ./bt.exe ./arteryd.exe $partial
+```
+
+The process fixture checks default denial, opt-in delivery of an
+8,192-byte block, unavailable requests and revocation. Separate Fast and
+base peer trials compare a valid preload with one changed outside the
+requested range after the Bitfield was sent. A corrupt piece must
+produce no block and no charge while the download attempt remains live.
 
 ## Contention fixture
 
@@ -32,6 +78,17 @@ Once a peer has received verified bytes and is choked again, it waits for furthe
 
 The fixture starts a separate daemon for the Fast and active shutdown checks. The synthetic Fast peer checks the reserved bits, initial Have All, the echoed choked request tuple and the absence of duplicate responses to Cancel. It then stops the daemon while the peer holds an upload permit after receiving one verified block, verifies connection closure and accounts for the 4,096-byte block separately from the contention run.
 
+Run `interop adaptive-shutdown BT DAEMON NEW_DIRECTORY` to exercise
+shutdown under the minimum shared rate of 32,768 bytes per second.
+Twelve connections include six Fast peers. Each of the four unchoked
+peers must verify a 4,096-byte block before asking for 16,384 bytes.
+A single fresh sample must show all twelve interested, four granted
+and four waiting for credit. The fixture checks that even a bucket
+started at the first Interested could not earn the next block before
+the stop marker was written. It allows two seconds total for socket
+closure and a successful process exit. Received, settled and charged
+bytes must still match the total observed before stop.
+
 Use the opt-in full-capacity run with a fresh fixture directory to fill all twelve candidate positions with six Fast and six base peers.
 
 ```powershell
@@ -39,13 +96,38 @@ $fullFixture = Join-Path ([System.IO.Path]::GetTempPath()) ("artery-choking-full
 ./interop.exe adaptive-choking ./bt.exe ./arteryd.exe $fullFixture --full-capacity
 ```
 
-A fresh daemon sample must show twelve active and interested peers and four granted permits, including the optimistic permit. The fixture counts outstanding grants from Choke and Unchoke messages, checks the four-grant ceiling immediately during the first four seconds and samples the daemon's upload activity. After the first rotation can occur, it allows under 300 ms for both sides of a cross-socket handoff to arrive. The peak counts reconciled grants. This detects sustained overlap but cannot rule out briefer overlap during rotation. The initial rejection probe and the post-choke probe have separate offsets that no regular request uses. It verifies a block on every socket and requires a peer to receive another verified block after a wire choke and unchoke.
+The fixture first makes just one peer interested. Its Unchoke and
+the daemon's optimistic grant must agree before the others join. Within
+four seconds of observing the first wire grant, a fresh sample must show
+twelve active and interested peers and four permits. Before six seconds
+elapse, the first peer must yield and a fifth peer must verify a block
+while the three regular holders keep their grants.
+
+The fixture counts outstanding grants from Choke and Unchoke messages, checks the four-grant ceiling immediately during the first four seconds and samples the daemon's upload activity. After the first rotation can occur, it allows under 300 ms for both sides of a cross-socket handoff to arrive. The peak counts reconciled grants. This detects sustained overlap but cannot rule out briefer overlap during rotation. The initial rejection probe and the post-choke probe have separate offsets that no regular request uses. It verifies a block on every socket and requires a peer to receive another verified block after a wire choke and unchoke.
 
 The startup probes check matched Fast rejections and silent drops for base peers. After a Fast peer receives a rotation choke, it briefly withdraws interest to exclude a regrant, sends a separate request, checks its matching rejection and re-enters contention. The fixture services partial frames incrementally under a monotonic deadline, drains pending replies, and watches for extra responses before stopping the daemon. The persisted total must equal the verified Piece payload. The existing hybrid quota checks separately exercise finite ratio and connection limits.
 
 Two runs on Windows 11 x64 with Blood 0.0.22 (`#bf91a928`, store `#97d9c993`) and the bundled synthetic `-AC0001-` peers each verified and settled 569,344 bytes across six receivers. Each run observed nine unchokes, three chokes and a peak of four upload slots. The last receiver got its first block at 8,145 ms and 8,221 ms respectively. Both stalled sockets closed. After each restart with a lower ratio cap, the daemon refused a new seed handshake and preserved the settled total.
 
 On the same platform, a separate `bt get` process fetched the full 524,288-byte source from the adaptive listener. The two files had the same SHA-256 digest.
+
+### Verification at `0847c7d`
+
+The same source passed three runs of each fixture on Windows 11 x64
+and three on Debian 13 x86-64. Each trial used fresh synthetic files
+and a separate daemon. Linux ran in a loopback-only namespace on a
+shared ssh.gift KVM guest with six online CPUs and 9,950 MiB RAM.
+
+| Trial | Windows | Linux |
+| --- | --- | --- |
+| Full capacity | All twelve peers received verified blocks in each run | All twelve peers received verified blocks in each run |
+| Shutdown with four pending requests | 505, 534, 506 ms | 995, 516, 1,000 ms |
+| Partial upload, both peer modes | 4,096 bytes from each unchanged piece and zero after corruption | 4,096 bytes from each unchanged piece and zero after corruption |
+
+All six shutdowns closed twelve connections and settled exactly 16,384
+bytes with no extra blocks. All six capacity runs observed the optimistic
+handoff while the three regular grants remained in place. These are
+functional checks on loopback. They do not measure WAN throughput.
 
 ## Admission across jobs
 

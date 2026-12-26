@@ -147,6 +147,8 @@ Append `--utp-seeds` to reserve two of the four upload slots for [uTP](docs/prot
 
 Append `--adaptive-choking` to let more TCP peers wait on an explicit public seed listener while up to four upload. See the [adaptive choking guide](docs/protocol/adaptive-choking.md) for supported torrents and how to reproduce the contention test.
 
+Add `--share-verified` alongside `--adaptive-choking` to [upload verified pieces during a public download](docs/protocol/adaptive-choking.md#share-verified-pieces-during-a-download). This discloses the pieces already available to the connected peers. The default listener waits for the job to complete.
+
 Use `arteryd queue jobs 2 51381 --private-seed APPROVED.torrent` to dedicate the TCP listener to one existing private job. The daemon requires a verified payload and an acknowledged registration with the selected tracker before serving it. Supply the approval again after restart. See [private queue seeding](docs/protocol/private-queue.md#dedicated-private-seed).
 
 A bare port binds to IPv4 loopback. You can specify a numeric listener such as `[::1]:51381` instead. An external address can expose all eligible completed public jobs to anyone with the torrent identifier. The management address is independent. IPv6 listeners require the inbound IP filter to be disabled. The outbound `--interface` policy restricts listeners to loopback.
