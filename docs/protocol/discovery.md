@@ -9,7 +9,7 @@ bt pex-get TORRENT NEW_IMAGE PEERS
 bt pex-seed TORRENT IMAGE LOOPBACK_BIND [LOOPBACK_PEERS]
 ```
 
-Peer lists use comma-separated numeric endpoints. Write IPv6 endpoints as `[::1]:PORT`. `pex-get` starts with the supplied peers and considers `ut_pex` hints on those same transfer connections. It attempts at most eight distinct endpoints in total. Loopback bootstrap permits only `127.0.0.1` and `::1` hints. A public bootstrap permits only unprivileged ports on the IP addresses the operator already supplied. One source can queue only one port per IP at a time. Drops withdraw that source's pending hints. A withdrawn hint does not interrupt a TCP transfer already underway.
+Peer lists use comma-separated numeric endpoints. Write IPv6 endpoints as `[::1]:PORT`. `pex-get` starts with the supplied peers and considers `ut_pex` hints on those same transfer connections. It tries [up to 32 distinct endpoints](peer-pool.md) across at most eight active TCP connections. Loopback bootstrap permits only `127.0.0.1` and `::1` hints. A public bootstrap permits only unprivileged ports on the IP addresses the operator already supplied. One source can queue only one port per IP at a time. Drops withdraw that source's pending hints. A withdrawn hint does not interrupt a TCP transfer already underway.
 
 Approved bootstrap peers are dispatched first. Each referral dial moves that source's remaining hints to the back of the pending list, so other sources with eligible hints get a turn before that source is selected again. Direct and queued PEX downloads share this policy. See [ADR 0047](../adr/0047-pex-referral-rotation.md).
 
@@ -26,7 +26,7 @@ bt --queue ROOT --json add-pex TORRENT_OR_MAGNET TCP_PEERS
 bt queue ROOT add-pex TORRENT_OR_MAGNET TCP_PEERS
 ```
 
-Supply one to eight TCP peers, either all loopback or all public. For magnets, one of these peers must provide the matching metadata at admission. Each attempt begins with the saved list, applies the current queue filter and negotiates peer exchange where supported. A peer that does not negotiate the extension can still send data. The queue persists only the operator's list as a route. Up to 32 pending referrals are held in memory and disappear on retry or shutdown. The direct `pex-get` address and attempt limits apply. A bootstrap list of eight leaves no extra connection attempts for referrals.
+Supply one to eight TCP peers, either all loopback or all public. For magnets, one of these peers must provide the matching metadata at admission. Each attempt begins with the saved list, applies the current queue filter and negotiates peer exchange where supported. A peer that does not negotiate the extension can still send data. The queue persists only the operator's list as a route. Up to 32 pending referrals are held in memory and disappear on retry or shutdown. The direct `pex-get` address and attempt limits apply. Once all eight connections are occupied, a failed connection or a peer with no remaining wanted pieces can give its slot to a referral. A peer that may still help with a piece in flight keeps its slot.
 
 Only use this with trusted peers. Peers may see other connected addresses and suggest ports on approved hosts. The local live view includes the current address and inventory of a referred peer. Proxy, tracker, private and uTP jobs cannot enable this mode. Existing jobs retain their current discovery policy.
 

@@ -49,6 +49,20 @@ possible expiry. The node must give a valid empty lookup and answer a ping
 with its original replacement identity. The output reports monotonic time
 bounds derived from the lookup observations.
 
+## Revised refresh and pause checks
+
+On 26 December 2026 the shorter fixture passed on a disposable Debian 13
+x86-64 guest at `f6735bf` with Blood 0.0.22. The initial endpoint appeared
+66 ms after publisher start. After node replacement the fresh announcement
+arrived between 300,506 and 301,008 ms after publisher start. The independent
+download passed `bt recheck` and matched all 180,003 bytes. After pause,
+the endpoint was still listed, the TCP probe received no payload and the
+failed download left an empty file. The SSH session exited successfully.
+
+The [disposable guests](ssh-gift.md) expire after 15 minutes. Only the
+five-minute refresh mode fits. The revised thirty-minute expiry check
+still requires a longer uninterrupted session with the same node.
+
 ## Observed run of the original fixture
 
 The real-time run of the original fixture (integrated as `c20bf56`) used Ubuntu 26.04.1 LTS

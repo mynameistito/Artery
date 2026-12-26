@@ -27,6 +27,23 @@ Each final file must match the source, pass a fresh `bt recheck` and have a sett
 
 At 524,288 bytes per second the five payloads need at least 80 seconds. A 45-second setup deadline covers isolation checks, queue preparation, WebUI imports, the tracker referral and the first Transmission payload sample. That sample starts a single 110-second window for the four direct introductions and all five copies. Individual commands and waits use the smaller of their own timeout and the remaining phase budget. Receiver shutdown and rechecks must finish within 255 seconds of fixture start. Transmission can spend up to 75 seconds stopping because the one-shot tracker has already exited. The outer namespace command allows 270 seconds plus an eight-second kill grace for cleanup.
 
+## Independent contention result
+
+On 26 December 2026, the [disposable Debian guest](ssh-gift.md) ran
+`adaptive-contention` on tree `d8ef0cfe4498dc76dde02e8d70b09be1832f82bd`.
+Transmission's first positive sample showed 229,376 bytes after 20,961 ms.
+All five jobs wrote before the first 8,388,621 aggregate bytes. The peak
+sample showed four permits. The runner observed concurrent writes to both
+client implementations and a new job's first write on a handed-off permit.
+All five copies matched, passed recheck and settled at 8,388,621 bytes each.
+The trial including setup and shutdown ran for 124 seconds on shared KVM.
+This is a rate-limited correctness trial.
+
+An earlier trial ran out of time when the 110-second transfer window also
+covered fixture setup. The subsequent one-receiver regression in the
+successful contention batch reported a daemon shutdown failure in the
+Transmission case. These outcomes are recorded separately.
+
 ## WSL2 results
 
 Ubuntu 26.04.1 LTS x86_64 under WSL2 kernel `6.18.58.1-microsoft-standard-WSL2` ran the fixture with Blood 0.0.22 (compiler `#22a8a91f`, store `#97d9c993`). qBittorrent-nox 5.1.4 with libtorrent 2.0.12.0 and Transmission CLI 4.1.1 (`56442e2929`) each received all 1,680,021 bytes over TCP. Both files compared byte for byte, passed `bt recheck` and had SHA-256 `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`. Both daemon runs exited cleanly and settled at exactly 1,680,021 uploaded bytes with no active upload entries.

@@ -41,6 +41,19 @@ ARTERY_UTP_PATH_SHRINK=only strace -f -tt -e trace=setsockopt,sendto,sendmsg -o 
 
 As soon as the second capture observes the first oversized DATA packet, run `ip link set dev lo mtu 1140` inside that namespace. The capture and MTU command can run as one prestarted background shell job joined by `&&`. Check the trace for `IP_MTU_DISCOVER` changing to `IP_PMTUDISC_DONT` around the oversized retry and then restoring the saved value. Check the capture for IPv4 fragments with `tcpdump -nr /absolute/scratch/shrink.pcap 'ip[6:2] & 0x3fff != 0'`. Require fragments for the retry, a successful v1 fixture byte comparison and `bt recheck`. If the MTU change misses the retry, repeat with a fresh namespace and output directory. Exit the private shell to tear down the namespace.
 
+On 26 December 2026 an isolated Debian 13 x86-64 guest at `095e0b9` started
+with MTU 65,536. A capture of a 1,220-byte DATA datagram triggered the
+change to 1,140. The sender set `IP_MTU_DISCOVER` to 0, retried 1,220 bytes
+on that socket and restored 1. The capture showed two IPv4 fragments on the
+sender-to-relay hop with one IP identifier, offsets 0 and 1,120, and total
+lengths 1,140 and 128. The relay observed the original sequence and payload.
+The copy matched all 700,013 bytes and passed `bt recheck`. The separate
+reduced-credit trial also passed. Both files had SHA-256
+`aeda56c56a88cd07cd599ca313d65bcb7bb156302107970b844a3a8aa5ccec81`.
+The test covers a path that delivers IPv4 fragments.
+
+### Initially small MTU
+
 In a disposable Linux network namespace with only loopback, lower the loopback MTU to 1,140 and set `ARTERY_UTP_REDUCED_MTU=1` for the fixture. This makes the 1,226-byte UDP candidate exceed the interface MTU after IPv4 and UDP headers. The relay checks that there is no padded datagram or promotion and verifies all three files.
 
 Blood 0.0.22 built both Artery fixture executables on Windows x64 build 26300 and Ubuntu 26.04.1 x86-64 under WSL2, kernel 6.18.58.1. Independent Artery processes passed all three formats on Windows and on Linux at loopback MTU 65,536 and 1,140. An isolated Linux socket check at MTU 1,140 returned `EMSGSIZE` for the DF candidate and delivered the 1,044-byte base datagram.

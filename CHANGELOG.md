@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Opt-in public peer exchange can try up to 32 endpoints across eight TCP connections. Exhausted peers can free a slot for a referral.
+- The desktop Pieces tab shows verification and observed availability with keyboard paging. Stale observations expire.
 - The private daemon kept its live tracker registration while downloading from one qBittorrent process and seeding a complete copy to another. The fixture verifies the receiver, shutdown announce and durable upload count.
 - Two uTP receivers can now share a queue listener with TCP peers. Oversized outstanding datagrams retain their stream position after an IPv4 path reduction. Recovery can require working IP fragmentation.
 - Added `bt dht-node-dual` for separate IPv4 and IPv6 loopback routing tables and persistent snapshots in a single private directory.

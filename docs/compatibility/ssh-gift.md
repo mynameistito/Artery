@@ -79,7 +79,9 @@ directory for the peer run. Do not replace the system's libraries.
 
 The guests exposed eight KVM virtual CPUs on an AMD EPYC 9254, Debian 13
 amd64, Linux `6.12.96+deb13-amd64` and Clang 19.1.7. The 8 GiB guests
-reported 7,946 MiB of RAM and a 5.9 GiB root filesystem. The 16 GiB
+reported 7,946 MiB of RAM and a 5.9 GiB root filesystem. The 10 and
+12 GiB guests reported 9,950 and 11,966 MiB of RAM with 7.3 and 8.8 GiB
+root filesystems respectively. The 16 GiB
 independent-client guest reported 15,998 MiB and a 12 GiB root filesystem.
 
 | Source | Completed checks | Other outcomes in the same batch |
@@ -89,6 +91,10 @@ independent-client guest reported 15,998 MiB and a 12 GiB root filesystem.
 | `36ddee0` | Search, queue sharing, four matching 710,019-byte copies and DHT seed discovery | Disconnected during the timed refresh |
 | `3bd5895` | Four public uTP transfers, two adaptive TCP transfers and all 13 private cases | The five-client experiment observed progress from only four receivers, so the overall job exited 1 |
 | `311dc6a` | Dual DHT restart, both family transfers and the stricter simultaneous TCP and uTP checks | Disconnected during the timed refresh |
+| `f6735bf` | Check, lint, 419 tests executed, 256 parser cases, 529 tracked files scanned, [DHT refresh and pause](dht-seed-lifetime.md#revised-refresh-and-pause-checks) | SSH exit 0 on the 10 GiB guest |
+| `f6735bf` | Tracked and private queues, adaptive TCP, five public seed registrations across four slots, simulated uTP path reduction | Five independent receivers exceeded the original combined setup and transfer deadline |
+| `095e0b9` | RSS and Atom lifecycle and payload checks, reduced receive credit and [live IPv4 MTU reduction](../protocol/utp-flow.md#native-linux-mtu-reduction) | SSH exit 0 on the 8 GiB guest |
+| Git tree `d8ef0cfe4498dc76dde02e8d70b09be1832f82bd` | Nine focused tests, [independent five-client contention](adaptive-clients.md#independent-contention-result) and the separate qBittorrent case | The separate Transmission case failed at daemon shutdown on the 12 GiB guest |
 
 The first peer batch saw a qBittorrent shutdown failure, a WebUI timeout
 and a missing TCP delivery. The completed single-client and private cases

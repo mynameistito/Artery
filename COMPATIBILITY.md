@@ -31,6 +31,21 @@ At `a5de879` the [Windows](https://github.com/mynameistito/Artery/actions/runs/5
 
 Windows 11 x64 at `36ddee0` passed `blood check`, `blood lint`, all 406 tests without a cached verdict and 256 parser cases. Eight development builds passed, as did the tracked and private queues, five public tracker registrations over four slots, rate changes, peer exchange, adaptive uploads, concurrent TCP and uTP, file progress, storage recovery, DHT publication, partial piece layers, metadata, search and offscreen UI checks. The desktop exercised upload limit editing, save and reopen at three sizes. See the [disposable Linux run log](docs/compatibility/ssh-gift.md) for the separate Linux results and interrupted batches.
 
+Windows x64 at `f6735bf` passed check, lint and all 419 tests (306 executed,
+113 cached, no skips or refusals), the 256-case parser run and four
+development builds. The tracked and private queue fixtures, adaptive TCP,
+simultaneous TCP and uTP, post-promotion packet loss, outbound binding,
+dual-family DHT and queue publication passed. The same source tree on
+Debian 13 executed all 419 tests and passed the five-minute DHT refresh,
+copy and pause trial.
+
+At `923d027`, Windows passed all 429 tests (283 executed and 146 cached),
+check, lint, the 256-case parser run and six development builds. The
+offscreen suite checked native transfer controls and the Pieces tab at
+760 × 580, 1140 × 870 and 1520 × 1160. The RSS and Atom control fixture,
+direct peer rotation, delayed peer exchange, queue restart with a native
+magnet submission and the reduced-credit uTP relay passed.
+
 ## Linux desktop
 
 Follow the [native X11 build and verification guide](docs/compatibility/linux-ui.md). A headerless build can exit 2 at launch. The verified build uses system include paths in a private mount and a local Clang wrapper for the pinned UI library. On WSL2 the standalone desktop and the native frame checker compiled at 2aa62ec. Under Xvfb with Lavapipe the checker rendered distinct 1120×780 frames for all three views of a synthetic job. The loader could not open the hardware render nodes. Native Wayland and hardware acceleration remain unverified. Linux CI currently exercises headless tools.
