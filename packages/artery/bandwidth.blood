@@ -44,11 +44,6 @@ priv fn schedule_active(schedule: SpeedSchedule, time: WeekMinute) -> bool {
     time.minute < end && schedule.days & (1u8 << previous.to_u8()) != 0
 }
 
-priv fn scheduled_rates(normal: JobRates, schedule: Option<SpeedSchedule>, time: WeekMinute) -> JobRates {
-    if schedule is .Some(rule) && schedule_active(rule, time) { return rule.rates }
-    normal
-}
-
 priv fn cap_rate(queue: u64, job: u64) -> u64 {
     if queue == 0 { return job }
     if job == 0 { return queue }
@@ -154,23 +149,40 @@ priv fn minutes_to_transition(rule: SpeedSchedule, time: WeekMinute) -> i64 {
     next.to_i64()
 }
 
-priv fn record_alternate(record: ScheduleRecord, utc_ns: i64) -> bool {
+@derive(Copy)
+priv struct SpeedPolicy {
+    rule: SpeedSchedule
+    issued_ns: Option<i64> = .None
+    until_minute: i64 = 0
+}
+
+// Compute the UTC transition once per saved record, outside the block loop.
+priv fn speed_policy(record: ScheduleRecord) -> SpeedPolicy {
     let rule = record_rule(record)
-    let active = schedule_active(rule, week_minute(utc_ns))
-    if record.override_ns is .Some(issued) && utc_ns >= issued {
-        // Work in whole minutes so both extremes of i64 timestamps are safe.
-        if unix_minute(utc_ns) - unix_minute(issued) < minutes_to_transition(rule, week_minute(issued)) {
-            return !active
-        }
+    let policy = SpeedPolicy { rule, issued_ns: record.override_ns }
+    if record.override_ns is .Some(issued) {
+        // Minute arithmetic stays in range at either end of the i64 nanosecond clock.
+        policy.until_minute = unix_minute(issued) + minutes_to_transition(rule, week_minute(issued))
     }
-    active
+    policy
+}
+
+priv fn read_speed_policy(root: str) -> Option<SpeedPolicy> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if schedule_record(root)? is .Some(record) { return .Some(speed_policy(record)) }
+    .None
+}
+
+priv fn alternate_rates(policy: Option<SpeedPolicy>, utc_ns: i64) -> Option<JobRates> {
+    let .Some(saved) = policy else { return .None }
+    let active = schedule_active(saved.rule, week_minute(utc_ns))
+    if saved.issued_ns is .Some(issued) && utc_ns >= issued && unix_minute(utc_ns) < saved.until_minute {
+        active = !active
+    }
+    if active { .Some(saved.rule.rates) } else { .None }
 }
 
 pub fn queue_alternate_rates(root: str, utc_ns: i64) -> Option<JobRates> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    if schedule_record(root)? is .Some(record) && record_alternate(record, utc_ns) {
-        return .Some(record.rates)
-    }
-    .None
+    alternate_rates(read_speed_policy(root)?, utc_ns)
 }
 
 // A missing selection toggles from the effective mode while holding the command lock.
@@ -183,7 +195,7 @@ pub fn set_queue_speed_mode(root: str, alternate: Option<bool>, utc_ns: i64, aud
         audit()?
         return
     }
-    let current = record_alternate(record, utc_ns)
+    let current = alternate_rates(.Some(speed_policy(record)), utc_ns).is_some()
     let selected = alternate ?? !current
     audit()?
     let rule = record_rule(record)
