@@ -20,4 +20,6 @@ Build `bt` and `interop` with Blood 0.0.22. Run `interop tracked-seed BT NEW_DIR
 
 To run the daemon as the receiving client, use `interop tracked-queue BT ARTERYD NEW_DIRECTORY` with absolute paths to both executables. These six additional runs passed on the same platforms. The fixture compares each 540,013-byte payload, checks the saved started, completed and stopped counts, and verifies that a public query omits a private download. A loopback trap listener checks that a magnet using an already queued private wire identifier produces no peer connection.
 
+The same command then checks the handoff to a daemon seed. Run `interop tracked-handoff BT ARTERYD NEW_DIRECTORY public` or replace `public` with `private` to isolate either handoff. Use a fresh directory for each invocation. These modes run the same authorization, upload and recovery assertions as the full fixture. On failure, diagnostics identify the stage and any expected announce counters without printing the tracker URL or the peer identity.
+
 See [private uploads to qBittorrent and Transmission](../INTEROPERABILITY.md#private-transfers-with-independent-clients) for independent client results with a loopback UDP tracker.
