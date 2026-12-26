@@ -1,0 +1,141 @@
+namespace artery
+
+// The prepared record survives the rename. Only the separate receipt can
+// authorize reads, and neither record on its own authorizes a legacy open.
+@derive(std.Json)
+priv struct PayloadLocation {
+    version: u64
+    id: str
+    revision: u64
+    target: str
+    dev: u64
+    source: u64
+    destination: u64
+    inode: u64
+    length: u64
+    modified: i64
+}
+
+@derive(std.Json)
+priv struct PayloadReceipt {
+    journal: str
+    changed: i64
+}
+
+priv struct PayloadMove {
+    location: PayloadLocation
+    receipt: Option<PayloadReceipt>
+}
+
+priv fn relocation_target(target: str) -> bool {
+    if !target.starts_with("/") || target.len() > 1024 { return false }
+    let parts = target.split("/")
+    if parts.len() < 3 || parts.len() > 65 { return false }
+    for i in 1..parts.len() {
+        if !safe_component(parts[i]) { return false }
+    }
+    true
+}
+
+priv fn movable_image(t: Torrent) -> bool {
+    if t.restricted || t.length == 0 { return false }
+    if t.files.is_empty() { return true }
+    t.files.len() == 1 && !t.files[0].padding && t.files[0].offset == 0 && t.files[0].length == t.length
+}
+
+priv fn location_directory(stamp: std.sys.Stat, dev: u64, inode: u64) -> bool {
+    stamp.kind is .Dir && stamp.dev == dev && stamp.inode == inode && stamp.inode_hi == 0 && stamp.mode & 511 == 448
+}
+
+priv fn location_file(entry: PayloadLocation, stamp: std.sys.Stat) -> bool {
+    stamp.kind is .File && stamp.nlink == 1 && stamp.dev == entry.dev && stamp.inode == entry.inode &&
+        stamp.inode_hi == 0 && stamp.len == entry.length && stamp.modified.ns == entry.modified && stamp.mode & 18 == 0
+}
+
+priv fn decode_location(text: str, id: str) -> PayloadLocation fails { Invalid } {
+    let entry = std.json.decode<PayloadLocation>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if entry.version != 1 || entry.id != id || !valid_id(id) || entry.revision == 0 ||
+        !relocation_target(entry.target) || entry.source == 0 || entry.destination == 0 ||
+        entry.source == entry.destination || entry.inode == 0 || entry.length == 0 || entry.length > 6710886400000 ||
+        std.json.encode(entry) != text { fail Invalid {} }
+    entry
+}
+
+priv fn decode_payload_receipt(text: str, journal: str) -> PayloadReceipt fails { Invalid } {
+    let receipt = std.json.decode<PayloadReceipt>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if receipt.journal != std.enc.hex_str(std.crypto.sha256(journal)) || std.json.encode(receipt) != text { fail Invalid {} }
+    receipt
+}
+
+priv fn relocation_record(path: str, stamp: std.sys.Stat, limit: u64) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if !(stamp.kind is .File) || stamp.nlink != 1 || stamp.mode & 63 != 0 || stamp.len > limit { fail Invalid {} }
+    let text = read_record(path, limit)?
+    if std.sys.Fs.lstat(path)? != stamp { fail Invalid {} }
+    text
+}
+
+priv fn payload_move(path: str) -> Option<PayloadMove> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let journal = std.path.join(path, "payload-location.json")
+    let marker = std.path.join(path, "payload-moved")
+    let record = adoption_stat(journal)?
+    let committed = adoption_stat(marker)?
+    let .Some(stamp) = record else {
+        if committed.is_some() { fail Invalid {} }
+        return .None
+    }
+    if !std.os.linux() || !std.sys.allows_native_watch() { fail Invalid {} }
+    let text = relocation_record(journal, stamp, 4096)?
+    let location = decode_location(text, std.path.file_name(path) ?? "")?
+    if !location_directory(std.sys.Fs.lstat(path)?, location.dev, location.source) { fail Invalid {} }
+    let receipt: Option<PayloadReceipt> = if committed is .Some(seal) {
+        .Some(decode_payload_receipt(relocation_record(marker, seal, 256)?, text)?)
+    } else { .None }
+    .Some(PayloadMove { location: move location, receipt: move receipt })
+}
+
+priv fn moved_file_stamp(path: str, state: PayloadMove) -> std.sys.Stat needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let .Some(receipt) = state.receipt else { fail Invalid {} }
+    if adoption_stat(std.path.join(path, "payload"))?.is_some() { fail Invalid {} }
+    // Stamp-only consumers never open the image. Check each ancestor before
+    // consulting the next component, including for piece-map display.
+    let parts = state.location.target.split("/")
+    let parent = "/"
+    for i in 1..(parts.len() - 1) {
+        parent = std.path.join(parent, parts[i])
+        let dir = std.sys.Fs.lstat(parent)?
+        if !(dir.kind is .Dir) { fail Invalid {} }
+        if i == parts.len() - 2 && !location_directory(dir, state.location.dev, state.location.destination) { fail Invalid {} }
+    }
+    let stamp = std.sys.Fs.lstat(state.location.target)?
+    if !location_file(state.location, stamp) || receipt.changed != stamp.changed.ns { fail Invalid {} }
+    stamp
+}
+
+priv fn queue_payload_stamp(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if payload_move(path)? is .Some(state) { return moved_file_stamp(path, state)? }
+    std.sys.Fs.lstat(std.path.join(path, "payload"))?
+}
+
+priv fn open_moved_payload(path: str, t: Torrent, state: PayloadMove) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if !movable_image(t) || state.location.id != identifier(t) || state.location.length != t.length { fail Invalid {} }
+    let stamp = moved_file_stamp(path, state)?
+    let parent = std.path.parent(state.location.target) ?? ""
+    let leaf = std.path.file_name(state.location.target) ?? ""
+    try {
+        let base = std.os.DirFd.open_dir_nofollow("/")?
+        defer std.os.DirFd.close_quiet(move base)
+        let dir = descend_export_dir(base, parent.split("/"), 0, .None)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let dest = std.sys.stat_meta(private_export_dir(dir)?)
+        if !location_directory(dest, state.location.dev, state.location.destination) { fail Invalid {} }
+        let file = open_export_source(dir, leaf)?
+        errdefer std.os.close_quiet(move file)
+        if std.sys.Fs.stat_fd(file)? != stamp || !resume_owner(file) { fail Invalid {} }
+        move file
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
+}
+
+priv fn open_seed_payload(path: str, t: Torrent) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if payload_move(path)? is .Some(state) { return open_moved_payload(path, t, state)? }
+    std.sys.Fs.open(std.path.join(path, "payload"), .ReadNonBlockNoFollow)?
+}
