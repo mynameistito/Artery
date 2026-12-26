@@ -80,3 +80,20 @@ The shared ssh.gift guest ran Debian 13 x86-64 on KVM with an AMD EPYC
 qBittorrent-nox 5.1.4 with libtorrent 2.0.12. The IPv4 results apply to
 this setting. The reason earlier receivers did not connect remains
 unconfirmed. These timings describe loopback trials only.
+
+### IPv4 default-profile gap
+
+The repository's pinned qBittorrent source defaults
+`MultiConnectionsPerIp` to false and passes it to libtorrent. The pinned
+libtorrent peer list uses address-only matching at that setting. Its
+peer update code also protects an existing connectable port from a DHT
+update until the existing candidate has failed enough times. That
+distinction leaves the cause of the earlier seed-first, no-SYN capture
+unconfirmed. The source revisions are in the [reference manifest](../UPSTREAM.md).
+
+The [source-address decision](../adr/0135-ipv4-dht-default-profile.md)
+records why a TCP relay on `127.0.0.2` alone cannot make the current
+Artery node advertise a second IPv4 address. Source translation on the
+UDP side would alter the endpoint Artery records for the receiver.
+Verified IPv4 reception with the default setting and distinct loopback
+addresses remains open.
