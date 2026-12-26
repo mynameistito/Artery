@@ -1,0 +1,52 @@
+namespace artery
+
+priv layer StopDuringPacing(schedule: std.sync.Mutex<Scheduler>): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(delay: std.time.Duration) {
+        schedule.with { mut s => s.stopping = true }
+        std.sys.Clock.sleep(delay)
+    }
+    ..
+}
+
+priv fn stop_paced_block(schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, policy: SharePolicy) needs { std.sys.Clock, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    provide { StopDuringPacing(schedule) } {
+        provide { ChokePacing(start, schedule) } { pace_upload(budget, policy, 16384)? }
+    }
+}
+
+test "adaptive pacing observes scheduler shutdown and releases unused credit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("adaptive-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+        let path = folder(root, id)?
+        let revision = job_at(path)?.revision
+        let policy = SharePolicy {
+            root: root.clone(), path: path.clone(), revision, limit: 32768, maximum: 32768
+        }
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}] })
+        defer { let _ = std.sync.Mutex.into_inner(move budget) }
+        let ticket = UploadTicket {}
+        assert reserve_upload(budget, policy, mut ticket, 16384)?
+        assert ticket.reserved >= 16384
+        provide { std.sys.Clock.Test } {
+            let start = std.sys.Clock.now()
+            let cancelled = try {
+                stop_paced_block(schedule, budget, policy)?
+                false
+            } catch { Invalid {} => true, _ => ? }
+            assert cancelled && std.sys.Clock.now() - start == 100000000
+        }
+        assert schedule.with({ s => s.stopping })
+        assert !std.sys.Fs.exists(std.path.join(root, "stop"))?
+        assert budget.with({ pool => pool.pending.is_empty() })
+        finish_upload(budget, path, ticket)
+        let (sent, charged) = upload_counters(path)?
+        assert sent == 0 && charged == 0
+    }
+}
