@@ -1,5 +1,20 @@
 # Linux x86-64 desktop verification
 
+## Debian 13 disposable guest on 26 December 2026 UTC
+
+The [isolated guest](ssh-gift.md) verified tree
+`39c3bff625c89f38022a30ce4ae2c2eac3f3592f` before the keyboard and
+file-list corrections landed in `2f0acaa`. Xvfb ran at 1920 × 1200
+and 96 DPI with TCP disabled. wgpu-native 29.0.1.1 used Mesa software
+Vulkan through llvmpipe (LLVM 19.1.7, 256 bits). The offscreen frame
+checks, transfer measurements and all four [accessibility scale
+checks](../desktop.md#scaled-transfer-accessibility) passed, including file
+priorities. A native X11 window opened at 1120 × 780, resized to 760 × 580
+and closed cleanly. This run did not exercise physical displays, AT-SPI
+or hardware rendering.
+
+## Earlier Ubuntu run
+
 Artery at `f7eee21fc637e030ec21ec47c147face4e0db0c7` opened an X11 window under Ubuntu 26.04.1 LTS on WSL2 (`6.18.58.1-microsoft-standard-WSL2`). The build used Blood 0.0.22 (`#22a8a91f`, store `#97d9c993`), Clang 21.1.8 and the locked `ui` package at `0d07ddcf89721ce27cff19f8a346029fc0f28937`. wgpu-native v29.0.1.1 presented frames through Mesa 26.0.8 Lavapipe. The Vulkan loader selected `llvmpipe (LLVM 21.1.8, 256 bits)`.
 
 ## Build

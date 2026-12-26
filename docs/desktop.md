@@ -129,6 +129,8 @@ env -u WAYLAND_DISPLAY HOME="$run/home" XDG_CONFIG_HOME="$run/config" \
     "$run/bin/frames" --accessibility
 ```
 
+On 26 December 2026 UTC, all four effective scales passed on Windows x64 at `97786e6` and on a [Debian 13 X11 guest](compatibility/linux-ui.md) using the corresponding file-priority changes. The Windows and Linux checks also exercised keyboard navigation and the compact layout.
+
 The original 100%, 150% and 200% configurations passed under Ubuntu x86-64 on WSL2 with Mesa Lavapipe and Blood 0.0.22 (`#22a8a91f`, store `#97d9c993`). Xvfb was set to 96 DPI throughout. At [the pinned UI revision](UPSTREAM.md), `pkg/ui/linux/x11_linux.c` initializes X11 backing scale to 1×. The headless branch in `pkg/ui/linux/shell_linux.c` chooses 1× or 2× backing, and `blood_ui_set_ui_scale` clamps independent window zoom to 75%–160%. The checker changes those headless settings without changing desktop DPI. The Linux host compiles with `UI_LINUX_A11Y_ENABLED=0` and omits `CAP_A11Y`, so this run has no Linux AT-SPI tree to query. Windows uses `WM_GETOBJECT` for windowed UI Automation in `pkg/ui/win/shell_win.c`; its headless surface has no HWND. Windows UI Automation at multiple DPI settings and screen-reader narration remain unverified.
 
 For a complete desktop-to-runner restart test, pass the absolute frame checker path to `interop routed-magnet BT NEW_DIRECTORY 4|6 FRAMES`. Use a fresh directory for each address family. Windows 11 x64 and Ubuntu x64 under WSL2 (Xvfb with software Vulkan) both admitted a hybrid magnet through the native form, stopped during a silent lookup, and [recovered data from a different seed](protocol/dht.md#persistent-queue-jobs). Each copy matched all 870,015 bytes.
