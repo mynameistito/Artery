@@ -44,6 +44,15 @@ checks for daemon shutdown between passes and during its sleep.
 the next pass. Both commands preserve receipts and existing jobs. New and
 older subscriptions default to active. `list` includes the `paused` flag.
 
+`bt feeds ./queue filter releases 'stable' --exclude-title 'preview'`
+replaces both title filters on the named subscription. Omit
+`--exclude-title` or pass an empty exclusion value to clear the existing
+exclusion. An empty include value matches every title before exclusion.
+The command runs offline and preserves the pause state, exact approved URLs,
+peers, labels, receipts and existing queue jobs. It fails for unknown names,
+invalid arguments or a busy feed lock. The next poll or preview applies the
+new filters and still deduplicates releases against saved receipts.
+
 `bt feeds ./queue preview releases` checks one named subscription under the
 feed lock. A successful preview returns JSON with `paused` and `enclosures`.
 For example, `{"paused":false,"enclosures":[0]}` selects the first approved
@@ -139,8 +148,10 @@ local NTFS volume. The runner expects IPv4 loopback on interface index 1.
 .\interop.exe feed-controls .\bt.exe .\arteryd.exe .\interop.exe .\feed-controls-run --check-trailing
 ```
 
-For each format the runner checks the paused and active sequences below, verifies
-that the eligible receipt survives pause and resume, and compares the daemon
+For each format the runner checks the paused and active sequences below. It
+replaces and clears filters while the quiet listener watches for connections.
+After a poll adds a job, it edits the filters again and verifies that the
+receipt and job files survive. It compares the daemon
 download byte for byte with the 540,013-byte synthetic seed. The optional
 `--check-trailing` repeats the active RSS sequence in a fresh queue and requires
 the listener to reject an extra connection. The run directory retains logs and
