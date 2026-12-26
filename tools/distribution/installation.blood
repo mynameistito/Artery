@@ -1,0 +1,105 @@
+namespace distribution
+
+priv fn install_component(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains("\x00") { return false }
+    if !std.os.windows() { return true }
+    if name.ends_with(".") || name.ends_with(" ") { return false }
+    for index in 0..name.len() {
+        let byte = name.byte(index)
+        if byte < 32 || byte == 34 || byte == 42 || byte == 58 || byte == 60 ||
+            byte == 62 || byte == 63 || byte == 124 { return false }
+    }
+    let stem = std.text.ascii_lower_str(name.split(".")[0].trim())
+    let devices: Vec<str> = ["con", "prn", "aux", "nul", "conin$", "conout$"]
+    if devices.contains(stem) { return false }
+    for digit in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"] {
+        if stem == "com$digit" || stem == "lpt$digit" { return false }
+    }
+    true
+}
+
+// Keep each prefix intact for lstat so a link cannot disappear through normalization.
+pub fn install_prefixes(path: str) -> Vec<str> fails { Invalid } {
+    if path.len() > 1024 { fail Invalid { subject: path.clone() } }
+    let normalized = if std.os.windows() { path.replace("\\", "/") } else { path.clone() }
+    let start = if std.os.windows() {
+        if normalized.len() < 3 || normalized.byte(1) != 58 || normalized.byte(2) != 47 {
+            fail Invalid { subject: path.clone() }
+        }
+        let drive = std.text.ascii_lower(normalized.byte(0))
+        if drive < 97 || drive > 122 { fail Invalid { subject: path.clone() } }
+        3
+    } else {
+        if !normalized.starts_with("/") { fail Invalid { subject: path.clone() } }
+        1
+    }
+    let tail = normalized[start..normalized.len()].clone()
+    let parts = tail.split("/")
+    if parts.len() > 64 { fail Invalid { subject: path.clone() } }
+    let prefix = normalized[0..start].clone()
+    let prefixes: Vec<str> = [prefix.clone()]
+    for part in parts {
+        if !install_component(part) { fail Invalid { subject: path.clone() } }
+        if !prefix.ends_with("/") { prefix.push("/") }
+        prefix.push(part)
+        prefixes.push(prefix.clone())
+    }
+    prefixes
+}
+
+priv fn install_directory_id(path: str) -> std.sys.FileId
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path)?
+    if !(stat.kind is .Dir) { fail Invalid { subject: path.clone() } }
+    let .Some(id) = stat.file_id() else { fail Invalid { subject: path.clone() } }
+    id
+}
+
+pub fn install_directory_ids(prefixes: [str]) -> Vec<std.sys.FileId>
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let ids: Vec<std.sys.FileId> = []
+    for prefix in prefixes { ids.push(install_directory_id(prefix)?) }
+    ids
+}
+
+pub fn copy_install_files(dest: str, files: Vec<File>)
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dest, 448)?
+    let installed = install_directory_id(dest)?
+    let names: Vec<str> = []
+    for file in files {
+        names.push(file.name.clone())
+        if install_directory_id(dest)? != installed { fail Invalid { subject: dest.clone() } }
+        write_file(std.path.join(dest, file.name), file.data, file.mode)?
+    }
+    check_entries(dest, names)?
+    for file in files {
+        let path = std.path.join(dest, file.name)
+        match_file(path, file.data)?
+        if std.os.target() is .Linux && std.sys.Fs.lstat(path)?.mode.to_u32() & 4095 != file.mode {
+            fail Invalid { subject: path }
+        }
+    }
+    if install_directory_id(dest)? != installed { fail Invalid { subject: dest.clone() } }
+}
+
+pub fn install_package(build: Build, source: str, dest: str)
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError, tar.Error } {
+    if !((build.target is .Windows && std.os.target() is .Windows) ||
+        (build.target is .Linux && std.os.target() is .Linux)) {
+        fail Invalid { subject: "install target must match the host operating system" }
+    }
+    let source_paths = install_prefixes(source)?
+    let dest_paths = install_prefixes(dest)?
+    let source_ids = install_directory_ids(source_paths)?
+    let dest_parents = dest_paths.view_of()[0..dest_paths.len() - 1]
+    let dest_ids = install_directory_ids(dest_parents)?
+    if dest_ids.contains(source_ids[source_ids.len() - 1]) { fail Invalid { subject: dest.clone() } }
+    let root = source_paths[source_paths.len() - 1]
+    let files = verified_package_files(build, root)?
+    if install_directory_ids(source_paths)? != source_ids || install_directory_ids(dest_parents)? != dest_ids {
+        fail Invalid { subject: "install paths changed during verification" }
+    }
+    copy_install_files(dest_paths[dest_paths.len() - 1], files)?
+    if install_directory_ids(dest_parents)? != dest_ids { fail Invalid { subject: dest.clone() } }
+}

@@ -5,8 +5,8 @@ package contains `Artery.exe`, `bt.exe`, `arteryd.exe`, `management.exe`, `arter
 the app-local Visual C++ runtime.
 The Linux x64 headless package contains `bt`, `arteryd`, `management` and `artery-migrate`.
 The [offline importer](../tools/migrate/README.md) is the only binary that uses Blood’s SQLite reader.
-Extract the archive in a private directory and run the executables directly.
-No installation or service registration is required. Windows desktop rendering
+Use the portable install command below or extract the verified archive in a
+private directory. Run the executables directly. Windows desktop rendering
 uses the system Direct3D 12 and DirectWrite stack. Linux uses the build host's
 glibc ABI. The CI baseline is Ubuntu 24.04.
 
@@ -114,6 +114,30 @@ paths, clock time and run IDs are
 excluded from generated metadata. Linker, SDK, sysroot or compiler changes can
 change executable bytes. A match establishes byte integrity against the inputs.
 An unsigned package has no authenticated publisher.
+
+## Install a portable test package
+
+Run this on the package's target operating system. Use the same expected target,
+revision and builder from your independent build record. Pass absolute paths
+to the complete package output and a fresh directory with an existing parent.
+Use a private local filesystem and keep both paths and their ancestors under
+your exclusive control throughout the command. On Windows, use drive-letter
+paths and a parent with an account-private ACL for the new files to inherit.
+
+```powershell
+$install = Join-Path $root portable
+& $pack install --controlled-test $target $revision $builder $out $install
+```
+
+The command verifies the archive, sidecar and stage together, then copies the
+verified stage files, notices, checksums and inventory. It checks the installed
+bytes and Linux file modes before returning success. Existing destinations,
+linked inputs, overlapping paths and unexpected files are refused. Installation
+creates the destination exclusively and publishes files into it one at a time.
+If it fails after creation, treat the directory as incomplete and use a fresh
+destination on retry. Keep concurrent writers away from the package and
+destination. Run the executables directly when needed. The command makes no
+PATH, profile or service changes.
 
 ## Software inventory
 
