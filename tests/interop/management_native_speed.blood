@@ -1,0 +1,177 @@
+namespace interop
+
+priv fn native_speed_cli(bt: str, root: str, action: str, expected: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let args: Vec<str> = ["--queue", root.clone(), "--json", "config", "speed-mode"]
+    if !action.is_empty() { args.push(action.clone()) }
+    let reply = storage_command(bt, move args)?
+    try {
+        if std.json.Cursor.new(reply).field("speedMode")?.as_str()? != expected { fail artery.Invalid {} }
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn native_speed_rpc(bt: str, port: u16, path: str, op: str, params: str, alternate: Option<bool>, secret: str, wrong: str)
+    needs { std.sys.Process } fails { artery.Invalid, std.sys.IoError } {
+    let cmd = std.sys.command(bt)
+    cmd.args = ["rpc", "$port", path.clone(), op.clone(), params.clone()]
+    std.sys.timeout(mut cmd, 10000000000)
+    let reply = std.sys.Process.run_status(cmd)?
+    if reply.stdout.contains(secret) || reply.stderr.contains(secret) || reply.stdout.contains(wrong) || reply.stderr.contains(wrong) {
+        fail artery.Invalid {}
+    }
+    if alternate is .Some(expected) {
+        if !(reply.status is .Code { code: 0 }) { fail artery.Invalid {} }
+        try {
+            let view = std.json.Cursor.new(reply.stdout)
+            if view.field("result")?.field("alternate")?.as_bool()? != expected { fail artery.Invalid {} }
+        } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+    } else {
+        if !(reply.status is .Code { code: 3 }) { fail artery.Invalid {} }
+        try {
+            if std.json.Cursor.new(reply.stdout).field("error")?.field("code")?.as_i64()? != -32602 { fail artery.Invalid {} }
+        } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+    }
+}
+
+priv fn native_speed_mcp_reply(reply: str, allowed: bool, before: bool) fails { artery.Invalid, std.json.Bad } {
+    let seen = 0u64
+    for line in reply.split("\n") {
+        if line.trim().is_empty() { continue }
+        let view = std.json.Cursor.new(line)
+        seen += 1
+        if view.field("jsonrpc")?.as_str()? != "2.0" || view.field("id")?.as_u64()? != seen { fail artery.Invalid {} }
+        if seen == 3 && !allowed {
+            if view.field("error")?.field("code")?.as_i64()? != -32602 || view.get_field("result")?.is_some() { fail artery.Invalid {} }
+            continue
+        }
+        if view.get_field("error")?.is_some() { fail artery.Invalid {} }
+        let result = view.field("result")?
+        match seen {
+            1 => if result.field("protocolVersion")?.as_str()? != "2025-06-18" { fail artery.Invalid {} }
+            2 => {
+                let tools = result.field("tools")?
+                let readers = 0u64
+                let writers = 0u64
+                while tools.next_elem()? is .Some(tool) {
+                    match tool.field("name")?.as_str()? {
+                        "speed_mode" => readers += 1
+                        "set_speed_mode" => {
+                            let schema = tool.field("inputSchema")?
+                            if schema.field("properties")?.field("alternate")?.field("type")?.as_str()? != "boolean"
+                                || schema.field("required")?.index(0)?.as_str()? != "alternate" { fail artery.Invalid {} }
+                            writers += 1
+                        }
+                        _ => {}
+                    }
+                }
+                if readers != 1 || writers != (if allowed { 1u64 } else { 0u64 }) { fail artery.Invalid {} }
+            }
+            3 | 4 => {
+                let content = result.field("content")?.index(0)?
+                let text = content.field("text")?.as_str()?
+                let expected = if allowed { !before } else { before }
+                if content.field("type")?.as_str()? != "text" || std.json.Cursor.new(text).field("alternate")?.as_bool()? != expected {
+                    fail artery.Invalid {}
+                }
+            }
+            _ => fail artery.Invalid {}
+        }
+    }
+    if seen != 4 { fail artery.Invalid {} }
+}
+
+priv fn native_speed_mcp(program: str, move args: Vec<str>, log: str, key: str, allowed: bool, before: bool)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .File { path: log.clone() }, stderr: .Inherit,
+        own_group: true, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move child)
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"set_speed_mode\",\"arguments\":{\"alternate\":${!before}}}}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"speed_mode\"}}\n")?
+    child.close_stdin()
+    if !(child.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let reply = private_read_text(log)?
+    if reply.contains(key) { fail artery.Invalid {} }
+    native_speed_mcp_reply(reply, allowed, before) catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn management_native_speed(bt: str, daemon: str, program: str, dir: str, key: str, key_path: str, wrong_key: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare isolated queue and check local CLI"
+    errdefer { std.sys.Stdio.eprintln("Native speed mode failed during $stage") }
+    let fixture = std.path.join(dir, "native-speed")
+    std.sys.Fs.create_dir_mode(fixture, 448)?
+    let root = std.path.join(fixture, "jobs")
+    let audit = std.path.join(root, "audit")
+    artery.queue_init(root)?
+    prepare_speed_mode(root)?
+    let bad_path = std.path.join(fixture, "wrong.artery-key")
+    let _ = storage_command(bt, ["keygen", bad_path.clone()])?
+    let bad_secret = private_read_text(bad_path)?
+    native_speed_cli(bt, root, "", "normal")?
+    native_speed_cli(bt, root, "alternate", "alternate")?
+    native_speed_cli(bt, root, "", "alternate")?
+    native_speed_cli(bt, root, "toggle", "normal")?
+    if std.sys.Fs.exists(audit)? { fail artery.Invalid {} }
+
+    for control in [true, false] {
+        stage = if control { "start control daemon" } else { "restart daemon read-only" }
+        let port = storage_port()?
+        let args: Vec<str> = ["queue", root.clone(), "1", "--api", "$port", key_path.clone(), "--compat"]
+        if control { args.push("--control") }
+        let worker = storage_child(daemon, move args, std.path.join(fixture, "daemon-$control.log"))?
+        defer std.sys.IoChild.abort(move worker)
+        private_wait_listener(port)?
+        let remote: Vec<str> = ["mcp", "--connect", "$port", key_path.clone()]
+        let granted = remote.clone()
+        granted.push("--allow")
+        granted.push("set_speed_mode")
+        native_speed_rpc(bt, port, key_path, "speed_mode", "{}", .Some(!control), key, bad_secret)?
+        verify_speed_mode(port, key, !control)?
+        if control {
+            stage = "authenticate RPC reads and writes"
+            private_rejected(bt, ["rpc", "$port", bad_path.clone(), "speed_mode"], key, bad_secret)?
+            private_rejected(bt, ["rpc", "$port", bad_path.clone(), "set_speed_mode", r#"{"alternate":true}"#], key, bad_secret)?
+            let _ = compat_exchange(port, wrong_key, "speedLimitsMode", "", 401, "transfer")?
+            native_speed_rpc(bt, port, key_path, "set_speed_mode", r#"{"alternate":1}"#, .None, key, bad_secret)?
+            if std.sys.Fs.exists(audit)? { fail artery.Invalid {} }
+            native_speed_rpc(bt, port, key_path, "set_speed_mode", r#"{"alternate":true}"#, .Some(true), key, bad_secret)?
+            verify_speed_mode(port, key, true)?
+            stage = "check stdio MCP defaults and grants"
+            native_speed_mcp(program, ["mcp", root.clone()], "$fixture/local-default.log", key, false, true)?
+            native_speed_mcp(program, move remote, "$fixture/remote-default.log", key, false, true)?
+            if std.sys.Fs.list(audit)?.len() != 1 { fail artery.Invalid {} }
+            native_speed_mcp(program, ["mcp", root.clone(), "--allow", "set_speed_mode"], "$fixture/local-granted.log", key, true, true)?
+            verify_speed_mode(port, key, false)?
+            native_speed_mcp(program, move granted, "$fixture/remote-granted.log", key, true, false)?
+            verify_speed_mode(port, key, true)?
+        } else {
+            stage = "check read-only RPC and stdio MCP"
+            native_speed_rpc(bt, port, key_path, "set_speed_mode", r#"{"alternate":false}"#, .None, key, bad_secret)?
+            private_rejected(program, move granted, key, bad_secret)?
+            native_speed_mcp(program, move remote, "$fixture/remote-readonly.log", key, false, true)?
+            native_speed_cli(bt, root, "", "alternate")?
+        }
+        native_speed_rpc(bt, port, key_path, "speed_mode", "{}", .Some(true), key, bad_secret)?
+        verify_speed_mode(port, key, true)?
+        stage = "stop daemon and check audit"
+        private_stop(mut worker, root)?
+        let entries = std.sys.Fs.list(audit)?
+        if entries.len() != 3 { fail artery.Invalid {} }
+        for entry in entries {
+            let record = private_read_text(std.path.join(audit, entry.name))?
+            if record.contains(key) || record.contains(wrong_key) || record.contains(bad_secret) { fail artery.Invalid {} }
+            try {
+                let view = std.json.Cursor.new(record)
+                if view.field("request")?.as_str()? != "set_speed_mode" || view.field("id")?.as_str()? != "queue"
+                    || view.field("timestampNs")?.as_u64()? == 0 { fail artery.Invalid {} }
+            } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+        }
+    }
+    std.sys.Stdio.write_out("CLI, RPC, MCP and WebUI agreed on the saved speed mode across daemon restart. Three authorized writes were audited.\n")?
+}
