@@ -93,6 +93,8 @@ Re-register an older task from the new definition to enable child recovery. On W
 
 ## Compatibility and scripting
 
+`bt queue ROOT rename ID "Display name"` sets the local display name of a queued public transfer. Use the full lowercase job ID. Names must be 1–255 UTF-8 bytes. Leading or trailing whitespace, controls, line separators and invisible formatting characters are refused. A successful rename is silent, like `label`. Read the updated `name` field from `bt queue ROOT status ID` or `bt queue ROOT list`, both of which return JSON. Payload paths and metainfo retain their original names.
+
 `bt queue ROOT OP ...` keeps the positional queue path and existing output formats, including bare IDs from `add` and JSON from `list`, `status` and `stats`. `bt rpc PORT KEYFILE METHOD [PARAMS_JSON]` and `bt rpc PORT KEYFILE follow [CURSOR]` retain loopback HTTP and the daemon's permission checks. Use the key file path as the argument. See [Management API](API.md) for listener setup, key handling and mutation grants. `bt daemon start|stop SESSION.json` keeps its standalone seed-session behavior, and the standalone `recheck TORRENT FILE` and `resume TORRENT NEW_IMAGE PEERS OLD_IMAGE` forms still work.
 
 Run `bt --help` or `bt help config` for built-in usage. `bt complete [bt|help|config|daemon|queue [PREFIX]]` prints static candidates one per line. `bt complete daemon st --json` returns the corresponding JSON array. Completion reads no queue state and emits no job values or shell code.
