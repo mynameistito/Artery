@@ -1,0 +1,79 @@
+namespace artery
+
+test "completion and piece views require a committed payload location" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !std.os.linux() || !completion_supported() { return }
+        let temp = std.r#test.TempDir.with_prefix("moved-views")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let output = temp.join("output")?
+        let destination = temp.join("destination")?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        std.sys.Fs.create_dir_mode(destination, 448)?
+        queue_init(root)?
+        let id = complete_fixture(root, temp.join("src")?, temp.join("meta")?, "verified bytes")?
+        tick_with_completion(root)?
+        let row = status(root, id)?
+        assert row.phase == "complete"
+        let path = folder(root, id)?
+        let job = job_at(path)?
+        let payload = std.path.join(path, "payload")
+        let target = std.path.join(destination, "moved.bin")
+        let before = std.sys.Fs.lstat(payload)?
+        let journal_path = std.path.join(path, "payload-location.json")
+        let receipt_path = std.path.join(path, "payload-moved")
+        let journal = std.json.encode(PayloadLocation {
+            version: 1, id: id.clone(), revision: job.revision, target: target.clone(), dev: before.dev,
+            source: std.sys.Fs.lstat(path)?.inode, destination: std.sys.Fs.lstat(destination)?.inode,
+            inode: before.inode, length: before.len, modified: before.modified.ns,
+        })
+        write_move_record(journal_path, journal)?
+        set_queue_completion(root, output)?
+        let policy = queue_completion(root)?
+        let published = std.path.join(output, id)
+        let report = CompletionReport {
+            phase: "pending", revision: job.revision, destination: published.clone(),
+            device: policy.device, inode: policy.inode,
+        }
+        let prepared: Option<()> = try run_completion(root, path, job, policy, mut report)
+        assert prepared.is_none()
+        assert std.sys.Fs.list(output)?.is_empty()
+        assert piece_report(root, id, .States)?.is_empty()
+
+        // Model the durable outcome of relocation without depending on the queue command.
+        std.sys.Fs.rename(payload, target)?
+        let stamp = std.sys.Fs.lstat(target)?
+        let tag = verified_tag(id, stamp, row.pieces, row.verified, [])
+        std.sys.Fs.write_atomic(std.path.join(path, "verified-pieces"), tag)?
+        write_move_record(receipt_path, "{}")?
+        let damaged: Option<()> = try run_completion(root, path, job, policy, mut report)
+        assert damaged.is_none()
+        assert piece_report(root, id, .States)?.is_empty()
+        let receipt = PayloadReceipt { journal: std.enc.hex_str(std.crypto.sha256(journal)), changed: stamp.changed.ns }
+        std.sys.Fs.remove(receipt_path)?
+        write_move_record(receipt_path, std.json.encode(receipt))?
+        assert complete_view_current(root, row)
+        assert piece_report(root, id, .States)? == [2u8]
+        assert verified_piece_count(root, row)? == .Some(row.pieces)
+
+        run_completion(root, path, job, policy, mut report)?
+        assert report.phase == "exported"
+        std.sys.Fs.write_durable(std.path.join(path, "completion.json"), std.json.encode(report), .Stable)?
+        assert std.sys.Fs.read_text(std.path.join(published, "files/payload.bin"))? == "verified bytes"
+        std.sys.Fs.rename(target, std.path.join(destination, "original.bin"))?
+        std.sys.write_text(target, "verified bytes")?
+        assert !complete_view_current(root, row)
+        assert piece_report(root, id, .States)?.is_empty()
+        assert verify_completion(root, id)? == row.revision
+        let second_output = temp.join("second-output")?
+        std.sys.Fs.create_dir_mode(second_output, 448)?
+        set_queue_completion(root, second_output)?
+        let second_policy = queue_completion(root)?
+        report.destination = std.path.join(second_output, id)
+        report.device = second_policy.device
+        report.inode = second_policy.inode
+        let replaced: Option<()> = try run_completion(root, path, job, second_policy, mut report)
+        assert replaced.is_none()
+        assert std.sys.Fs.list(second_output)?.is_empty()
+    }
+}
