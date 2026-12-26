@@ -78,3 +78,27 @@ Verified on Windows 11 Pro x64 build 26300 with Blood 0.0.22, compiler
 with an empty payload while the lock stayed held. The two remaining daemons
 advanced to downloading after release, and both 32,768-byte reserved images
 matched the expected zero-filled bytes.
+
+## Cooperative locking on Linux
+
+Use the [Linux setup](storage.md) and the [lock requirements](../adr/0102-linux-reservation-lock.md)
+on a trusted local filesystem. For the process fixture, set `TMPDIR` to
+a fresh private directory on the target filesystem. Run the following
+commands inside a loopback-only namespace with the pinned toolchain.
+
+```sh
+blood test --timeout 30 -k 'cooperative reservation'
+blood build daemon.main --dev -o "$PWD/arteryd"
+blood build interop.reservation.main --dev -o "$PWD/reservation"
+./reservation "$PWD/arteryd"
+```
+
+At `805afdc`, [disposable Linux checks](../compatibility/ssh-gift.md)
+used Debian 13 x86-64 with kernel 6.12.96+deb13-amd64 on tmpfs and
+a separate User-Mode Linux 6.12.113 ext4 filesystem. Both runs observed
+all three queue daemons waiting on one lock. The stopped daemon left
+its payload empty while the lock was still held. Both remaining jobs
+reserved byte-checked payloads after release. The separate ext4
+[recovery trial](storage.md#linux-filesystem-checks-on-disposable-guests)
+in that batch timed out. Arm64 runtime coverage of this locking path
+remains open.

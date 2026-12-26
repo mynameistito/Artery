@@ -67,6 +67,18 @@ Run `interop queue-storage-rehash BT DAEMON NEW_DIRECTORY` on a tmpfs or another
 
 At `6704f69` the [disposable Linux run](../compatibility/ssh-gift.md) used an ext4 image in a loopback-only User-Mode Linux 6.12.113 guest. With `queue-storage-reserve` the first process stopped at 1,048,583 verified bytes. The fixture compared all 33,554,439 bytes after recovery and passed its fast restart, corrupted tag, full recheck and stale image checks. The guest used two Blood threads and 1,536 MiB of memory. This was a functional check on shared virtual hardware.
 
+### Linux filesystem checks on disposable guests
+
+At `805afdc` on Debian 13 x86-64, `queue-storage-rehash` on tmpfs
+recovered all 33,554,439 bytes after interruption at 1,048,583 bytes.
+The reserve-mode ext4 recovery run in User-Mode Linux timed out with
+the job retrying. A separate `queue-storage-reserve` run on tree
+`ba948601b720a8486853d39b542a102da7213408` passed on ext4 under
+User-Mode Linux 6.12.113. It recovered the same byte counts and passed
+the fast restart, full recheck, modified tag and stale image checks.
+These are separate fixture outcomes. The latter batch also contained
+the [adaptive upload timeouts](adaptive-choking.md#admission-across-jobs).
+
 ### Windows crash recovery
 
 Use `interop queue-storage-reserve BT DAEMON NEW_DIRECTORY` on local NTFS to run the independent-process recovery fixture with reservation enabled. It checks that the interrupted image reaches its full logical length, that the second seed supplies only missing pieces, and that the recovered bytes match. Run `blood test --timeout 30 -k "Windows NTFS reservation"` with a local NTFS temporary directory to check allocation size after close and reopen, preservation of a written prefix and zero reads through the unwritten range.
@@ -74,3 +86,32 @@ Use `interop queue-storage-reserve BT DAEMON NEW_DIRECTORY` on local NTFS to run
 On Windows 11 x64 build 26300 with Blood 0.0.22, the reserve run killed the daemon after 1,048,583 verified bytes. The replacement Artery seed sent 32,505,856 bytes and the recovered 33,554,439-byte image matched. In a separate admission run with no peer data, `fsutil file queryextents` reported 17 allocated 4,096-byte NTFS clusters after closing a 65,537-byte image. Its eight-byte prefix survived and the unwritten range read as zero. Sparse and compressed fixtures returned `storage-unsupported` while retaining their original contents and lengths. Windows volume exhaustion and power loss were not exercised.
 
 The same `interop queue-storage BT DAEMON NEW_DIRECTORY` fixture on Windows 11 x64 requires the CLI to refuse Linux-only fast resume and leave no key or checkpoint. It kills the daemon during a rate-limited download and checks that the second seed sends only the bytes still missing. With Blood 0.0.22 the Windows run retained 1,310,727 bytes, recovered in 3,383 ms and matched all 33,554,439 bytes. Rebuilding a deliberately malformed status by reading the payload took 61 ms. A same-length edit with the saved modification time restored invalidated exactly one 262,144-byte piece. This covers process termination and ordinary file corruption. Physical power loss remains untested.
+
+### Interrupted NTFS writes
+
+Run `interop queue-storage-interruption BT DAEMON NEW_DIRECTORY` on
+Windows x64 with a disposable local NTFS directory. A separate writer
+creates the synthetic image and keeps its writable handle while the
+fixture moves the image into the queue. After the first successful
+check, the writer damages one interior piece without changing file size.
+The fixture terminates the writer before it closes the handle, restores
+the original modification time on the same file and verifies the damage
+before starting a fresh daemon.
+
+At `6ffd6e5` on Windows 11 x64 with Blood 0.0.22, both interruptions
+(immediately after the write and after a successful stable flush)
+retained 524,295 good bytes and fetched exactly 262,144 bytes. Both
+786,439-byte files matched the original. Neither case produced a
+fast-resume key or checkpoint. The 33,554,439-byte reserve recovery
+also passed on this revision. Process termination leaves the operating
+system running. Hardware power loss remains untested.
+
+Windows continues to rehash the image. The current grants provide
+neither a stable boot identifier nor the owner and access-control
+checks needed for the local checkpoint key. The pinned
+[Windows metadata implementation](https://github.com/anomalyco/blood/blob/0d07ddcf89721ce27cff19f8a346029fc0f28937/std/sys/pal/win/fs/meta.blood#L257)
+can substitute creation time when change time is unavailable.
+[File timestamp visibility](https://learn.microsoft.com/en-us/windows/win32/sysinfo/file-times)
+also depends on handle closure. A successful
+[flush](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)
+on a writable handle alone cannot validate a future checkpoint.
