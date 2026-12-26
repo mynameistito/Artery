@@ -127,6 +127,8 @@ The same run checks the Pieces tab with 400,000 in-memory pieces. It checks sema
 
 The Files fixture checks focus on entry, Tab to **Files**, Down into the priority list and past padding, and page jumps through padding at both ends. It checks the file path, priority and unsaved state in the semantic tree after a keyboard edit. Escape returns focus to the transfer row without saving. When a refresh removes the open transfer, the checker verifies that focus moves to transfer search.
 
+The public transfer **Options** fixture runs at 760 × 580 and 1120 × 780 logical points at 100%, 150% and 200% effective scale. It checks visible focus and control bounds during Tab and Shift+Tab navigation, including the download and upload limit fields, piece order, first and last piece priority, and transport. It reads the saved limit, piece order, edge priority and transport back from an isolated queue. The edge priority button exposes its On or Off value in Blood’s semantic tree. The 150% runs use window zoom and the 200% runs use a 2× backing surface.
+
 All four headless configurations passed on Windows x64 with Blood 0.0.22 (`#bf91a928`, store `#97d9c993`).
 
 | Effective scale | Headless backing | Window UI scale | Readback pixels |
