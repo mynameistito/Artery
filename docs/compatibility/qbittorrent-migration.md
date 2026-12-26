@@ -136,3 +136,15 @@ directory. The partial job again reused 262,144 valid bytes and fetched
 the last seven bytes over loopback. This verifies safe handling of
 unresolved magnets during offline import. Metadata retrieval is outside
 the importer.
+
+## First and last piece priority
+
+At `eb82a95`, two more trials on a [disposable Debian 13 guest](ssh-gift.md)
+with qBittorrent 5.1.4 reproduced the table for both storage formats.
+The driver enabled first and last piece priority through the WebUI,
+checked the setting in Artery, changed it locally and verified that
+reimport kept the local change. Both formats passed the byte comparisons
+including the seven-byte tail. A previous trial at `25fb0ad` had lost its
+WebUI connection during the SQLite run. The driver now reports the
+failing WebUI operation and error kind without printing the request,
+credentials or profile contents.

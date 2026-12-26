@@ -109,6 +109,11 @@ resume-only entry on both imports. The five full-data jobs still exercise
 the existing migration and transfer checks. The four-argument invocation
 runs the full-data scenario alone.
 
+In both scenarios the driver turns on first and last piece priority for
+one job in qBittorrent. It checks that the importer preserves the flag
+on that job and leaves the control job unchanged. It then disables the
+flag in Artery and verifies that a second import keeps the local choice.
+
 ## Use alternate caps in a UTC schedule
 
 With qBittorrent closed, copy its INI into a private local directory
