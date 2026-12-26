@@ -14,7 +14,9 @@ The schedule command returns `null` when disabled. An enabled schedule reports m
 
 Downloads divide the selected queue cap across configured slots and apply the job cap to that slot. Downloads count requested blocks, including retries and duplicate requests. The four queue upload workers share one queue cap and one cap per job. A transfer can have previously requested blocks in flight at a boundary. Upload payload still counts toward the daemon's persistent ratio quota. Standalone transfers use their own settings.
 
-Downloads load policy when starting an attempt. The sharing daemon loads the schedule on startup, and loads a job's upload limits when the first connection starts sharing that job. Restart the daemon to reload all settings immediately. Once loaded, scheduled transitions take effect during transfers without a restart. [Settings backups](settings-backup.md) from version 3 onward include the schedule and job limits.
+Downloads load policy when starting an attempt. The sharing daemon loads the schedule on startup, and loads a job's upload limits when the first connection starts sharing that job. Restart the daemon to reload all settings immediately. Once loaded, scheduled transitions take effect during transfers without a restart. [Settings backups](settings-backup.md) from version 3 onward include the schedule and job limits. Version 5 adds the queue upload ceiling.
+
+Run `interop management BT DAEMON MANAGEMENT NEW_DIRECTORY` to exercise the [authenticated upload controls](../API.md) on a live adaptive TCP connection. The peer checks each 4 KiB block. With the Web API ceiling set to 32 KiB/s, the next 64 KiB took 2,000 ms on isolated Ubuntu x64 under WSL2. After the CLI cleared it, the same peer received 128 KiB in 6 ms. The fixture checks the settled byte count after shutdown.
 
 Run `interop queue-bandwidth BT DAEMON NEW_DIRECTORY` to measure the transition on IPv4 loopback. It waits for a UTC minute boundary, samples verified bytes during a queue download and four simultaneous uploads, compares all five images byte for byte, and checks that an additional upload is refused at the ratio cap.
 

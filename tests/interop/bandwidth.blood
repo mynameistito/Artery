@@ -1,5 +1,64 @@
 namespace interop
 
+priv fn ceiling_block(fd: std.os.Fd, expected: [u8], at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    choking_request(fd, at)?
+    let frame = choking_frame(fd)?
+    let reply = frame.view_of()
+    if reply.len() != 4105 || reply[0] != 7 || std.bytes.load_u32_be(reply, 1) != 0 ||
+        std.bytes.load_u32_be(reply, 5).to_u64() != at || !reply[9..4105].eq(expected[at..at + 4096]) { fail artery.Invalid {} }
+}
+
+priv fn live_upload_ceiling(bt: str, daemon: str, dir: str, key: str, key_path: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let root = std.path.join(dir, "active-rate")
+    let source = std.path.join(dir, "active.bin")
+    let meta = std.path.join(dir, "active.torrent")
+    let data = Vec.zeroed_u8(200704)
+    for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    artery.queue_init(root)?
+    let (port, api) = {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        (std.sys.Net.local_port(listener)?, storage_port()?)
+    }
+    let id = artery.enqueue(root, t, "$port")?
+    std.sys.Fs.write(std.path.join(std.path.join(root, id), "payload"), data)?
+    let worker = storage_child(daemon, ["queue", root.clone(), "1", "$port", "--adaptive-choking",
+        "--api", "$api", key_path.clone(), "--compat", "--control"], std.path.join(dir, "active-rate.log"))?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(api)?
+    storage_phase(root, id, "complete")?
+    {
+        let fd = stalled_peer_socket(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        choking_hello(fd, t.hash, 7)?
+        std.sys.Net.send(fd, [0, 0, 0, 1, 2])?
+        if !choking_frame(fd)?.view_of().eq([1]) { fail artery.Invalid {} }
+        ceiling_block(fd, data, 0)?
+        let _ = compat_exchange(api, key, "setUploadLimit", "limit=32768", 200, "transfer")?
+        std.sys.Clock.sleep(std.time.millis(550))
+        let start = std.sys.Clock.now()
+        for i in 1..17u64 { ceiling_block(fd, data, i * 4096)? }
+        let elapsed = (std.sys.Clock.now() - start) / 1000000
+        if elapsed < 1950 { fail artery.Invalid {} }
+        let saved = storage_command(bt, ["queue", root.clone(), "upload-limit"])?
+        let cleared = storage_command(bt, ["--queue", root.clone(), "--json", "config", "upload-limit", "0"])?
+        if saved.trim() != "32768" || cleared.trim() != "{\"uploadLimit\":0}" ||
+            compat_exchange(api, key, "uploadLimit", "", 200, "transfer")? != "0" { fail artery.Invalid {} }
+        std.sys.Clock.sleep(std.time.millis(550))
+        let resumed = std.sys.Clock.now()
+        for i in 17..49u64 { ceiling_block(fd, data, i * 4096)? }
+        let uncapped = (std.sys.Clock.now() - resumed) / 1000000
+        // With the old cap, even a full 32 KiB bucket needs three seconds to deliver 128 KiB.
+        if uncapped >= 2750 { fail artery.Invalid {} }
+        std.sys.Stdio.write_out("Live WebUI cap paced 65536 bytes in ${elapsed}ms. After CLI clear, the same peer got 131072 bytes in ${uncapped}ms.\n")?
+    }
+    private_stop(mut worker, root)?
+    if artery.uploaded(root, id)? != data.len() { fail artery.Invalid {} }
+}
+
 priv fn minute_text(minute: u64) -> str {
     let hours = minute / 60
     let mins = minute % 60

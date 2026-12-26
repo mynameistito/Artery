@@ -28,8 +28,10 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 
 | Request | Parameters and behavior |
 | --- | --- |
-| GET app/version, app/webapiVersion, app/preferences, transfer/downloadLimit | Product identifier, protocol family and configured download limit |
-| GET transfer/info | Download limit and, when a sharing sample is available, session payload sent and current upload speed |
+| GET app/version, app/webapiVersion | Product identifier and protocol family |
+| GET app/preferences | Saved queue limits in `dl_limit` and `up_limit`, in bytes per second |
+| GET transfer/downloadLimit, transfer/uploadLimit | Saved queue limits in bytes per second. The upload route returns decimal text |
+| GET transfer/info | Saved queue limits in `dl_rate_limit` and `up_rate_limit` and, when a sharing sample is available, session payload sent and current upload speed |
 | GET torrents/info | Optional `hashes` separated by pipes, `category`, `tag`, `filter`, `private`, `sort`, `reverse`, signed `offset`, `limit`, `includeFiles` and `includeTrackers` |
 | GET torrents/tags | No parameters. Returns a sorted JSON array of distinct saved tag names on visible torrents |
 | GET torrents/categories | No parameters. Returns an object keyed by the distinct categories assigned to visible torrents. Each entry has its saved `name` and an empty `savePath` |
@@ -42,6 +44,7 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 | GET sync/maindata | Poll with rid=0, then the last rid. Returns a full queue and limit snapshot when changed, otherwise just the ID. The content-derived 30-bit ID can collide. Refresh with zero periodically |
 | GET sync/torrentPeers | hash and optional rid. Returns observed download peers, with progress only for known, full-selection inventories |
 | POST transfer/setDownloadLimit | limit in bytes per second |
+| POST transfer/setUploadLimit | One `limit` in bytes per second. Zero and −1 clear the saved ceiling. Returns an empty body on success |
 | POST torrents/setDownloadLimit, torrents/setUploadLimit | Exactly one `hashes` value and a `limit`. Zero and −1 clear that direction |
 | POST torrents/add | urls must be a magnet matching the single pre-approved identifier. Tracker and peer hints are ignored |
 | POST torrents/start, resume, stop, pause, recheck | hashes must name exactly one job |
@@ -108,6 +111,8 @@ Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.
 | labels, priorities | id | Category and tags or rank string |
 | limit | none | Queue download payload limit in bytes per second |
 | set_limit | bytesPerSecond | Authorized update effective at next start or resume. Use integer 0 for unlimited or 32768 through 1099511627776 |
+| upload_limit | none | Saved queue upload ceiling in bytes per second. Zero means no extra ceiling |
+| set_upload_limit | bytesPerSecond | Saves and returns the queue upload ceiling. Use integer zero to clear it or 32768 through 1099511627776 |
 | pause, resume, recheck | id | Accepted command, applied asynchronously |
 | label | id, category, tags | Replaces both fields. Tags are comma-separated, at most 16. Each label is at most 64 UTF-8 bytes |
 | priority | id, ranks | Stores ranks for next resume, in files order |
@@ -120,6 +125,10 @@ Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.
 | shutdown | none | HTTP control only, requests a cooperative stop |
 
 Launch with `--control` to enable mutations. Adding a torrent always requires metadata and peers approved at startup, and only the exact approved ID can be added. Mutations record a request under QUEUE/audit before acting. A log entry does not establish success. The MCP catalogue excludes server, remove and shutdown. No transport offers payload deletion.
+
+The [saved upload ceiling](adr/0061-queue-upload-ceiling.md) survives daemon restarts. The daemon combines it with the current startup or scheduled upload rate and also applies each job's own cap. RPC, MCP and WebUI report the saved queue value even when one of those other caps is lower.
+
+When the saved upload record is unreadable or malformed, the dedicated upload-limit reads return an error. WebUI preferences, transfer info and sync omit the queue upload limit field until an authorized setter repairs the record.
 
 An exclusive `audit.lock` serializes request logging across processes. Each record contains the timestamp, operation and job ID or queue scope. The server synchronizes the file before applying the request. Lock contention, a failed write or 4,096 directory entries block mutations, including RPC shutdown. Reads and local queue commands remain available. Stop the daemon with `bt queue QUEUE stop`, close stdio clients and archive the records outside the queue before restarting. Artery never rotates or deletes them.
 
@@ -136,7 +145,9 @@ management mcp jobs --allow add,pause sample.torrent 51413
 
 The first two commands connect to the numeric loopback listener through [the shared RPC client](adr/0028-authenticated-mcp.md). Connected mode authenticates at startup and on every tool call. It has no queue path. The daemon needs `--control` for writes and its own startup approval for `add`. A missing grant, a rejected key or an unavailable daemon never triggers direct queue access. Restart the MCP process when changing the daemon policy or rotating keys.
 
-The last two commands open a trusted local queue. This mode inherits the launching account's filesystem access. Omit write options for read-only tools. Local `--control` retains broad access to supported writes. Prefer `--allow` followed by distinct comma-separated names from `pause`, `resume`, `recheck`, `add`, `label`, `priority`, `set_selection`, `set_limit`, `set_job_limits` and `set_transport`. Tool discovery and dispatch apply the same checks. The allowance restricts this process. Anyone with the full daemon key can still call the daemon directly.
+The last two commands open a trusted local queue. This mode inherits the launching account's filesystem access. Omit write options for read-only tools. Local `--control` retains broad access to supported writes. Prefer `--allow` followed by distinct comma-separated names from `pause`, `resume`, `recheck`, `add`, `label`, `priority`, `set_selection`, `set_limit`, `set_upload_limit`, `set_job_limits` and `set_transport`. Tool discovery and dispatch apply the same checks. The allowance restricts this process. Anyone with the full daemon key can still call the daemon directly.
+
+Connected MCP discovers upload ceiling support through `uploadCeiling: true` in the daemon's `v1.server` response. Older v1 daemons omit the capability. Other tools remain available under the usual scope rules, and startup rejects an explicit `set_upload_limit` grant when the daemon lacks that capability.
 
 ## Activity samples
 
