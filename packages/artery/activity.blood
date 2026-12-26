@@ -24,6 +24,7 @@ pub struct DownloadActivity {
     pub revision: u64
     pub sampled_ms: u64
     pub verified_per_second: u64
+    pub payload_per_second: Option<u64> = .None
     pub peers: Vec<LivePeer> = []
     pub bands: Vec<PieceBand> = []
     pub piece_map: str = ""
@@ -33,6 +34,7 @@ priv struct SampleCursor {
     run: str
     last: u64
     bytes: u64
+    received_payload: u64 = 0
     order: Vec<u64>
     addresses: Vec<std.sys.SocketAddr>
     last_map: str = ""
@@ -44,12 +46,14 @@ priv struct InventorySample {
     masks: Vec<u8>
     pieces: Vec<u8>
     bytes: u64
+    received_payload: u64 = 0
 }
 
 priv fn capture_inventory(state: Progress) -> InventorySample {
     InventorySample {
         active: state.rarity.active, known: state.rarity.active & ~state.rarity.unknown,
-        masks: state.rarity.advertised.clone(), pieces: state.pieces.clone(), bytes: state.bytes
+        masks: state.rarity.advertised.clone(), pieces: state.pieces.clone(), bytes: state.bytes,
+        received_payload: state.received_payload
     }
 }
 
@@ -64,6 +68,7 @@ priv fn summarize_inventory(sample: InventorySample, cursor: SampleCursor, revis
         rate = (sample.bytes - cursor.bytes) * 1000 / (now - cursor.last)
     }
     let result = DownloadActivity { run: cursor.run.clone(), revision, sampled_ms: now, verified_per_second: rate }
+    result.payload_per_second = job_payload_rate(cursor.received_payload, sample.received_payload, cursor.last, now)
     let span = (sample.pieces.len() + 15) / 16
     for i in 0..((sample.pieces.len() + span - 1) / span) {
         let first = i * span
@@ -93,6 +98,16 @@ priv fn summarize_inventory(sample: InventorySample, cursor: SampleCursor, revis
         })
     }
     result
+}
+
+priv const JOB_PAYLOAD_RATE_MAX: u64 = 9007199254740991
+
+priv fn job_payload_rate(before: u64, received: u64, start: u64, now: u64) -> Option<u64> {
+    if received == 0 || received == std.u64.MAX || received < before || now < start { return .None }
+    let elapsed = now - start
+    let delta = received - before
+    if elapsed < 1000 || elapsed > 3500 || delta > JOB_PAYLOAD_RATE_MAX { return .None }
+    .Some(delta * 1000 / elapsed)
 }
 
 priv fn start_activity(root: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
@@ -148,8 +163,9 @@ priv fn ready_run(root: str) -> Option<str> needs { std.sys.Fs } {
 
 priv fn sample_cursor(root: str, peers: Vec<std.sys.SocketAddr>, state: std.sync.Mutex<Progress>) -> SampleCursor needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
     let .Some(run) = ready_run(root) else { fail Invalid {} }
-    let (order, bytes) = state.with { mut p => (p.order.clone(), p.bytes) }
-    SampleCursor { run: move run, last: std.sys.Clock.now() / 1000000, bytes, order: move order, addresses: peers.clone() }
+    let now = std.sys.Clock.now() / 1000000
+    let (order, bytes, received_payload) = state.with { mut p => (p.order.clone(), p.bytes, p.received_payload) }
+    SampleCursor { run: move run, last: now, bytes, received_payload, order: move order, addresses: peers.clone() }
 }
 
 priv fn sample_download(path: str, record: Status, state: std.sync.Mutex<Progress>, mut cursor: SampleCursor) needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
@@ -164,6 +180,7 @@ priv fn sample_download(path: str, record: Status, state: std.sync.Mutex<Progres
     cursor.last_map = view.piece_map.clone()
     cursor.last = now
     cursor.bytes = sample.bytes
+    cursor.received_payload = sample.received_payload
     let text = std.json.encode(view)
     if text.len() > 4096 { fail Invalid {} }
     std.sys.Fs.write_atomic(std.path.join(path, "live.json"), text)?
@@ -172,6 +189,7 @@ priv fn sample_download(path: str, record: Status, state: std.sync.Mutex<Progres
 priv fn valid_activity(data: DownloadActivity, row: Status, run: str, now: u64) -> bool {
     if data.run != run || run.len() != 24 || !std.enc.is_lower_hex(run) || data.revision != row.revision || row.attempt.len() != 24 || !std.enc.is_lower_hex(row.attempt) || data.attempt != row.attempt { return false }
     if data.sampled_ms > now || now - data.sampled_ms > 3500 || data.bands.len() > 16 || data.peers.len() > 8 { return false }
+    if data.payload_per_second is .Some(rate) && rate > JOB_PAYLOAD_RATE_MAX { return false }
     let first: u64 = 0
     let selected: u64 = 0
     for band in data.bands {
