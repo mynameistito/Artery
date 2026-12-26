@@ -18,10 +18,10 @@ priv fn dht_receiver_submit_args(profile: str, download: str, torrent: str) -> V
     args
 }
 
-priv fn dht_receiver_config(address: str) -> str {
+priv fn dht_receiver_config(address: str, node_address: str) -> str {
     let session = "Session\\BTProtocol=1\nSession\\Encryption=2\nSession\\AddTrackersEnabled=false\nSession\\AddTrackersFromURLEnabled=false\nSession\\AddTorrentStopped=false\nSession\\TempPathEnabled=false\nSession\\AddExtensionToIncompleteFiles=false\n"
     if address == "127.0.0.1" { session.push("Session\\MultiConnectionsPerIp=true\n") }
-    dht_external_config(address, DHT_RECEIVER_PORT, DHT_RECEIVER_NODE_PORT, session)
+    dht_external_config(address, DHT_RECEIVER_PORT, .Some(node_address.clone()), session)
 }
 
 priv fn dht_receiver_metainfo(data: [u8]) -> str fails { Failure, artery.Invalid } {
@@ -69,8 +69,21 @@ priv fn dht_receiver_wait(fixture: Fixture, destination: str, mut client: std.sy
     fail rejection("DHT lookup or transfer: no verified payload before deadline ($last)")
 }
 
-priv fn dht_receiver(bt: str, qbit: str, family: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
-    let address = dht_external_address(family, "dht-receiver")?
+priv fn dht_receiver_interop(args: Vec<str>) -> Option<str> fails { Failure } {
+    let usage = "usage: performance dht-receiver /absolute/bt /absolute/qbittorrent-nox ipv4|ipv6 or ipv4-default /absolute/interop"
+    if args.len() < 4 { fail rejection(usage) }
+    if args[3] == "ipv4-default" {
+        if args.len() != 5 { fail rejection(usage) }
+        if !args[4].starts_with("/") { fail rejection("Use an absolute executable path for interop") }
+        return .Some(args[4].clone())
+    }
+    if args.len() != 4 { fail rejection(usage) }
+    .None
+}
+
+priv fn dht_receiver(bt: str, qbit: str, family: str, interop: Option<str>) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let address = if interop.is_some() { "127.0.0.1" } else { dht_external_address(family, "dht-receiver")? }
+    let receiver_address = if interop.is_some() { "127.0.0.2" } else { address.clone() }
     if !bt.starts_with("/") || !qbit.starts_with("/") { fail rejection("Use absolute executable paths for bt and qBittorrent-nox") }
     verify_loopback()?
     let temp = std.r#test.TempDir.with_prefix("artery-dht-receiver")?
@@ -85,18 +98,21 @@ priv fn dht_receiver(bt: str, qbit: str, family: str) needs { std.sys.Host } fai
     for path in [node_home.clone(), seed_home.clone(), configs.clone(), download.clone()] {
         std.sys.Fs.make_dir_all(path)?
     }
-    std.sys.write_text("$configs/qBittorrent.conf", dht_receiver_config(address))?
+    let node_address = dht_external_endpoint(address, DHT_RECEIVER_NODE_PORT)
+    let seed_address = dht_external_endpoint(address, DHT_RECEIVER_SEED_PORT)
+    std.sys.write_text("$configs/qBittorrent.conf", dht_receiver_config(receiver_address, node_address))?
     let fixture = create_fixture(seed_home)?
     let metainfo = std.sys.Fs.read(fixture.torrent)?
     let torrent_id = dht_receiver_metainfo(metainfo)?
     let resume = "$qbit_profile/data/BT_backup/$torrent_id.fastresume"
     let receiver_torrent = "$qbit_home/sample.torrent"
     std.sys.Fs.write(receiver_torrent, metainfo)?
-    let node_address = dht_external_endpoint(address, DHT_RECEIVER_NODE_PORT)
-    let seed_address = dht_external_endpoint(address, DHT_RECEIVER_SEED_PORT)
-
     output("dht-receiver,$family,node-startup,$node_address")?
-    let daemon = peer_profile(command(bt, ["dht-node", "$node_home/state", node_address.clone()]), node_home)
+    let node_command = match interop {
+        .Some(program) => command(program, ["dht-receiver-node"]),
+        .None => command(bt, ["dht-node", "$node_home/state", node_address.clone()]),
+    }
+    let daemon = peer_profile(node_command, node_home)
     daemon.timeout_ns = 150_000_000_000
     daemon.stderr = .Inherit
     let node = launch(daemon)?
@@ -114,13 +130,19 @@ priv fn dht_receiver(bt: str, qbit: str, family: str) needs { std.sys.Host } fai
     dht_external_announced(mut seed)?
     output("dht-receiver,$family,published,$seed_address")?
 
-    let endpoint = dht_external_endpoint(address, DHT_RECEIVER_PORT)
+    let endpoint = dht_external_endpoint(receiver_address, DHT_RECEIVER_PORT)
     output("dht-receiver,$family,receiver-startup,$endpoint")?
     let receive = peer_profile(command(qbit, dht_receiver_args(qbit_home)), qbit_home)
     receive.timeout_ns = DHT_STARTUP_NS + DHT_RECEIVER_IPC_NS + DHT_RECEIVER_ADMISSION_NS + DHT_RECEIVER_NS + 5_000_000_000
     let client = launch(receive)?
     defer client.abort()
-    dht_external_ready(bt, seed_home, endpoint, mut client, "qBittorrent receiver")?
+    match interop {
+        .Some(program) => {
+            let probe = peer_profile(command(program, ["dht-receiver-ready"]), seed_home)
+            dht_wait_for_ping(probe, endpoint, mut client, "qBittorrent receiver")?
+        }
+        .None => dht_external_ready(bt, seed_home, endpoint, mut client, "qBittorrent receiver")?,
+    }
     output("dht-receiver,$family,receiver-dht-ready,$endpoint")?
     if !std.sys.Fs.exists("$configs/ipc-socket")? {
         fail rejection("DHT receiver IPC: profile socket is missing")
