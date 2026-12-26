@@ -6,7 +6,7 @@ Authenticated requests to `GET /api/v2/torrents/info` can filter the public queu
 | --- | --- |
 | `downloading` | Running, queued, checking, stalled or stopped incomplete downloads |
 | `seeding` | Completed transfers with a current upload peer |
-| `completed` | Transfers with current evidence of complete progress |
+| `completed` | Transfers with current verification of every wanted file and at least one nonempty wanted file |
 | `stopped`, `paused` | Paused transfers and completed transfers without a current upload peer |
 | `running` | Transfers outside the stopped filter, including queued transfers |
 | `active`, `inactive` | Transfers with or without a positive current upload or verified download rate |
@@ -16,5 +16,7 @@ Authenticated requests to `GET /api/v2/torrents/info` can filter the public queu
 | `checking`, `errored` | Transfers in the corresponding compatibility state |
 
 Download observations measure verified bytes. A missing or expired sample provides no evidence of activity. A download in progress can appear inactive while awaiting a verified piece.
+
+A verified finished selection appears in the upload-side stopped state while listing byte counters still describe the full payload. Errors are excluded from completed results.
 
 Filtering precedes sorting and paging. Unsupported values, including `moving`, return HTTP 400 even on an empty queue. Private transfers are excluded.
