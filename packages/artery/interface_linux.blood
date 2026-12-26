@@ -1,0 +1,163 @@
+namespace artery
+
+// Netlink headers use native byte order on the supported little-endian Linux targets.
+priv const route_address_sequence: u32 = 1
+priv const route_new_address: u16 = 20
+priv const route_get_address: u16 = 22
+priv const route_done: u16 = 3
+priv const route_max_datagram: u64 = 32768
+
+priv fn route_address_error() -> std.sys.IoError {
+    std.sys.io_of(std.os.EIO, "invalid interface address dump")
+}
+
+priv fn route_address_family(binding: NetworkBinding) -> u8 {
+    if binding.source.is_v6() { 10 } else { 2 }
+}
+
+priv fn route_address_matches(binding: NetworkBinding, address: [u8]) -> bool {
+    match binding.source {
+        .V4 { ip, .. } => address.len == 4 && std.bytes.load_u32_be(address, 0) == ip.bits()
+        .V6 { ip, .. } => address.len == 16 &&
+            std.bytes.load_u64_be(address, 0) == ip.hi && std.bytes.load_u64_be(address, 8) == ip.lo
+    }
+}
+
+priv fn route_address_record(binding: NetworkBinding, record: [u8]) -> bool fails { std.sys.IoError } {
+    if record.len < 8 { fail route_address_error() }
+    let family = record[0]
+    let width: u64 = match family {
+        2 => 4
+        10 => 16
+        _ => fail route_address_error()
+    }
+    let index = std.bytes.load_u32_le(record, 4)
+    if index == 0 || record[1].to_u64() > width * 8 { fail route_address_error() }
+
+    let address: Option<bool> = .None
+    let local: Option<bool> = .None
+    let flags: Option<u32> = .None
+    let valid: Option<bool> = .None
+    let offset: u64 = 8
+    while offset < record.len {
+        let remaining = record.len - offset
+        if remaining < 4 { fail route_address_error() }
+        let length = std.bytes.load_u16_le(record, offset).to_u64()
+        let aligned = (length + 3) & ~3u64
+        if length < 4 || aligned > remaining { fail route_address_error() }
+        let kind = std.bytes.load_u16_le(record, offset + 2)
+        match kind & 0x3fff {
+            1 => {
+                if kind != 1 || length != width + 4 || address.is_some() { fail route_address_error() }
+                address = .Some(route_address_matches(binding, record[offset + 4..offset + length]))
+            }
+            2 => {
+                if kind != 2 || length != width + 4 || local.is_some() { fail route_address_error() }
+                local = .Some(route_address_matches(binding, record[offset + 4..offset + length]))
+            }
+            6 => {
+                if kind != 6 || length != 20 || valid.is_some() { fail route_address_error() }
+                valid = .Some(std.bytes.load_u32_le(record, offset + 8) != 0)
+            }
+            8 => {
+                if kind != 8 || length != 8 || flags.is_some() { fail route_address_error() }
+                flags = .Some(std.bytes.load_u32_le(record, offset + 4))
+            }
+            _ => ()
+        }
+        offset += aligned
+    }
+
+    // IPv4 always reports IFA_LOCAL. IPv6 reports it when IFA_ADDRESS names a peer.
+    if local.is_none() && (family == 2 || address.is_none()) { fail route_address_error() }
+    let state = flags ?? record[2].to_u32()
+    index == binding.index && family == route_address_family(binding) &&
+        (state & 0x48) == 0 && (valid ?? true) && (local ?? (address ?? false))
+}
+
+priv fn route_address_datagram(binding: NetworkBinding, port: u32, bytes: [u8]) -> (bool, bool) fails { std.sys.IoError } {
+    if bytes.len == 0 || bytes.len > route_max_datagram { fail route_address_error() }
+    let found = false
+    let offset: u64 = 0
+    while offset < bytes.len {
+        let remaining = bytes.len - offset
+        if remaining < 16 { fail route_address_error() }
+        let length = std.bytes.load_u32_le(bytes, offset).to_u64()
+        let aligned = (length + 3) & ~3u64
+        let kind = std.bytes.load_u16_le(bytes, offset + 4)
+        let flags = std.bytes.load_u16_le(bytes, offset + 6)
+        // Require NLM_F_MULTI and reject NLM_F_DUMP_INTR and unexpected flags.
+        if length < 16 || aligned > remaining || flags != 2 ||
+            std.bytes.load_u32_le(bytes, offset + 8) != route_address_sequence ||
+            std.bytes.load_u32_le(bytes, offset + 12) != port {
+            fail route_address_error()
+        }
+        if kind == route_done {
+            if length != 20 || aligned != remaining || std.bytes.load_u32_le(bytes, offset + 16) != 0 {
+                fail route_address_error()
+            }
+            return (found, true)
+        }
+        if kind != route_new_address { fail route_address_error() }
+        let matched = route_address_record(binding, bytes[offset + 16..offset + length])?
+        found = found || matched
+        offset += aligned
+    }
+    (found, false)
+}
+
+priv fn linux_binding_address(binding: NetworkBinding) -> () needs { std.os.Libc } fails { std.sys.IoError } {
+    if std.os.linux() {
+        let kernel = std.os.SockAddrIn { len: 16, family: 0, port: 0, addr: 0, zero: [0; 120] }
+        let raw = std.os.Libc.socket(16, std.os.SOCK_DGRAM | std.os.SOCK_NONBLOCK | std.os.SOCK_CLOEXEC, 0) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "open interface address socket")
+        }
+        let fd = std.os.from_raw(raw)
+        defer { let _ = try std.os.close(move fd) }
+        try {
+            // Connect autobinds and restricts unicast senders to the kernel port.
+            let _ = std.os.Libc.connect(raw, kernel, 12)?
+            let request = std.bytes.Bytes.with_capacity(24)
+            request.push_u32_le(24)
+            request.push_u16_le(route_get_address)
+            request.push_u16_le(0x301) // NLM_F_REQUEST | NLM_F_DUMP
+            request.push_u32_le(route_address_sequence)
+            request.push_u32_le(0)
+            request.push_byte(route_address_family(binding))
+            request.push_bytes([0u8; 7])
+            if std.os.Libc.write(raw, request.view_of())? != 24 { fail route_address_error() }
+
+            // Replies carry the receiving socket's port ID in their headers.
+            let local = kernel
+            let length = std.os.SockLen { len: 12 }
+            let _ = std.os.Libc.getsockname(raw, mut local, mut length)?
+            if length.len != 12 || local.len != 16 || local.family != 0 || local.addr == 0 {
+                fail route_address_error()
+            }
+
+            // One extra byte makes a full buffer an unambiguous rejection even if read truncates.
+            let buffer: [u8; 32769] = [0; 32769]
+            let found = false
+            for _ in 0..64 {
+                let poll = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+                if std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(1), 10)? == 0 {
+                    fail std.sys.io(.TimedOut, "interface address dump")
+                }
+                if poll.items[0].revents != std.os.POLLIN { fail route_address_error() }
+                let count = std.os.Libc.read(raw, mut buffer)?
+                if count <= 0 || count.to_u64() > route_max_datagram { fail route_address_error() }
+                let (matched, done) = route_address_datagram(binding, local.addr, buffer[0..count.to_u64()])?
+                found = found || matched
+                if done {
+                    if !found { fail std.sys.io_of(std.os.EADDRNOTAVAIL, "interface source address") }
+                    return
+                }
+            }
+            fail route_address_error()
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "interface address dump")
+            _ => ?
+        }
+    }
+    fail std.sys.io_of(std.os.ENOTSUP, "Linux interface address query")
+}
