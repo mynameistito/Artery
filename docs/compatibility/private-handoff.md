@@ -26,6 +26,22 @@ On 26 December 2026 the [isolated Debian 13 guest](ssh-gift.md) ran this case at
 
 On 26 December 2026 the [isolated Debian 13 guest](ssh-gift.md) ran all three trials with qBittorrent-nox 5.1.4 and libtorrent 2.0.12. Each trial compared and rechecked two 1,680,021-byte files. The SHA-256 of every receiver copy was `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`.
 
+### Split run on disposable guests
+
+On 26 December 2026 UTC, three separate [isolated Linux guests](ssh-gift.md#independent-peers) verified source tree `54363719b21c9fc6a098376074379e0af01bfdbb` before the case selectors landed in `1a9fc4a`. Each guest had four available CPUs and 8 GiB of configured memory. The fixtures used local routes to two documentation addresses on loopback, a fresh profile per client and no external interfaces. All three sessions exited successfully.
+
+| Commands under `performance` | Verified transfers | Session seconds including setup |
+| --- | ---: | ---: |
+| `private-upload` | 4 | 120 |
+| `private-daemon` | 8 | 624 |
+| `private-handoff` and `private-transmission-handoff` | 4 | 218 |
+
+Each group covered qBittorrent-nox 5.1.4 with libtorrent 2.0.12.0 for v1, v2 and hybrid and Transmission CLI 4.1.1 for v1. The middle group paired one queue download with one daemon upload for each client and format. The handoffs required the primary and secondary tracker checks below. All logical copies matched the same 1,680,021-byte source and SHA-256 above. For v2, qBittorrent as receiver counted 1,687,552 bytes including block padding.
+
+Two earlier attempts to run the combined matrix were incomplete. The job at `2e3a9de` reached the useful-work deadline and the connection at `85b3449` ended after four rows. Results printed during timeout cleanup are excluded.
+
+### Earlier handoff observations
+
 | Format | Receiver's first bytes left | Tracker and durable upload count | Secondary announces |
 | --- | ---: | ---: | ---: |
 | v1 | 1,680,021 | 1,680,021 | 0 |
