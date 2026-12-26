@@ -54,3 +54,51 @@ piece verification over bytes already touched by the exact comparison.
 All samples use the same byte stream, so filesystem deduplication can affect
 repeated runs. Report the platform, filesystem
 backing the temporary root, Blood build, and raw sample rows with any rates.
+
+## Memory-backed Linux run
+
+On 26 December 2026, three fresh processes ran `performance storage
+33554432 5` on the same shared ssh.gift guest at `f26c0fb` (tree
+`3e5866a007473ae080704f0ed1b2cf950b89ff60`). Two earlier 262,145-byte
+smoke samples are excluded. Every measured run reported five rows and
+left the temporary directory empty.
+
+The guest ran Debian 13 on Linux 6.12.96+deb13-amd64 under KVM with an AMD
+EPYC 9254 CPU model, four available CPUs, 7,946 MiB of RAM and no swap.
+The host reported eight logical CPUs, with 0–3 available to the guest.
+Blood 0.0.22 (`#22a8a91f`, store `#97d9c993`) built `performance.main`
+without `--dev` using `BLOOD_CPU=generic`, Clang 19.1.7, three build jobs
+and two compiler threads. The run cleared `BLOOD_THREADS`.
+
+The temporary root reported `rootfs` in `findmnt` and `tmpfs` with a
+4,096-byte I/O block in `stat -f`. These results measure a memory-backed
+filesystem with a warm read. They say little about physical storage latency,
+stable writes to nonvolatile media or dedicated hardware.
+
+| Operation on 32 MiB | Median elapsed | Rate at median elapsed |
+| --- | ---: | ---: |
+| Positioned writes and 128 sync calls | 8,415,406 ns | 3,802.55 MiB/s |
+| Immediate read | 5,307,565 ns | 6,029.13 MiB/s |
+| In-memory v1 verification | 29,787,817 ns | 1,074.26 MiB/s |
+
+The first column below identifies the process. The other columns are the
+original sample rows, in execution order.
+
+```csv
+series,sample,bytes,write_sync_ns,read_ns,v1_verify_ns
+1,1,33554432,8879525,5436677,29836078
+1,2,33554432,8215762,5149392,30141844
+1,3,33554432,8940067,5264554,29787817
+1,4,33554432,8682821,5240253,29987451
+1,5,33554432,8190181,5927127,29767828
+2,1,33554432,8446266,5564039,29755667
+2,2,33554432,8537049,5235403,29772647
+2,3,33554432,9059299,5353835,30233076
+2,4,33554432,8630550,5307565,30076233
+2,5,33554432,8285934,5515109,30379589
+3,1,33554432,8320204,5032219,29699856
+3,2,33554432,8277083,5229914,29846809
+3,3,33554432,8415406,5476658,29757857
+3,4,33554432,8187511,5233024,29746657
+3,5,33554432,8161991,5576670,29746097
+```
