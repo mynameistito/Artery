@@ -1,28 +1,63 @@
 namespace interop
 
-// Windows can reserve a port in one transport only. Probe both before handing it off.
-priv fn sharing_port(ipv6: bool = false) -> u16 needs { std.sys.Net } fails { artery.Invalid, std.sys.IoError } {
+priv fn sharing_port_unavailable(kind: std.sys.IoKind) -> bool {
+    kind is .Denied || (kind is .Other { code } && (code == std.os.EADDRINUSE || code == std.os.EACCES))
+}
+
+priv fn sharing_tcp_probe(address: std.sys.SocketAddr) -> Option<u16> needs { std.sys.Net, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "listen on a TCP candidate"
+    errdefer { std.sys.Stdio.eprintln("queue-sharing uTP port probe failed during $stage") }
+    let tcp = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1 }) catch {
+        std.sys.IoError { kind, .. } if address.port() != 0 && sharing_port_unavailable(kind) => return .None,
+        _ => ?,
+    }
+    defer std.sys.Net.close_quiet(move tcp)
+    stage = "read the TCP candidate port"
+    let port = std.sys.Net.local_port(tcp)?
+    if port < 1024 || (address.port() != 0 && port != address.port()) { fail artery.Invalid {} }
+    stage = "bind UDP on the TCP candidate"
+    let udp = std.sys.bind_udp(address.with_port(port)) catch {
+        std.sys.IoError { kind, .. } if sharing_port_unavailable(kind) => return .None,
+        _ => ?,
+    }
+    defer std.sys.Net.close_quiet(move udp)
+    stage = "verify the UDP socket shares the TCP candidate"
+    if std.sys.Net.local_port(udp)? != port { fail artery.Invalid {} }
+    .Some(port)
+}
+
+priv fn sharing_udp_probe(local: std.sys.SocketAddr) -> Option<u16> needs { std.sys.Net, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "bind an ephemeral UDP candidate"
+    errdefer { std.sys.Stdio.eprintln("queue-sharing uTP port probe failed during $stage") }
+    let udp = std.sys.bind_udp(local)?
+    defer std.sys.Net.close_quiet(move udp)
+    stage = "read the UDP candidate port"
+    let port = std.sys.Net.local_port(udp)?
+    if port < 1024 { fail artery.Invalid {} }
+    stage = "listen on TCP on the UDP candidate"
+    let tcp = std.sys.Net.listen(local.with_port(port), std.sys.ListenOptions { backlog: 1 }) catch {
+        std.sys.IoError { kind, .. } if sharing_port_unavailable(kind) => return .None,
+        _ => ?,
+    }
+    defer std.sys.Net.close_quiet(move tcp)
+    stage = "verify the TCP socket shares the UDP candidate"
+    if std.sys.Net.local_port(tcp)? != port { fail artery.Invalid {} }
+    .Some(port)
+}
+
+priv fn sharing_port(ipv6: bool = false) -> u16 needs { std.sys.Net, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
     let local = if ipv6 { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.localhost(0) }
     for _ in 0..32u64 {
-        let tcp = std.sys.Net.listen(local, std.sys.ListenOptions { backlog: 1 })?
-        defer std.sys.Net.close_quiet(move tcp)
-        let port = std.sys.Net.local_port(tcp)?
-        let udp = std.sys.bind_udp(local.with_port(port)) catch {
-            std.sys.IoError { .. } => {
-                // Consecutive TCP choices can all lie in one UDP exclusion range.
-                let alternate = std.sys.bind_udp(local)?
-                defer std.sys.Net.close_quiet(move alternate)
-                let candidate = std.sys.Net.local_port(alternate)?
-                let other = std.sys.Net.listen(local.with_port(candidate), std.sys.ListenOptions { backlog: 1 }) catch {
-                    std.sys.IoError { .. } => continue
-                }
-                std.sys.Net.close_quiet(move other)
-                return candidate
-            }
-        }
-        std.sys.Net.close_quiet(move udp)
-        return port
+        if sharing_tcp_probe(local)? is .Some(port) { return port }
+        if sharing_udp_probe(local)? is .Some(port) { return port }
     }
+    // The OS can allocate consecutive ports in ranges excluded by the opposite transport.
+    // Spread the remaining probes across the default dynamic range.
+    for attempt in 0..64u64 {
+        let candidate = (49152 + (attempt * 997) % 16384).to_u16()
+        if sharing_tcp_probe(local.with_port(candidate))? is .Some(port) { return port }
+    }
+    std.sys.Stdio.eprintln("queue-sharing uTP port probe exhausted 32 TCP and UDP ephemeral pairs and 64 spread candidates")
     fail artery.Invalid {}
 }
 
@@ -132,15 +167,20 @@ priv fn reject_occupied_udp(daemon: str, root: str, port: u16, source: str, id: 
     let address = std.sys.SocketAddr.localhost(port)
     let occupied = std.sys.bind_udp(address)?
     defer std.sys.Net.close_quiet(move occupied)
+    stage = "check the occupied UDP diagnostic"
     let diagnostic = occupied_udp_diagnostic(address)?
+    stage = "verify TCP is available before starting the daemon"
     let before = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4 })?
     std.sys.Net.close_quiet(move before)
-    stage = "verify occupied UDP produces exit 4 and the address-in-use diagnostic"
+    stage = "run the daemon with UDP occupied"
     let cmd = std.sys.command(daemon)
     cmd.args = ["queue", root.clone(), "1", "$port", "--utp-seeds"]
     std.sys.timeout(mut cmd, 8000000000)
     let result = std.sys.Process.run_status(cmd)?
-    if !(result.status is .Code { code: 4 }) || result.stderr.trim() != diagnostic { fail artery.Invalid {} }
+    stage = "verify occupied UDP produces exit 4"
+    if !(result.status is .Code { code: 4 }) { fail artery.Invalid {} }
+    stage = "verify occupied UDP produces the address-in-use diagnostic"
+    if result.stderr.trim() != diagnostic { fail artery.Invalid {} }
     stage = "verify the bind failure did not disclose queue data"
     if result.stdout.contains(source) || result.stderr.contains(source)
         || result.stdout.contains(id) || result.stderr.contains(id) { fail artery.Invalid {} }
@@ -162,8 +202,10 @@ priv fn utp_sharing_fixture(bt: str, daemon: str, dir: str, source: str, meta: s
     let before = artery.queue_events(root, 0)?.cursor
     stage = "reject uTP with no sharing bind"
     private_rejected(daemon, ["queue", root.clone(), "1", "--utp-seeds"], source, id)?
+    stage = "choose a mixed IPv4 port for the conflicting UDP bind"
+    let port = sharing_port()?
     stage = "reject a conflicting UDP bind"
-    reject_occupied_udp(daemon, root, sharing_port()?, source, id)?
+    reject_occupied_udp(daemon, root, port, source, id)?
     // The activity lock can record a run ID before either listener binds.
     stage = "verify rejected startups published no queue events"
     if artery.queue_events(root, 0)?.cursor != before { fail artery.Invalid {} }
