@@ -35,6 +35,23 @@ priv fn wait_public_seed_ack(root: str, id: str, port: u16) needs { std.sys.Fs, 
     }
 }
 
+priv fn public_seed_pause_acknowledged(status: artery.QueueTrackerStatus, pause_revision: u64, seed_revision: u64, port: u16) -> bool {
+    if status.revision != pause_revision { return false }
+    let .Some(report) = status.last else { return false }
+    report.revision == seed_revision && report.port == port && report.phase == "closed" &&
+        report.started == 1 && report.completed == 1 && report.regular == 2 && report.stopped == 1
+}
+
+priv fn wait_public_seed_pause_ack(root: str, id: str, pause_revision: u64, seed_revision: u64, port: u16) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let since = std.sys.Clock.now()
+    loop {
+        let status = artery.queue_tracker_status(root, id)?
+        if public_seed_pause_acknowledged(status, pause_revision, seed_revision, port) { return }
+        if std.sys.Clock.now() - since >= 5000000000 { fail artery.Invalid {} }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
 priv fn registered_daemon_fixture(bt: str, daemon: str, dir: str, source: str, data: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let stage = "initialization"
     errdefer { std.sys.Stdio.eprintln("Public seed handoff failed during $stage") }
@@ -64,8 +81,10 @@ priv fn registered_daemon_fixture(bt: str, daemon: str, dir: str, source: str, d
     storage_phase(root, id, "complete")?
     stage = "first seeding refresh"
     same_private_identity(registration, daemon_announce(tracker, t.hash, 0, size, 0, 0, 2)?)?
-    let .Some(current) = artery.queue_tracker_status(root, id)?.last else { fail artery.Invalid {} }
-    if current.phase != "seeding" || current.stopped != 0 || current.completed != 1 { fail artery.Invalid {} }
+    let initial = artery.queue_tracker_status(root, id)?
+    let .Some(current) = initial.last else { fail artery.Invalid {} }
+    if current.revision != initial.revision || current.port != port || current.phase != "seeding" ||
+        current.stopped != 0 || current.completed != 1 { fail artery.Invalid {} }
     stage = "initial upload"
     registered_probe(port, t.hash, registration, true)?
     let copy = "$root.copy"
@@ -73,13 +92,29 @@ priv fn registered_daemon_fixture(bt: str, daemon: str, dir: str, source: str, d
     if !data.eq(std.sys.Fs.read(copy)?) { fail artery.Invalid {} }
     stage = "upload accounting refresh"
     same_private_identity(registration, daemon_announce(tracker, t.hash, 0, size, size, 0, 300)?)?
-    stage = "pause"
+    stage = "pause command"
+    let seed_revision = initial.revision
+    if seed_revision == std.u64.MAX { fail artery.Invalid {} }
+    let pause_revision = seed_revision + 1
     let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
-    same_private_identity(registration, daemon_announce(tracker, t.hash, 3, size, size, 0, 300)?)?
-    storage_phase(root, id, "paused")?
-    private_stop(mut child, root)?
-    let .Some(closed) = artery.queue_tracker_status(root, id)?.last else { fail artery.Invalid {} }
-    if closed.phase != "closed" || closed.stopped != 1 || closed.regular != 2 { fail artery.Invalid {} }
+    stage = "pause stopped announce"
+    let paused = daemon_announce(tracker, t.hash, 3, size, size, 0, 300)?
+    stage = "pause stopped identity validation"
+    same_private_identity(registration, paused)?
+    stage = "committed pause revision"
+    storage_phase(root, id, "paused", pause_revision)?
+    stage = "pause closed tracker acknowledgement"
+    wait_public_seed_pause_ack(root, id, pause_revision, seed_revision, port)?
+    stage = "pause stop marker creation"
+    let pause_stop = std.path.join(root, "stop")
+    let pause_marker = std.sys.Fs.open(pause_stop, .CreateNew)?
+    std.sys.close_quiet(move pause_marker)
+    stage = "paused daemon exit wait"
+    let .Some(pause_exit) = child.wait_within(5000000000)? else { fail artery.Invalid {} }
+    stage = "paused daemon exit status"
+    if !(pause_exit is .Code { code: 0 }) { fail artery.Invalid {} }
+    stage = "pause stop marker removal"
+    if std.sys.Fs.exists(pause_stop)? { fail artery.Invalid {} }
     stage = "cold restart"
     let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
     let resumed = storage_port()?
