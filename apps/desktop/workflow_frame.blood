@@ -51,7 +51,7 @@ priv fn check_paused_frame(root: str, path: str) needs { ui.WindowHost, std.sys.
     }
 }
 
-priv fn check_magnet_frame(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut s: State, uri: str, endpoint: str, source: PeerSource) needs { ui.WindowHost, std.sys.Fs } fails { artery.Invalid, std.sys.IoError, FrameFailure } {
+priv fn check_magnet_frame(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut s: State, uri: str, endpoint: str, source: PeerSource, paused: bool = false) needs { ui.WindowHost, std.sys.Fs } fails { artery.Invalid, std.sys.IoError, FrameFailure } {
     let cmd = ui.Mods { cmd: true }
     let inputs = workflow_key(.AddTransfer).child("inputs")
     scene.input_with(mut s, .Key { key: .Char { ch: 'o' }, mods: cmd }, draw, frame_event)
@@ -80,6 +80,11 @@ priv fn check_magnet_frame(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut s: S
     let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
     scene.input_with(mut s, .Focus { id: inputs.child(if dht { "bootstrap" } else { "endpoints" }) }, draw, frame_event)
     scene.input_with(mut s, .Commit { text: endpoint.clone() }, draw, frame_event)
+    if paused {
+        let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+        click_frame(mut scene, mut s, workflow_key(.AddTransfer).child("actions").child("paused"), "add magnet paused")?
+        if !s.intake.paused { fail FrameFailure { stage: "activate Add paused for magnet" } }
+    }
     scene.input_with(mut s, .Key { key: .Enter, mods: cmd }, draw, frame_event)
     let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
     if !busy(s) || scene.rect_of(workflow_key(.AddTransfer).child("actions").child("cancel")).is_none() {
@@ -139,12 +144,59 @@ priv fn check_author_frame(root: str, source: str, output: str) needs { ui.Windo
     if s.screen != .Inspector || s.path != output { fail FrameFailure { stage: "inspect created torrent" } }
 }
 
-priv fn check_external_magnet(args: Vec<str>) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError, FrameFailure } {
-    let peer = numeric_peer(args[3])?
+priv fn loopback_frame_endpoint(value: str) -> std.sys.SocketAddr fails { artery.Invalid, FrameFailure } {
+    let peer = numeric_peer(value)?
     if peer != std.sys.SocketAddr.localhost(peer.port()) && peer != std.sys.SocketAddr.localhost_v6(peer.port()) {
         fail FrameFailure { stage: "use a loopback fixture endpoint" }
     }
+    peer
+}
+
+priv fn check_paused_magnet_saved(root: str, uri: str, peer: str) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError, FrameFailure } {
+    let jobs = artery.queue_list(root)?
+    if jobs.len() != 1 { fail FrameFailure { stage: "publish exactly one paused magnet" } }
+    let job = jobs[0]
+    let path = std.path.join(root, job.id)
+    let torrent = artery.load(std.path.join(path, "meta.torrent"))?
+    if artery.approved_magnet_id(torrent, uri)? != job.id {
+        fail FrameFailure { stage: "save public metadata for the submitted magnet" }
+    }
+    let record = std.sys.Fs.read_text(std.path.join(path, "job.json")) catch {
+        std.Malformed { .. } => fail FrameFailure { stage: "read paused magnet command" }
+        _ => ?
+    }
+    let saved = std.json.decode<artery.Job>(record) catch {
+        std.json.Bad { .. } => fail FrameFailure { stage: "decode paused magnet command" }
+    }
+    if saved.id != job.id || saved.action != "pause" || saved.revision != 1 || job.phase != "paused" || job.revision != 1 {
+        fail FrameFailure { stage: "persist magnet in its initial paused state" }
+    }
+    if artery.configured_peers(root, job.id)? != peer {
+        fail FrameFailure { stage: "save the expected TCP peer" }
+    }
+    if job.bytes != 0 || job.verified != 0 || std.sys.Fs.lstat(std.path.join(path, "payload"))?.len != 0 {
+        fail FrameFailure { stage: "leave magnet payload empty" }
+    }
+    if std.sys.Fs.exists(std.path.join(root, "wake.json"))? {
+        fail FrameFailure { stage: "publish paused magnet without a wake" }
+    }
+}
+
+priv fn check_external_magnet(args: Vec<str>) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError, FrameFailure } {
+    let endpoint = loopback_frame_endpoint(args[3])?
     artery.check_root(args[1])?
+    let paused = args[0] == "--paused-magnet" || args[0] == "--dht-paused-magnet"
+    let peer = if args[0] == "--dht-paused-magnet" { loopback_frame_endpoint(args[4])? } else { endpoint }
+    let lock = std.path.join(args[1], "daemon.lock")
+    if paused {
+        if !artery.queue_list(args[1])?.is_empty() || std.sys.Fs.exists(lock)? || std.sys.Fs.exists(std.path.join(args[1], "wake.json"))? {
+            fail FrameFailure { stage: "use a fresh initialized queue for paused magnet admission" }
+        }
+        // Make a wake observable without running a queue worker.
+        let fd = std.sys.Fs.open(lock, .ReadWriteCreateNew)?
+        std.sys.Fs.close(move fd)?
+    }
+    defer { if paused { let _ = try std.sys.Fs.remove(lock) } }
     let s = State { queue: QueueView { root: args[1].clone(), opened: true } }
     let sh = ui.Window.open(760.0, 580.0, "Artery magnet fixture", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
     if !sh.is_open() { fail FrameFailure { stage: "open magnet offscreen window" } }
@@ -152,17 +204,23 @@ priv fn check_external_magnet(args: Vec<str>) needs { ui.WindowHost, std.sys.Fs,
     let scene = ui.Scene.new<Msg>(760.0, 580.0)
     let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
     let mode: PeerSource = match args[0] {
-        "--dht-magnet" => .LoopbackDht
+        "--dht-magnet" | "--dht-paused-magnet" => .LoopbackDht
         "--lookup-magnet" => .PersistentDht
         "--pex-magnet" => .Exchange
-        "--magnet" => .Direct
+        "--magnet" | "--paused-magnet" => .Direct
         _ => fail artery.Invalid {}
     }
-    check_magnet_frame(mut sh, mut scene, mut s, args[2], args[3], mode)?
+    check_magnet_frame(mut sh, mut scene, mut s, args[2], args[3], mode, paused)?
     finish_frame_workflow(mut s)?
     scene.invalidate()
     let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
     if s.screen != .Transfers { fail FrameFailure { stage: "return to Transfers after magnet add" } }
+    if paused {
+        if s.intake.paused { fail FrameFailure { stage: "reset Add paused after magnet admission" } }
+        check_paused_magnet_saved(args[1], args[2], peer.text())?
+        std.sys.Stdio.write_out("Queued the magnet paused with public metadata, the expected peer, an empty payload and no wake.\n")?
+        return
+    }
     std.sys.Stdio.write_out("Queued the magnet through native offscreen controls.\n")?
 }
 
