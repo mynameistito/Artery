@@ -22,6 +22,10 @@ The WSL2 run at `f01c818` passed 343 tests, all four focused fast-resume cases a
 
 At `6ead496` both x64 platforms passed 348 tests and 256 parser fuzz cases. Two independent routed-magnet runs per platform checked the BEP 32 routing fields over IPv4 and IPv6. Each recovered 262,144 verified bytes and completed an 870,015-byte hybrid payload.
 
+For PR #1 at `3e46792`, [hosted Windows and Linux verification](https://github.com/mynameistito/Artery/actions/runs/51917851883) passed. Both operating systems ran the private and tracked queue fixtures and compared the 70,007-byte v2 and 180,003-byte hybrid downloads. Only the hybrid was published after the adaptive listener restarted. The Windows job executed all 377 tests without a cached verdict. On local Windows 11 x64, 375 tests ran and two were cached. The native frame checks passed at three scales.
+
+The [hosted package matrix](https://github.com/mynameistito/Artery/actions/runs/51917851913) passed on Windows Server 2022 and Ubuntu 24.04. Each job verified 15 dependencies, ran 11 distribution tests and staged its compiled binaries twice. Each pair of unsigned archives matched by SHA-256 and passed extraction checks. This run used one compilation per platform. For separate clean builds see the [local Windows](docs/compatibility/windows-package.md) and [local Linux](docs/compatibility/linux-package.md) reports.
+
 ## Linux desktop
 
 Follow the [native X11 build and verification guide](docs/compatibility/linux-ui.md). A headerless build can exit 2 at launch. The verified build uses system include paths in a private mount and a local Clang wrapper for the pinned UI library. On WSL2 the standalone desktop and the native frame checker compiled at 2aa62ec. Under Xvfb with Lavapipe the checker rendered distinct 1120×780 frames for all three views of a synthetic job. The loader could not open the hardware render nodes. Native Wayland and hardware acceleration remain unverified. Linux CI currently exercises headless tools.

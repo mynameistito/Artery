@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Queue downloads now preserve the first storage error across TCP workers and sync reverified data before reporting completion to a tracker.
+
+- A failed restore of an IPv4 socket option now stops uTP traffic on that socket, including the shared listener.
+
+- Verified adaptive TCP uploads to qBittorrent 5.1.4 and Transmission CLI 4.1.1 in isolated Linux networks.
+
 - Added a [saved upload ceiling](docs/protocol/bandwidth.md) that applies to active queue peers. Use `bt config upload-limit` to inspect or change it without restarting the daemon.
 
 - Adaptive TCP seeds now skip pure v2 jobs before reserving DHT publication slots. Hybrid jobs remain discoverable through their v1 identity.
