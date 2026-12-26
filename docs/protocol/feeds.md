@@ -167,12 +167,6 @@ poll should add one job and the second should make no enclosure request.
 `urn:local:1`, computed as the lowercase SHA-256 hex digest of the ID prefixed
 with `id:`.
 
-The same fixture can verify label edits. Set new labels before the first poll
-and use `bt queue ROOT labels ID` to check the published job. Edit the
-subscription again before the second poll. The second poll should add no
-jobs, the saved receipt should match the first poll's receipt, and the
-published job should retain the first edit's labels.
-
 Build `bt`, `arteryd` and `interop` from the same checkout to run the automated
 subscription controls exercise. On Windows, choose a new directory on a private
 local NTFS volume. The runner expects IPv4 loopback on interface index 1.
@@ -185,8 +179,11 @@ For each format the runner checks the paused and active sequences below. It
 replaces and clears filters while the quiet listener watches for connections.
 The runner also edits and clears size rules offline and checks exact
 540,013-byte bounds while the fixture advertises a one-byte enclosure.
-After a poll adds a job, it edits the filters again and verifies that the
-receipt and job files survive. It compares the daemon
+The runner edits subscription labels before each poll. It checks that the
+first job receives the first edit's labels and that the second poll adds no
+job and preserves the receipt and published labels. It also edits the filters
+after publication and verifies that the receipt and job files survive.
+It compares the daemon
 download byte for byte with the 540,013-byte synthetic seed. The optional
 `--check-trailing` repeats the active RSS sequence in a fresh queue and requires
 the listener to reject an extra connection. The run directory retains logs and
