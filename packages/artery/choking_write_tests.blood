@@ -17,15 +17,24 @@ priv layer StalledFrame(sends: std.sync.Atomic<u64>, prefix: u64): std.sys.Net n
 priv enum FrameWake {
     Revoke
     Stop
+    Pause
+    Withdraw
     Retry
 }
 
-priv layer WakeFrame(schedule: std.sync.Mutex<Scheduler>, root: str, wake: FrameWake): std.sys.Poll needs { std.sys.Poll, std.sys.Fs } {
+priv layer WakeFrame(schedule: std.sync.Mutex<Scheduler>, root: str, id: str, wake: FrameWake): std.sys.Poll needs { std.sys.Poll, std.sys.Fs } {
     fn wait(mut _poller: std.sys.Poller, mut _events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
         assert (timeout ?? 0) > 0 && (timeout ?? 0) <= 100000000
         match wake {
             .Revoke => schedule.with { mut s => s.partial_shares.clear() }
             .Stop => std.sys.write_text(std.path.join(root, "stop"), "")?
+            .Pause => {
+                control(root, id, "pause") catch {
+                    Invalid {} => fail std.sys.io(.Invalid, "pause during writable wait")
+                    _ => ?
+                }
+            }
+            .Withdraw => { let _ = schedule.with { mut s => withdraw_private(mut s, id) } }
             .Retry => return 0
         }
         1
@@ -34,7 +43,7 @@ priv layer WakeFrame(schedule: std.sync.Mutex<Scheduler>, root: str, wake: Frame
 }
 
 priv fn run_stalled_frame(fd: std.os.Fd, frame: std.bytes.Bytes, root: str, schedule: std.sync.Mutex<Scheduler>, target: ShareTarget, prefix: u64, wake: FrameWake, sends: std.sync.Atomic<u64>, mut ticket: UploadTicket) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
-    provide { ChokeAuthority(schedule, target, root.clone()), StalledFrame(sends, prefix), WakeFrame(schedule, root.clone(), wake) } {
+    provide { PublicQueueUpload(schedule, target, root.clone()), StalledFrame(sends, prefix), WakeFrame(schedule, root.clone(), target.id.clone(), wake) } {
         try {
             send_upload_by(fd, frame, 4, CHOKE_IO, mut ticket)?
             true
@@ -61,7 +70,8 @@ priv fn interrupted_frame(prefix: u64, wake: FrameWake) needs { std.sys.Host } f
     defer { let _ = std.sync.Mutex.into_inner(move schedule) }
     let target = ShareTarget { id: id.clone(), revision: row.revision, path: path.clone(), torrent: move t,
         local: [], maximum: 64, partial: partial_inventory(schedule, row) }
-    assert target.partial.is_some()
+    if wake is .Pause { target.partial = .None }
+    else { assert target.partial.is_some() }
     let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
     defer std.sys.Net.close_quiet(move fd)
     let frame = packet(7, 13)
@@ -89,6 +99,57 @@ test "adaptive blocked sends recheck the active partial publication on wake" {
 
 test "adaptive blocked sends observe a queue stop before retrying" {
     provide { std.sys.Host } { interrupted_frame(0, .Stop)? }
+}
+
+test "public queue blocked sends observe a committed pause during a partial write" {
+    provide { std.sys.Host } { interrupted_frame(14, .Pause)? }
+}
+
+priv fn withdraw_greeting(fd: std.os.Fd, schedule: std.sync.Mutex<Scheduler>, target: ShareTarget, selection: PrivateSeed, root: str, stamp: std.sys.Stat, sends: std.sync.Atomic<u64>) needs { std.sys.Host } fails { Invalid, std.sys.IoError } {
+    let hello = greeting(target.torrent.hash, target.local, false, true)?
+    provide { RegisteredUpload(schedule, target, selection, root.clone(), stamp), StalledFrame(sends, 1), WakeFrame(schedule, root.clone(), target.id.clone(), .Withdraw) } {
+        assert UploadAccess.active()
+        let blocked = try {
+            send_upload_frame(fd, hello)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert blocked && !UploadAccess.active()
+    }
+}
+
+test "private upload greeting rechecks registration after a short write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("private-stall")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let source = dir.join("seed.torrent")?
+        let url = "http://127.0.0.1:43010/announce"
+        private_fixture(source, url, "http://127.0.0.1:43011/announce")?
+        let selection = approve_private_seed(source)?
+        let id = enqueue_private(root, source, url)?
+        let path = folder(root, id)?
+        let revision = job_at(path)?.revision
+        let meta = std.path.join(path, "meta.torrent")
+        let metadata = std.sys.Fs.lstat(meta)?
+        let payload = std.path.join(path, "payload")
+        std.sys.write_text(payload, "abc")?
+        let stamp = std.sys.Fs.lstat(payload)?
+        let target = ShareTarget { id: id.clone(), revision, torrent: load(meta)?, path: path.clone(), local: peer_id()?, maximum: 3, metadata: .Some(metadata) }
+        let state = scheduler(1)
+        state.seeds.enabled = true
+        state.seeds.selection = .Some(selection.clone())
+        state.seeds.slots.push(SeedSlot { id: id.clone(), revision, peer: target.local.clone(), admitted: .Some(PrivateAdmission { metadata, payload: stamp }) })
+        assert begin_private_upload(mut state, target, stamp)
+        let schedule = std.sync.Mutex.new(move state)
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        defer { schedule.with { mut s => finish_private_upload(mut s, target) } }
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let sends = std.sync.Atomic.new(0u64)
+        withdraw_greeting(fd, schedule, target, selection, root, stamp, sends)?
+        assert sends.load(.Relaxed) == 1
+    }
 }
 
 test "adaptive blocked sends survive a short poll timeout with authority intact" {
