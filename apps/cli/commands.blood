@@ -1,0 +1,263 @@
+namespace bt
+
+priv struct CommandOptions {
+    priv words: Vec<str> = []
+    priv root: Option<str> = .None
+    priv json: bool = false
+    priv help: bool = false
+    priv slots: Option<u64> = .None
+    priv wait: bool = false
+}
+
+priv struct CommandError {
+    priv code: u8
+    priv message: str
+}
+
+priv fn input_error(message: str) -> CommandError {
+    CommandError { code: 2, message: message.clone() }
+}
+
+priv fn operator_requested(args: Vec<str>) -> bool {
+    if args.is_empty() { return true }
+    let command = args[0]
+    if command == "queue" || command == "rpc" {
+        return args.len() == 2 && (args[1] == "--help" || args[1] == "-h")
+    }
+    // These positional forms predate the queue commands.
+    if (command == "recheck" && args.len() == 3) || (command == "resume" && args.len() == 5) ||
+        (command == "daemon" && args.len() == 3 && (args[1] == "start" || args[1] == "stop")) {
+        for i in 1..args.len() {
+            if args[i].starts_with("--") || args[i] == "-h" { return true }
+        }
+        return false
+    }
+    command == "--help" || command == "-h" || command == "--json" || command == "--queue" ||
+        command.starts_with("--queue=") || operator_names().contains(command)
+}
+
+priv fn parse_operator(args: Vec<str>) -> CommandOptions fails { CommandError } {
+    let options = CommandOptions {}
+    let literal = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if literal { options.words.push(arg.clone()); continue }
+        if arg == "--" { literal = true; continue }
+        if arg == "-h" || arg == "--help" { options.help = true; continue }
+        if arg == "--json" && !options.json { options.json = true; continue }
+        if arg == "--wait" && !options.wait { options.wait = true; continue }
+        if arg == "--queue" || arg.starts_with("--queue=") || arg == "--slots" {
+            let value = if arg.starts_with("--queue=") { arg[8..arg.len()].clone() } else {
+                if i == args.len() || args[i].starts_with("--") { fail input_error("Option requires a value") }
+                i += 1
+                args[i - 1].clone()
+            }
+            if arg == "--slots" {
+                let count = std.num.parse_u64(value) ?? 0
+                if options.slots.is_some() || count < 1 || count > 4 { fail input_error("--slots requires one value from 1 to 4") }
+                options.slots = .Some(count)
+            } else {
+                if options.root.is_some() || value.is_empty() { fail input_error("--queue requires one absolute queue path") }
+                options.root = .Some(move value)
+            }
+            continue
+        }
+        if arg == "--dht" && options.words.len() == 2 && options.words[0] == "add" && options.words[1].starts_with("magnet:") {
+            options.words.push(arg.clone())
+            continue
+        }
+        if arg.starts_with("-") { fail input_error("Unknown or repeated option. Use --help for usage") }
+        options.words.push(arg.clone())
+    }
+    options
+}
+
+priv fn local_queue_path(path: str, windows: bool) -> bool {
+    if path.len() < 2 { return false }
+    for byte in std.bytes.of_str(path) {
+        if byte < 32 || byte == 127 { return false }
+    }
+    let relative = if windows {
+        if !(std.path.parse_win_prefix(path).kind is .DriveAbs) { return false }
+        let tail = path[3..path.len()].clone()
+        tail.replace("\\", "/")
+    } else {
+        if !path.starts_with("/") { return false }
+        path[1..path.len()].clone()
+    }
+    for part in relative.split("/") {
+        if part.is_empty() || part == "." || part == ".." || (windows && !artery.safe_component(part)) { return false }
+    }
+    true
+}
+
+priv fn resolved_queue(options: CommandOptions) -> str needs { std.sys.Env } fails { CommandError } {
+    let path = options.root ?? (std.sys.Env.var("ARTERY_QUEUE") ?? "")
+    if path.is_empty() { fail input_error("Select a private queue with --queue ABSOLUTE_PATH or ARTERY_QUEUE") }
+    if !local_queue_path(path, std.os.target() is .Windows) {
+        fail input_error("Queue path must be an absolute local directory without dot components or a trailing separator")
+    }
+    path.clone()
+}
+
+priv fn check_operator_root(root: str) needs { std.sys.Fs } fails { CommandError, artery.Invalid, std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(root) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail CommandError { code: 3, message: "Queue directory does not exist. Use bt config init to create it" },
+        _ => ?
+    }
+    if !(stat.kind is .Dir) || (!(std.os.target() is .Windows) && stat.mode & 63 != 0) {
+        fail CommandError { code: 3, message: "Use a private queue directory with no final symlink and no Unix group or other access" }
+    }
+    artery.check_root(root) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail CommandError { code: 3, message: "Directory has no queue marker. Use an initialized queue" },
+        _ => ?
+    }
+}
+
+priv fn operator_shape(options: CommandOptions) -> bool {
+    let words = options.words
+    let command = words[0]
+    let count = words.len()
+    let action = words.get_cloned(1) ?? ""
+    if options.slots.is_some() && !(command == "daemon" && action == "start") { return false }
+    if options.wait && !(command == "daemon" && action == "stop") { return false }
+    match command {
+        "list" | "stats" => count == 1
+        "add-dht" | "add-local" | "add-pex" => count == 3
+        "status" | "uploads" | "pause" | "resume" | "remove" | "recheck" => count == 2
+        "add" => (count == 3 && words[2] != "--dht") || (count == 4 && action.starts_with("magnet:") && words[2] == "--dht")
+        "config" => match action {
+            "" | "show" | "init" => count <= 2
+            "limit" | "upload-limit" => count == 2 || count == 3
+            "storage" => count == 2 || count == 4
+            _ => false
+        }
+        "daemon" => match action {
+            "start" | "stop" | "health" => count == 2
+            "supervise" => count == 2 && !options.json && std.os.target() is .Windows
+            "service" => !options.json && ((count == 4 && words[2] == "systemd") || (count == 5 && words[2] == "windows-task"))
+            _ => false
+        }
+        "complete" => count <= 3 && options.root.is_none()
+        _ => false
+    }
+}
+
+priv fn operator_job(root: str, command: str, id: str, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CommandError, artery.Invalid, std.sys.IoError } {
+    if (id.len() != 40 && id.len() != 64) || !std.enc.is_lower_hex(id) {
+        fail input_error("Use the full lowercase job ID shown by bt list")
+    }
+    if command == "uploads" { return print_upload_peers(artery.upload_peers(root, id)?, json)? }
+    if command == "status" {
+        let item = artery.status(root, id) catch {
+            std.sys.IoError { kind: .NotFound, .. } => fail CommandError { code: 3, message: "Job ID is missing or has incomplete records" },
+            _ => ?
+        }
+        return print_job(item, json)?
+    }
+    artery.control(root, id, command) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail CommandError { code: 3, message: "Job ID is missing or has incomplete records" },
+        _ => ?
+    }
+    let human = if command == "remove" { "Removal requested for $id. Payload retained." } else { "Requested $command for $id." }
+    print_result(json, human, "{\"id\":\"$id\",\"action\":\"$command\",\"accepted\":true}")?
+}
+
+priv fn operator_config(root: str, words: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Stdio } fails { CommandError, artery.Invalid, std.sys.IoError } {
+    let action = words.get_cloned(1) ?? "show"
+    if action == "init" {
+        artery.queue_init(root)?
+        return print_result(json, "Created queue ${terminal_value(root)}.", "{\"queue\":${std.json.encode(root)},\"initialized\":true}")?
+    }
+    if action == "limit" && words.len() == 3 {
+        let _ = artery.rate_limit(words[2]) catch { artery.Invalid {} => fail input_error("Download limit must be 0 or 32768 through 1099511627776 bytes per second") }
+        artery.set_download_limit(root, words[2])?
+    }
+    if action == "storage" && words.len() == 4 { artery.set_storage_policy(root, words[2], words[3])? }
+    if action == "limit" {
+        let limit = artery.download_limit(root)?
+        return print_result(json, limit_label(limit), "{\"downloadLimit\":$limit}")?
+    }
+    if action == "upload-limit" {
+        if words.len() == 3 {
+            let _ = artery.rate_limit(words[2]) catch { artery.Invalid {} => fail input_error("Upload limit must be 0 or 32768 through 1099511627776 bytes per second") }
+            artery.set_upload_limit(root, words[2])?
+        }
+        let upload = artery.upload_limit(root)?
+        return print_result(json, upload_limit_label(upload), "{\"uploadLimit\":$upload}")?
+    }
+    let storage = artery.queue_storage(root)?
+    let storage_label = "Storage ${storage.allocation}, maximum image ${byte_limit_label(storage.max_image_bytes, "bytes")}"
+    if action == "storage" { return print_result(json, storage_label, std.json.encode(storage))? }
+    let limit = artery.download_limit(root)?
+    let upload = artery.upload_limit(root)?
+    print_result(json, "Queue ${terminal_value(root)}\n${limit_label(limit)}\n${upload_limit_label(upload)}\n$storage_label", "{\"queue\":${std.json.encode(root)},\"downloadLimit\":$limit,\"uploadLimit\":$upload,\"storage\":${std.json.encode(storage)}}")?
+}
+
+priv fn run_operator(options: CommandOptions, binding: Option<artery.NetworkBinding> = .None) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, artery.LocalMembership, artery.CompletionPlatform } fails { CommandError, Usage, artery.Invalid, std.sys.IoError } {
+    let words = options.words
+    let command = words.get_cloned(0) ?? ""
+    if options.help || command == "help" || command.is_empty() {
+        let topic = if command == "help" { words.get_cloned(1) ?? "" } else { command.clone() }
+        if command == "help" && words.len() > 2 { fail input_error("Usage: bt help [COMMAND]") }
+        print_operator_help(topic)?
+        return 0
+    }
+    if !operator_shape(options) { fail input_error("Invalid command arguments. Use bt help COMMAND for usage") }
+    if command == "complete" {
+        print_completions(words, options.json)?
+        return 0
+    }
+    let action = words.get_cloned(1) ?? ""
+    if command == "daemon" && action == "service" {
+        let root = options.root ?? (std.sys.Env.var("ARTERY_QUEUE") ?? "")
+        let definition = if words[2] == "systemd" { systemd_unit(words[3], root, binding)? }
+            else { windows_task(words[3], root, words[4], binding)? }
+        std.sys.Stdio.write_out(definition)?
+        return 0
+    }
+    let root = resolved_queue(options)?
+    if !(command == "config" && action == "init") { check_operator_root(root)? }
+    match command {
+        "list" => print_jobs(artery.queue_list(root)?, options.json)?
+        "stats" => print_stats(root, artery.queue_list(root)?, options.json)?
+        "add" | "add-dht" | "add-local" | "add-pex" => {
+            let output = if options.json { QueueOutput.Json } else { QueueOutput.Human }
+            let request: Vec<str> = ["queue", root.clone(), command.clone(), words[1].clone(), words[2].clone()]
+            if words.len() == 4 { request.push(words[3].clone()) }
+            queue(request, output)?
+        }
+        "config" => operator_config(root, words, options.json)?
+        "daemon" => return operator_daemon(root, action, options, binding)?
+        _ => operator_job(root, command, words[1], options.json)?
+    }
+    0
+}
+
+priv fn operator_main(args: Vec<str>, binding: Option<artery.NetworkBinding> = .None) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, artery.LocalMembership, artery.CompletionPlatform } {
+    let options = parse_operator(args) catch {
+        CommandError { code, message } => { std.sys.Stdio.eprintln(message); return code }
+    }
+    let command = options.words.get_cloned(0) ?? "queue"
+    try { run_operator(options, binding)? } catch {
+        CommandError { code, message } => { std.sys.Stdio.eprintln(message); code }
+        Usage {} => { std.sys.Stdio.eprintln("Invalid command arguments. See bt --help"); 2 }
+        artery.Invalid {} => {
+            let reason = match command {
+                "add" => "Check the public metadata, allowed peers and whether the job already exists"
+                "add-local" => "Choose a public torrent and a numeric LAN or loopback interface. IPv6 requires a scope index."
+                "add-pex" => "Check the public metadata and use approved TCP peers in a single network scope"
+                "add-dht" => "Check the public metadata, permitted loopback node and whether the job already exists"
+                "pause" | "resume" | "remove" | "recheck" | "status" => "The job is invalid, damaged or awaiting removal"
+                "config" => "Check the queue marker, saved settings and requested value"
+                "daemon" => "Check the queue marker, runner settings and any pending stop marker"
+                _ => "Check the queue marker and saved job records"
+            }
+            std.sys.Stdio.eprintln("$command refused. $reason")
+            3
+        }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("$command failed: ${kind.message()}"); 4 }
+    }
+}

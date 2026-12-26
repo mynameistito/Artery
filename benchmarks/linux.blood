@@ -1,0 +1,151 @@
+namespace performance
+
+priv const DEADLINE_NS: u64 = 30_000_000_000
+priv const IDLE_NS: u64 = 2_000_000_000
+
+priv fn output(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn command(program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = DEADLINE_NS
+    cmd
+}
+
+priv fn budget_left(now: u64, deadline: u64, limit: u64) -> u64 fails { Failure } {
+    if now >= deadline { fail rejection("Benchmark deadline expired") }
+    std.num.min(limit, deadline - now)
+}
+
+priv fn time_remaining(deadline: u64, limit: u64) -> u64 fails { Failure } {
+    budget_left(std.perf.now_ns(), deadline, limit)?
+}
+
+priv fn run(cmd: std.sys.Command, deadline: u64 = std.u64.MAX) -> str needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let request = cmd.clone()
+    request.timeout_ns = time_remaining(deadline, request.timeout_ns)?
+    let result = std.sys.Process.run(request) catch {
+        std.sys.Nonzero { output } => fail rejection("Command failed: ${cmd.program} ${cmd.args[0]} (${output.stderr.trim()})")
+        _ => ?
+    }
+    result.stdout
+}
+
+priv fn verify_loopback(deadline: u64 = std.u64.MAX) needs { std.sys.Process, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    if !std.os.linux() { fail rejection("The network benchmark requires Linux") }
+    if !std.sys.Fs.read_text("/proc/self/stat")?.starts_with("1 (") {
+        fail rejection("Run as PID 1 in a fresh PID namespace with its own procfs")
+    }
+    let links = run(command("/usr/sbin/ip", ["-o", "link", "show"]), deadline)?.trim().lines()
+    if links.len() != 1 || !links[0].starts_with("1: lo: <LOOPBACK,UP,") {
+        fail rejection("Start inside a fresh Linux network namespace with only lo enabled")
+    }
+    for family in ["-4", "-6"] {
+        let routes = run(command("/usr/sbin/ip", [family.clone(), "route", "show", "table", "main"]), deadline)?
+        if !routes.trim().is_empty() { fail rejection("Unexpected route in the isolated namespace") }
+    }
+}
+
+priv fn launch(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: cmd.stdout.clone(), stderr: cmd.stderr.clone(),
+        own_group: true, reset_sigpipe: true,
+    })?
+}
+
+priv fn quiet(cmd: std.sys.Command, cwd: str) -> std.sys.Command {
+    let child = cmd.clone()
+    child.cwd = cwd.clone()
+    child.stdout = .Null
+    child.stderr = .Null
+    child
+}
+
+priv fn peer_profile(cmd: std.sys.Command, dir: str) -> std.sys.Command needs { std.sys.Env } {
+    let child = quiet(cmd, dir)
+    let env: Vec<str> = ["HOME=$dir", "XDG_CONFIG_HOME=$dir/config", "XDG_DATA_HOME=$dir/data",
+        "XDG_CACHE_HOME=$dir/cache", "XDG_RUNTIME_DIR=$dir", "LC_ALL=C", "TZ=UTC", "PATH=/usr/bin:/bin", "TERM=dumb"]
+    for key in ["LD_LIBRARY_PATH", "QT_PLUGIN_PATH"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    child.env = .Some(move env)
+    child
+}
+
+priv fn tick() needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(10))
+}
+
+priv fn tick_before(deadline: u64, delay: u64 = 10000000) needs { std.sys.Clock } {
+    let now = std.perf.now_ns()
+    if now < deadline { std.time.sleep(std.time.nanos(std.num.min(delay, deadline - now))) }
+}
+
+priv fn fields(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for word in line.trim().split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    words
+}
+
+priv fn tcp_listening(table: str, port_hex: str, address: str = "0100007F") -> bool {
+    for line in table.lines() {
+        let words = fields(line)
+        if words.len() >= 4 && words[1] == "$address:$port_hex" && words[3] == "0A" { return true }
+    }
+    false
+}
+
+priv fn wait_listening(port: u64, label: str, address: str = "0100007F", deadline: u64 = std.u64.MAX) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let hex = std.bytes.Bytes.new()
+    hex.push_hex(port, 4, .Upper)
+    let target = hex.to_str()?
+    let end = std.num.min(deadline, std.perf.now_ns() + DEADLINE_NS)
+    while std.perf.now_ns() < end {
+        if tcp_listening(std.sys.Fs.read_text("/proc/net/tcp")?, target, address) { return }
+        tick_before(end)
+    }
+    fail rejection("Timed out waiting for $label TCP listener on port $port")
+}
+
+priv fn counter(text: str) -> u64 fails { Failure } {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(value) = parsed else { fail rejection("Invalid /proc counter") }
+    value
+}
+
+priv fn cpu_ticks(stat: str) -> u64 fails { Failure } {
+    let parts = stat.split(") ")
+    let words = fields(parts[parts.len() - 1])
+    if parts.len() < 2 || words.len() < 13 { fail rejection("Incomplete /proc PID stat") }
+    let user = counter(words[11])?
+    let system = counter(words[12])?
+    if system > std.u64.MAX - user { fail rejection("CPU tick count overflowed") }
+    user + system
+}
+
+priv fn rss_kib(status: str) -> u64 fails { Failure } {
+    for line in status.lines() {
+        if line.starts_with("VmRSS:") {
+            let words = fields(line[6..line.len()])
+            if words.len() == 2 && words[1] == "kB" { return counter(words[0])? }
+        }
+    }
+    fail rejection("VmRSS is missing from /proc PID status")
+}
+
+priv fn idle(label: str, trial: u64, pid: u32, startup_start: u64, port: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed } {
+    wait_listening(port, label)?
+    let startup = std.perf.now_ns() - startup_start
+    let stat = "/proc/$pid/stat"
+    let before = cpu_ticks(std.sys.Fs.read_text(stat)?)?
+    let start = std.perf.now_ns()
+    std.time.sleep(std.time.millis((IDLE_NS / 1_000_000).to_i64()))
+    let elapsed = std.perf.now_ns() - start
+    let ticks = cpu_ticks(std.sys.Fs.read_text(stat)?)? - before
+    let rss = rss_kib(std.sys.Fs.read_text("/proc/$pid/status")?)?
+    output("idle,$trial,$label,$startup,$elapsed,$ticks,$rss")?
+}

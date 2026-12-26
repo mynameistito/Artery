@@ -1,0 +1,142 @@
+namespace artery
+
+test "private daemon seeding requires one exact embedded approval and a dedicated port" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("private-approval")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let approved = "http://127.0.0.1:43001/announce"
+        let other = "http://127.0.0.1:43002/announce"
+        let source = dir.join("private.torrent")?
+        private_fixture(source, approved, other)?
+        let selection = approve_private_seed(source)?
+        let t = load(source)?
+        let state = scheduler(1)
+        state.announce_port = 43003
+        state.seeds.enabled = true
+        let absent: Option<()> = try restore_private_share(root, mut state, selection)
+        assert absent.is_none()
+        let id = enqueue_private(root, source, approved)?
+        let job = job_at(folder(root, id)?)?
+        assert selected_job(selection, job)
+        assert sharing_port(state, job, t) == 0
+        private_fixture(source, other, approved)?
+        let altered = approve_private_seed(source)?
+        assert altered.id == selection.id && !selected_job(altered, job)
+        let mismatched: Option<()> = try restore_private_share(root, mut state, altered)
+        assert mismatched.is_none() && state.seeds.selection.is_none()
+        restore_private_share(root, mut state, selection)?
+        assert !state.sharing && state.shares.is_empty()
+        assert sharing_port(state, job, t) == 43003
+        assert sharing_port(state, seed_job("public"), one_piece_torrent(b"abc")?) == 0
+        request_seed(mut state.seeds, seed_job("public"))
+        assert next_seed(mut state).is_none()
+        job.private_tracker = .Some(other.clone())
+        assert sharing_port(state, job, t) == 0
+        request_seed(mut state.seeds, job)
+        assert next_seed(mut state).is_none()
+        job.private_tracker = .Some(approved.clone())
+        request_seed(mut state.seeds, job)
+        let .Some(next) = next_seed(mut state) else { fail Invalid {} }
+        assert next.id == id
+        std.sys.Fs.write_atomic(source, metainfo(one_piece_torrent(b"abc")?))?
+        let selection_public: Option<PrivateSeed> = try approve_private_seed(source)
+        assert selection_public.is_none()
+    }
+}
+
+test "private upload admission follows acknowledged registration, image identity and revocation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("private-admission")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let meta = dir.join("private.torrent")?
+        let url = "http://127.0.0.1:43004/announce"
+        private_fixture(meta, url, "http://127.0.0.1:43005/announce")?
+        let selection = approve_private_seed(meta)?
+        let data = dir.join("payload")?
+        std.sys.write_text(data, "abc")?
+        let stamp = std.sys.Fs.lstat(data)?
+        let state = scheduler(1)
+        state.seeds.enabled = true
+        state.seeds.selection = .Some(selection.clone())
+        let t = load(meta)?
+        let id = identifier(t)
+        let session = seed_session()
+        state.announce_port = session.identity.port
+        let stats = TrackerStats { left: 0, downloaded: 3 }
+        assert !continue_seed(mut state, id, session, t, stamp, stats, 3)
+        session.tiers = [[TrackerChoice { url: url.clone(), started: true }]]
+        session.report.completed = 0
+        assert !continue_seed(mut state, id, session, t, stamp, stats, 3)
+        session.report.completed = 1
+        assert continue_seed(mut state, id, session, t, stamp, stats, 3)
+        let .Some(work) = next_seed(mut state) else { fail Invalid {} }
+        let .Some(run) = work.active else { fail Invalid {} }
+        let metadata = std.sys.Fs.lstat(meta)?
+        let target = ShareTarget { id: id.clone(), revision: 3, path: data.clone(), torrent: move t, local: session.id.clone(), maximum: 3, metadata: .Some(metadata) }
+        assert !authorized_upload(state, target)
+        run.session.retry = true
+        assert !admit_private(mut state, id, run, metadata)
+        run.session.retry = false
+        run.session.tiers[0][0].started = false
+        assert !admit_private(mut state, id, run, metadata)
+        run.session.tiers[0][0].started = true
+        assert admit_private(mut state, id, run, metadata)
+        target.metadata = .Some(stamp)
+        assert !begin_private_upload(mut state, target, stamp)
+        target.metadata = .Some(metadata)
+        assert !begin_private_upload(mut state, target, std.sys.Fs.lstat(meta)?)
+        target.revision += 1
+        assert !authorized_upload(state, target)
+        target.revision -= 1
+        assert begin_private_upload(mut state, target, stamp)
+        assert begin_private_upload(mut state, target, stamp)
+        std.sys.write_text(dir.join("upload-charge")?, "3")?
+        assert !private_quota_spent(state, id, dir.path(), 3, 1000)?
+        record_private_delivery(mut state, target, 1)
+        assert private_delivered(state, id) == 1
+        finish_private_upload(mut state, target)
+        assert private_delivered(state, id) == 1
+        record_private_delivery(mut state, target, 2)
+        assert !authorized_upload(state, target)
+        assert withdraw_private(mut state, id) == 1
+        assert !authorized_upload(state, target) && !begin_private_upload(mut state, target, stamp)
+        finish_private_upload(mut state, target)
+        assert withdraw_private(mut state, id) == 0
+        assert private_quota_spent(state, id, dir.path(), 3, 1000)?
+        assert private_delivered(state, id) == 3
+        state.stopping = true
+        assert !admit_private(mut state, id, run, metadata)
+    }
+}
+
+test "private upload reservations survive partial sends and settle confirmed bytes at disconnect" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("private-upload")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("accounting")?
+        std.sys.Fs.create_dir_mode(path, 448)?
+        let budget = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move budget) }
+        let policy = SharePolicy { root: path.clone(), path: path.clone(), maximum: 12 }
+        let ticket = UploadTicket {}
+        assert reserve_upload(budget, policy, mut ticket, 4)?
+        ticket.attempted = 4
+        ticket.sent = 4
+        assert upload_counters(path)? == (0u64, 4u64)
+        assert reserve_upload(budget, policy, mut ticket, 4)?
+        ticket.attempted = 8
+        finish_upload(budget, path, ticket)
+        assert upload_counters(path)? == (4u64, 8u64)
+        let next = UploadTicket {}
+        assert reserve_upload(budget, policy, mut next, 4)?
+        next.attempted = 4
+        next.sent = 4
+        assert upload_counters(path)? == (4u64, 12u64)
+        finish_upload(budget, path, next)
+        assert upload_counters(path)? == (8u64, 12u64)
+        let exhausted = UploadTicket {}
+        assert !reserve_upload(budget, policy, mut exhausted, 1)?
+    }
+}

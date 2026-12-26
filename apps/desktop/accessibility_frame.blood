@@ -1,0 +1,200 @@
+namespace desktop
+
+// Observe the same committed semantic tree supplied to a platform adapter.
+priv struct TransferSemantics {
+    ids: Vec<ui.Id>
+    descriptions: Vec<str> = Vec.new<str>()
+}
+
+impl ui.engine.Backend for TransferSemantics {
+    fn present(mut sh: Self, decl: ui.engine.Decl, shown: ui.engine.Shown, out: ui.engine.Projected, kind: ui.engine.FrameKind) {}
+    fn access(mut sh: Self, a: ui.engine.Access) {
+        sh.descriptions.clear()
+        for id in sh.ids { sh.descriptions.push(a.speak(id)) }
+    }
+    fn fullscreen(mut sh: Self) {}
+    fn projects_paint() -> bool { false }
+}
+
+priv fn transfer_accessibility_fixture() -> State {
+    let s = State { queue: QueueView { opened: true, show_graph: false } }
+    s.queue.jobs.push(artery.Status { id: "fixture", name: "Example transfer", phase: "queued", revision: 0, bytes: 0, total: 1, verified: 0, pieces: 1 })
+    s.queue.labels.push(artery.Labels {})
+    s.queue.uploads.push(.None)
+    filter_jobs(mut s.queue)
+    s
+}
+
+priv fn check_transfer_semantics(sh: ui.Window, s: State, ids: Vec<ui.Id>, expected: Vec<str>) needs { ui.WindowHost } fails { FrameFailure } {
+    let scene = ui.Scene.new<Msg>(760.0, 580.0)
+    let backend = TransferSemantics { ids: ids.clone() }
+    let _ = scene.step_host_text_with(s, mut backend, sh.host_text(), draw)
+    if backend.descriptions != expected {
+        let want = std.text.join(expected, " | ")
+        let actual = std.text.join(backend.descriptions, " | ")
+        fail FrameFailure { stage: "transfer semantics: expected $want, got $actual" }
+    }
+}
+
+priv fn check_action_bounds(scene: ui.Scene<Msg>, id: ui.Id) fails { FrameFailure } {
+    let .Some(r) = scene.rect_of(id) else { fail FrameFailure { stage: "missing transfer action" } }
+    if r.x < 0.0 || r.y < 0.0 || r.w <= 0.0 || r.h <= 0.0 || r.x + r.w > 760.0 || r.y + r.h > 580.0 {
+        fail FrameFailure { stage: "clipped transfer action" }
+    }
+}
+
+priv fn check_upload_preference_frame(mut sh: ui.Window, width: u32, height: u32, light: bool) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { FrameFailure, artery.Invalid, std.sys.IoError, Superseded } {
+    let dir = std.r#test.TempDir.with_prefix("artery-upload-frame")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("queue")?
+    artery.queue_init(root)?
+    let s = State { screen: .Preferences, native_options: true, prefs: Preferences { light, tray: true }, queue: QueueView { root: root.clone() } }
+    let epoch = std.sync.Atomic.new<u64>(0)
+    let open = Request { epoch: 0, kind: .Open, root }
+    apply_snapshot(mut s.queue, read_queue(open, epoch)?)
+    let scene = ui.Scene.new<Msg>(760.0, 580.0)
+    let limits = ui.key("app").child("preferences").child("limits")
+    let row = limits.child("upload-limit")
+    let field = row.child("limit")
+    let save = row.child("save-limit")
+    let _ = native_frame(mut sh, mut scene, s, "", width, height)?
+    check_transfer_semantics(sh, s, [field, save], [
+        "Upload ceiling in bytes per second, text field, 0", "Save upload ceiling, button"
+    ])?
+    scene.input_with(mut s, .Wheel { x: 300.0, y: 420.0, dy: 1000.0 }, draw, frame_event)
+    let _ = native_frame(mut sh, mut scene, s, "", width, height)?
+    click_frame(mut scene, mut s, field, "upload ceiling input")?
+    scene.input_with(mut s, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, frame_event)
+    scene.input_with(mut s, .Commit { text: "65536" }, draw, frame_event)
+    if s.queue.upload_draft != .Some("65536") { fail FrameFailure { stage: "edit upload ceiling" } }
+    scene.input_with(mut s, .Key { key: .Tab }, draw, frame_event)
+    if scene.focused() != save { fail FrameFailure { stage: "save upload ceiling tab order" } }
+    let cmds = ui.Cmds.new<Msg>()
+    queue_request(mut s, .Refresh)
+    let failed_epoch = s.epoch
+    s.pending = .None
+    let _ = native_frame(mut sh, mut scene, s, "", width, height)?
+    if scene.focused() != save { fail FrameFailure { stage: "upload save focus during failed refresh" } }
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    if s.epoch != failed_epoch || s.pending.is_some() || s.deferred_limit_save != .Some(.UploadLimit) {
+        fail FrameFailure { stage: "defer upload save before refresh failure" }
+    }
+    let _ = native_frame(mut sh, mut scene, s, "", width, height)?
+    scene.input_with(mut s, .Key { key: .Escape }, draw, frame_event)
+    if s.screen != .Preferences || scene.focused() != save {
+        fail FrameFailure { stage: "pending upload save retains Preferences and keyboard focus" }
+    }
+    complete(mut s, Completion { epoch: failed_epoch, kind: .Refresh, outcome: .Error("Queue unavailable.") }, mut cmds)
+    if s.pending.is_some() || s.deferred_limit_save.is_some() || s.queue.upload_draft != .Some("65536") {
+        fail FrameFailure { stage: "keep edit and discard save after refresh failure" }
+    }
+    queue_request(mut s, .Refresh)
+    let .Some(recovery) = std.mem.take(mut s.pending) else { fail FrameFailure { stage: "retry queue read" } }
+    epoch.store(s.epoch, .Release)
+    complete(mut s, process(recovery, epoch), mut cmds)
+    let _ = native_frame(mut sh, mut scene, s, "", width, height)?
+    scene.input_with(mut s, .Focus { id: field }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Tab }, draw, frame_event)
+    queue_request(mut s, .Refresh)
+    let .Some(refresh) = std.mem.take(mut s.pending) else { fail FrameFailure { stage: "refresh before upload save" } }
+    let _ = native_frame(mut sh, mut scene, s, "", width, height)?
+    if scene.focused() != save { fail FrameFailure { stage: "upload save focus during successful refresh" } }
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    if s.pending.is_some() || s.deferred_limit_save != .Some(.UploadLimit) {
+        fail FrameFailure { stage: "defer upload save until successful refresh" }
+    }
+    epoch.store(s.epoch, .Release)
+    complete(mut s, process(refresh, epoch), mut cmds)
+    let .Some(request) = std.mem.take(mut s.pending) else { fail FrameFailure { stage: "submit upload ceiling" } }
+    epoch.store(s.epoch, .Release)
+    complete(mut s, process(request, epoch), mut cmds)
+    if s.queue.upload_limit != .Some(65536u64) || s.queue.upload_draft.is_some() {
+        fail FrameFailure { stage: "save upload ceiling" }
+    }
+    let reopened = State { screen: .Preferences, prefs: s.prefs }
+    let again = Request { epoch: s.epoch, kind: .Open, root: open.root.clone() }
+    apply_snapshot(mut reopened.queue, read_queue(again, epoch)?)
+    check_transfer_semantics(sh, reopened, [field, save], [
+        "Upload ceiling in bytes per second, text field, 65536", "Save upload ceiling, button"
+    ])?
+    reopened.queue.read_error = "Queue unavailable."
+    check_transfer_semantics(sh, reopened, [limits.child("stale"), field, save], [
+        "Could not refresh queue limits. Values may be out of date. Artery will retry., text",
+        "Upload ceiling in bytes per second, text field, 65536", ""
+    ])?
+}
+
+priv fn check_accessibility_scale(scale: ui.BackingScale, zoom: u64, width: u32, height: u32) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { FrameFailure, artery.Invalid, std.sys.IoError, Superseded } {
+    let sh = ui.Window.open(760.0, 580.0, "Artery accessibility check", .Dark, .Headless { scale })
+    if !sh.is_open() { fail FrameFailure { stage: "open native accessibility surface" } }
+    defer sh.close()
+    if !sh.set_ui_scale(zoom) || std.f32.abs(sh.ui_scale() - zoom.to_f32() / 1000.0) > 0.001 {
+        fail FrameFailure { stage: "set native accessibility UI scale" }
+    }
+    let s = transfer_accessibility_fixture()
+    let scene = ui.Scene.new<Msg>(760.0, 580.0)
+    let queue = ui.key("app").child("queue")
+    let actions = queue.child("footer").child("actions")
+    let selection = actions.child("selection")
+    let row = row_key("fixture")
+    let edit = queue.child("edit")
+    let remove = actions.child("remove")
+    let cancel = edit.child("cancel")
+    let confirm = edit.child("confirm")
+    let _ = native_frame(mut sh, mut scene, s, "", width, height)?
+    check_action_bounds(scene, selection)?
+    scene.input_with(mut s, .Focus { id: selection }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    let unchecked = native_frame(mut sh, mut scene, s, "", width, height)?
+    check_transfer_semantics(sh, s, [selection, row], ["Done selecting, button", "Example transfer, switch"])?
+    check_action_bounds(scene, row)?
+    scene.input_with(mut s, .Focus { id: row }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Space }, draw, frame_event)
+    let checked = native_frame(mut sh, mut scene, s, "", width, height)?
+    if unchecked == checked || scene.focused() != row || !scene.focus_visible() || !s.queue.selected.contains("fixture") {
+        fail FrameFailure { stage: "rendered selection and keyboard focus" }
+    }
+    check_transfer_semantics(sh, s, [row, actions.child("select-all")], ["Example transfer, switch, checked", "Select matches, button"])?
+    for name in ["selection", "select-all", "clear", "pause-many", "resume-many", "recheck-many"] {
+        check_action_bounds(scene, actions.child(name))?
+    }
+    let .Some(hit) = scene.rect_of(row) else { fail FrameFailure { stage: "selection indicator hit target missing" } }
+    scene.input_with(mut s, .Down { x: hit.x + 18.0, y: hit.y + hit.h / 2.0 }, draw, frame_event)
+    scene.input_with(mut s, .Up { x: hit.x + 18.0, y: hit.y + hit.h / 2.0 }, draw, frame_event)
+    if s.queue.selected.contains("fixture") { fail FrameFailure { stage: "selection indicator did not toggle the row" } }
+    scene.input_with(mut s, .Focus { id: selection }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    let _ = native_frame(mut sh, mut scene, s, "", width, height)?
+    scene.input_with(mut s, .Focus { id: row }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    let overview = native_frame(mut sh, mut scene, s, "", width, height)?
+    check_action_bounds(scene, remove)?
+    scene.input_with(mut s, .Focus { id: remove }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    let prompt = native_frame(mut sh, mut scene, s, "", width, height)?
+    if overview == prompt || scene.focused() != cancel || !scene.focus_visible() || s.pending.is_some() {
+        fail FrameFailure { stage: "rendered confirmation and safe initial focus" }
+    }
+    check_transfer_semantics(sh, s, [edit.child("confirm-label"), cancel, confirm], [
+        "Remove this transfer from the queue? Its payload stays on disk., text", "Cancel, button", "Remove transfer, button"
+    ])?
+    check_action_bounds(scene, cancel)?
+    check_action_bounds(scene, confirm)?
+    scene.input_with(mut s, .Key { key: .Tab }, draw, frame_event)
+    if scene.focused() != confirm { fail FrameFailure { stage: "confirmation Tab order" } }
+    scene.input_with(mut s, .Key { key: .Escape }, draw, frame_event)
+    let _ = native_frame(mut sh, mut scene, s, "", width, height)?
+    if scene.focused() != remove || scene.rect_of(confirm).is_some() || s.pending.is_some() {
+        fail FrameFailure { stage: "dismiss confirmation without submitting" }
+    }
+    std.sys.Stdio.write_out("Checked transfer accessibility at ${zoom}/1000 UI scale with ${width}x${height} readback.\n")?
+    check_piece_frame(mut sh, width, height)?
+    check_upload_preference_frame(mut sh, width, height, zoom != 1000 || width > 760)?
+    std.sys.Stdio.write_out("Checked upload ceiling input, keyboard save and reopen at ${width}x${height}.\n")?
+}
+
+priv fn check_accessibility_frames() needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { FrameFailure, artery.Invalid, std.sys.IoError, Superseded } {
+    check_accessibility_scale(.Scale1x, 1000, 760, 580)?
+    check_accessibility_scale(.Scale1x, 1500, 1140, 870)?
+    check_accessibility_scale(.Retina2x, 1000, 1520, 1160)?
+}

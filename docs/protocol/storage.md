@@ -1,0 +1,52 @@
+# Queue storage
+
+`bt queue ROOT storage` shows the allocation policy and `max_image_bytes`. Set the policy while the queue is stopped.
+
+```text
+bt queue ROOT storage sparse 10737418240
+bt queue ROOT storage reserve 10737418240
+bt queue ROOT fast-resume-enable
+```
+
+`sparse` is the default. It writes verified pieces at their offsets as they arrive. The filesystem determines whether holes use physical space. `max_image_bytes` limits each logical image, including alignment and padding, before a download or a new adoption writes. `0` uses the existing metainfo ceiling. This setting does not cap total volume usage. Manual `recheck` can still verify an existing image after the limit is reduced.
+
+`reserve` asks the filesystem to allocate the image before writes. Blood 0.0.22 uses `posix_fallocate` on Linux. On macOS the first-party API can reserve the whole image only if the file is empty. Windows x64 uses the [local NTFS allocation boundary](../adr/0056-windows-queue-reservation.md) on regular, singly linked files. Sparse, compressed, offline and reparse-point files are refused. The Windows path extends EOF as needed so the allocation can survive close. The queue still verifies pieces independently. `bt queue ROOT storage-budget` reports available bytes on supported [Linux](../adr/0021-completion-filesystem.md) and [Windows](../adr/0025-windows-completion-filesystem.md) filesystems. An unavailable result is `null`. The reservation itself checks space with the OS, and writes also handle `ENOSPC`. A volume that has run out of space may be unable to publish a status record.
+
+The queue reports `storage-limit`, `storage-full` or `storage-unsupported` when it stops for one of these conditions. After changing the policy or freeing space, issue `bt queue ROOT resume ID`. The storage policy and fast-resume key are local to the queue. Keep a separate copy of any configuration you need when rebuilding a queue.
+
+## Fast resume
+
+Fast resume is disabled by default. Enable it while the queue is stopped, on a private Linux ext-family filesystem with subsecond change timestamps. The queue writes an exclusive `0600` staging file, flushes and closes it, then publishes `fast-resume.key` and flushes the queue directory. If the process exits before publication, rerun `fast-resume-enable` to replace the abandoned private staging file. If the final key already exists, enabling again refuses to replace it. Keep the root and its job directories private, and keep the queue key private even if the bitmap is exposed. Removing the key while the queue is stopped disables fast resume. Windows, macOS, network filesystems, overlays, tmpfs, and filesystems that lack suitable metadata use ordinary piece verification.
+
+Each checkpoint authenticates the bitmap with HMAC-SHA-256 and binds it to the queue root identity, Linux boot ID, SHA-256 of the torrent info, device and inode, logical length, modification time, and inode change time. The reader uses a bounded, no-follow open, rejects multiply linked files and checks the payload descriptor against its path. It derives byte and piece counts from the authenticated bitmap. It checks the payload stamp again before accepting the result. Imported and backup completion data have no role in this calculation.
+
+The daemon keeps its writer lease through verification and publication. It can publish a checkpoint after verifying an existing image or after its download workers have joined. It flushes the image, checks that the on-disk stamp still matches the one observed before verification, waits for the filesystem timestamp to advance, and publishes by flushing a new sibling file, renaming it and flushing the job directory. Leftover staging files are ignored. An active transfer can invalidate a checkpoint before it can publish a replacement. Recovery then rehashes the available pieces and fetches the missing ones. A new boot also requires full verification. `recheck` always reads and hashes the payload, even with a valid checkpoint.
+
+Queue resume and manual recheck flush the payload before crediting newly verified pieces. Completion also requires a successful payload flush when a fast-resume checkpoint matches. After a failed flush, a matching authenticated checkpoint can substantiate earlier progress. A changed image invalidates the previous count, which the queue rebuilds after a successful flush. Checkpoint publication remains best-effort after that flush.
+
+Use the queue under one trusted account with no shared payload writers. Keep ancestor directories, mount topology and system clock under trusted control. Filesystem or VM snapshot rollback and raw filesystem alteration are outside the checkpoint boundary. Power-loss durability and macOS allocation were not exercised.
+
+## Reproduce
+
+Build with Blood 0.0.22 and its matching standard store. Run the independent-process fixture from an ext4 directory. Give it a path that does not yet exist.
+
+```sh
+blood build bt.main --dev -o "$PWD/bt"
+blood build daemon.main --dev -o "$PWD/arteryd"
+blood build interop.main --dev -o "$PWD/interop"
+./interop queue-storage "$PWD/bt" "$PWD/arteryd" "$PWD/storage-trial"
+mkdir -p "$PWD/storage-test-tmp"
+TMPDIR="$PWD/storage-test-tmp" blood test --timeout 30 -k 'fast resume'
+```
+
+On WSL2 Linux 6.18.58.1 using ext4 and the Artery peer built from this checkout, four earlier trials killed the daemon at 1,048,576 of 33,554,439 bytes. The replacement seeder sent the remaining 32,505,863 bytes in each trial. After introducing the Fast picker, an assumption that all surviving pieces formed a prefix caused this test to fail. The fixture now counts reusable bytes by independent piece comparisons. Three subsequent rarest-first runs each retained 1,048,583 bytes including the seven-byte tail and required 32,505,856 bytes from the second seeder. All 33,554,439 bytes matched. The fixture compared the recovered image byte-for-byte. Restart after that checkpoint took 5 ms from daemon spawn to observed completion in all four trials. Manual recheck took 25–78 ms. A corrupted tag took 25–36 ms to reject and rebuild. A same-size edit with restored modification time took 56–62 ms to reject and rehash. Timings include polling and process startup and reflect local test data with a warm filesystem cache. The focused Blood test exercised a verified piece at offset 4,294,967,296 in a sparse image.
+
+A separate Linux test used a 1 MiB private tmpfs and requested reservation for the fixture's 32 MiB image. The queue reported `storage-full` before writing payload bytes. Fast resume refused the tmpfs queue.
+
+### Windows crash recovery
+
+Use `interop queue-storage-reserve BT DAEMON NEW_DIRECTORY` on local NTFS to run the independent-process recovery fixture with reservation enabled. It checks that the interrupted image reaches its full logical length, that the second seed supplies only missing pieces, and that the recovered bytes match. Run `blood test --timeout 30 -k "Windows NTFS reservation"` with a local NTFS temporary directory to check allocation size after close and reopen, preservation of a written prefix and zero reads through the unwritten range.
+
+On Windows 11 x64 build 26300 with Blood 0.0.22, the reserve run killed the daemon after 1,048,583 verified bytes. The replacement Artery seed sent 32,505,856 bytes and the recovered 33,554,439-byte image matched. In a separate admission run with no peer data, `fsutil file queryextents` reported 17 allocated 4,096-byte NTFS clusters after closing a 65,537-byte image. Its eight-byte prefix survived and the unwritten range read as zero. Sparse and compressed fixtures returned `storage-unsupported` while retaining their original contents and lengths. Windows volume exhaustion and power loss were not exercised.
+
+The same `interop queue-storage BT DAEMON NEW_DIRECTORY` fixture on Windows 11 x64 requires the CLI to refuse Linux-only fast resume and leave no key or checkpoint. It kills the daemon during a rate-limited download and checks that the second seed sends only the bytes still missing. With Blood 0.0.22 the Windows run retained 1,310,727 bytes, recovered in 3,383 ms and matched all 33,554,439 bytes. Rebuilding a deliberately malformed status by reading the payload took 61 ms. A same-length edit with the saved modification time restored invalidated exactly one 262,144-byte piece. This covers process termination and ordinary file corruption. Physical power loss remains untested.

@@ -1,0 +1,318 @@
+namespace artery
+
+// A uTP connection requests one block at a time.
+priv struct Assembly {
+    index: u64
+    data: std.bytes.Bytes
+    received: Vec<u8>
+    requested: u64 = 0
+    complete: u64 = 0
+}
+
+priv fn assembly(index: u64, size: u64) -> Assembly {
+    Assembly { index, data: std.bytes.Bytes.zeroed(size), received: Vec.zeroed_u8((size + 16383) / 16384) }
+}
+
+priv fn requests(mut a: Assembly, window_size: u64) -> std.bytes.Bytes {
+    let batch = std.bytes.Bytes.new()
+    while a.requested < a.received.len() && a.requested - a.complete < window_size {
+        let start = a.requested * 16384
+        batch.push_u32_be(13)
+        batch.push_byte(6)
+        batch.push_u32_be(a.index.to_u32())
+        batch.push_u32_be(start.to_u32())
+        batch.push_u32_be(std.num.min(16384, a.data.len() - start).to_u32())
+        a.requested += 1
+    }
+    batch
+}
+
+priv fn accept_block(mut a: Assembly, frame: [u8]) fails { Invalid } {
+    if frame.len() < 10 || frame[0] != 7 || std.bytes.load_u32_be(frame, 1).to_u64() != a.index { fail Invalid {} }
+    let offset = std.bytes.load_u32_be(frame, 5).to_u64()
+    let block = offset / 16384
+    if offset % 16384 != 0 || block >= a.requested || a.received[block] != 0 { fail Invalid {} }
+    let size = std.num.min(16384, a.data.len() - offset)
+    if frame.len() != 9 + size { fail Invalid {} }
+    a.data.copy_from_slice(offset, frame, 9, size)
+    a.received[block] = 1
+    a.complete += 1
+}
+
+priv fn utp_handshake(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, outgoing: bool) needs { std.sys.Clock, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    let hello = greeting(t.hash, peer_id()?, false, false)?
+    if outgoing { utp_write(fd, peer, mut poll, mut s, hello, false)? }
+    let other = utp_read_hello(fd, peer, mut poll, mut s)?
+    if !other.view_range(0, 20).eq(hello.view_range(0, 20)) || !other.view_range(28, 48).eq(t.hash) {
+        fail Invalid {}
+    }
+    if !outgoing { utp_write(fd, peer, mut poll, mut s, hello, false)? }
+}
+
+priv fn utp_read_hello(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState) -> std.bytes.Bytes needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+    let .Some(other) = utp_read(fd, peer, mut poll, mut s, 68, std.sys.Clock.now() + UTP_DEADLINE)? else { fail Invalid {} }
+    other
+}
+
+priv fn utp_frame(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent) -> Option<std.bytes.Bytes> needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+    utp_read_frame(fd, peer, mut poll, mut s, std.num.max(17408, peer_frame_limit(t.count)), std.sys.Clock.now() + UTP_DEADLINE)?
+}
+
+priv fn utp_read_frame(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, limit: u64, until: u64) -> Option<std.bytes.Bytes> needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+    let .Some(header) = utp_read(fd, peer, mut poll, mut s, 4, until)? else { return .None }
+    let length = std.bytes.load_u32_be(header, 0).to_u64()
+    if length > limit { fail Invalid {} }
+    let .Some(body) = utp_read(fd, peer, mut poll, mut s, length, until)? else { fail Invalid {} }
+    .Some(move body)
+}
+
+priv fn utp_nonce() -> u16 needs { std.sys.Random } fails { Invalid } {
+    let data = std.sys.Random.bytes(2) catch { std.os.Errno { .. } => fail Invalid {} }
+    std.bytes.load_u16_be(data, 0)
+}
+
+priv fn utp_abort(fd: std.os.Fd, peer: std.sys.SocketAddr, s: UtpState) needs { std.sys.Clock, std.sys.Net } {
+    let h = utp_header(s, UTP_RESET, s.next, std.sys.Clock.now())
+    h.sack = 0
+    let data = utp_encode(h, b"")
+    // The original failure remains the session result if this best-effort reset fails.
+    let _ = std.sys.Net.send_to(fd, peer, data) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn utp_abort_io(fd: std.os.Fd, peer: std.sys.SocketAddr, s: UtpState, move error: std.sys.IoError) -> std.sys.IoError needs { std.sys.Clock, std.sys.Net } {
+    if error.path != UTP_PATH_RESTORE { utp_abort(fd, peer, s) }
+    move error
+}
+
+priv fn utp_finish(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState) needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+    let responding = s.eof
+    utp_write(fd, peer, mut poll, mut s, b"", true)?
+    if responding { return }
+    // Keep acknowledging a peer FIN if its first acknowledgement is lost.
+    let until = std.sys.Clock.now() + 2 * UTP_SECOND
+    while std.sys.Clock.now() < until {
+        s.input.clear()
+        s.input_at = 0
+        utp_pump(fd, peer, mut poll, mut s, UtpWait.until(std.sys.Clock.now(), until)?)?
+    }
+}
+
+priv fn utp_download_status(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, mut inventory: Availability, frame: [u8], v2: bool) needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+    if !frame.is_empty() && frame[0] == 21 {
+        if !v2 { fail Invalid {} }
+        utp_write(fd, peer, mut poll, mut s, hash_reject(frame)?, false)?
+    } else {
+        update_peer(mut inventory, t.count, frame)?
+    }
+}
+
+priv fn utp_download(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, dest: std.os.Fd, mut inventory: Availability, v2: bool) needs { std.sys.Clock, std.sys.Fs, UtpWait } fails { Invalid, std.sys.IoError } {
+    utp_write(fd, peer, mut poll, mut s, packet(2, 1), false)?
+    for _ in 0..128u64 {
+        if inventory.ready { break }
+        let .Some(frame) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+        utp_download_status(fd, peer, mut poll, mut s, t, mut inventory, frame, v2)?
+    }
+    if !inventory.ready { fail Invalid {} }
+    for index in 0..t.count {
+        if !available(inventory, index) { fail Invalid {} }
+        let piece = assembly(index, piece_size(t, index)?)
+        for _ in 0..(128 + piece.received.len()) {
+            let batch = requests(mut piece, 1)
+            if !batch.is_empty() { utp_write(fd, peer, mut poll, mut s, batch, false)? }
+            let .Some(frame) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+            if !frame.is_empty() && frame.view_of()[0] == 7 {
+                accept_block(mut piece, frame)?
+                if piece.complete == piece.received.len() { break }
+            } else {
+                utp_download_status(fd, peer, mut poll, mut s, t, mut inventory, frame, v2)?
+            }
+        }
+        if piece.complete != piece.received.len() { fail Invalid {} }
+        verify(t, index, piece.data)?
+        store(dest, index * t.piece, piece.data)?
+    }
+    recheck(t, dest)?
+    utp_finish(fd, peer, mut poll, mut s)?
+}
+
+pub fn utp_get(peer: std.sys.SocketAddr, t: Torrent, dest: std.os.Fd) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    utp_get_filtered(peer, t, dest, IpFilter.disabled())?
+}
+
+pub fn check_utp_peer(filter: IpFilter, peer: std.sys.SocketAddr) fails { Invalid } {
+    if peer.port() < 1024 || !allowed_dial(filter, peer) { fail Invalid {} }
+}
+
+priv fn utp_bind(peer: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let local = if peer.is_v6() { std.sys.SocketAddr.unspecified_v6(0) } else { std.sys.SocketAddr.unspecified(0) }
+    std.sys.bind_udp(local)?
+}
+
+pub fn utp_get_filtered(peer: std.sys.SocketAddr, t: Torrent, dest: std.os.Fd, filter: IpFilter) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if t.restricted { fail Invalid {} }
+    check_utp_peer(filter, peer)?
+    let fd = utp_bind(peer)?
+    defer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    provide { NativeUtpWait } {
+        let s = utp_connect(fd, peer, mut poll, utp_nonce()?)?
+        utp_path_enable(mut s, peer)
+        try {
+            utp_handshake(fd, peer, mut poll, mut s, t, true)?
+            let inventory = Availability {}
+            utp_download(fd, peer, mut poll, mut s, t, dest, mut inventory, t.hashes.is_empty() && t.merkle.is_some())?
+        } catch {
+            std.sys.IoError { kind, path } => fail utp_abort_io(fd, peer, s, std.sys.IoError { kind, path })
+            Invalid {} => {
+                utp_abort(fd, peer, s)
+                fail Invalid {}
+            }
+        }
+    }
+}
+
+priv fn utp_inventory(mut inventory: Availability, count: u64, m: [u8]) -> u64 fails { Invalid } {
+    if m[0] == 4 {
+        if m.len() != 5 { fail Invalid {} }
+        let index = std.bytes.load_u32_be(m, 1).to_u64()
+        let known = inventory.known && available(inventory, index)
+        update_peer(mut inventory, count, m)?
+        return if known { 0 } else { 1 }
+    }
+    update_peer(mut inventory, count, m)?
+    let pieces: u64 = 0
+    for byte in inventory.bits { pieces += byte.popcount().to_u64() }
+    pieces
+}
+
+priv layer UtpUploadPacing: UploadAccess needs { std.sys.Clock, UtpWait } {
+    fn active() -> bool {
+        let now = std.sys.Clock.now()
+        let allowed: Option<u64> = try UtpWait.until(now, now)
+        allowed.is_some()
+    }
+    fn delivered(_size: u64) {}
+}
+
+priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, negotiated: Negotiated, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, mut ticket: UploadTicket) -> u64 needs { std.sys.Clock, std.sys.Fs, UtpWait } fails { Invalid, std.sys.IoError } {
+    let bitmap = packet(5, 1 + (t.count + 7) / 8)
+    for _ in 0..(t.count / 8) { bitmap.push_byte(255) }
+    if t.count % 8 != 0 { bitmap.push_byte(255u8 << (8 - t.count % 8).to_u8()) }
+    utp_write(fd, peer, mut poll, mut s, bitmap, false)?
+    let remote: u8 = 0
+    let metadata_budget = if negotiated.extended { 2 * ((t.info.len() + 16383) / 16384) } else { 0 }
+    if negotiated.extended {
+        let offer = extension_packet(0, "d1:md11:ut_metadatai1ee13:metadata_sizei${t.info.len()}ee", b"")
+        utp_write(fd, peer, mut poll, mut s, offer, false)?
+    }
+    let hash_budget = if negotiated.v2 { 32 + t.count } else { 0 }
+    let hash_cache = HashServing { read_budget: 33554432 + 2 * t.length }
+    let interested = false
+    let inventory = Availability {}
+    let owned: u64 = 0
+    let cached = t.count
+    let piece = std.bytes.Bytes.new()
+    let implicit_padding = t.hashes.is_empty() && t.merkle.is_some()
+    let upload_cap = if implicit_padding { 2 * (t.length + 16383) } else { 2 * t.length }
+    let frame_budget = 1024 + t.count * 4 + t.length / 4096 + metadata_budget + hash_budget
+    for _ in 0..frame_budget {
+        let .Some(frame) = utp_frame(fd, peer, mut poll, mut s, t)? else {
+            utp_finish(fd, peer, mut poll, mut s)?
+            return ticket.sent
+        }
+        if !policy.root.is_empty() && interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
+        let m = frame.view_of()
+        if m.is_empty() { continue }
+        if m[0] == 4 || m[0] == 5 {
+            owned += utp_inventory(mut inventory, t.count, m)?
+            if ticket.sent > 0 && owned == t.count {
+                utp_finish(fd, peer, mut poll, mut s)?
+                return ticket.sent
+            }
+        } else if m[0] == 2 || m[0] == 3 {
+            if m.len() != 1 { fail Invalid {} }
+            interested = m[0] == 2
+            if interested {
+                utp_write(fd, peer, mut poll, mut s, packet(1, 1), false)?
+            } else if ticket.sent > 0 {
+                utp_finish(fd, peer, mut poll, mut s)?
+                return ticket.sent
+            }
+        } else if m[0] == 6 || m[0] == 8 {
+            if m.len() != 13 { fail Invalid {} }
+            let index = std.bytes.load_u32_be(m, 1).to_u64()
+            let start = std.bytes.load_u32_be(m, 5).to_u64()
+            let size = std.bytes.load_u32_be(m, 9).to_u64()
+            let actual = piece_size(t, index)?
+            let end = if implicit_padding { block_count(actual) * 16384 } else { actual }
+            if size == 0 || size > 16384 || start >= actual || start + size > end { fail Invalid {} }
+            if m[0] == 8 { continue }
+            if !interested || ticket.sent + size > upload_cap { fail Invalid {} }
+            if cached != index {
+                piece = read_range(file, index * t.piece, actual)?
+                verify(t, index, piece)?
+                cached = index
+            }
+            let reply = packet(7, 9 + size)
+            reply.push_bytes(m[1..9])
+            reply.push_bytes(piece.view_range(start, std.num.min(actual, start + size)))
+            reply.resize(13 + size, 0)
+            if !reserve_upload(budget, policy, mut ticket, size)? { fail Invalid {} }
+            provide { UtpUploadPacing } { pace_upload(budget, policy, size)? }
+            if !policy.root.is_empty() && interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
+            ticket.attempted = ticket.sent + size
+            utp_write(fd, peer, mut poll, mut s, reply, false)?
+            ticket.sent = ticket.attempted
+            if !policy.root.is_empty() { budget.with { mut pool => sent_block(mut pool, policy.lane, size) } }
+        } else if m[0] == 20 && negotiated.extended {
+            if metadata_reply(t, m, mut remote, mut metadata_budget)? is .Some(reply) {
+                utp_write(fd, peer, mut poll, mut s, reply, false)?
+            }
+        } else if m[0] == 21 {
+            if hash_budget == 0 { fail Invalid {} }
+            hash_budget -= 1
+            let reply = layer_reply(t, file, m, mut hash_cache)?
+            utp_write(fd, peer, mut poll, mut s, reply, false)?
+        } else if m[0] == 7 || m[0] == 16 || m[0] == 22 || m[0] == 23 {
+            fail Invalid {}
+        }
+    }
+    fail Invalid {}
+}
+
+/// The caller grants exclusive use of the UDP socket, including its options, for this call.
+/// On an IoError with path "restore uTP socket", close the socket without further use.
+pub fn utp_seed(fd: std.os.Fd, t: Torrent, file: std.os.Fd) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    utp_seed_filtered(fd, t, file, IpFilter.disabled())?
+}
+
+/// The caller grants exclusive use of the UDP socket, including its options, for this call.
+/// On an IoError with path "restore uTP socket", close the socket without further use.
+pub fn utp_seed_filtered(fd: std.os.Fd, t: Torrent, file: std.os.Fd, filter: IpFilter) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if t.restricted { fail Invalid {} }
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let (peer, s) = utp_accept(fd, mut poll, utp_nonce()?, filter, std.sys.Clock.now() + 30 * UTP_SECOND)?
+    try {
+        utp_path_enable(mut s, peer)
+        provide { NativeUtpWait } {
+            let other = utp_read_hello(fd, peer, mut poll, mut s)?
+            let (hello, negotiated) = seed_response(t, other, peer_id()?, false)?
+            utp_write(fd, peer, mut poll, mut s, hello, false)?
+            let budget = std.sync.Mutex.new(UploadBudget {})
+            defer { let _ = std.sync.Mutex.into_inner(move budget) }
+            let ticket = UploadTicket {}
+            utp_upload(fd, peer, mut poll, mut s, t, file, negotiated, SharePolicy {}, budget, mut ticket)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail utp_abort_io(fd, peer, s, std.sys.IoError { kind, path })
+        Invalid {} => {
+            utp_abort(fd, peer, s)
+            fail Invalid {}
+        }
+    }
+}

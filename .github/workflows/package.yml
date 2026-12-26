@@ -1,0 +1,229 @@
+name: Verify controlled-test packages
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/package.yml'
+      - '**/*.blood'
+      - 'package.lock'
+      - 'LICENSE'
+      - '.gitattributes'
+      - 'SECURITY.md'
+      - 'docs/UPSTREAM.md'
+      - 'docs/release.md'
+      - 'docs/compatibility/quality-gates.md'
+  workflow_dispatch:
+    inputs:
+      controlled_test:
+        description: Build unsigned packages for controlled testing
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_TOOLCHAIN_AUTO: '0'
+  BLOOD_DAEMON: '0'
+  BLOOD_JOBS: '2'
+  BLOOD_CPU: generic
+
+jobs:
+  package:
+    if: github.event_name == 'pull_request' || inputs.controlled_test
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            target: windows-x64
+            suffix: .exe
+            archive: blood-0.0.22-windows-x86_64.zip
+            sha256: 52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff
+            banner: 'blood 0.0.22 (#bf91a928, store vintage #97d9c993)'
+            compiler: bin/blood.exe
+            store: share/blood/std-store
+          - runner: ubuntu-24.04
+            target: linux-x64
+            suffix: ''
+            archive: blood-0.0.22-linux-x86_64.tar.gz
+            sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+            banner: 'blood 0.0.22 (#22a8a91f, store vintage #97d9c993)'
+            compiler: blood
+            store: std-store
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PACKAGE_TARGET: ${{ matrix.target }}
+      EXE_SUFFIX: ${{ matrix.suffix }}
+      BLOOD_ARCHIVE: ${{ matrix.archive }}
+      BLOOD_ARCHIVE_SHA256: ${{ matrix.sha256 }}
+      BLOOD_BANNER: ${{ matrix.banner }}
+      BLOOD_COMPILER_PATH: ${{ matrix.compiler }}
+      BLOOD_STORE_PATH: ${{ matrix.store }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check and unpack the pinned Blood toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP artery-package)
+          $archive = Join-Path $root $env:BLOOD_ARCHIVE
+          $uri = "https://github.com/anomalyco/blood/releases/download/v0.0.22/$env:BLOOD_ARCHIVE"
+          Invoke-WebRequest -Uri $uri -OutFile $archive -MaximumRetryCount 3
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $env:BLOOD_ARCHIVE_SHA256) {
+            throw 'Blood archive checksum mismatch'
+          }
+          $toolchain = New-Item -ItemType Directory (Join-Path $root toolchain)
+          tar -xf $archive -C $toolchain.FullName
+          $compiler = Join-Path $toolchain $env:BLOOD_COMPILER_PATH
+          $store = Join-Path $toolchain $env:BLOOD_STORE_PATH
+          $env:BLOOD_STD_STORE = $store
+          if (!(Test-Path -LiteralPath (Join-Path $store sysroot.k2) -PathType Leaf) -or
+              (& $compiler --version) -cne $env:BLOOD_BANNER) {
+            throw 'Blood compiler or standard store differs from the pin'
+          }
+          "PACKAGE_ROOT=$($root.FullName)" >> $env:GITHUB_ENV
+          "BLOOD_STD_STORE=$store" >> $env:GITHUB_ENV
+          "BLOOD_EXE=$compiler" >> $env:GITHUB_ENV
+      - name: Check, build and verify unsigned packages
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = $env:PACKAGE_ROOT
+          $blood = $env:BLOOD_EXE
+          if ($IsWindows) {
+            $vswhere = Join-Path "${env:ProgramFiles(x86)}" 'Microsoft Visual Studio/Installer/vswhere.exe'
+            $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+            Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64 -vcvars_ver=14.44 -winsdk=10.0.26100.0'
+            $sdk = $env:WindowsSDKVersion.TrimEnd('\')
+            if ($env:VCToolsVersion -notmatch '^14\.44\.' -or $sdk -ne '10.0.26100.0') {
+              throw 'Unexpected MSVC toolset or Windows SDK'
+            }
+            $env:BLOOD_CC = Join-Path $env:ProgramFiles 'LLVM/bin/clang.exe'
+            $lld = Join-Path $env:ProgramFiles 'LLVM/bin/lld-link.exe'
+            if ((& $env:BLOOD_CC --version | Select-Object -First 1) -notmatch '^clang version 20\.1\.8( |$)' -or
+                (& $lld --version) -notmatch '^LLD 20\.1\.8( |$)') {
+              throw 'Unexpected Windows Clang or LLD version'
+            }
+            $builder = "clang 20.1.8; lld-link 20.1.8; MSVC $env:VCToolsVersion; SDK $sdk; image $env:ImageVersion"
+          } else {
+            $env:BLOOD_CC = '/usr/bin/clang-18'
+            $env:BLOOD_LD = '/usr/bin/ld.bfd'
+            $linker = & $env:BLOOD_LD --version | Select-Object -First 1
+            $glibc = & getconf GNU_LIBC_VERSION
+            if ((& $env:BLOOD_CC --version | Select-Object -First 1) -notmatch 'clang version 18\.1\.3( |$)' -or
+                $linker -notmatch '^GNU ld .*\b2\.42(\.|$)' -or $glibc -ne 'glibc 2.39') {
+              throw 'Unexpected Linux Clang, linker or libc version'
+            }
+            $builder = "clang 18.1.3; $linker; $glibc; image $env:ImageVersion"
+          }
+
+          $revision = git rev-parse HEAD
+          if ($revision -cne $env:GITHUB_SHA) { throw 'Unexpected source revision' }
+          $source = (Get-Location).Path
+          $replay = Join-Path $root replay
+          git worktree add --detach $replay $revision
+          $env:BLOOD_PKG_CACHE = Join-Path $root packages
+          $toolchain = Join-Path $root toolchain
+          $suffix = $env:EXE_SUFFIX
+          $pack = Join-Path $root "distribution$suffix"
+          $targets = [ordered]@{
+            "bt$suffix" = 'bt.main'
+            "arteryd$suffix" = 'daemon.main'
+            "management$suffix" = 'management.main'
+            "artery-migrate$suffix" = 'migrate.main'
+          }
+          if ($IsWindows) {
+            $targets['Artery.exe'] = 'desktop.main'
+            $redist = Join-Path $vs 'VC/Redist/MSVC'
+            $runtime = Get-ChildItem -LiteralPath $redist -Directory -Filter '14.44.*' | ForEach-Object {
+              $candidate = Join-Path $_.FullName 'x64/Microsoft.VC143.CRT/vcruntime140.dll'
+              if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and
+                  (Get-FileHash -Algorithm SHA256 -LiteralPath $candidate).Hash -eq 'd5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066') {
+                $candidate
+              }
+            } | Select-Object -First 1
+            if (!$runtime -or (Get-AuthenticodeSignature -LiteralPath $runtime).Status -ne 'Valid') {
+              throw 'Pinned x64 Visual C++ runtime is missing or its vendor signature is invalid'
+            }
+          }
+
+          $name = "artery-$env:PACKAGE_TARGET-unsigned-controlled-test.tar"
+          $files = @($targets.Keys)
+          if ($IsWindows) { $files += 'vcruntime140.dll' }
+          $files += $name
+          $hashes = @{}
+          foreach ($pass in 'first', 'second') {
+            $build = New-Item -ItemType Directory (Join-Path $root $pass)
+            $bins = New-Item -ItemType Directory (Join-Path $build.FullName binaries)
+            $temp = New-Item -ItemType Directory (Join-Path $build.FullName tmp)
+            $env:TEMP = $env:TMP = $env:TMPDIR = $temp.FullName
+            $env:BLOOD_OBJ_CACHE = Join-Path $build.FullName objects
+            $out = Join-Path $build.FullName package
+            $checkout = if ($pass -eq 'first') { $source } else { $replay }
+            Push-Location -LiteralPath $checkout
+            try {
+              if ((git rev-parse HEAD) -cne $revision -or (git status --porcelain)) {
+                throw "Expected a clean checkout at the pinned revision for the $pass build"
+              }
+              if ($pass -eq 'first') {
+                & $blood pkg fetch
+              } else {
+                & $blood pkg fetch --offline
+              }
+              git diff --exit-code HEAD -- package.lock
+              foreach ($file in $targets.Keys) {
+                & $blood build $targets[$file] -o (Join-Path $bins.FullName $file)
+              }
+              if ($IsWindows) { Copy-Item -LiteralPath $runtime -Destination $bins.FullName }
+              if ($pass -eq 'first') {
+                & $blood check tools/distribution
+                & $blood lint tools/distribution
+                & $blood test tools/distribution --engine native --timeout 30
+                & $blood build distribution.main -o $pack
+              }
+              git diff --exit-code HEAD -- package.lock
+              & $pack stage --controlled-test $env:PACKAGE_TARGET $revision $builder $bins.FullName $toolchain package.lock $out
+              & $pack verify $env:PACKAGE_TARGET $revision $builder $out
+              $archive = Join-Path $out $name
+              $extract = New-Item -ItemType Directory (Join-Path $build.FullName extracted)
+              tar -xpf $archive -C $extract.FullName
+              & $pack verify-stage $env:PACKAGE_TARGET $revision $builder $extract.FullName
+            } finally {
+              Pop-Location
+            }
+            foreach ($file in $files) {
+              $path = if ($file -eq $name) { $archive } else { Join-Path $bins.FullName $file }
+              $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+              if ($pass -eq 'first') {
+                $hashes[$file] = $hash
+              } elseif ($hashes[$file] -cne $hash) {
+                throw "Clean builds produced different SHA-256 digests for ${file}: $($hashes[$file]) and $hash"
+              }
+            }
+          }
+
+          @(
+            "## Unsigned controlled-test package ($env:PACKAGE_TARGET)"
+            ''
+            "Revision: $revision"
+            ''
+            'Two clean builds matched. Both packages and extractions passed verification.'
+            ''
+            '| File | SHA-256 (both builds) |'
+            '| --- | --- |'
+            foreach ($file in $files) {
+              Write-Host "$($hashes[$file])  $file"
+              "| $file | $($hashes[$file]) |"
+            }
+          ) >> $env:GITHUB_STEP_SUMMARY

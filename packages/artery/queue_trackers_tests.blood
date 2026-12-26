@@ -1,0 +1,163 @@
+namespace artery
+
+test "queue tracker snapshots with zero left require confirmed completion" {
+    let session = QueueTrackerSession {
+        root: "", path: "", id: [], identity: TrackerIdentity { port: 51501, key: 0 },
+        tiers: [], uploaded_before: 0, confirmed_left: 9, report: QueueAnnounceStatus { revision: 1 },
+    }
+    let partial = TrackerStats { left: 3, downloaded: 6 }
+    assert queue_refresh_stats(mut session, partial).is_some()
+    let finished = TrackerStats { left: 0, downloaded: 9, uploaded: 2 }
+    assert queue_refresh_stats(mut session, finished).is_none()
+    let stopped = queue_terminal_stats(session, finished)
+    assert stopped.left == 3 && stopped.downloaded == 9 && stopped.uploaded == 2
+    session.complete_confirmed = true
+    assert queue_terminal_stats(session, finished).left == 0
+}
+
+test "queue tracker approval persists exact tiers without exposing paths or queries in backup or status" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queue-tracker-approval")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let source = dir.join("payload")?
+        let meta = dir.join("base.torrent")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let t = load(meta)?
+        let one = "https://tracker.example/exact?passkey=fixture-marker%2F"
+        let unapproved = "https://tracker.example/other?passkey=other-marker"
+        let two = "udp://127.0.0.1:51883/announce"
+        let input = dir.join("tiers.torrent")?
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("d8:announce${unapproved.len()}:${unapproved}13:announce-listll${unapproved.len()}:${unapproved}${one.len()}:${one}el${two.len()}:${two}ee4:info")
+        raw.push_bytes(t.info)
+        raw.push_str("e")
+        std.sys.Fs.write_atomic(input, raw)?
+        let id = enqueue_tracked(root, input, [two.clone(), one.clone()])?
+        let path = folder(root, id)?
+        let before = job_at(path)?
+        let .Some(approved) = before.tracker_approvals else { fail Invalid {} }
+        assert approved.tiers.len() == 2 && approved.tiers[0][0] == one && approved.tiers[1][0] == two
+        assert before.peers == "" && before.revision == 1
+        let change: Option<()> = try set_queue_transport(root, id, "utp")
+        assert change.is_none() && job_at(path)?.revision == 1 && queue_transport(root, id)? == "tcp"
+        let record = std.path.join(path, "job.json")
+        let malformed = before.clone()
+        malformed.transport = "utp"
+        std.sys.Fs.write_atomic(record, std.json.encode(malformed))?
+        let mixed: Option<Job> = try job_at(path)
+        assert mixed.is_none()
+        malformed.transport = "tcp"
+        malformed.peers = "51884"
+        std.sys.Fs.write_atomic(record, std.json.encode(malformed))?
+        let bypass: Option<Job> = try job_at(path)
+        assert bypass.is_none()
+        std.sys.Fs.write_atomic(record, std.json.encode(before))?
+        assert !std.json.encode(queue_tracker_status(root, id)?).contains("tracker.example")
+        let display = std.json.encode(queue_trackers(root, id)?)
+        assert display.contains("https://tracker.example") && !display.contains("fixture-marker") && !display.contains("other-marker")
+        let backup = dir.join("backup")?
+        backup_queue(root, backup)?
+        let text = std.sys.Fs.read_text(backup)?
+        assert !text.contains("fixture-marker") && !text.contains("other-marker") && !text.contains("tracker.example")
+        let duplicate: Option<str> = try enqueue_tracked(root, input, [one.clone()])
+        let repeated: Option<()> = try replace_queue_trackers(root, id, [one.clone(), one.clone()])
+        let implicit: Option<()> = try replace_queue_trackers(root, id, ["udp://51883"])
+        assert duplicate.is_none() && repeated.is_none() && implicit.is_none()
+        replace_queue_trackers(root, id, [two.clone()])?
+        let replaced = queue_tracker_status(root, id)?
+        assert replaced.approved == 1 && replaced.revision == 2
+        assert !read_record(std.path.join(path, "job.json"))?.contains("fixture-marker")
+        queue_tick(root)?
+        assert status(root, id)?.phase == "paused"
+        {
+            let lease = acquire_queue(root)?
+            defer release_queue(move lease)
+            assert running(root)?
+            replace_queue_trackers(root, id, [])?
+        }
+        control(root, id, "resume")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "tracker-cleared"
+        assert queue_tracker_status(root, id)?.approved == 0
+    }
+}
+
+test "tracked queue refuses private torrents and leaves old job records readable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("queue-tracker-refusal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let source = dir.join("payload")?
+        let meta = dir.join("base.torrent")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let public = load(meta)?
+        let id = enqueue(root, public, "51491")?
+        let path = folder(root, id)?
+        std.sys.write_text(std.path.join(path, "job.json"), "{\"id\":\"$id\",\"peers\":\"51491\",\"action\":\"resume\",\"revision\":1}")?
+        assert configured_peers(root, id)? == "51491"
+        let untracked: Option<()> = try replace_queue_trackers(root, id, [])
+        assert untracked.is_none()
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("d4:info")
+        raw.push_bytes(public.info.view_range(0, public.info.len() - 1))
+        raw.push_str("7:privatei1eee")
+        let metadata = dir.join("private.torrent")?
+        std.sys.Fs.write_atomic(metadata, raw)?
+        assert load(metadata)?.restricted
+        let denied: Option<str> = try enqueue_tracked(root, metadata, ["udp://127.0.0.1:51883/announce"])
+        assert denied.is_none()
+        assert queue_list(root)?.len() == 1
+    }
+}
+
+test "queue tracker approval keeps full v2 identities and rechecks aliases of private jobs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("queue-tracker-v2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let image = dir.join("image")?
+        std.sys.write_text(image, "one two three")?
+        let url = "https://tracker.example/announce"
+        let other = "https://other.example/announce"
+        let meta = dir.join("v2.torrent")?
+        let options = AuthorOptions { format: .V2, trackers: [url.clone()] }
+        create_file(image, meta, options)?
+        let id = enqueue_tracked(root, meta, [url.clone()])?
+        assert id.len() == 64 && public_queue_job(root, id)
+        let path = folder(root, id)?
+        let t = load_queue_torrent(path, job_at(path)?)?
+        assert identifier(t) == id && std.enc.hex_str(t.hash) == id[0..40]
+        replace_queue_trackers(root, id, [other.clone()])?
+        let .Some(policy) = queue_tracker_policy(job_at(path)?, t)? else { fail Invalid {} }
+        assert policy.tiers == [[other.clone()]]
+        check_queue_magnet(root, "magnet:?xt=urn:btmh:1220$id")?
+        options.restricted = true
+        for hybrid in [false, true] {
+            options.format = if hybrid { .Hybrid } else { .V2 }
+            let private_path = dir.join("closed-$hybrid")?
+            create_file(image, private_path, options)?
+            let hidden = enqueue_private(root, private_path, url)?
+            let folder_path = folder(root, hidden)?
+            let job = job_at(folder_path)?
+            let loaded = load_queue_torrent(folder_path, job)?
+            assert loaded.restricted && identifier(loaded) == hidden && !public_queue_job(root, hidden)
+            let .Some(merkle) = loaded.merkle else { fail Invalid {} }
+            let alias = merkle.digest[0..40].clone()
+            let wire = std.enc.hex_str(loaded.hash)
+            for topic in ["btmh:1220${merkle.digest}", "btih:$alias", "btih:$wire", "btmh:1220${wire}000000000000000000000000"] {
+                let accepted: Option<()> = try check_queue_magnet(root, "magnet:?xt=urn:$topic")
+                assert accepted.is_none()
+            }
+            let denied: Option<()> = try replace_queue_trackers(root, hidden, [other.clone()])
+            assert denied.is_none()
+            assert queue_tracker_status(root, hidden)?.approved == 1
+        }
+        assert public_queue_list(root)?.len() == 1
+    }
+}

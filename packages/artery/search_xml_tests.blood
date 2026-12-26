@@ -1,0 +1,108 @@
+namespace artery
+
+test "multi-provider search bounds a full hybrid chain and rejects oversized batches" {
+    let batches: Vec<SearchBatch> = []
+    for provider in 0..4u64 {
+        let hits: Vec<SearchHit> = []
+        for row in 0..128u64 {
+            let index = provider + row * 4
+            let v1 = 100 + index / 2
+            let v2 = 100 + (index + 1) / 2
+            let hashes = SearchTopics {
+                v1: "0000000000000000000000000000000000000$v1",
+                v2: "0000000000000000000000000000000000000000000000000000000000000$v2",
+            }
+            let result = SearchResult { title: "Chain row $index", magnet: search_magnet(hashes) }
+            hits.push(SearchHit { hashes: move hashes, result: move result })
+        }
+        batches.push(SearchBatch { provider: "provider-$provider", hits: move hits })
+    }
+    assert merge_search_batches(batches)?.is_empty()
+    let hits: Vec<SearchHit> = []
+    for _ in 0..513u64 {
+        hits.push(SearchHit { hashes: SearchTopics {}, result: SearchResult { title: "", magnet: "" } })
+    }
+    assert (try merge_search_batches([SearchBatch { provider: "oversized", hits: move hits }])).is_err()
+    batches.push(SearchBatch { provider: "fifth", hits: [] })
+    assert (try merge_search_batches(batches)).is_err()
+}
+
+test "multi-provider search deduplicates hybrid aliases, retaining ordered attribution" {
+    let v1 = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let v2 = "urn:btmh:1220bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let first = parse_search_batch("first", "<rss version=\"2.0\"><channel><item><title>First</title><link>$v1</link></item></channel></rss>")?
+    let second = parse_search_batch("second", "<rss version=\"2.0\"><channel><item><title>V2</title><link>magnet:?xt=$v2</link></item><item><title>Hybrid</title><link>$v1&amp;xt=$v2</link></item></channel></rss>")?
+    let merged = merge_search_batches([move first, move second])?
+    assert merged.len() == 1
+    assert merged[0].providers == ["first", "second"]
+    assert merged[0].result.title == "First" && merged[0].result.magnet == v1
+}
+
+test "multi-provider search drops conflicting hybrid components without losing unrelated identities" {
+    let v1 = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let other = "magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd"
+    let v2 = "urn:btmh:1220bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let conflict = "urn:btmh:1220cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let first = parse_search_batch("first", "<rss version=\"2.0\"><channel><item><title>V2</title><link>magnet:?xt=$v2</link></item><item><title>Hybrid</title><link>$v1&amp;xt=$v2</link></item></channel></rss>")?
+    let second = parse_search_batch("second", "<rss version=\"2.0\"><channel><item><title>Conflicting hybrid</title><link>$v1&amp;xt=$conflict</link></item><item><title>Other</title><link>$other</link></item></channel></rss>")?
+    let merged = merge_search_batches([move first, move second])?
+    assert merged.len() == 1
+    assert merged[0].providers == ["second"] && merged[0].result.magnet == other
+}
+
+test "search RSS normalizes magnets and groups v1 and v2 aliases in document order" {
+    let result = parse_search_results(r#"<rss version="2.0" xmlns:t="http://torznab.com/schemas/2015/feed"><channel>
+  <item><title>First &amp; only</title><size>42</size><t:attr name="seeders" value="7"/>
+    <t:attr name="magneturl" value="magnet:?xt=urn%3Abtih%3AVPGXQV6SDZA53ZMYRSPNQIOG7FWOK6E2&amp;tr=http://ignored.example"/><link>https://ignored.example</link></item>
+  <item><title>V2 alias</title><link>magnet:?xt=urn:btmh:1220AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</link></item>
+  <item><title>Hybrid alias</title><enclosure url="magnet:?xt=urn:btih:ABCD7857D21E41DDE5988C9ED821C6F96CE5789A&amp;xt=urn:btmh:1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/></item>
+  <item><title>Other</title><link><![CDATA[magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&ws=https://ignored.example&x.pe=127.0.0.1:9]]></link></item>
+</channel></rss>"#)?
+    assert result.len() == 2
+    assert result[0].title == "First & only" && result[0].size_bytes == .Some(42) && result[0].seeders == .Some(7)
+    assert result[0].magnet == "magnet:?xt=urn:btih:abcd7857d21e41dde5988c9ed821c6f96ce5789a"
+    assert result[1].title == "Other" && result[1].magnet == "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}
+
+test "search RSS ignores untrusted links, private and ambiguous items, and spoofed namespaces" {
+    let result = parse_search_results(r#"<rss version="2.0" xmlns:t="http://torznab.com/schemas/2015/feed"><channel>
+  <item><title>External URL</title><link>file:///synthetic</link><enclosure url="https://ignored.example/release.torrent"/></item>
+  <item><title>Wrong namespace</title><t:attr xmlns:t="urn:wrong" name="magneturl" value="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/></item>
+  <item><title>Private</title><t:attr name="private" value="true"/><link>magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</link></item>
+  <item><title>Ambiguous</title><link>magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</link><enclosure url="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/></item>
+  <item><title>Duplicate topic</title><link><![CDATA[magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]]></link></item>
+  <item><title>Bidi &#x202E;text</title><link>magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</link></item>
+  <item><title>Line&#10;break</title><link>magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</link></item>
+  <item xmlns:a="http://torznab.com/schemas/2015/feed"><title>Available</title><a:attr name="private" value="false"/>
+    <a:attr name="magneturl" value="magnet:?xt=urn:btmh:1220AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"/>
+    <a:attr name="seeders" value="-2"/><size>18446744073709551616</size></item>
+</channel></rss>"#)?
+    assert result.len() == 1 && result[0].title == "Available"
+    assert result[0].magnet == "magnet:?xt=urn:btmh:1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert result[0].size_bytes.is_none() && result[0].seeders.is_none()
+}
+
+test "search RSS refuses declarations, invalid XML and exhausted parser limits" {
+    for xml in [
+        r#"<!DOCTYPE rss [<!ENTITY fixture SYSTEM "file:///synthetic">]><rss version="2.0"><channel/></rss>"#,
+        r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry/></feed>"#,
+        r#"<rss version="2.0"><channel><item><title>&unknown;</title></item></channel></rss>"#,
+        r#"<rss version="2.0"><channel><item><link><nested/></link></item></channel></rss>"#,
+        r#"<rss version="2.0"><channel><item></channel></rss>"#,
+    ] { assert (try parse_search_results(xml)).is_err() }
+    let xml = "<rss version=\"2.0\"><channel>"
+    for _ in 0..129u64 { xml.push("<item/>") }
+    xml.push("</channel></rss>")
+    assert (try parse_search_results(xml)).is_err()
+    let depth = "<rss version=\"2.0\"><channel>"
+    for _ in 0..23u64 { depth.push("<x>") }
+    for _ in 0..23u64 { depth.push("</x>") }
+    depth.push("</channel></rss>")
+    assert (try parse_search_results(depth)).is_err()
+    let tokens = "<rss version=\"2.0\"><channel>"
+    for _ in 0..4096u64 { tokens.push("<x/>") }
+    tokens.push("</channel></rss>")
+    assert (try parse_search_results(tokens)).is_err()
+    assert (try parse_search_results(std.bytes.Bytes.zeroed(SEARCH_BYTES + 1))).is_err()
+    assert parse_search_results(r#"<rss version="2.0"><channel/></rss>"#)?.is_empty()
+}

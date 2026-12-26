@@ -1,0 +1,18 @@
+# Trusted local SOCKS5 peer downloads
+
+Use a trusted SOCKS5 listener bound to `127.0.0.1` or `::1` on a private machine. The listener and explicit peer destinations use numeric loopback addresses and ports from 1024 through 65535. A bare port means `127.0.0.1`. Artery offers the no-authentication method, so the operator must control the listener and the local account environment. The listener sees the peer addresses and BitTorrent traffic.
+
+```powershell
+bt proxy-get sample.torrent new-image 51378 1080
+bt --ip-filter peer-filter.txt proxy-get sample.torrent new-image '[::1]:51378' '[::1]:1080'
+bt queue jobs add-proxy sample.torrent '51378,[::1]:51379' 1080
+bt queue jobs run
+```
+
+These commands take torrent files and up to eight explicit TCP peers. They refuse private torrents, magnet and discovery modes, uTP, and alternate transfer sources. The IP filter applies to the listener and peer destinations before dialing. The queue saves the route with the job and keeps it on pause, recheck, resume and retry. Queue sharing excludes jobs on this route. The route is encoded together with the peer list so older download runners refuse the record.
+
+The client uses the TCP `CONNECT` exchange from [RFC 1928](https://www.rfc-editor.org/rfc/rfc1928.html), with numeric IPv4 and IPv6 requests and a bounded reply. It never resolves a name. Connecting to the listener has a five-second timeout, followed by one five-second deadline for negotiation. BitTorrent starts only after a complete success reply. A connection failure, timeout, refusal or malformed reply closes that peer attempt. Every retry uses the saved proxy route.
+
+Run `interop peer-proxy BT_EXE INTEROP_EXE NEW_DIRECTORY` with the development builds to check independent client, proxy fixture and seed processes. The fixture forwards only to its configured loopback peer and uses synthetic data.
+
+On Windows 11 x64 with Blood 0.0.22 and an Artery seed built from the same source, the standalone IPv4 peer and queued IPv6 peer each produced all 98,427 source bytes. The proxy refused one standalone candidate and forwarded the other. The queue completed through the saved route after a retry. The fixture checked that rejected attempts made no direct peer connection.

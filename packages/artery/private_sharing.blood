@@ -1,0 +1,180 @@
+namespace artery
+
+// This approval lives only for the lifetime of a dedicated TCP listener.
+pub struct PrivateSeed {
+    priv id: str
+    priv wire: [u8; 20]
+    priv url: str
+}
+
+pub fn approve_private_seed(metadata: str) -> PrivateSeed needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (t, tiers) = load_with_trackers(metadata)?
+    if !t.restricted || tiers.len() != 1 || tiers[0].len() != 1 { fail Invalid {} }
+    validate_announce_url(tiers[0][0])?
+    PrivateSeed { id: identifier(t), wire: t.hash, url: tiers[0][0].clone() }
+}
+
+priv fn selected_job(selection: PrivateSeed, job: Job) -> bool {
+    job.id == selection.id && job.private_tracker is .Some(url) && url == selection.url &&
+        job.tracker_approvals.is_none() && job.peers.is_empty() && job.transport == "tcp" && job.action != "remove"
+}
+
+priv fn selected_session(selection: PrivateSeed, id: str, hash: [u8], session: QueueTrackerSession) -> bool {
+    id == selection.id && hash.eq(selection.wire) && session.tiers.len() == 1 && session.tiers[0].len() == 1 &&
+        session.tiers[0][0].url == selection.url
+}
+
+priv fn restore_private_share(root: str, mut state: Scheduler, selection: PrivateSeed) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = folder(root, selection.id)?
+    let job = job_at(path)?
+    if !selected_job(selection, job) { fail Invalid {} }
+    let t = load_queue_torrent(path, job)?
+    if !t.restricted || selection.wire != t.hash { fail Invalid {} }
+    let record = status(root, selection.id)?
+    state.seeds.selection = .Some(selection.clone())
+    if record.phase == "complete" && record.revision == job.revision { request_seed(mut state.seeds, job) }
+}
+
+priv fn sharing_port(s: Scheduler, job: Job, t: Torrent) -> u16 {
+    if s.seeds.selection is .Some(approval) {
+        if t.restricted && approval.wire == t.hash && selected_job(approval, job) { return s.announce_port }
+        return 0
+    }
+    if t.restricted || (s.adaptive_sharing && t.hashes.is_empty()) { 0 } else { s.announce_port }
+}
+
+priv struct PrivateAdmission {
+    payload: std.sys.Stat
+    metadata: std.sys.Stat
+}
+
+priv fn admit_private(mut s: Scheduler, id: str, run: SeedRun, metadata: std.sys.Stat) -> bool {
+    let .Some(approval) = s.seeds.selection else { return false }
+    if s.stopping || run.session.retry || run.session.due == std.u64.MAX || !selected_session(approval, id, run.hash, run.session)
+        || !run.session.tiers[0][0].started || run.session.report.started != 1 || run.stats.left != 0
+        || run.session.identity.port != s.announce_port || run.session.id.len() != 20 { return false }
+    for slot in mut s.seeds.slots {
+        if slot.id == id && slot.revision == run.session.report.revision && slot.peer == run.session.id {
+            slot.admitted = .Some(PrivateAdmission { payload: run.stamp, metadata })
+            slot.uploaded_before = run.session.uploaded_before
+            return true
+        }
+    }
+    false
+}
+
+priv fn withdraw_private(mut s: Scheduler, id: str) -> u64 {
+    for slot in mut s.seeds.slots {
+        if slot.id == id {
+            slot.admitted = .None
+            return slot.uploads
+        }
+    }
+    0
+}
+
+// Hold the scheduler lock through this read so a lane cannot reserve the last
+// bytes between the idle check and the snapshot of settled charges.
+priv fn private_quota_spent(s: Scheduler, id: str, path: str, size: u64, ratio_milli: u64) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if ratio_milli == 0 { return false }
+    for slot in s.seeds.slots {
+        if slot.id == id && slot.uploads != 0 { return false }
+    }
+    let (_, charged) = upload_counters(path)?
+    allowance(size, ratio_milli, charged) == 0
+}
+
+priv fn private_delivered(s: Scheduler, id: str) -> u64 {
+    for slot in s.seeds.slots {
+        if slot.id == id { return slot.delivered }
+    }
+    0
+}
+
+priv fn record_private_delivery(mut s: Scheduler, target: ShareTarget, size: u64) {
+    for slot in mut s.seeds.slots {
+        if slot.id == target.id && slot.revision == target.revision && slot.peer == target.local && slot.uploads != 0 {
+            // The durable reservation bounds the sum even across concurrent lanes.
+            slot.delivered += size
+            return
+        }
+    }
+}
+
+priv fn drain_private(schedule: std.sync.Mutex<Scheduler>, id: str) needs { std.sys.Clock } {
+    // Settlements run before the connection drops its admission. Bound slow socket drains.
+    for _ in 0..410u64 {
+        if schedule.with({ mut s => withdraw_private(mut s, id) }) == 0 { return }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+priv fn authorized_upload(s: Scheduler, target: ShareTarget) -> bool {
+    if s.stopping { return false }
+    let .Some(selection) = s.seeds.selection else { return false }
+    if !target.torrent.restricted || target.id != selection.id || target.torrent.hash != selection.wire { return false }
+    for slot in s.seeds.slots {
+        if slot.id == target.id && slot.revision == target.revision && slot.peer == target.local {
+            return slot.admitted is .Some(admission) && target.metadata == .Some(admission.metadata) &&
+                slot.uploaded_before < target.maximum && slot.delivered < target.maximum - slot.uploaded_before
+        }
+    }
+    false
+}
+
+priv fn begin_private_upload(mut s: Scheduler, target: ShareTarget, stamp: std.sys.Stat) -> bool {
+    if !authorized_upload(s, target) { return false }
+    for slot in mut s.seeds.slots {
+        if slot.id == target.id && slot.admitted is .Some(admission) && admission.payload == stamp && slot.uploads < UPLOAD_SLOTS {
+            slot.uploads += 1
+            return true
+        }
+    }
+    false
+}
+
+priv fn finish_private_upload(mut s: Scheduler, target: ShareTarget) {
+    for slot in mut s.seeds.slots {
+        if slot.id == target.id && slot.revision == target.revision && slot.peer == target.local && slot.uploads > 0 {
+            slot.uploads -= 1
+            return
+        }
+    }
+}
+
+priv service UploadAccess {
+    fn active() -> bool
+    fn delivered(size: u64)
+}
+
+priv layer OrdinaryUpload: UploadAccess {
+    fn active() -> bool { true }
+    fn delivered(_size: u64) {}
+}
+
+priv fn private_upload_current(selection: PrivateSeed, target: ShareTarget, root: str, stamp: std.sys.Stat) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if std.sys.Fs.exists(std.path.join(root, "stop"))? { return false }
+    let job = job_at(target.path)?
+    if job.revision != target.revision || !selected_job(selection, job) ||
+        (job.action != "resume" && job.action != "recheck") { return false }
+    target.metadata == .Some(std.sys.Fs.lstat(std.path.join(target.path, "meta.torrent"))?) &&
+        stamp == std.sys.Fs.lstat(std.path.join(target.path, "payload"))?
+}
+
+priv layer RegisteredUpload(schedule: view std.sync.Mutex<Scheduler>, target: view ShareTarget, selection: view PrivateSeed, root: str, stamp: std.sys.Stat): UploadAccess needs { std.sys.Fs } {
+    fn active() -> bool {
+        let current: Option<bool> = try private_upload_current(selection, target, root, stamp)
+        (current ?? false) && schedule.with { mut s => authorized_upload(s, target) }
+    }
+    fn delivered(size: u64) { schedule.with { mut s => record_private_delivery(mut s, target, size) } }
+}
+
+priv fn registered_frame(fd: std.os.Fd, count: u64, mut reader: PeerReader) -> Option<std.bytes.Bytes> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UploadAccess } fails { Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while UploadAccess.active() {
+        let _ = remaining_time(start)?
+        if peer_frame(fd, count, mut reader)? is .Some(frame) { return .Some(move frame) }
+        if reader.ended { return .None }
+    }
+    .None
+}

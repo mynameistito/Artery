@@ -1,0 +1,278 @@
+namespace desktop
+
+test "desktop local discovery requires a file and its own explicit interface" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-local")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let source = dir.join("data")?
+        let path = dir.join("input.torrent")?
+        std.sys.write_text(source, "local seed")?
+        artery.create(source, path)?
+        let id = artery.identifier(artery.load(path)?)
+        let form = IntakeForm { source: .Local, path: path.clone(), peers: "127.0.0.1:50123", bootstrap: "127.0.0.1:51234" }
+        let s = State { screen: .AddTransfer, queue: QueueView { root: root.clone(), opened: true }, intake: form.clone() }
+        assert !ready_to_submit(s)
+        let progress = std.sync.Atomic.new<u64>(PREPARING)
+        for value in ["", "0.0.0.0", "::1", "127.0.0.1:51234"] {
+            form.local_ip = value.clone()
+            let result = run_workflow(Request { epoch: 1, kind: .Intake, root: root.clone(), intake: form.clone() }, progress)
+            assert result is .Error(_) && artery.queue_list(root)?.is_empty()
+        }
+        form.local_ip = "::1%1"
+        form.magnet = "magnet:?xt=urn:btih:$id"
+        form.kind = .Magnet
+        s.intake = form.clone()
+        assert !ready_to_submit(s)
+        assert run_workflow(Request { epoch: 1, kind: .Intake, root: root.clone(), intake: form.clone() }, progress) is .Error(_)
+        assert progress.load(.Acquire) == PREPARING
+        form.kind = .Torrent
+        s.intake = form.clone()
+        assert ready_to_submit(s)
+        assert run_workflow(Request { epoch: 2, kind: .Intake, root: root.clone(), intake: form }, progress) is .Workflow(_)
+        assert artery.configured_peers(root, id)? == "local=::1%1"
+        let job = artery.status(root, id)?
+        job.phase = "discovering"
+        s.queue.jobs.push(move job)
+        s.queue.filter = "downloading"
+        assert job_match(s.queue, 0, "") && phase_title("discovering") == "Finding peers"
+        s.queue.filter = "seeding"
+        assert !job_match(s.queue, 0, "")
+    }
+}
+
+test "desktop author creates and verifies all torrent formats from files and folders" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-author")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let tree = dir.join("bundle")?
+        let nested = std.path.join(tree, "nested")
+        std.sys.Fs.make_dir_all(nested)?
+        let single = std.path.join(nested, "large.bin")
+        let data = Vec.zeroed_u8(artery.TREE_V2_PIECE + 3)
+        data[artery.TREE_V2_PIECE] = 11
+        std.sys.Fs.write(single, data)?
+        std.sys.write_text(std.path.join(tree, "first.txt"), "first")?
+        std.sys.write_text(std.path.join(nested, "empty.txt"), "")?
+        let progress = std.sync.Atomic.new<u64>(PREPARING)
+        for kind in [artery.TorrentFormat.V1, artery.TorrentFormat.V2, artery.TorrentFormat.Hybrid] {
+            for folder in [false, true] {
+                let mode = match kind {
+                    .V1 => "v1"
+                    .V2 => "v2"
+                    .Hybrid => "hybrid"
+                }
+                let output = dir.join("$mode-$folder.torrent")?
+                let request = Request { epoch: 1, kind: .Author, author: CreateForm { source: if folder { "$tree/" } else { single.clone() }, output: output.clone(), format: kind } }
+                progress.store(PREPARING, .Release)
+                let result = run_workflow(request, progress)
+                assert result is .Workflow(note) && note.contains("source verified")
+                let t = artery.load(output)?
+                assert t.merkle.is_some() == (kind != .V1)
+                assert t.hashes.is_empty() == (kind == .V2)
+                let original = std.sys.Fs.read(output)?
+                let files = artery.logical_files(move t)?
+                assert files.len() >= 1
+                if folder {
+                    assert files[0].path == ["first.txt"]
+                    assert files[files.len() - 1].path == ["nested", "large.bin"] || files[files.len() - 1].padding
+                } else { assert files[0].path == ["large.bin"] }
+                progress.store(PREPARING, .Release)
+                let repeated = run_workflow(request, progress)
+                assert repeated is .Error(problem) && problem.contains("already exists")
+                assert std.sys.Fs.read(output)? == original
+            }
+        }
+        let cancelled_path = dir.join("cancelled.torrent")?
+        progress.store(CANCELLING, .Release)
+        let cancelled = run_workflow(Request { epoch: 2, kind: .Author, author: CreateForm { source: single.clone(), output: cancelled_path.clone(), verify: false } }, progress)
+        assert cancelled is .Cancelled
+        assert !std.sys.Fs.exists(cancelled_path)?
+        let empty = std.path.join(nested, "empty.txt")
+        progress.store(PREPARING, .Release)
+        assert run_workflow(Request { epoch: 3, kind: .Author, author: CreateForm { source: empty.clone(), output: cancelled_path.clone(), verify: false } }, progress) is .Error(_)
+        assert !std.sys.Fs.exists(cancelled_path)?
+    }
+}
+
+test "desktop DHT admission requires explicit trusted nodes and never falls back to typed peers" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-dht")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let source = dir.join("data")?
+        let torrent = dir.join("t")?
+        let filter = dir.join("filter")?
+        std.sys.write_text(source, "explicit discovery only")?
+        artery.create(source, torrent)?
+        std.sys.write_text(filter, "127.0.0.1")?
+        artery.import_queue_filter(root, filter)?
+        let form = IntakeForm { source: .PersistentDht, path: torrent.clone(), peers: "51556" }
+        let progress = std.sync.Atomic.new<u64>(PREPARING)
+        for value in ["", "51555", "127.0.0.1:51555", "127.0.0.2:51555", "192.0.2.4:51555", "[::1]:80", "localhost:51555"] {
+            form.bootstrap = value.clone()
+            let outcome = run_workflow(Request { epoch: 1, kind: .Intake, root: root.clone(), intake: form.clone() }, progress)
+            assert outcome is .Error(_) && artery.queue_list(root)?.is_empty()
+        }
+        form.bootstrap = "[::1]:51555"
+        let job = Request { epoch: 2, kind: .Intake, root: root.clone(), intake: form.clone() }
+        assert run_workflow(job, progress) is .Workflow(_)
+        let id = artery.identifier(artery.load(torrent)?)
+        assert artery.configured_peers(root, id)? == "dht=[::1]:51555"
+    }
+}
+
+test "desktop PEX rejects mixed scopes and filtered peers before connecting" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-pex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let source = dir.join("data")?
+        let torrent = dir.join("t")?
+        let filter = dir.join("filter")?
+        std.sys.write_text(source, "explicit exchange only")?
+        artery.create(source, torrent)?
+        std.sys.write_text(filter, "127.0.0.1")?
+        artery.import_queue_filter(root, filter)?
+        let id = artery.identifier(artery.load(torrent)?)
+        let form = IntakeForm { source: .Exchange, path: torrent.clone(), bootstrap: "[::1]:52345", magnet: "magnet:?xt=urn:btih:$id" }
+        for kind in [IntakeKind.Torrent, IntakeKind.Magnet] {
+            form.kind = kind
+            for peers in ["", "[::1]:51818,127.0.0.1:41500", "[::1]:51818,8.8.8.8:41500", "127.0.0.2:41500"] {
+                form.peers = peers.clone()
+                let progress = std.sync.Atomic.new<u64>(PREPARING)
+                let outcome = run_workflow(Request { epoch: 1, kind: .Intake, root: root.clone(), intake: form.clone() }, progress)
+                assert outcome is .Error(_) && progress.load(.Acquire) == PREPARING
+            }
+        }
+        assert artery.queue_list(root)?.is_empty()
+        form.kind = .Torrent
+        form.peers = "[::1]:51818"
+        let request = Request { epoch: 2, kind: .Intake, root: root.clone(), intake: form.clone() }
+        let progress = std.sync.Atomic.new<u64>(PREPARING)
+        assert run_workflow(request, progress) is .Workflow(_)
+        assert artery.configured_peers(root, id)? == "pex=[::1]:51818"
+    }
+}
+
+test "desktop magnet authority requires unique explicit numeric peers" {
+    assert magnet_endpoints("127.0.0.1:41500, [::1]:41501")?.len() == 2
+    for bad in ["", "41500", "localhost:41500", "127.0.0.1:41500,127.0.0.1:41500", "0.0.0.0:41500", "[::ffff:0.0.0.0]:41500", "127.0.0.1:80"] {
+        assert (try magnet_endpoints(bad)).is_err()
+    }
+    assert (try magnet_endpoints("127.0.0.1:4000,127.0.0.1:4001,127.0.0.1:4002,127.0.0.1:4003,127.0.0.1:4004,127.0.0.1:4005,127.0.0.1:4006,127.0.0.1:4007,127.0.0.1:4008")).is_err()
+}
+
+test "desktop magnet adds only approved peers and keeps embedded URLs out of queued metadata" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-magnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let meta = dir.join("file.torrent")?
+        let filter = dir.join("filter")?
+        artery.queue_init(root)?
+        std.sys.write_text(source, "desktop magnet payload")?
+        artery.create(source, meta)?
+        let torrent = artery.load(meta)?
+        let id = artery.identifier(torrent)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?).text()
+        let uri = "magnet:?xt=urn:btih:$id&x.pe=127.0.0.1:1&tr=http://127.0.0.1:1/announce&ws=http://127.0.0.1:1/data"
+        let request = Request { epoch: 1, kind: .Intake, root: root.clone(), intake: IntakeForm { kind: .Magnet, magnet: uri.clone(), peers: peer.clone() } }
+        let progress = std.sync.Atomic.new<u64>(PREPARING)
+        std.sys.write_text(filter, "127.0.0.0/8\n")?
+        let _ = artery.import_queue_filter(root, filter)?
+        assert run_workflow(request, progress) is .Error(problem) && problem.contains("blocks")
+        assert artery.queue_list(root)?.is_empty()
+        artery.clear_queue_filter(root)?
+        let embedded = Request { epoch: 1, kind: .Intake, root: root.clone(), intake: IntakeForm { kind: .Magnet, magnet: uri.clone() } }
+        assert run_workflow(embedded, progress) is .Error(_)
+        let dht = Request { epoch: 1, kind: .Intake, root: root.clone(), intake: IntakeForm { kind: .Magnet, source: .LoopbackDht, magnet: uri, bootstrap: "0.0.0.0:41500" } }
+        assert run_workflow(dht, progress) is .Error(_)
+        scope {
+            let seed = fork {
+                try {
+                    let fd = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    let file = std.sys.Fs.open(source, .Read)?
+                    defer std.sys.close_quiet(move file)
+                    let _ = artery.serve(fd, torrent, file)?
+                    true
+                } catch { artery.Invalid {} | std.sys.IoError { .. } => false }
+            }
+            let outcome = run_workflow(request, progress)
+            assert outcome is .Workflow(_)
+            assert std.tasks.Task.join_ok(move seed)
+        }
+        assert artery.queue_list(root)?.len() == 1
+        assert artery.configured_peers(root, id)? == peer
+    }
+}
+
+test "desktop magnet cancels a stalled live handshake before trying the next peer" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-magnet-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move second)
+        let a = std.sys.Net.local_port(first)?
+        let b = std.sys.Net.local_port(second)?
+        let form = IntakeForm { kind: .Magnet, magnet: "magnet:?xt=urn:btih:0000000000000000000000000000000000000000", peers: "127.0.0.1:$a,127.0.0.1:$b" }
+        let request = Request { epoch: 1, kind: .Intake, root: root.clone(), intake: move form }
+        let progress = std.sync.Atomic.new<u64>(PREPARING)
+        scope {
+            let task = fork { run_workflow(request, progress) }
+            errdefer {
+                workflow_cancel(progress)
+                let _ = std.tasks.Task.join_ok(move task)
+            }
+            let fd = std.sys.Net.accept(first)?
+            defer std.sys.Net.close_quiet(move fd)
+            let hello = std.bytes.Bytes.new()
+            let received = std.sys.Net.recv_upto(fd, mut hello, 68)?
+            let start = std.sys.Clock.now()
+            workflow_cancel(progress)
+            let outcome = std.tasks.Task.join_ok(move task)
+            assert received > 0 && outcome is .Cancelled
+            assert std.sys.Clock.now() - start < 2000000000
+        }
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, second.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+        assert artery.queue_list(root)?.is_empty()
+    }
+}
+
+test "desktop author records the chosen name and keeps private tracker URLs out of status" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-private")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("original.bin")?
+        let output = dir.join("transfer.torrent")?
+        let trackers = dir.join("trackers")?
+        std.sys.write_text(source, "payload")?
+        let url = "https://tracker.example/announce?pass=sample"
+        let progress = std.sync.Atomic.new<u64>(PREPARING)
+        let request = Request { epoch: 1, kind: .Author, author: CreateForm { source, output: output.clone(), tracker_path: trackers.clone(), name: "custom.txt", restricted: true } }
+        std.sys.write_text(trackers, "$url\nhttp://tracker.example/other")?
+        assert run_workflow(request, progress) is .Error(message) && message.contains("exactly one") && !message.contains("sample")
+        assert !std.sys.Fs.exists(output)?
+        std.sys.write_text(trackers, "$url\n")?
+        assert run_workflow(request, progress) is .Workflow(note) && !note.contains("sample") && !note.contains("tracker.example")
+        let (torrent, tiers) = artery.load_with_trackers(output)?
+        assert torrent.restricted && tiers == [[url.clone()]]
+        let files = artery.logical_files(move torrent)?
+        assert files[0].path == ["custom.txt"]
+    }
+}

@@ -1,0 +1,211 @@
+namespace daemon
+
+@derive(Copy)
+priv enum InfoSort {
+    Default
+    Hash
+    V1
+    V2
+    Name
+    State
+    Size
+    Left
+    Completed
+    Progress
+    Leechers
+    Speed
+    DownloadCap
+    UploadCap
+    Sequential
+    Uploaded
+    Ratio
+    Category
+    Tags
+}
+
+priv fn info_sort(value: str) -> InfoSort fails { artery.Invalid } {
+    match value {
+        "" => .Default
+        "hash" => .Hash
+        "infohash_v1" => .V1
+        "infohash_v2" => .V2
+        "name" => .Name
+        "state" => .State
+        "size" => .Size
+        "total_size" => .Size
+        "amount_left" => .Left
+        "completed" => .Completed
+        "progress" => .Progress
+        "num_leechs" => .Leechers
+        "upspeed" => .Speed
+        "dl_limit" => .DownloadCap
+        "up_limit" => .UploadCap
+        "seq_dl" => .Sequential
+        "uploaded" => .Uploaded
+        "ratio" => .Ratio
+        "category" => .Category
+        "tags" => .Tags
+        "private" => .Default
+        _ => fail artery.Invalid {}
+    }
+}
+
+priv fn form_bool(f: Fields, key: str) -> bool fails { artery.Invalid } {
+    match std.text.ascii_lower_str(form_value(f, key, "false")) {
+        "true" => true
+        "1" => true
+        "false" => false
+        "0" => false
+        _ => fail artery.Invalid {}
+    }
+}
+
+@derive(Copy)
+priv struct ListingDetails {
+    files: bool = false
+    trackers: bool = false
+}
+
+@derive(Copy)
+priv struct ListingMetrics {
+    caps: artery.JobRates = artery.JobRates {}
+    sequential: bool = false
+    uploaded: u64 = 0
+    loaded: bool = false
+}
+
+priv struct ListingRow {
+    index: u64
+    key: str
+    state: str
+    category: str
+    tags: str
+    rate: SendingRate
+    known: bool
+    metrics: ListingMetrics = ListingMetrics {}
+}
+
+priv fn listing_row(index: u64, key: str, row: artery.Status, labels: artery.Labels, rate: SendingRate, known: bool) -> ListingRow {
+    ListingRow { index, key: key.clone(), state: compat_state(row, rate, known), category: labels.category.clone(), tags: std.text.join(labels.tags, ", "), rate, known }
+}
+
+priv fn listing_metrics(root: str, row: artery.Status) -> ListingMetrics needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    if row.phase == "damaged" { return ListingMetrics {} }
+    ListingMetrics {
+        caps: artery.job_rates(root, row.id)?
+        sequential: artery.selection(root, row.id)? == "sequential"
+        uploaded: artery.uploaded(root, row.id)?
+        loaded: true
+    }
+}
+
+priv fn info_fraction(value: u64, total: u64) -> f64 {
+    if total == 0 { 0.0 } else { value.to_f64() / total.to_f64() }
+}
+
+priv fn compare_fraction(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_info(column: InfoSort, items: Vec<artery.QueueIdentity>, a: ListingRow, b: ListingRow) -> Ordering {
+    let left = items[a.index].row
+    let right = items[b.index].row
+    if column is .Left || column is .Completed || column is .Progress || column is .Ratio {
+        if a.known != b.known { return if a.known { .Less } else { .Greater } }
+        if !a.known { return .Equal }
+    }
+    match column {
+        .Default => .Equal
+        .Hash => a.key.cmp(b.key)
+        .V1 => items[a.index].v1.cmp(items[b.index].v1)
+        .V2 => items[a.index].v2.cmp(items[b.index].v2)
+        .Name => left.name.cmp(right.name)
+        .State => a.state.cmp(b.state)
+        .Size => left.total.cmp(right.total)
+        .Left => (left.total - left.bytes).cmp(right.total - right.bytes)
+        .Completed => left.bytes.cmp(right.bytes)
+        .Progress => compare_fraction(info_fraction(left.bytes, left.total), info_fraction(right.bytes, right.total))
+        .Leechers => a.rate.count.cmp(b.rate.count)
+        .Speed => a.rate.speed.cmp(b.rate.speed)
+        .DownloadCap => a.metrics.caps.download.cmp(b.metrics.caps.download)
+        .UploadCap => a.metrics.caps.upload.cmp(b.metrics.caps.upload)
+        .Sequential => if a.metrics.sequential == b.metrics.sequential { .Equal } else if a.metrics.sequential { .Greater } else { .Less }
+        .Uploaded => a.metrics.uploaded.cmp(b.metrics.uploaded)
+        .Ratio => compare_fraction(info_fraction(a.metrics.uploaded, left.bytes), info_fraction(b.metrics.uploaded, right.bytes))
+        .Category => a.category.cmp(b.category)
+        .Tags => a.tags.cmp(b.tags)
+    }
+}
+
+priv fn listing_offset(f: Fields) -> i64 fails { artery.Invalid } {
+    let value = std.num.parse_i64(form_value(f, "offset", "0")) catch { _ => fail artery.Invalid {} }
+    if value < -2147483648 || value > 2147483647 { fail artery.Invalid {} }
+    value
+}
+
+priv fn info_rows(root: str, f: Fields) -> str needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    form_only(f, ["hashes", "filter", "category", "tag", "offset", "limit", "sort", "reverse", "private", "includeFiles", "includeTrackers"])?
+    let details = ListingDetails { files: form_bool(f, "includeFiles")?, trackers: form_bool(f, "includeTrackers")? }
+    let column = info_sort(form_value(f, "sort"))?
+    let reverse = form_bool(f, "reverse")?
+    let offset = listing_offset(f)?
+    let limit = form_number(f, "limit", 0)?
+    let filter = form_value(f, "filter", "all")
+    let category = form_value(f, "category")
+    let tag = form_value(f, "tag")
+    let requested: Vec<str> = []
+    if f.names.contains("hashes") {
+        for id in form_value(f, "hashes").split("|") {
+            if requested.len() >= 128 { fail artery.Invalid {} }
+            requested.push(compat_id(id)?)
+        }
+    }
+    if form_bool(f, "private")? { return "[]" }
+    let catalog = artery.public_catalog(root)?
+    let hashes: Vec<str> = []
+    for key in requested { hashes.push(catalog.resolve(key) ?? "") }
+    let uploads = artery.queue_uploads(root)?
+    let measured = column is .DownloadCap || column is .UploadCap || column is .Sequential || column is .Uploaded || column is .Ratio
+    let rows: Vec<ListingRow> = []
+    let skip = if offset > 0 && column is .Default { offset.to_u64() } else { 0 }
+    for i in 0..catalog.items.len() {
+        let item = catalog.items[i]
+        let row = item.row
+        if !hashes.is_empty() && !hashes.contains(row.id) { continue }
+        let key = compat_key(item)
+        if catalog.resolve(key) != .Some(row.id.clone()) { continue }
+        let rate = sending_rate(uploads, row)
+        let known = known_progress(root, row)
+        if !matches(row, filter, rate, known)? { continue }
+        let labels = row_labels(root, row)?
+        if f.names.contains("category") && category != labels.category { continue }
+        if f.names.contains("tag") {
+            if tag.is_empty() && !labels.tags.is_empty() { continue }
+            if !tag.is_empty() && !labels.tags.contains(tag) { continue }
+        }
+        if skip > 0 { skip -= 1; continue }
+        let view = listing_row(i, key, row, labels, rate, known)
+        if measured { view.metrics = listing_metrics(root, row)? }
+        rows.push(move view)
+        if column is .Default && offset >= 0 && rows.len() == limit { break }
+    }
+    // Sorting and rendering see the same counters. No filesystem calls in the comparator.
+    if !(column is .Default) {
+        rows.sort_by { a, b =>
+            if reverse { compare_info(column, catalog.items, b, a) }
+            else { compare_info(column, catalog.items, a, b) }
+        }
+    }
+    let start: u64 = 0
+    if offset < 0 { start = rows.len() - std.num.min(rows.len(), (-offset).to_u64()) }
+    else if !(column is .Default) { start = std.num.min(rows.len(), offset.to_u64()) }
+    let count = if limit == 0 { rows.len() - start } else { std.num.min(limit, rows.len() - start) }
+    let result = "["
+    for i in start..(start + count) {
+        if i != start { result.push(",") }
+        result.push(row_text(root, catalog.items[rows[i].index], rows[i], details)?)
+        if result.len() > 16777000 { fail artery.Invalid {} }
+    }
+    result.push("]")
+    result
+}

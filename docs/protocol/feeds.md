@@ -1,0 +1,194 @@
+# RSS and Atom subscriptions
+
+Each subscription grants access to one exact feed URL, up to four exact metainfo
+URLs and a list of numeric BitTorrent peers. A matching title and enclosure can
+select an authorized URL. The HTTP client requests the URL from the subscription
+record, with redirects disabled. The queue receives public metainfo and the
+operator's peers. Feed entries supply no filesystem paths, peers, trackers or
+magnet identifiers to the downloader.
+
+Configuration and enclosure history live in an atomically replaced record under
+the queue root. Keep that directory account-private. Polls and configuration
+changes serialize through a file lock. A job is staged with its category and
+tags before it becomes visible to the daemon. Polls recognize existing queue
+jobs by torrent identifier, including removed jobs.
+
+## Configure and run
+
+Use `bt` and `arteryd` built with Blood 0.0.22. In this example, replace the
+example URLs and numeric peer endpoint with operator-controlled services.
+`TAGS` is a comma-separated list. Pass an empty string for a category or list
+of tags you want to omit. An empty title filter matches all titles.
+
+```powershell
+bt queue ./queue init
+bt feeds ./queue add releases https://publisher.example/feed.atom 127.0.0.1:51378 'stable' 'Releases' 'atom,stable' https://publisher.example/latest.torrent
+bt feeds ./queue list
+bt feeds ./queue poll
+```
+
+Append `--exclude-title 'preview'` after the last enclosure URL when adding a
+subscription to skip titles containing that text. Omit the option or pass an
+empty value to disable exclusion. Existing subscriptions without an exclusion
+continue to use their positive filter and saved receipts.
+
+`poll` runs one pass and can enqueue jobs while the daemon is offline. Run
+`arteryd queue ./queue` to transfer the queued files. With the daemon running,
+`bt feeds ./queue watch` polls immediately, then waits 60 seconds between
+passes. Supply a poll interval from 5 to 3,600 seconds after `watch`. Stop the
+watcher with Ctrl+C or stop the queue with `bt queue ./queue stop`. The watcher
+checks for daemon shutdown between passes and during its sleep.
+
+`bt feeds ./queue pause releases` skips the subscription in both `poll` and
+`watch`, including source requests. `resume releases` makes it eligible for
+the next pass. Both commands preserve receipts and existing jobs. New and
+older subscriptions default to active. `list` includes the `paused` flag.
+
+`bt feeds ./queue preview releases` checks one named subscription under the
+feed lock. A successful preview returns JSON with `paused` and `enclosures`.
+For example, `{"paused":false,"enclosures":[0]}` selects the first approved
+enclosure from the original `add` command. Positions are zero-based and use
+the same title rules and receipt deduplication as a poll. A paused subscription
+returns an empty array without contacting the source. An active preview
+requests only its configured feed source and emits no URLs, titles, IDs or
+receipt digests. It leaves feed state and queue jobs untouched. Unknown names,
+busy locks and invalid feed responses fail the command. `--interface` refuses
+`poll`, `watch` and `preview` before any feed network access.
+A copied version-one store without `feeds.lock` uses a validated snapshot.
+If a writer creates the lock during the snapshot read, retry the preview.
+The snapshot can become stale if a writer starts after it was read.
+
+`bt feeds ./queue remove releases` removes the subscription and its receipts.
+Jobs already published to the queue retain their current state.
+
+## Matching and retry
+
+Both title filters use literal substrings with ASCII case folding. Each filter
+allows up to 128 UTF-8 bytes and rejects control characters. Spaces, wildcards,
+and regex punctuation are literal. For each authorized enclosure URL, the first
+item in document order that passes both filters is eligible. Excluded items
+do not trigger metainfo requests or create receipts. A source
+that changes the torrent behind a stable URL should put the latest matching
+item first and use a new RSS GUID or Atom ID for each release. If the ID is
+missing, the item title identifies the release.
+
+The queue persists one receipt per authorized enclosure URL. It records the
+item after publication, when its torrent identifier is already in the queue,
+or when the torrent is private or above the automatic size limit. Failed
+network requests, malformed responses and failed job publication are eligible
+for retry on the next pass. The poll summary counts attempted feeds, added
+jobs, existing jobs, refused torrents and operations eligible for retry.
+Successfully published jobs use the queue's regular transfer retry policy.
+Existing jobs keep their peers, labels and operator-selected state.
+
+## Supported inputs and limits
+
+- RSS 2.0 uses `channel/item/enclosure`. Atom uses `feed/entry/link` with
+  `rel="enclosure"` and the Atom namespace. Atom elements use a common default
+  namespace or the same prefix as the root. Both formats use UTF-8 and plain
+  title text. Enclosures may omit the MIME type or declare
+  `application/x-bittorrent` or `application/octet-stream`.
+- HTTPS permits ASCII dotted hostnames and optional explicit ports. The HTTP
+  client rejects non-global addresses for HTTPS. For controlled fixtures,
+  only `http://127.0.0.1:PORT/feed.rss`, `/feed.atom` and
+  `/payload.torrent` are permitted, on ports 1024 through 65535. HTTP responses
+  must be full, identity-encoded 200 responses. Relative URLs, credentials,
+  fragments and redirects are excluded.
+- Each queue accepts 8 subscriptions, with 4 exact enclosure URLs each.
+  URLs are limited to 2,048 bytes, feed responses to 256 KiB, metainfo responses
+  to 8 MiB and automatic torrent images to 1 GiB. Each HTTP request has a
+  10-second timeout. Each XML document permits up to 128 items, 8 distinct
+  torrent enclosure URLs per item, 4,096 tokens and 24 levels of nesting.
+  Titles and item IDs are limited to 1,024 bytes each. The configuration and
+  receipts are limited to 128 KiB.
+- The parser accepts predefined XML character escapes, numeric references and
+  CDATA. It refuses DTDs, entity declarations and unknown entity names.
+
+HTTPS uses the pinned Blood HTTP and TLS implementation. The project security
+limits apply to feeds and the resulting queue jobs. See [SECURITY.md](../../SECURITY.md).
+
+## Verification
+
+On Windows 11 x64 with Blood 0.0.22, a local Blood HTTP fixture, Artery CLI
+seeder and Artery daemon ran as separate processes. An RSS watch and an Atom
+one-shot poll each queued a transfer. Both 540,013-byte downloads matched the
+seed byte for byte. Labels and receipts persisted, and stopping the daemon
+also stopped the watcher. This exercise covered the loopback HTTP transport.
+
+The exclusion check used Windows 11 x64, Blood 0.0.22, and Artery CLI,
+daemon, and HTTP fixture binaries built from the same revision. In both RSS
+and Atom runs, the first poll recorded the eligible release and the second
+made no enclosure request. Each 540,013-byte download matched the seed byte
+for byte.
+
+To exercise exclusion with the process fixture, run
+`interop feed SAMPLE.torrent PORT rss` or use `atom` as the last argument.
+Configure the corresponding loopback feed and enclosure with the positive
+filter `release` and `--exclude-title preview`. The fixture serves a preview
+before the eligible release at the same authorized enclosure URL. The first
+poll should add one job and the second should make no enclosure request.
+`bt feeds ROOT list` should show a receipt for RSS GUID `1` or Atom ID
+`urn:local:1`, computed as the lowercase SHA-256 hex digest of the ID prefixed
+with `id:`.
+
+Build `bt`, `arteryd` and `interop` from the same checkout to run the automated
+subscription controls exercise. On Windows, choose a new directory on a private
+local NTFS volume. The runner expects IPv4 loopback on interface index 1.
+
+```powershell
+.\interop.exe feed-controls .\bt.exe .\arteryd.exe .\interop.exe .\feed-controls-run --check-trailing
+```
+
+For each format the runner checks the paused and active sequences below, verifies
+that the eligible receipt survives pause and resume, and compares the daemon
+download byte for byte with the 540,013-byte synthetic seed. The optional
+`--check-trailing` repeats the active RSS sequence in a fresh queue and requires
+the listener to reject an extra connection. The run directory retains logs and
+test queues.
+
+The automated run passed on Windows 11 x64 (build 26300) with Blood 0.0.22
+and all three executables built from the same checkout. RSS and Atom each
+completed the transfer with matching bytes and unchanged preview snapshots.
+The trailing RSS connection produced the fixture's usage diagnostic and exit
+code 2, and the runner exited successfully.
+
+To run the subscription controls manually, configure the same filters on a
+fresh queue.
+Pause `local`, then start `interop feed SAMPLE.torrent PORT rss-quiet` in
+another process. When it prints `Listening`, run these commands within the
+fixture's ten-second observation window. Substitute the actual IPv4 loopback
+interface index for `INDEX`.
+
+```text
+bt feeds ROOT preview local
+bt feeds ROOT poll
+bt --interface INDEX 127.0.0.1 feeds ROOT preview local
+```
+
+Check for `{"paused":true,"enclosures":[]}`, a poll report with zero counts,
+and exit code 2 with `Feed networking cannot use --interface`, respectively.
+The fixture must exit successfully after observing no connections. Then
+resume the subscription and start `interop feed SAMPLE.torrent PORT rss-controls`
+on the same port. After readiness, run these commands.
+
+```text
+bt feeds ROOT preview local
+bt feeds ROOT poll
+bt feeds ROOT poll
+bt feeds ROOT preview local
+```
+
+Assert exact preview JSON `{"paused":false,"enclosures":[0]}` and then
+`{"paused":false,"enclosures":[]}`. Compare queue file hashes and modification
+times before and after each preview. The fixture expects four feed requests
+and one metainfo request, followed by a three-second window in which any late
+connection fails it. Repeat with `atom-quiet`, `atom-controls` and `feed.atom`.
+To verify the fixture detects an extra request, repeat the active sequence
+against a fresh fixture and immediately issue another `bt feeds ROOT preview
+local` after the final preview. The fixture must exit unsuccessfully.
+
+The original controls fixtures passed on Windows 11 x64 using Blood 0.0.22 and
+independent Artery CLI, fixture, seeder and daemon processes from the same
+build. Every preview preserved queue file hashes and modification times.
+The fixture accepted one metainfo request per format. The pause/resume cycle
+preserved the receipt, and each 540,013-byte download matched the seed.

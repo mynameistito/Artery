@@ -1,0 +1,213 @@
+namespace artery
+
+@derive(std.Json)
+priv struct TrackerApprovals {
+    tiers: Vec<Vec<str>>
+}
+
+@derive(std.Json)
+pub struct QueueAnnounceStatus {
+    pub revision: u64
+    pub started: u64 = 0
+    pub regular: u64 = 0
+    pub completed: u64 = 0
+    pub stopped: u64 = 0
+    pub failures: u64 = 0
+    pub returned_peers: u64 = 0
+    pub allowed_peers: u64 = 0
+    pub clean_sessions: u64 = 0
+    pub interval: u64 = 0
+    pub port: u16 = 0
+    pub phase: str = "discovering"
+}
+
+@derive(std.Json)
+pub struct QueueTrackerStatus {
+    pub revision: u64
+    pub approved: u64
+    pub last: Option<QueueAnnounceStatus>
+}
+
+priv fn validate_approvals(policy: TrackerApprovals) -> u64 fails { Invalid } {
+    if policy.tiers.len() > 8 { fail Invalid {} }
+    let seen: Vec<str> = []
+    for tier in policy.tiers {
+        if tier.is_empty() || tier.len() > 8 - seen.len() { fail Invalid {} }
+        for url in tier {
+            if url.len() > 2048 || seen.contains(url) { fail Invalid {} }
+            if url.starts_with("udp://") {
+                if !url[6..url.len()].contains(":") { fail Invalid {} }
+                let _ = udp_tracker_endpoint(url)?
+            }
+            else if !url.starts_with("http://") && !url.starts_with("https://") { fail Invalid {} }
+            for c in url.chars() { if c <= 32 || c >= 127 || c == '#' || c == '@' || c == '\\' { fail Invalid {} } }
+            seen.push(url.clone())
+        }
+    }
+    seen.len()
+}
+
+priv fn approved_tiers(embedded: Vec<Vec<str>>, approved: [str]) -> TrackerApprovals {
+    let tiers: Vec<Vec<str>> = []
+    let seen: Vec<str> = []
+    for source in embedded {
+        let tier: Vec<str> = []
+        for url in source {
+            let allowed = for candidate in approved { if candidate == url { break true } } else { false }
+            if !allowed || seen.contains(url) { continue }
+            seen.push(url.clone())
+            tier.push(url.clone())
+        }
+        if !tier.is_empty() { tiers.push(move tier) }
+    }
+    let explicit: Vec<str> = []
+    for url in approved { if !seen.contains(url) { explicit.push(url.clone()) } }
+    if !explicit.is_empty() { tiers.push(move explicit) }
+    TrackerApprovals { tiers: move tiers }
+}
+
+pub fn enqueue_tracked(root: str, source: str, approved: [str]) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    if approved.is_empty() || approved.len() > 8 { fail Invalid {} }
+    let _ = validate_approvals(approved_tiers([], approved))?
+    let (t, embedded) = load_with_trackers(source)?
+    if t.restricted { fail Invalid {} }
+    let policy = approved_tiers(embedded, approved)
+    enqueue_tracker_job(root, t, ImportOptions { tracker_approvals: .Some(move policy) })?
+}
+
+priv fn validate_announce_url(url: str) fails { Invalid } {
+    let _ = validate_approvals(TrackerApprovals { tiers: [[url.clone()]] })?
+    if !url.starts_with("udp://") {
+        let _ = tracker_separator(url)?
+        if tracker_origin(url).is_empty() { fail Invalid {} }
+    }
+}
+
+pub fn enqueue_private(root: str, source: str, approved: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    validate_announce_url(approved)?
+    let (t, embedded) = load_with_trackers(source)?
+    if !t.restricted { fail Invalid {} }
+    let matched = for tier in embedded { if tier.contains(approved) { break true } } else { false }
+    if !matched { fail Invalid {} }
+    enqueue_tracker_job(root, t, ImportOptions { private_tracker: .Some(approved.clone()) })?
+}
+
+priv fn enqueue_tracker_job(root: str, t: Torrent, options: ImportOptions) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let id = identifier(t)
+    let path = std.path.join(root, id)
+    if std.sys.Fs.exists(path)? { fail Invalid {} }
+    insert_job(path, t, id, "", options)?
+    wake_job(root, id)
+    id
+}
+
+priv fn load_queue_torrent(path: str, job: Job) -> Torrent needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let metadata = std.path.join(path, "meta.torrent")
+    if job.private_tracker is .Some(approved) {
+        validate_announce_url(approved)?
+        let (t, embedded) = load_with_trackers(metadata)?
+        if !t.restricted || identifier(t) != job.id || embedded != [[approved.clone()]] { fail Invalid {} }
+        return t
+    }
+    let t = load(metadata)?
+    if t.restricted || identifier(t) != job.id { fail Invalid {} }
+    t
+}
+
+priv fn queue_tracker_policy(job: Job, t: Torrent) -> Option<TrackerApprovals> fails { Invalid } {
+    if job.private_tracker.is_some() != t.restricted { fail Invalid {} }
+    if job.private_tracker is .Some(url) { return .Some(TrackerApprovals { tiers: [[url.clone()]] }) }
+    if job.tracker_approvals is .Some(policy) {
+        let _ = validate_approvals(policy)?
+        return .Some(policy.clone())
+    }
+    .None
+}
+
+// A BTIH and a BTMH with the same first 20 bytes both reveal that wire identifier.
+priv fn matches_topic(v1: str, v2: str, digest: str) -> bool {
+    let wire = digest[0..40]
+    v1 == wire || (!v2.is_empty() && v2.starts_with(wire))
+}
+
+pub fn check_queue_magnet(root: str, uri: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (v1, v2) = topics(uri)?
+    check_queue_topics(root, v1, v2)?
+}
+
+priv fn check_queue_topics(root: str, v1: str, v2: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let entries = std.sys.Fs.list(root)?
+    if entries.len() > 10032 { fail Invalid {} }
+    for entry in entries {
+        if !valid_id(entry.name) { continue }
+        if matches_topic(v1, v2, entry.name) {
+            if !(entry.kind is .Dir) || !public_queue_job(root, entry.name) { fail Invalid {} }
+            continue
+        }
+        if !(entry.kind is .Dir) || entry.name.len() == 64 { continue }
+        // A hybrid job directory has its v1 name. Check the v2 alias as well.
+        let path = std.path.join(root, entry.name)
+        let job: Option<Job> = try job_at(path)
+        if job is .Some(record) && record.id == entry.name && record.private_tracker.is_none() && v2.is_empty() { continue }
+        let meta: Option<Torrent> = try load(std.path.join(path, "meta.torrent"))
+        if meta is .Some(t) && t.restricted && t.merkle is .Some(tree) && matches_topic(v1, v2, tree.digest) { fail Invalid {} }
+    }
+}
+
+pub fn replace_queue_trackers(root: str, id: str, approved: [str]) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    if approved.len() > 8 { fail Invalid {} }
+    let policy = approved_tiers([], approved)
+    let _ = validate_approvals(policy)?
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let path = folder(root, id)?
+    let job = job_at(path)?
+    if job.id != id || job.tracker_approvals.is_none() || job.revision == std.u64.MAX || job.action == "remove" || job.peers != "" { fail Invalid {} }
+    let offline: Option<QueueLease> = try { .Some(acquire_queue(root)?) } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => .None,
+        _ => ?,
+    }
+    defer {
+        match move offline {
+            .Some(lease) => release_queue(move lease),
+            .None => {},
+        }
+    }
+    if offline.is_none() {
+        let record = snapshot_at(path, id)?
+        if job.action != "pause" || record.phase != "paused" || record.revision != job.revision { fail Invalid {} }
+    }
+    let t = load(std.path.join(path, "meta.torrent"))?
+    if t.restricted || identifier(t) != id { fail Invalid {} }
+    job.tracker_approvals = .Some(move policy)
+    job.action = "pause"
+    job.revision += 1
+    std.sys.Fs.write_atomic(std.path.join(path, "job.json"), std.json.encode(job))?
+    wake_job(root, id)
+}
+
+pub fn queue_tracker_status(root: str, id: str) -> QueueTrackerStatus needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = folder(root, id)?
+    let job = job_at(path)?
+    if job.id != id || (job.tracker_approvals.is_none() && job.private_tracker.is_none()) { fail Invalid {} }
+    let t = load_queue_torrent(path, job)?
+    let .Some(policy) = queue_tracker_policy(job, t)? else { fail Invalid {} }
+    let saved: Option<QueueAnnounceStatus> = try read_announce_status(path)
+    QueueTrackerStatus { revision: job.revision, approved: validate_approvals(policy)?, last: move saved }
+}
+
+priv fn read_announce_status(path: str) -> QueueAnnounceStatus needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let text = read_record(std.path.join(path, "announce.json"))?
+    let report = std.json.decode<QueueAnnounceStatus>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if report.phase != "discovering" && report.phase != "closed" && report.phase != "seeding" { fail Invalid {} }
+    report
+}
+
+priv fn save_announce_status(path: str, record: QueueAnnounceStatus) needs { std.sys.Fs } {
+    let _saved: Option<()> = try std.sys.Fs.write_atomic(std.path.join(path, "announce.json"), std.json.encode(record))
+}

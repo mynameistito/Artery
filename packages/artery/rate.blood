@@ -1,0 +1,142 @@
+namespace artery
+
+priv fn valid_rate(n: u64) -> bool {
+    n == 0 || (n >= 32768 && n <= 1099511627776)
+}
+
+pub fn rate_limit(value: str) -> u64 fails { Invalid } {
+    let n = std.num.parse_u64(value) ?? std.u64.MAX
+    if !valid_rate(n) { fail Invalid {} }
+    n
+}
+
+priv fn set_queue_rate(root: str, name: str, value: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let commands = command_lock(root)?
+    defer std.sys.close_quiet(move commands)
+    let n = rate_limit(value)?
+    std.sys.Fs.write_atomic(std.path.join(root, name), "$n")?
+}
+
+pub fn set_download_limit(root: str, value: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    set_queue_rate(root, "download-limit", value)?
+}
+
+pub fn download_limit(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, "download-limit")
+    if !std.sys.Fs.exists(path)? { return 0 }
+    rate_limit(read_record(path)?)?
+}
+
+pub fn set_upload_limit(root: str, value: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    set_queue_rate(root, "upload-limit", value)?
+}
+
+pub fn upload_limit(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let value = read_record(std.path.join(root, "upload-limit"), 16) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return 0,
+        _ => ?
+    }
+    rate_limit(value)?
+}
+
+priv const RATE_SECOND: u64 = 1000000000
+// A hash proof reply can be slightly larger than a 16 KiB payload block.
+priv const MAX_PACED_BYTES: u64 = 32768
+
+@derive(Copy)
+priv struct Pacer {
+    rate: u64 = 0
+    updated: u64 = 0
+    credit: u64 = 0
+}
+
+@derive(Copy)
+priv struct PacedBlock {
+    lane: u64
+    size: u64
+    job: u64 = 0
+    ready: bool = false
+}
+
+priv fn remove_paced_block(mut pending: Vec<PacedBlock>, lane: u64) {
+    for i in 0..pending.len() {
+        if pending[i].lane != lane { continue }
+        let _ = pending.remove(i) catch { std.NotFound { .. } => return }
+        return
+    }
+}
+
+// Return the time needed to pay for a block. Callers debit only when all
+// relevant buckets can pay, under the same mutex as this probe.
+priv fn pace_delay(mut bucket: Pacer, now: u64, rate: u64, size: u64) -> u64 {
+    let capacity = MAX_PACED_BYTES * RATE_SECOND
+    if bucket.rate != rate {
+        bucket.rate = rate
+        bucket.credit = 0
+        bucket.updated = now
+    }
+    if rate == 0 { return 0 }
+    let elapsed = now - bucket.updated
+    let room = capacity - bucket.credit
+    bucket.credit += if elapsed > room / rate { room } else { elapsed * rate }
+    bucket.updated = now
+    let cost = size * RATE_SECOND
+    if bucket.credit >= cost { return 0 }
+    (cost - bucket.credit + rate - 1) / rate
+}
+
+priv fn pay_block(mut bucket: Pacer, size: u64) {
+    if bucket.rate != 0 { bucket.credit -= size * RATE_SECOND }
+}
+
+priv fn wait_rate(delay: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(std.num.min(100000000, delay)))
+}
+
+priv struct DownloadRate {
+    schedule: Option<SpeedSchedule> = .None
+    slots: u64 = 1
+    job: u64 = 0
+    bucket: Pacer = Pacer {}
+    pending: Vec<PacedBlock> = []
+}
+
+priv fn download_pacing(state: Progress) -> bool {
+    if state.limit != 0 || state.bandwidth.job != 0 { return true }
+    if state.bandwidth.schedule is .Some(rule) { return rule.rates.download != 0 }
+    false
+}
+
+priv fn download_rate_at(normal: u64, policy: DownloadRate, time: WeekMinute) -> u64 {
+    let active = scheduled_rates(JobRates { download: normal }, policy.schedule, time).download
+    cap_rate(active / policy.slots, policy.job)
+}
+
+priv fn pace_download(progress: std.sync.Mutex<Progress>, lane: u64, size: u64) needs { std.sys.Clock } fails { Invalid } {
+    progress.with { mut state => state.bandwidth.pending.push(PacedBlock { lane, size }) }
+    defer { progress.with { mut state => remove_paced_block(mut state.bandwidth.pending, lane) } }
+    while true {
+        let delay = progress.with { mut state =>
+            if state.stopping { fail Invalid {} }
+            let time = if state.bandwidth.schedule.is_some() {
+                week_minute(std.time.wall_ns())
+            } else { WeekMinute { day: 0, minute: 0 } }
+            let rate = download_rate_at(state.limit, state.bandwidth, time)
+            let now = std.sys.Clock.now()
+            for block in mut state.bandwidth.pending {
+                if !block.ready {
+                    let wait = pace_delay(mut state.bandwidth.bucket, now, rate, block.size)
+                    if wait != 0 { return wait }
+                    pay_block(mut state.bandwidth.bucket, block.size)
+                    block.ready = true
+                }
+                if block.lane == lane { return 0u64 }
+            }
+            fail Invalid {}
+        }
+        if delay == 0 { return }
+        wait_rate(delay)
+    }
+}

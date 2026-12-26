@@ -1,0 +1,92 @@
+namespace artery
+
+priv fn private_fixture(metadata: str, approved: str, ignored: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("d8:announce${ignored.len()}:${ignored}13:announce-listll${approved.len()}:${approved}ee4:info")
+    raw.push_str("d6:lengthi3e4:name7:fixture12:piece lengthi3e6:pieces20:")
+    raw.push_bytes(std.crypto.sha1("abc"))
+    raw.push_str("7:privatei1eee")
+    std.sys.Fs.write_atomic(metadata, raw)?
+}
+
+test "private queue pins one effective tracker and recovers a missing snapshot locally" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("private-queue")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let approved = "https://private.example/announce?passkey=synthetic-marker"
+        let ignored = "https://ignored.example/announce"
+        let metadata = dir.join("private.torrent")?
+        private_fixture(metadata, approved, ignored)?
+        let unlisted: Option<str> = try enqueue_private(root, metadata, ignored)
+        let public_tracker: Option<str> = try enqueue_tracked(root, metadata, [approved.clone()])
+        let direct: Option<str> = try enqueue(root, load(metadata)?, "41529")
+        let proxy: Option<str> = try enqueue_proxy(root, load(metadata)?, "41529", "41530")
+        assert unlisted.is_none() && public_tracker.is_none() && direct.is_none() && proxy.is_none()
+        let id = enqueue_private(root, metadata, approved)?
+        let path = folder(root, id)?
+        assert queue_tracker_status(root, id)?.approved == 1
+        assert queue_list(root)?.len() == 1 && public_queue_list(root)?.is_empty()
+        let view = queue_trackers(root, id)?
+        assert view.restricted && view.tiers.is_empty() && view.metadata == "available"
+        let (_, embedded) = load_with_trackers(std.path.join(path, "meta.torrent"))?
+        assert embedded == [[approved.clone()]]
+        let magnet: Option<()> = try check_queue_magnet(root, "magnet:?xt=urn:btih:$id")
+        let transport: Option<()> = try set_queue_transport(root, id, "utp")
+        let replace: Option<()> = try replace_queue_trackers(root, id, [ignored.clone()])
+        let clear: Option<()> = try replace_queue_trackers(root, id, [])
+        assert magnet.is_none() && transport.is_none() && replace.is_none() && clear.is_none()
+        std.sys.Fs.remove(std.path.join(path, "status.json"))?
+        assert status(root, id)?.phase == "queued"
+        let backup = dir.join("backup")?
+        backup_queue(root, backup)?
+        assert !std.sys.Fs.read_text(backup)?.contains(id)
+        let policy = CompletionPolicy { directory: dir.join("exports")? }
+        std.sys.write_text(std.path.join(root, "completion.json"), std.json.encode(policy))?
+        let complete = status(root, id)?
+        complete.phase = "complete"
+        assert !completion_pending(root, complete, job_at(path)?, policy)
+        let export = completion_status(root, id)?
+        assert export.phase == "disabled" && export.destination.is_empty()
+    }
+}
+
+test "private queue fails closed when the persisted approval, transport or mode changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("private-mode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let approved = "http://127.0.0.1:41529/announce"
+        let metadata = dir.join("private.torrent")?
+        private_fixture(metadata, approved, "http://127.0.0.1:41530/announce")?
+        let id = enqueue_private(root, metadata, approved)?
+        let path = folder(root, id)?
+        let file = std.path.join(path, "job.json")
+        let saved = job_at(path)?
+        let job = saved.clone()
+        job.private_tracker = .Some("http://127.0.0.1:41530/announce")
+        std.sys.Fs.write_atomic(file, std.json.encode(job))?
+        let mismatched: Option<QueueTrackerStatus> = try queue_tracker_status(root, id)
+        assert mismatched.is_none()
+        queue_tick(root)?
+        assert status(root, id)?.phase == "error"
+        job.private_tracker = .None
+        job.peers = "41530"
+        job.revision += 1
+        std.sys.Fs.write_atomic(file, std.json.encode(job))?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "error" && !public_queue_job(root, id)
+        job.private_tracker = saved.private_tracker.clone()
+        std.sys.Fs.write_atomic(file, std.json.encode(job))?
+        let direct: Option<Job> = try job_at(path)
+        assert direct.is_none()
+        job.peers = ""
+        job.tracker_approvals = .Some(TrackerApprovals { tiers: [[approved.clone()]] })
+        std.sys.Fs.write_atomic(file, std.json.encode(job))?
+        let mixed: Option<Job> = try job_at(path)
+        assert mixed.is_none()
+        assert queue_events(root, 0)?.events.is_empty()
+    }
+}

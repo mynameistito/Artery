@@ -1,0 +1,88 @@
+namespace artery
+
+test "SOCKS5 accepts explicit numeric loopback peers and checks both address families" {
+    let route = proxy_peers("1080", "[::1]:51378,51379", IpFilter.disabled())?
+    assert route.listener == std.sys.SocketAddr.localhost(1080)
+    assert route.peers.len() == 2
+    let ipv6 = proxy_peers("[::1]:1080", "[::1]:51378,51379", parse_filter("127.0.0.1")?)?
+    assert ipv6.peers.len() == 1 && ipv6.peers[0] == std.sys.SocketAddr.localhost_v6(51378)
+    let blocked_peer: Option<ProxyPeers> = try proxy_peers("1080", "[::1]:51378", parse_filter("::1")?)
+    let blocked_listener: Option<ProxyPeers> = try proxy_peers("1080", "[::1]:51378", parse_filter("127.0.0.1")?)
+    assert blocked_peer.is_none() && blocked_listener.is_none()
+    for host in ["localhost:1080", "192.0.2.1:1080", "192.168.1.1:1080", "0.0.0.0:1080", "[::]:1080", "[::1%1]:1080", "[::ffff:127.0.0.1]:1080"] {
+        let invalid_listener: Option<ProxyPeers> = try proxy_peers(host, "51378", IpFilter.disabled())
+        let invalid_peer: Option<ProxyPeers> = try proxy_peers("1081", host, IpFilter.disabled())
+        assert invalid_listener.is_none() && invalid_peer.is_none()
+    }
+    let recursive: Option<ProxyPeers> = try proxy_peers("1080", "127.0.0.1:1080", IpFilter.disabled())
+    assert recursive.is_none()
+}
+
+test "SOCKS5 queue markers reject malformed routes and legacy direct parsing" {
+    for value in ["socks5=1080", "socks5=;51378", "socks5=1080;", "socks5=1080;51378;51379", "socks5=1080;--dht", "socks5=1080;[::1]:51378,[::1]:51378"] {
+        let malformed: Option<Option<ProxyPeers>> = try queued_proxy(value)
+        assert malformed.is_none()
+    }
+    let value = "socks5=[::1]:1080;51378"
+    assert queued_proxy(value)?.is_some()
+    let legacy: Option<Vec<std.sys.SocketAddr>> = try endpoints(value)
+    assert legacy.is_none()
+    assert queued_proxy("51378")?.is_none()
+}
+
+test "SOCKS5 queue rejection never dials direct and does not register sharing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queue-proxy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let source = dir.join("source")?
+        let meta = dir.join("torrent")?
+        std.sys.write_text(source, "trusted SOCKS5 queue fixture")?
+        create(source, meta)?
+        let target = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move target)
+        let port = std.sys.Net.local_port(target)?
+        let id = enqueue_proxy(root, load(meta)?, "$port", "[::1]:1080")?
+        let path = folder(root, id)?
+        let job_path = std.path.join(path, "job.json")
+        let image = std.path.join(path, "payload")
+        let saved = job_at(path)?
+        let switch_to_udp: Option<()> = try set_queue_transport(root, id, "utp")
+        assert switch_to_udp.is_none() && queue_transport(root, id)? == "tcp"
+        let invalid = saved.clone()
+        invalid.transport = "utp"
+        std.sys.Fs.write_atomic(job_path, std.json.encode(invalid))?
+        let refused: Option<Job> = try job_at(path)
+        assert refused.is_none()
+        std.sys.Fs.write_atomic(job_path, std.json.encode(saved))?
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, target.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let rules = dir.join("filter")?
+        std.sys.write_text(rules, "::1\n")?
+        import_queue_filter(root, rules)?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "retrying" && status(root, id)?.bytes == 0
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+        clear_queue_filter(root)?
+        let damaged = job_at(path)?
+        damaged.peers = "socks5=;$port"
+        std.sys.Fs.write_atomic(job_path, std.json.encode(damaged))?
+        control(root, id, "resume")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "error" && status(root, id)?.bytes == 0
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+        saved.revision = job_at(path)?.revision
+        std.sys.Fs.write_atomic(job_path, std.json.encode(saved))?
+        std.sys.write_text(image, "trusted SOCKS5 queue fixture")?
+        control(root, id, "recheck")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "complete"
+        let schedule = queue_scheduler(root, 1)
+        restore_shares(root, mut schedule)?
+        assert schedule.shares.is_empty()
+        assert configured_peers(root, id)? == "socks5=[::1]:1080;$port"
+    }
+}

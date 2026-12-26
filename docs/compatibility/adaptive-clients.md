@@ -1,0 +1,59 @@
+# Adaptive TCP seeding with independent clients
+
+On Linux, run `performance adaptive-interop BT DAEMON INTEROP QBIT TRANSMISSION` with absolute executable paths using the [benchmark build and namespace commands](../../benchmarks/README.md#independent-queue-seeding). The runner checks PID 1, the single active loopback interface, empty IPv4 and IPv6 main routing tables and the expected local route before launching clients. Each receiver gets fresh HOME and XDG paths. Use Transmission CLI 4.1.1 and qBittorrent-nox with WebUI support.
+
+The fixture creates a deterministic 1,680,021-byte public v1 torrent for each receiver. It adopts the source into a paused queue job, resumes it, waits for it to complete and shuts down the preparation daemon. The adaptive daemon reopens the completed queue and serves one receiver. qBittorrent confirms TCP-only mode through its WebUI and uses `torrents/addPeers` after the info hash is verified. Transmission's `preferred_transports` contains only `tcp`. The UDP tracker fixture advertises the TCP endpoint at `192.0.2.20` on loopback. The local route selects `192.0.2.19` as the source.
+
+A pass requires positive TCP upload activity, exact byte equality, an independent `bt recheck`, and clean receiver and daemon exits. After stopping the daemon, the durable upload count must equal 1,680,021 bytes and the active upload list must be empty. The `client` rows record executable versions. Each `adaptive` row records transport, receiver, creation mode, payload length, durable upload bytes and source SHA-256.
+
+Before launching each receiver, a synthetic peer offers Fast Extension to the same daemon listener and checks the protocol header, v1 info hash and zero reserved bits in the reply. Adaptive sharing sends a base BEP 3 handshake. Ordinary queue seeding advertises extensions. In the negative control, a wrapper removed `--adaptive-choking` from the daemon command, and the harness rejected the ordinary handshake before starting the receiver.
+
+The `adaptive-interop` mode covers one receiver per daemon. See the [synthetic contention fixture](../protocol/adaptive-choking.md#contention-fixture) for frame-level choke and unchoke checks.
+
+## Independent contention
+
+Transmission discovers the seed through the tracker. The harness waits for
+its first payload sample before introducing the four direct qBittorrent
+peers. The initial bytes count against both the aggregate rate and the
+early handoff threshold. A missing referral fails the run.
+
+Use the same [build and namespace command](../../benchmarks/README.md#independent-queue-seeding), substituting `adaptive-contention` for `seed-interop` and `timeout -k 8 270` for `timeout -k 8 150`. Supply absolute paths to the Blood 0.0.22 builds of `performance`, `bt`, `arteryd` and `interop`, plus qBittorrent-nox 5.1.4 with WebUI support and Transmission CLI 4.1.1. The Linux runner also needs Bash, GNU timeout, util-linux unshare, iproute2, curl and `/usr/bin/kill`. Allow at least 128 MiB of private temporary disk space.
+
+Four qBittorrent processes use separate profiles, WebUI ports 49380–49383 and peer ports 49390–49393. Transmission keeps the original peer and controlled UDP tracker ports. All five receive different public v1 torrents containing the same synthetic 8,388,621-byte source. They share one adaptive daemon bound to 192.0.2.20:49370 with a 524,288-byte/s queue upload limit and a 2× per-job upload ratio. The harness checks the base handshake before starting any receiver.
+
+The scheduler records an interested waiting candidate when a turn sends a contention-driven choke with all four permits held. The candidate must claim that lane and send its job's first payload before the daemon writes one full payload in aggregate. The daemon retains first-write and handoff evidence across sampling intervals. The fixture also requires early writes for all five jobs and a sample showing concurrent writes to qBittorrent and Transmission. It checks aggregate sent bytes against monotonic elapsed time and the saved queue ceiling, allowing one bucket of burst credit, four prepaid payload blocks and timestamp rounding.
+
+Each final file must match the source, pass a fresh `bt recheck` and have a settled upload counter within its job budget. Each receiver and the daemon must exit cleanly. The `contention` row reports sampled peak permits, cross-client overlap, the handoff result and the number of participants that made early progress. Each `contention-copy` row reports the job ID, output name, payload size and settled upload bytes.
+
+At 524,288 bytes per second the five payloads need at least 80 seconds. A 45-second setup deadline covers isolation checks, queue preparation, WebUI imports, the tracker referral and the first Transmission payload sample. That sample starts a single 110-second window for the four direct introductions and all five copies. Individual commands and waits use the smaller of their own timeout and the remaining phase budget. Receiver shutdown and rechecks must finish within 255 seconds of fixture start. Transmission can spend up to 75 seconds stopping because the one-shot tracker has already exited. The outer namespace command allows 270 seconds plus an eight-second kill grace for cleanup.
+
+## Independent contention result
+
+On 26 December 2026, the [disposable Debian guest](ssh-gift.md) ran
+`adaptive-contention` on tree `d8ef0cfe4498dc76dde02e8d70b09be1832f82bd`.
+Transmission's first positive sample showed 229,376 bytes after 20,961 ms.
+All five jobs wrote before the first 8,388,621 aggregate bytes. The peak
+sample showed four permits. The runner observed concurrent writes to both
+client implementations and a new job's first write on a handed-off permit.
+All five copies matched, passed recheck and settled at 8,388,621 bytes each.
+The trial including setup and shutdown ran for 124 seconds on shared KVM.
+This is a rate-limited correctness trial.
+
+An earlier trial ran out of time when the 110-second transfer window also
+covered fixture setup. The subsequent one-receiver regression in the
+successful contention batch reported a daemon shutdown failure in the
+Transmission case. The repeat on tree
+`2609bb7fd2fdee763bfe1e895954597751b57349` passed both single-receiver
+runs with clean shutdown and 1,680,021 bytes each. The shutdown deadline
+remained five seconds. The earlier failure lacked an exit code or a timeout
+diagnostic, so its cause remains unresolved.
+
+## WSL2 results
+
+Ubuntu 26.04.1 LTS x86_64 under WSL2 kernel `6.18.58.1-microsoft-standard-WSL2` ran the fixture with Blood 0.0.22 (compiler `#22a8a91f`, store `#97d9c993`). qBittorrent-nox 5.1.4 with libtorrent 2.0.12.0 and Transmission CLI 4.1.1 (`56442e2929`) each received all 1,680,021 bytes over TCP. Both files compared byte for byte, passed `bt recheck` and had SHA-256 `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`. Both daemon runs exited cleanly and settled at exactly 1,680,021 uploaded bytes with no active upload entries.
+
+Transmission handled SIGINT and exited successfully. The one-shot tracker exits after the referral, so the harness allows a longer shutdown window while Transmission tries to send its final announce.
+
+The separate `seed-interop` regression run passed all four uTP cases. qBittorrent received v1, hybrid and v2 torrents, and Transmission received v1.
+
+The harness refused both a host-side invocation and an isolated invocation with a blackhole route in the main IPv4 table. In both cases it exited with code 2 before launching any client.

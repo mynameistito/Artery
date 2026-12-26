@@ -1,0 +1,166 @@
+namespace artery
+
+// The local endpoint always has port zero. The kernel assigns the ephemeral port.
+@derive(Copy)
+pub struct NetworkBinding {
+    priv index: u32
+    priv source: std.sys.SocketAddr
+}
+
+pub fn NetworkBinding.interface_index(binding: NetworkBinding) -> u32 { binding.index }
+
+pub fn NetworkBinding.local_ip(binding: NetworkBinding) -> str { binding.source.ip().text() }
+
+priv fn unicast(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, .. } => ip.bits() >> 24 != 0 && ip.bits() >> 24 < 224
+        .V6 { ip, scope_id, .. } => scope_id == 0 && ip.hi >> 56 != 255 &&
+            (ip.hi != 0 || ip.lo == 1 || ip.lo > 0xffffffffffff) && ip.hi >> 54 != 0x3fa
+    }
+}
+
+pub fn network_binding(index: str, address: str) -> NetworkBinding fails { Invalid } {
+    if index.is_empty() || index.len() > 10 || address.len() > 45 { fail Invalid {} }
+    let number = std.num.parse_u64(index) ?? 0
+    if number == 0 || number > 2147483647 || index != "$number" { fail Invalid {} }
+    let source = std.sys.SocketAddr.parse_ip(address, 0) catch { std.Malformed { .. } => fail Invalid {} }
+    if source.ip().text() != address || !unicast(source) { fail Invalid {} }
+    NetworkBinding { index: number.to_u32(), source }
+}
+
+priv fn binding_option(binding: NetworkBinding) -> (i32, i32, i32) fails { std.sys.IoError } {
+    if std.os.target() is .Linux { return (std.os.SOL_SOCKET, 62, binding.index.to_i32()) }
+    if std.os.target() is .Windows {
+        if binding.source.is_v6() { return (41, 31, binding.index.to_i32()) }
+        // The Winsock IPv4 value must encode an index in 0.x.x.x, never a local IP.
+        if binding.index > 0xffffff { fail std.sys.io_of(std.os.EADDRNOTAVAIL, "interface index") }
+        return (0, 31, std.os.htonl(binding.index).to_i32())
+    }
+    fail std.sys.io_of(std.os.ENOTSUP, "interface binding")
+}
+
+priv fn check_route(binding: NetworkBinding, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+    if binding.source.is_v6() != addr.is_v6() || !unicast(addr) {
+        fail std.sys.io_of(std.os.EAFNOSUPPORT, "interface address family")
+    }
+}
+
+priv fn pinned_socket(binding: NetworkBinding, family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    if binding.source.family() != family { fail std.sys.io_of(std.os.EAFNOSUPPORT, "interface address family") }
+    let (level, option, expected) = binding_option(binding)?
+    let fd = std.sys.Net.socket(family, kind)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.os.set_option(fd, level, option, expected)?
+        // Winsock returns the IPv4 index in host order even though it accepts network order.
+        if std.os.get_option(fd, level, option)? != binding.index.to_i32() { fail std.os.Errno { code: std.os.EADDRNOTAVAIL } }
+        if std.os.target() is .Linux {
+            // Linux permits setting an unassigned index. SO_BINDTODEVICE resolves it in the socket namespace.
+            let name = std.os.SockValue { bytes: [0; 128] }
+            let length = std.os.SockLen { len: 16 }
+            let _ = std.os.Libc.getsockopt(fd.borrow().raw_fd(), std.os.SOL_SOCKET, 25, mut name, mut length)?
+            if length.len < 2 || length.len > 16 { fail std.os.Errno { code: std.os.EADDRNOTAVAIL } }
+        }
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "interface binding") }
+    move fd
+}
+
+pub fn verify_binding(binding: NetworkBinding) needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    for kind in [std.sys.SockKind.Stream, .Datagram] {
+        let fd = pinned_socket(binding, binding.source.family(), kind)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.bind(fd, binding.source)?
+    }
+}
+
+priv fn bound_start(binding: NetworkBinding, peer: std.sys.SocketAddr) -> std.os.TcpConnectStart needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    check_route(binding, peer)?
+    let fd = pinned_socket(binding, peer.family(), .Stream)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, binding.source)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let ready = try {
+        std.sys.Net.connect_fd(fd, peer)?
+        true
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINPROGRESS => false
+        _ => ?
+    }
+    if !ready { return .InProgress { fd: move fd } }
+    std.sys.Net.connect_finish(fd)?
+    .Connected { fd: move fd }
+}
+
+priv fn bound_wait(fd: std.os.Fd, timeout: Option<std.os.Timespec>) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let ms = std.os.timeout_ms(timeout)
+    let budget = if ms < 0 { 5000u64 } else { std.num.min(ms.to_u64(), 5000) }
+    if std.sys.Poll.wait(mut poll, mut events, .Some(budget * 1000000))? == 0 {
+        fail std.sys.io(.TimedOut, "interface connection")
+    }
+    std.sys.Net.connect_finish(fd)?
+}
+
+priv fn bound_connect(binding: NetworkBinding, peer: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd needs { std.sys.Net, std.os.Libc, std.sys.Poll } fails { std.sys.IoError } {
+    let start = bound_start(binding, peer)?
+    let fd = match move start {
+        .Connected { fd } => move fd
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            bound_wait(fd, timeout)?
+            move fd
+        }
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, false)?
+    move fd
+}
+
+pub layer InterfaceNetwork(binding: NetworkBinding): std.sys.Net needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        pinned_socket(binding, family, kind)?
+    }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        let any = if addr.is_v6() { std.sys.SocketAddr.unspecified_v6(0) } else { std.sys.SocketAddr.unspecified(0) }
+        let requested = addr.with_port(0)
+        if binding.source.is_v6() != addr.is_v6() || (requested != any && requested != binding.source) {
+            fail std.sys.io_of(std.os.EADDRNOTAVAIL, "interface bind")
+        }
+        std.sys.Net.bind(fd, binding.source.with_port(addr.port()))?
+    }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        bound_connect(binding, addr, timeout)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        bound_start(binding, addr)?
+    }
+    fn connect_fd(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "pre-existing socket")
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        check_route(binding, addr)?
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        if addr.with_port(0) != std.sys.SocketAddr.localhost(0) && addr.with_port(0) != std.sys.SocketAddr.localhost_v6(0) {
+            fail std.sys.io_of(std.os.EADDRNOTAVAIL, "listener must be loopback")
+        }
+        std.sys.Net.listen(addr, options)?
+    }
+    fn join_multicast_v4(_fd: std.os.Fd, _group: std.sys.Ipv4Addr, _interface: std.sys.Ipv4Addr) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "bound multicast")
+    }
+    ..
+}
+
+pub layer NumericHosts: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        let parsed: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(host, 0)
+        if parsed is .Some(value) && unicast(value) { return [value.ip().text()] }
+        fail std.sys.DnsError.InvalidHost { host: host.clone() }
+    }
+}

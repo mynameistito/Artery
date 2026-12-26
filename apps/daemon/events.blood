@@ -1,0 +1,124 @@
+namespace daemon
+
+@derive(Copy)
+priv struct Subscriber {
+    id: http.ConnId
+    after: u64
+}
+
+priv struct StreamSet {
+    clients: Vec<Subscriber> = []
+    changed: bool = false
+}
+
+priv fn event_cursor(req: http.Request) -> Option<u64> {
+    let .Some(token) = req.header("Last-Event-ID") else { return .Some(0) }
+    if token.len() == 0 || token.len() > 16 { return .None }
+    let n = std.num.parse_u64(token) ?? std.u64.MAX
+    if n > 9007199254740991 || token != "$n" { return .None }
+    .Some(n)
+}
+
+priv fn subscribe(mut set: StreamSet, id: http.ConnId, after: u64) -> bool {
+    if set.clients.len() >= 4 { return false }
+    set.clients.push(Subscriber { id, after })
+    set.changed = true
+    true
+}
+
+priv fn unsubscribe(mut set: StreamSet, id: http.ConnId) {
+    for i in 0..set.clients.len() {
+        if set.clients[i].id == id {
+            let _ = set.clients.remove(i) catch { std.NotFound { .. } => return }
+            return
+        }
+    }
+}
+
+priv layer EventGateway(clients: std.sync.Shared<std.sync.Mutex<StreamSet>>): http.StreamApp needs { http.App, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
+
+    fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let reply = http.App.handle(mut req)
+        if req.route_id == 4 && reply.status == 200 {
+            let cursor = event_cursor(req) ?? 0
+            let ok = std.sync.Shared.with_mutex(clients, |mut set: StreamSet| -> bool { subscribe(mut set, id, cursor) })
+            if ok {
+                return .StartSse { config: http.SseConfig { max_queue_bytes: 65536, heartbeat_ms: 15000, write_timeout_ms: 5000 } }
+            }
+            http.write_response(mut tx, http.Response.status(503), date, true, .Full)
+        } else {
+            let mode: http.BodyMode = if req.method() == .Head { .HeadOnly } else { .Full }
+            http.write_response(mut tx, move reply, date, close, mode)
+        }
+        .Respond
+    }
+
+    fn on_stream_close(id: http.ConnId, _reason: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex(clients, |mut set: StreamSet| { unsubscribe(mut set, id) })
+    }
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) { http.DetachedConn.close(move detached) }
+}
+
+priv fn send_history(mut reactor: http.Reactor, socket: http.SocketTransport, sub: Subscriber, page: artery.EventPage, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let prior = page.cursor - page.events.len()
+    let gap = sub.after > page.cursor || (sub.after != 0 && sub.after < prior)
+    if gap {
+        let sent = reactor.push_sse_sockets(socket, sub.id, "reset", "$prior", "{\"cursor\":$prior}", now)
+        if !(sent is .Sent | .Queued) { return }
+    }
+    for e in page.events {
+        if !gap && e.sequence <= sub.after { continue }
+        let sent = reactor.push_sse_sockets(socket, sub.id, "queue", "${e.sequence}", std.json.encode(e), now)
+        if !(sent is .Sent | .Queued) { return }
+    }
+}
+
+priv fn update_streams(root: str, mut reactor: http.Reactor, socket: http.SocketTransport, clients: std.sync.Shared<std.sync.Mutex<StreamSet>>, mut last: Option<std.sys.Stat>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let (count, changed) = std.sync.Shared.with_mutex(clients, |mut set: StreamSet| -> (u64, bool) { (set.clients.len(), set.changed) })
+    if count == 0 { return }
+    let current: Option<std.sys.Stat> = try std.sys.Fs.lstat(std.path.join(root, "events.json"))
+    if !changed && current == last { return }
+    let read: Option<artery.EventPage> = try artery.queue_events(root, 0)
+    let .Some(page) = read else { return }
+    let recipients = std.sync.Shared.with_mutex(clients, |mut set: StreamSet| -> Vec<Subscriber> {
+        let snapshot: Vec<Subscriber> = []
+        for client in mut set.clients {
+            snapshot.push(client)
+            client.after = page.cursor
+        }
+        set.changed = false
+        snapshot
+    })
+    last = current
+    for sub in recipients { send_history(mut reactor, socket, sub, page, now) }
+}
+
+priv fn serve_events(root: str, listener: std.os.Fd, options: http.ServeOptions, done: std.sync.Atomic<bool>) needs { http.App, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { http.RouteConflict, std.sys.IoError } {
+    let clients = std.sync.Shared.new_mutex(StreamSet {})
+    defer std.sync.Shared.release_mutex(move clients)
+    provide { EventGateway(clients) } {
+        let router = http.compile_stream_app()?
+        std.sys.Net.set_nonblocking(listener, true)?
+        let raw = listener.borrow().raw_fd()
+        let socket = http.SocketTransport { listener: raw }
+        let reactor = http.Reactor.open(options.config, raw, options.max_conns)?
+        defer reactor.close_sockets(socket)
+        let date = http.DateCache.new()
+        let last: Option<std.sys.Stat> = .None
+        let next: u64 = 0
+        while !reactor.is_drained() && !std.tasks.scope_cancelled() {
+            reactor.wait_until(std.sys.Clock.now() / 1000000, options.tick_ms)?
+            let now = date.now()
+            reactor.dispatch_stream_service_sockets(socket, router, now)?
+            if !reactor.is_draining() && (done.load(.Acquire) || now.ms >= next) {
+                update_streams(root, mut reactor, socket, clients, mut last, now.ms)
+                next = now.ms + 200
+                if done.load(.Acquire) { reactor.begin_drain_sockets(socket, now.ms, options.drain_ms) }
+            }
+        }
+    }
+}

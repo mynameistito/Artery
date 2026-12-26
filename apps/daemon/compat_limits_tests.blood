@@ -1,0 +1,54 @@
+namespace daemon
+
+test "compatible torrent limits preserve the other direction and reject bulk mutations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-job-caps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let meta = "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee"
+        let id = artery.enqueue(root, artery.parse(meta)?, "51411")?
+        let other = artery.enqueue(root, artery.parse(meta.replace("name1:x", "name1:y"))?, "51412")?
+        let key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let headers = "Host: 127.0.0.1:47809\r\nAuthorization: Bearer $key\r\n"
+        let form = "${headers}Content-Type: application/x-www-form-urlencoded\r\n"
+        let url = "/api/v2/torrents"
+        let get = "$url/downloadLimit?hashes=$id"
+        let set = "$url/setDownloadLimit"
+        for control in [false, true] {
+            let server = admin.Server { root: root.clone(), api: true, listener: true, control }
+            let config = Policy { port: 47809, key: key.clone(), server: move server, compat: true }
+            provide { Gateway(move config) } {
+                assert std.json.Cursor.new(http.call(.Get, get, headers).body.as_bytes()).field(id)?.as_u64()? == 0
+                if !control {
+                    assert http.call(.Post, set, form, "hashes=$id&limit=32768").status == 403
+                    assert !std.sys.Fs.exists(std.path.join(root, "audit"))?
+                } else {
+                    for invalid in ["hashes=all&limit=32768", "hashes=$id%7C$other&limit=32768", "hashes=$id&limit=-2", "hashes=$id&limit=1", "hashes=$id&limit=1099511627777", "hashes=$id&limit=0&limit=32768", "hashes=$id", "limit=32768", "hashes=$id&limit=0&bad=0"] {
+                        assert http.call(.Post, set, form, invalid).status == 400
+                    }
+                    assert http.call(.Get, "$url/uploadLimit?hashes=all", headers).status == 400
+                    assert http.call(.Get, "$get%7C$id", headers).status == 400
+                    assert http.call(.Post, set, form, "hashes=$id&limit=65536").status == 200
+                    assert http.call(.Post, "$url/setUploadLimit", form, "hashes=$id&limit=32768").status == 200
+                    let both = http.call(.Get, "$get%7C$other", headers)
+                    assert both.status == 200
+                    let map = std.json.Cursor.new(both.body.as_bytes())
+                    assert map.field(id)?.as_u64()? == 65536 && map.field(other)?.as_u64()? == 0
+                    let info = http.call(.Get, "$url/info?hashes=$id", headers)
+                    let row = std.json.Cursor.new(info.body.as_bytes()).index(0)?
+                    assert row.field("dl_limit")?.as_u64()? == 65536 && row.field("up_limit")?.as_u64()? == 32768
+                    assert !row.field("seq_dl")?.as_bool()?
+                    assert http.call(.Post, set, form, "hashes=$id&limit=-1").status == 200
+                    let details = http.call(.Get, "$url/properties?hash=$id", headers)
+                    let props = std.json.Cursor.new(details.body.as_bytes())
+                    assert props.field("dl_limit")?.as_i64()? == -1 && props.field("up_limit")?.as_u64()? == 32768
+                    assert std.json.Cursor.new(http.call(.Get, get, headers).body.as_bytes()).field(id)?.as_u64()? == 0
+                    assert http.call(.Post, "$url/setUploadLimit", form, "hashes=$id&limit=0").status == 200
+                    assert artery.job_rates(root, id)?.upload == 0
+                    assert std.sys.Fs.list(std.path.join(root, "audit"))?.len() == 4
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,875 @@
+namespace desktop
+
+@derive(Copy, Eq)
+priv enum Screen { Transfers, Inspector, Preferences, Activity, AddTransfer, CreateTorrent }
+
+priv enum Msg {
+    Start, Pump, Tick(u64), Navigate(Screen), Theme(bool), SystemTheme, Density(bool), ShowColumn(Column, bool), Graph(bool),
+    BackFromPreferences, ResetPreferences, RetryPreferences, Notify(bool), Tray(bool), NativeNotify(bool),
+    Path(str), BrowseTorrent, TorrentPicked(PickerResult), File(str), Inspect, CancelInspect, Root(str), Search(str), Filter(str), Limit(str),
+    Open, Create, Action(str), SaveLimit, UploadLimit(str), SaveUploadLimit, DetailsTab(DetailTab), CloseFiles, SaveFiles, CycleRank(u64), Sort(Column), Select(str),
+    JobDown(str), JobUp(str), SaveJobLimits, ResetJobLimits, JobTransport(str), JobSelection(str),
+    IntakeMode(IntakeKind), IntakePath(str), MagnetUri(str), PeerMode(PeerSource), PeerList(str), Bootstrap(str), LocalInterface(str),
+    AuthorSource(str), AuthorOutput(str), AuthorName(str), AuthorTrackerPath(str), AuthorPrivate(bool),
+    AuthorFormat(artery.TorrentFormat), AuthorVerify(bool), InspectCreated,
+    ApprovalPath(str), ApproveTrackers, SubmitWorkflow, CancelWorkflow, LeaveWorkflow,
+    SelectMode, SelectAll, ClearSelection, Move(MoveRow, f32, str), MoveFile(MoveRow, f32, u64),
+    MovePiecePage(MoveRow), ExpirePieces(str, u64),
+    WorkReady(Completion, u64),
+    ScrollRows(ScrollList, f32, f32), ScrollTo(ScrollList, f32, f32),
+    RefreshHistory, SelectEvent(u64), MoveEvent(MoveRow, f32, u64),
+    EditLabels, Category(str), Tags(str), SaveLabels, CancelLabels, Remove, ConfirmRemove, CancelRemove, FocusSearch
+}
+
+priv struct State {
+    queue: QueueView = QueueView {}
+    history: History = History {}
+    prefs: Preferences = Preferences {}
+    native_options: bool = false
+    system_light: Option<bool> = .None
+    pref_dir: str = ""
+    pref_write: PreferenceWrite = PreferenceWrite {}
+    prefs_back: Screen = .Transfers
+    announcement: str = ""
+    native_notice: Option<CompletionNotice> = .None
+    native_notice_armed: bool = false
+    clear_native_notice: bool = false
+    tray_unavailable: bool = false
+    display_face: u8 = ui.FACE_SEMIBOLD
+    screen: Screen = .Transfers
+    intake: IntakeForm = IntakeForm {}
+    author: CreateForm = CreateForm {}
+    workflow_back: Screen = .Transfers
+    workflow_note: str = ""
+    workflow_phase: u64 = 0
+    cancel_workflow: bool = false
+    created: str = ""
+    picker_requested: bool = false
+    picker_note: str = ""
+    path: str = ""
+    file: str = ""
+    inspection: Inspection = Inspection { status: "Choose a local torrent to inspect." }
+    epoch: u64 = 0
+    active_work: Option<WorkKind> = .None
+    pending: Option<Request> = .None
+    deferred_limit_save: Option<WorkKind> = .None
+    running: bool = false
+    pumping: bool = false
+}
+
+priv fn cancel(mut s: State) {
+    s.epoch += 1
+    s.active_work = .None
+    s.pending = .None
+    s.deferred_limit_save = .None
+}
+
+priv fn busy(s: State) -> bool {
+    s.active_work is .Some(kind) && kind != .Refresh
+}
+
+priv fn can_save_queue_limit(s: State, saved: Option<u64>) -> bool {
+    !busy(s) && s.queue.opened && s.queue.read_error.is_empty() && saved.is_some()
+}
+
+priv fn queue_limit_save_pending(s: State) -> bool {
+    s.deferred_limit_save.is_some() || s.active_work == .Some(.Limit) || s.active_work == .Some(.UploadLimit)
+}
+
+priv const LIMIT_SAVE_PENDING: str = "Saving a queue limit. Wait before making another change or leaving Preferences."
+
+priv fn submit(mut s: State, move request: Request) {
+    s.deferred_limit_save = .None
+    s.epoch += 1
+    request.epoch = s.epoch
+    s.active_work = .Some(request.kind)
+    s.pending = .Some(move request)
+}
+
+priv fn save_queue_limit(mut s: State, kind: WorkKind) {
+    let download = kind == .Limit
+    let saved = if download { s.queue.saved_limit } else { s.queue.upload_limit }
+    if !can_save_queue_limit(s, saved) { return }
+    let draft: Option<str> = if download {
+        if s.queue.limit_dirty { .Some(s.queue.limit.clone()) } else { .None }
+    } else { s.queue.upload_draft.clone() }
+    let .Some(value) = draft else { return }
+    if s.active_work == .Some(.Refresh) {
+        // Let the current refresh update the read status before validating the write.
+        s.deferred_limit_save = .Some(kind)
+        s.announcement = LIMIT_SAVE_PENDING
+        return
+    }
+    let rate: Option<u64> = try artery.rate_limit(value)
+    if rate is .Some(number) && rate == saved {
+        if download {
+            s.queue.limit = "$number"
+            s.queue.limit_dirty = false
+        } else { s.queue.upload_draft = .None }
+    } else {
+        submit(mut s, Request { epoch: 0, kind, root: s.queue.root.clone(), value: move value })
+        s.announcement = LIMIT_SAVE_PENDING
+    }
+}
+
+priv fn finish_deferred_limit_save(mut s: State, refreshed: bool) {
+    let .Some(kind) = std.mem.take(mut s.deferred_limit_save) else { return }
+    let saved = if kind == .Limit { s.queue.saved_limit } else { s.queue.upload_limit }
+    if refreshed && can_save_queue_limit(s, saved) {
+        save_queue_limit(mut s, kind)
+        if s.active_work.is_none() {
+            let note = "The queue already has this limit."
+            s.announcement = note.clone()
+            if kind == .Limit { s.queue.limit_note = note }
+            else { s.queue.upload_limit_note = note }
+        }
+        return
+    }
+    let note = "Limit change was not saved. Your edit is still available."
+    s.announcement = note.clone()
+    if kind == .Limit { s.queue.limit_note = note }
+    else { s.queue.upload_limit_note = note }
+}
+
+priv fn queue_request(mut s: State, kind: WorkKind) {
+    if busy(s) || s.queue.root.trim().is_empty() { return }
+    submit(mut s, Request { epoch: 0, kind, root: s.queue.root.clone(), id: s.queue.details.id.clone(),
+        pieces: s.screen == .Transfers && s.queue.details.tab == .Pieces })
+}
+
+priv fn request_inspection(mut s: State) {
+    if busy(s) || s.path.trim().is_empty() { return }
+    s.inspection = Inspection { status: if s.file.is_empty() { "Reading metadata…" } else { "Verifying pieces…" } }
+    submit(mut s, Request { epoch: 0, kind: .Inspect, path: s.path.clone(), value: s.file.clone() })
+}
+
+priv fn set_inspection_path(mut s: State, move path: str) {
+    cancel(mut s)
+    s.path = move path
+    s.inspection = Inspection { status: "Ready to inspect." }
+}
+
+priv fn request_history(mut s: State) {
+    if s.screen != .Activity || !s.queue.opened || busy(s) { return }
+    submit(mut s, Request { epoch: 0, kind: .History, root: s.queue.root.clone(), after: s.history.cursor })
+}
+
+priv fn schedule_refresh(s: State, mut cmds: ui.Cmds<Msg>) {
+    if watches_queue(s) || (s.queue.opened && s.screen == .Activity) {
+        cmds.after(std.time.millis(1500), .Tick(s.epoch))
+    }
+}
+
+priv fn watches_queue(s: State) -> bool {
+    (s.screen == .Transfers && (s.queue.watching || (s.queue.opened && !s.queue.details.id.is_empty() && s.queue.details.tab == .Pieces)))
+        || (s.queue.opened && s.screen == .Preferences)
+}
+
+priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) {
+    complete_at(mut s, move result, 0, mut cmds)
+}
+
+priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: ui.Cmds<Msg>) {
+    if result.kind != .Preferences {
+        if result.epoch != s.epoch { return }
+        s.active_work = .None
+    }
+    match move result.outcome {
+        .Queue(snapshot, note) => {
+            let finished = observe_completions(mut s.queue, snapshot, result.kind == .Refresh)
+            if finished > 0 && s.prefs.notify {
+                let message = if finished == 1 { "A transfer finished." } else { "$finished transfers finished." }
+                s.announcement = message.clone()
+                s.queue.note = move message
+            }
+            if native_notices_enabled(s) {
+                if s.native_notice_armed && finished > 0 {
+                    s.native_notice = .Some(if finished == 1 { .One } else { .Several })
+                }
+                s.native_notice_armed = true
+            }
+            apply_snapshot(mut s.queue, move snapshot)
+            if s.queue.details.piece_sample.sampled_ns is .Some(sampled) {
+                let remaining = piece_time_left(sampled, now)
+                if remaining == 0 { s.queue.details.piece_sample = PieceSample {} }
+                else { cmds.after(std.time.nanos(remaining), .ExpirePieces(s.queue.details.id.clone(), sampled)) }
+            }
+            s.queue.watching = true
+            if !note.is_empty() { s.queue.note = move note }
+            if result.kind == .Labels { s.queue.editing = "" }
+            if result.kind == .Control { s.queue.confirm = "" }
+            if result.kind == .Refresh { finish_deferred_limit_save(mut s, true) }
+        }
+        .Inspect(report) => s.inspection = move report
+        .Files(details) => s.queue.details = move details
+        .Options(options, note) => {
+            s.queue.details.options = move options
+            s.queue.details.option_note = move note
+            if result.kind == .JobRates {
+                s.queue.details.down = .None
+                s.queue.details.up = .None
+            }
+        }
+        .History(page) => apply_history(mut s.history, move page, history_row(s.prefs))
+        .Saved(note) => {
+            if result.kind == .Limit {
+                s.queue.limit_dirty = false
+                s.queue.saved_limit = try artery.rate_limit(s.queue.limit)
+                if s.queue.saved_limit is .Some(rate) { s.queue.limit = "$rate" }
+                s.announcement = note.clone()
+                s.queue.limit_note = move note
+            } else { s.queue.details.note = move note }
+        }
+        .UploadLimitSaved(rate) => {
+            s.queue.upload_limit = .Some(rate)
+            s.queue.upload_draft = .None
+            s.queue.upload_limit_note = "Upload ceiling saved."
+            s.announcement = s.queue.upload_limit_note.clone()
+        }
+        .TrackerReview(review) => {
+            s.intake.review = .Some(move review)
+            s.announcement = "Review the tracker list before adding this transfer."
+            cmds.focus(workflow_key(.AddTransfer).child("heading").child("back"))
+        }
+        .Error(note) => {
+            if workflow_kind(result.kind) {
+                if result.kind == .Intake { s.intake.review = .None }
+                s.announcement = note.clone()
+                s.workflow_note = move note
+                cmds.focus(workflow_key(s.screen).child("inputs").child("source"))
+            }
+            else if result.kind == .Priorities { s.queue.details.note = move note }
+            else if result.kind == .JobRates || result.kind == .Selection || result.kind == .Transport { s.queue.details.option_note = move note }
+            else if result.kind == .History { s.history.error = move note }
+            else if result.kind == .Limit {
+                s.announcement = note.clone()
+                s.queue.limit_note = move note
+            }
+            else if result.kind == .UploadLimit {
+                s.announcement = note.clone()
+                s.queue.upload_limit_note = move note
+            }
+            else if result.kind == .Refresh || result.kind == .Open {
+                s.queue.read_error = move note
+                s.queue.details.piece_sample = PieceSample {}
+            }
+            else { s.queue.note = move note }
+        }
+        .Workflow(note) => {
+            s.announcement = note.clone()
+            if result.kind == .Intake {
+                s.intake = IntakeForm {}
+                navigate(mut s, .Transfers, mut cmds)
+                s.queue.note = move note
+            } else {
+                s.created = s.author.output.trim()
+                s.workflow_note = move note
+                cmds.focus(workflow_key(.CreateTorrent).child("actions").child("inspect"))
+            }
+        }
+        .Cancelled => {
+            if workflow_kind(result.kind) {
+                if result.kind == .Intake { s.intake.review = .None }
+                s.workflow_note = if result.kind == .Intake { "Add cancelled." } else { "Creation cancelled." }
+                cmds.focus(workflow_key(s.screen).child("inputs").child("source"))
+            }
+        }
+        .PreferenceSaved(saved) => {
+            s.pref_write.status = if saved { .Saved } else { .Failed }
+            return
+        }
+    }
+    if result.kind == .Refresh { finish_deferred_limit_save(mut s, false) }
+    schedule_refresh(s, mut cmds)
+}
+
+priv fn navigate(mut s: State, screen: Screen, mut cmds: ui.Cmds<Msg>) {
+    if s.screen == screen { return }
+    if workflow_screen(s.screen) && busy(s) { return }
+    if workflow_screen(screen) && (busy(s) || (screen == .AddTransfer && !s.queue.opened)) { return }
+    s.picker_requested = false
+    s.picker_note = ""
+    let previous = s.screen
+    if previous == .Transfers { s.queue.details.piece_sample = PieceSample {} }
+    if s.active_work is .Some(kind) && kind == .Inspect {
+        s.inspection = Inspection { status: "Verification cancelled." }
+        cancel(mut s)
+    } else if s.active_work is .Some(kind) && (kind == .Refresh || kind == .History) {
+        cancel(mut s)
+    }
+    if previous == .AddTransfer { s.intake.review = .None }
+    s.screen = screen
+    if workflow_screen(screen) {
+        if !workflow_screen(previous) { s.workflow_back = previous }
+        s.workflow_note = ""
+        cmds.focus(workflow_key(screen).child("inputs").child("source"))
+    } else if screen == .Preferences {
+        if !workflow_screen(previous) { s.prefs_back = previous }
+        if s.queue.opened { queue_request(mut s, .Refresh) }
+        cmds.focus(ui.key("app").child("preferences").child("appearance").child("theme").child(theme_choice_key(s)))
+    } else if screen == .Activity {
+        request_history(mut s)
+        cmds.focus(ui.key("app").child("nav").child("activity"))
+    } else if workflow_screen(previous) {
+        let parent = ui.key("app")
+        if screen == .Transfers {
+            if s.queue.details.id.is_empty() {
+                cmds.focus(parent.child("queue").child("add-row").child(if previous == .AddTransfer { "add" } else { "author" }))
+            } else { cmds.focus(detail_tab_key(s.queue.details.tab)) }
+        } else if screen == .Inspector {
+            cmds.focus(parent.child("inspector").child("heading").child("author"))
+        }
+    } else if previous == .Preferences || previous == .Activity {
+        if screen == .Transfers && !s.queue.details.id.is_empty() {
+            cmds.focus(detail_tab_key(s.queue.details.tab))
+        } else { cmds.focus(ui.key("app").child("nav").child(if screen == .Transfers { "transfers" } else { "inspector" })) }
+    }
+    if screen == .Transfers && s.queue.watching { queue_request(mut s, .Refresh) }
+}
+
+priv fn detail_tab_key(tab: DetailTab) -> ui.Id {
+    let key = match tab {
+        .Files => "files"
+        .Network => "network"
+        .Trackers => "trackers"
+        .Options => "options"
+        .Pieces => "pieces"
+    }
+    ui.key("app").child("details").child("tabs").child(key)
+}
+
+priv fn select_row(mut q: QueueView, id: str) {
+    if find_job(q, id).is_none() { return }
+    if q.active != id {
+        q.editing = ""
+        q.confirm = ""
+    }
+    q.active = id.clone()
+    if q.selecting && !q.selected.remove(id) { let _ = q.selected.insert(id.clone()) }
+}
+
+priv fn target_ids(q: QueueView) -> Vec<str> {
+    if !q.selecting { return if q.active.is_empty() { [] } else { [q.active.clone()] } }
+    let ids: Vec<str> = []
+    for i in q.visible {
+        let id = q.jobs[i].id
+        if q.selected.contains(id) { ids.push(id.clone()) }
+    }
+    ids
+}
+
+priv fn control(mut s: State, action: str) {
+    if busy(s) { return }
+    let ids: Vec<str> = if action == "remove" { [s.queue.confirm.clone()] } else { target_ids(s.queue) }
+    if ids.is_empty() || ids[0].is_empty() { return }
+    submit(mut s, Request { epoch: 0, kind: .Control, root: s.queue.root.clone(), value: action.clone(), ids: move ids })
+}
+
+priv fn row_key(id: str) -> ui.Id {
+    ui.key("app").child("queue").child("table").child("list-frame").child("list-body").child("transfers").child(id).child("name-cell").child("name")
+}
+
+priv fn keyboard_move(mut q: QueueView, direction: MoveRow, height: f32, row: f32, from: str, mut cmds: ui.Cmds<Msg>) {
+    if q.visible.is_empty() { return }
+    let index: Option<u64> = .None
+    for i in 0..q.visible.len() {
+        if q.jobs[q.visible[i]].id == from {
+            index = .Some(i)
+            break
+        }
+    }
+    let next = move_row(index, q.visible.len(), direction, std.num.max(1, (height / row).to_u64()))
+    let id = q.jobs[q.visible[next]].id
+    if q.active != id {
+        q.editing = ""
+        q.confirm = ""
+    }
+    q.active = id.clone()
+    q.offset = reveal_row(q.offset, next, q.visible.len(), row, height)
+    cmds.focus(row_key(id))
+}
+
+priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if queue_limit_save_pending(s) && !(msg is .Pump || msg is .WorkReady(_, _)) {
+        s.announcement = LIMIT_SAVE_PENDING
+        return
+    }
+    match move msg {
+        .WorkReady(result, now) => {
+            s.running = false
+            complete_at(mut s, move result, now, mut cmds)
+        }
+        .Start => {
+            if s.screen == .Inspector { request_inspection(mut s) }
+            else { queue_request(mut s, .Open) }
+        }
+        .Pump => s.pumping = false
+        .Tick(epoch) => {
+            if epoch == s.epoch {
+                if s.screen == .Activity { request_history(mut s) }
+                if watches_queue(s) { queue_request(mut s, .Refresh) }
+            }
+        }
+        .Navigate(screen) => navigate(mut s, screen, mut cmds)
+        .BackFromPreferences => {
+            let screen = s.prefs_back
+            navigate(mut s, screen, mut cmds)
+        }
+        .ResetPreferences => {
+            let follow_system = s.native_options
+            apply_preferences(mut s, Preferences { follow_system })
+            s.pref_write.retry = true
+        }
+        .RetryPreferences => s.pref_write.retry = true
+        .Notify(enabled) => s.prefs.notify = enabled
+        .Tray(enabled) => {
+            if s.native_options && s.prefs.tray != enabled {
+                s.prefs.tray = enabled
+                reset_native_notices(mut s)
+            }
+        }
+        .NativeNotify(enabled) => {
+            if s.native_options && s.prefs.tray && s.prefs.native_notify != enabled {
+                s.prefs.native_notify = enabled
+                reset_native_notices(mut s)
+            }
+        }
+        .Theme(light) => {
+            s.prefs.follow_system = false
+            s.prefs.light = light
+        }
+        .SystemTheme => {
+            if s.native_options {
+                s.prefs.follow_system = true
+                s.prefs.light = false
+            }
+        }
+        .Density(compact) => {
+            s.prefs.compact = compact
+            s.queue.offset = 0.0
+            s.history.offset = 0.0
+        }
+        .ShowColumn(column, show) => {
+            match column {
+                .Name => ()
+                .State => s.prefs.phase = show
+                .Progress => s.prefs.progress = show
+                .Size => s.prefs.size = show
+                .Category => s.prefs.category = show
+            }
+            if !show && column != .Name && s.queue.sort == column {
+                display_order(mut s.queue, .Name)
+                s.prefs.sort = .Name
+                s.prefs.descending = false
+            }
+        }
+        .Graph(show) => {
+            s.queue.show_graph = show
+            s.prefs.show_graph = show
+        }
+        .Path(path) => {
+            s.picker_note = ""
+            if s.screen == .Inspector { set_inspection_path(mut s, move path) }
+        }
+        .BrowseTorrent => {
+            if can_browse_torrent(s) { s.picker_requested = true }
+        }
+        .TorrentPicked(result) => apply_picker(mut s, move result, mut cmds)
+        .File(file) => {
+            cancel(mut s)
+            s.file = move file
+            s.inspection = Inspection { status: "Ready to inspect." }
+        }
+        .Inspect => request_inspection(mut s)
+        .CancelInspect => {
+            cancel(mut s)
+            s.inspection = Inspection { status: "Verification cancelled." }
+        }
+        .Root(path) => {
+            if s.queue.root == path { return }
+            cancel(mut s)
+            reset_native_notices(mut s)
+            s.queue = QueueView { root: move path, show_graph: s.prefs.show_graph, sort: s.prefs.sort, descending: s.prefs.descending }
+            s.intake = IntakeForm {}
+            s.history = History {}
+        }
+        .Search(value) => { s.queue.search = move value; filter_changed(mut s.queue) }
+        .Filter(value) => { s.queue.filter = move value; filter_changed(mut s.queue) }
+        .Limit(value) => {
+            if !busy(s) {
+                let rate: Option<u64> = try artery.rate_limit(value)
+                s.queue.limit_dirty = rate.is_none() || rate != s.queue.saved_limit
+                s.queue.limit = if !s.queue.limit_dirty && rate is .Some(saved) { "$saved" } else { move value }
+                s.queue.limit_note = ""
+            }
+        }
+        .Open => queue_request(mut s, .Open)
+        .Create => queue_request(mut s, .Create)
+        .IntakeMode(mode) => {
+            if !busy(s) {
+                s.picker_requested = false
+                s.intake.review = .None
+                s.intake.kind = mode
+                s.intake.source = .Direct
+                s.workflow_note = ""
+                cmds.focus(workflow_key(.AddTransfer).child("inputs").child("source"))
+            }
+        }
+        .IntakePath(value) => { if !busy(s) { s.intake.review = .None; s.intake.path = move value; s.workflow_note = "" } }
+        .MagnetUri(value) => { if !busy(s) { s.intake.magnet = move value; s.workflow_note = "" } }
+        .PeerMode(mode) => { if !busy(s) { s.intake.review = .None; s.intake.source = mode; s.workflow_note = "" } }
+        .PeerList(value) => { if !busy(s) { s.intake.peers = move value; s.workflow_note = "" } }
+        .LocalInterface(value) => { if !busy(s) { s.intake.local_ip = move value; s.workflow_note = "" } }
+        .Bootstrap(value) => { if !busy(s) { s.intake.bootstrap = move value; s.workflow_note = "" } }
+        .AuthorSource(value) => { if !busy(s) { s.author.source = move value; s.workflow_note = ""; s.created = "" } }
+        .AuthorOutput(value) => { if !busy(s) { s.author.output = move value; s.workflow_note = ""; s.created = "" } }
+        .AuthorName(value) => { if !busy(s) { s.author.name = move value; s.workflow_note = ""; s.created = "" } }
+        .AuthorTrackerPath(value) => { if !busy(s) { s.author.tracker_path = move value; s.workflow_note = ""; s.created = "" } }
+        .AuthorPrivate(value) => { if !busy(s) { s.author.restricted = value; s.workflow_note = ""; s.created = "" } }
+        .AuthorFormat(format) => { if !busy(s) { s.author.format = format; s.workflow_note = ""; s.created = "" } }
+        .AuthorVerify(verify) => { if !busy(s) { s.author.verify = verify; s.workflow_note = ""; s.created = "" } }
+        .ApprovalPath(value) => {
+            if !busy(s) {
+                s.intake.review = .None
+                s.intake.approval_path = move value
+                s.workflow_note = ""
+            }
+        }
+        .ApproveTrackers => {
+            if s.screen == .AddTransfer && s.intake.source == .Trackers && s.intake.review.is_some() {
+                submit_workflow(mut s, mut cmds)
+            }
+        }
+        .SubmitWorkflow => { if s.intake.review.is_none() { submit_workflow(mut s, mut cmds) } }
+        .CancelWorkflow => { if workflow_screen(s.screen) && busy(s) { s.cancel_workflow = true } }
+        .LeaveWorkflow => {
+            if workflow_screen(s.screen) {
+                if busy(s) { s.cancel_workflow = true }
+                else if s.screen == .AddTransfer && s.intake.review.is_some() {
+                    s.intake.review = .None
+                    s.workflow_note = ""
+                    cmds.focus(workflow_key(s.screen).child("inputs").child("approval-path"))
+                } else {
+                    let back = s.workflow_back
+                    navigate(mut s, back, mut cmds)
+                }
+            }
+        }
+        .InspectCreated => {
+            if s.screen == .CreateTorrent && !busy(s) && !s.created.is_empty() {
+                s.path = s.created.clone()
+                s.file = ""
+                navigate(mut s, .Inspector, mut cmds)
+                request_inspection(mut s)
+                cmds.focus(ui.key("app").child("inspector").child("inputs").child("torrent"))
+            }
+        }
+        .Action(action) => {
+            if action == "files" {
+                if !busy(s) && !s.queue.active.is_empty() {
+                    submit(mut s, Request { epoch: 0, kind: .Files, root: s.queue.root.clone(), id: s.queue.active.clone() })
+                }
+            } else { control(mut s, action) }
+        }
+        .SaveLimit => save_queue_limit(mut s, .Limit)
+        .UploadLimit(value) => {
+            if !busy(s) && s.queue.opened && value.len() <= 32 {
+                let rate: Option<u64> = try artery.rate_limit(value)
+                s.queue.upload_draft = if rate.is_some() && rate == s.queue.upload_limit { .None } else { .Some(move value) }
+                s.queue.upload_limit_note = ""
+            }
+        }
+        .SaveUploadLimit => save_queue_limit(mut s, .UploadLimit)
+        .JobDown(value) => {
+            if !busy(s) && value.len() <= 32 {
+                s.queue.details.down = .Some(move value)
+                s.queue.details.option_note = ""
+            }
+        }
+        .JobUp(value) => {
+            if !busy(s) && value.len() <= 32 {
+                s.queue.details.up = .Some(move value)
+                s.queue.details.option_note = ""
+            }
+        }
+        .SaveJobLimits => edit_job(mut s, .JobRates, "")
+        .ResetJobLimits => {
+            if !busy(s) {
+                s.queue.details.down = .None
+                s.queue.details.up = .None
+                s.queue.details.option_note = ""
+            }
+        }
+        .JobTransport(mode) => edit_job(mut s, .Transport, mode)
+        .JobSelection(mode) => edit_job(mut s, .Selection, mode)
+        .DetailsTab(tab) => {
+            if s.queue.details.tab == tab { return }
+            s.queue.details.tab = tab
+            s.queue.details.piece_sample = PieceSample {}
+            if tab == .Pieces { queue_request(mut s, .Refresh) }
+        }
+        .MovePiecePage(direction) => {
+            let count = s.queue.details.piece_count
+            if s.queue.details.tab != .Pieces || count == 0 { return }
+            let previous = s.queue.details.piece_page
+            move_piece_page(mut s.queue.details, direction)
+            let page = s.queue.details.piece_page
+            if page != previous {
+                let first = page * PIECE_PAGE
+                let end = std.num.min(first + PIECE_PAGE, count)
+                s.announcement = "Pieces ${first + 1} through $end of $count"
+                if page == 0 { cmds.focus(piece_page_key("next")) }
+                else if page + 1 == piece_page_count(count) { cmds.focus(piece_page_key("previous")) }
+            }
+        }
+        .ExpirePieces(id, sampled) => {
+            if s.queue.details.id == id && s.queue.details.piece_sample.sampled_ns == .Some(sampled) {
+                s.queue.details.piece_sample = PieceSample {}
+            }
+        }
+        .CloseFiles => {
+            if s.active_work is .Some(kind) && (kind == .Priorities || kind == .JobRates || kind == .Selection || kind == .Transport) {
+                cancel(mut s)
+                schedule_refresh(s, mut cmds)
+            }
+            s.queue.details = Details {}
+        }
+        .SaveFiles => {
+            if !busy(s) && !s.queue.details.id.is_empty() && !s.queue.details.ranks.is_empty() {
+                let ranks = std.text.from_utf8_slice(s.queue.details.ranks) catch { std.Malformed { .. } => return }
+                submit(mut s, Request { epoch: 0, kind: .Priorities, root: s.queue.root.clone(), id: s.queue.details.id.clone(), value: move ranks })
+            }
+        }
+        .CycleRank(i) => {
+            if !busy(s) && i < s.queue.details.ranks.len() && !s.queue.details.files[i].padding {
+                let rank = s.queue.details.ranks[i]
+                let first: u8 = if s.queue.details.files.len() == 1 { 49 } else { 48 }
+                s.queue.details.ranks[i] = if rank == 50 { first } else { rank + 1 }
+                s.queue.details.note = "Unsaved changes."
+            }
+        }
+        .Sort(column) => {
+            if shows(s.prefs, column) {
+                display_order(mut s.queue, column)
+                s.prefs.sort = s.queue.sort
+                s.prefs.descending = s.queue.descending
+            }
+        }
+        .Select(id) => select_row(mut s.queue, id)
+        .SelectMode => {
+            s.queue.selecting = !s.queue.selecting
+            s.queue.selected.clear()
+            s.queue.editing = ""
+            s.queue.confirm = ""
+        }
+        .SelectAll => {
+            s.queue.selecting = true
+            s.queue.editing = ""
+            s.queue.confirm = ""
+            for i in s.queue.visible { let _ = s.queue.selected.insert(s.queue.jobs[i].id.clone()) }
+        }
+        .ClearSelection => s.queue.selected.clear()
+        .Move(direction, height, from) => keyboard_move(mut s.queue, direction, height, row_height(s.prefs), from, mut cmds)
+        .MoveFile(direction, height, from) => move_file_focus(mut s.queue.details, direction, height, from, mut cmds)
+        .RefreshHistory => request_history(mut s)
+        .SelectEvent(sequence) => {
+            s.history.selected = sequence
+            cmds.focus(event_key(sequence))
+        }
+        .MoveEvent(direction, height, from) => move_event(mut s.history, direction, height, history_row(s.prefs), from, mut cmds)
+        .ScrollRows(list, dy, height) => {
+            match list {
+                .Files => s.queue.details.offset = scroll_by(s.queue.details.offset, dy, s.queue.details.files.len(), FILE_ROW, height)
+                .Transfers => s.queue.offset = scroll_by(s.queue.offset, dy, s.queue.visible.len(), row_height(s.prefs), height)
+                .Activity => s.history.offset = scroll_by(s.history.offset, dy, s.history.events.len(), history_row(s.prefs), height)
+            }
+        }
+        .ScrollTo(list, ratio, height) => {
+            match list {
+                .Files => s.queue.details.offset = ratio * scroll_end(s.queue.details.files.len(), FILE_ROW, height)
+                .Transfers => s.queue.offset = ratio * scroll_end(s.queue.visible.len(), row_height(s.prefs), height)
+                .Activity => s.history.offset = ratio * scroll_end(s.history.events.len(), history_row(s.prefs), height)
+            }
+        }
+        .EditLabels => {
+            if !busy(s) && find_job(s.queue, s.queue.active) is .Some(i) {
+                s.queue.confirm = ""
+                s.queue.editing = s.queue.active.clone()
+                s.queue.category = s.queue.labels[i].category.clone()
+                s.queue.tags = std.text.join(s.queue.labels[i].tags, ", ")
+            }
+        }
+        .Category(value) => { if !busy(s) { s.queue.category = move value } }
+        .Tags(value) => { if !busy(s) { s.queue.tags = move value } }
+        .SaveLabels => {
+            if !busy(s) && !s.queue.editing.is_empty() {
+                submit(mut s, Request { epoch: 0, kind: .Labels, root: s.queue.root.clone(), id: s.queue.editing.clone(), value: s.queue.category.clone(), tags: s.queue.tags.clone() })
+            }
+        }
+        .CancelLabels => s.queue.editing = ""
+        .Remove => {
+            if busy(s) || s.queue.selecting || find_job(s.queue, s.queue.active).is_none() { return }
+            s.queue.editing = ""
+            s.queue.confirm = s.queue.active.clone()
+            cmds.focus(ui.key("app").child("queue").child("edit").child("cancel"))
+        }
+        .ConfirmRemove => {
+            if busy(s) || s.queue.confirm.is_empty() { return }
+            control(mut s, "remove")
+            s.queue.confirm = ""
+            cmds.focus(transfer_search_key())
+        }
+        .CancelRemove => {
+            if s.queue.confirm.is_empty() { return }
+            s.queue.confirm = ""
+            if !busy(s) && !s.queue.selecting && find_job(s.queue, s.queue.active).is_some() {
+                cmds.focus(ui.key("app").child("queue").child("footer").child("actions").child("remove"))
+            } else { cmds.focus(transfer_search_key()) }
+        }
+        .FocusSearch => cmds.focus(transfer_search_key())
+    }
+}
+
+priv fn transfer_search_key() -> ui.Id {
+    ui.key("app").child("queue").child("filters").child("search")
+}
+
+priv fn drive(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, inbox: std.sync.Channel<Request>, epoch: std.sync.Atomic<u64>, progress: std.sync.Atomic<u64>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut cmds)
+    if s.cancel_workflow {
+        s.cancel_workflow = false
+        let pending_kind: Option<WorkKind> = if s.pending is .Some(request) { .Some(request.kind) } else { .None }
+        if pending_kind is .Some(kind) && workflow_kind(kind) {
+            s.pending = .None
+            let cancelled_epoch = s.epoch
+            complete(mut s, Completion { epoch: cancelled_epoch, kind, outcome: .Cancelled }, mut cmds)
+        } else { workflow_cancel(progress) }
+    }
+    if s.active_work is .Some(kind) && workflow_kind(kind) && s.pending.is_none() { s.workflow_phase = progress.load(.Acquire) }
+    epoch.store(s.epoch, .Release)
+    if !s.running {
+        if std.mem.take(mut s.pending) is .Some(request) {
+            epoch.store(s.epoch, .Release)
+            if workflow_kind(request.kind) { progress.store(PREPARING, .Release) }
+            if inbox.try_send(move request).is_ok() { s.running = true }
+        } else { submit_preferences(mut s, inbox) }
+    }
+    if s.running && !s.pumping {
+        s.pumping = true
+        cmds.after(std.time.millis(24), .Pump)
+    }
+    move cmds
+}
+
+priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Completion>, epoch: std.sync.Atomic<u64>, progress: std.sync.Atomic<u64>) -> bool needs { ui.WindowHost, TorrentPicker, DesktopTray, WindowsAppearance, std.Unsafe, std.sys.Clock } {
+    let scene = ui.Scene.new<Msg>(1120.0, 780.0)
+    ui.dispatch_with(mut scene, mut s, .Start, draw) { mut s, move msg, move cmds =>
+        drive(mut s, move msg, move cmds, inbox, epoch, progress)
+    }
+    let empty = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let events = std.buf.filled<ui.engine.HostEvent>(32, empty)
+    let last_theme_read = std.sys.Clock.now()
+    let tray = TraySession {}
+    defer tray_close(mut tray)
+    loop {
+        if outbox.try_recv() is .Ok(result) {
+            ui.dispatch_with(mut scene, mut s, .WorkReady(move result, std.sys.Clock.now()), draw) { mut s, move msg, move cmds =>
+                drive(mut s, move msg, move cmds, inbox, epoch, progress)
+            }
+        }
+        let frame = scene.step_host_with(s, mut sh, draw)
+        let active = scene.wants_frame()
+        if !(frame is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+            let _ = sh.present(mut scene, frame, active)
+        }
+        let buffer: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
+        let light = desktop_light(s)
+        let followed_system = s.prefs.follow_system
+        let open = sh.poll_inputs_with(16, mut buffer, mut scene, mut s, ui.OutlineText {}, draw) { mut s, move msg, move cmds =>
+            drive(mut s, move msg, move cmds, inbox, epoch, progress)
+        }
+        if !open { return true }
+        if tray_step(mut tray, mut s, std.sys.Clock.now()) { scene.invalidate() }
+        if resolve_picker(mut s) is .Some(result) {
+            if result is .DirectoryLost { return false }
+            ui.dispatch_with(mut scene, mut s, .TorrentPicked(move result), draw) { mut s, move msg, move cmds =>
+                drive(mut s, move msg, move cmds, inbox, epoch, progress)
+            }
+        }
+        if s.native_options && s.prefs.follow_system {
+            let now = std.sys.Clock.now()
+            if !followed_system || now - last_theme_read >= 1000000000 {
+                s.system_light = system_light()
+                last_theme_read = now
+            }
+        }
+        let next_light = desktop_light(s)
+        if light != next_light {
+            let _ = sh.set_theme(if next_light { .Light } else { .Dark })
+            scene.invalidate()
+        }
+        if !s.announcement.is_empty() {
+            let message = std.mem.take(mut s.announcement)
+            let _ = sh.a11y_announce(message, true)
+        }
+    }
+}
+
+priv fn run_desktop(mut s: State, prefs_dir: str) -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, TorrentPicker, DesktopTray, WindowsAppearance, std.Unsafe } {
+    restore_preferences(mut s, prefs_dir)
+    if s.native_options && s.prefs.follow_system { s.system_light = system_light() }
+    let sh = ui.Window.open(1120.0, 780.0, "Artery", if desktop_light(s) { .Light } else { .Dark }, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let _ = sh.set_min_size(760.0, 580.0)
+    if sh.font(ui.FACE_USER, "Bahnschrift", ui.FACE_SEMIBOLD) { s.display_face = ui.FACE_USER }
+    let inbox = std.sync.Channel.new<Request>(1)
+    defer std.sync.Channel.release(move inbox)
+    let outbox = std.sync.Channel.new<Completion>(1)
+    defer std.sync.Channel.release(move outbox)
+    let epoch = std.sync.Atomic.new<u64>(0)
+    let progress = std.sync.Atomic.new<u64>(PREPARING)
+    let closed = scope {
+        let task = fork { worker(inbox, outbox, epoch, progress) }
+        let closed = window_loop(mut sh, mut s, inbox, outbox, epoch, progress)
+        workflow_cancel(progress)
+        epoch.store(std.u64.MAX, .Release)
+        std.sync.Channel.close(inbox)
+        // There is at most one in-flight result, so the worker can finish its last write.
+        std.tasks.Task.join_ok(move task)
+        closed
+    }
+    if !closed { return 4 }
+    if preference_pending(s) { return if finish_preference_changes(s) { 0 } else { 3 } }
+    if outbox.try_recv() is .Ok(last) && last.outcome is .PreferenceSaved(false) { return 3 }
+    0
+}
+
+priv layer TorrentPicker.Live: TorrentPicker needs { WindowsPicker, std.Unsafe } {
+    fn select() -> PickerResult { select_windows_torrent() }
+}
+
+priv layer DesktopTray.Live: DesktopTray needs { WindowsTray, std.Unsafe } {
+    fn open() -> Option<TrayWindow> { open_windows_tray() }
+    fn sync(window: TrayWindow, status: TrayStatus, registered: bool) -> bool { sync_windows_tray(window, status, registered) }
+    fn notify(window: TrayWindow, notice: CompletionNotice) { update_windows_notice(window, .Some(notice)) }
+    fn clear(window: TrayWindow) { update_windows_notice(window, .None) }
+    fn close(window: TrayWindow) { close_windows_tray(window) }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let native_options = native_desktop_options()
+    let defaults = Preferences { follow_system: native_options }
+    let s = State { native_options, prefs: defaults, pref_write: PreferenceWrite { submitted: defaults } }
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "queue" { s.queue.root = args[1].clone() }
+    else if !args.is_empty() {
+        s.screen = .Inspector
+        s.path = args[0].clone()
+        if args.len() > 1 { s.file = args[1].clone() }
+    }
+    let prefs_dir = preferences_directory()
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, WindowsAppearance, WindowsPicker, WindowsTray, std.Unsafe } {
+        provide { TorrentPicker.Live, DesktopTray.Live } { run_desktop(mut s, prefs_dir) }
+    }
+}

@@ -1,0 +1,152 @@
+namespace artery
+
+priv const DHT_TOKEN_EPOCH: u64 = 300000000000
+priv const DHT_PEER_LIFE: u64 = 1800000000000
+priv const DHT_PEER_CAP: u64 = 256
+
+priv struct DhtAnnouncement {
+    priv hash: Vec<u8>
+    priv address: std.sys.SocketAddr
+    priv seen: u64
+}
+
+priv struct DhtNode {
+    priv routing: DhtRouting
+    priv secret: Vec<u8>
+    priv peers: Vec<DhtAnnouncement> = []
+}
+
+priv fn dht_token(key: [u8], address: std.sys.SocketAddr, hash: [u8], epoch: u64) -> [u8; 32] {
+    let message = std.bytes.Bytes.new()
+    message.push_byte(if address.is_v6() { 6 } else { 4 })
+    dht_write_ip(mut message, address)
+    message.push_bytes(hash)
+    message.push_u64_be(epoch)
+    std.crypto.hmac_sha256(key, message)
+}
+
+priv fn dht_token_valid(key: [u8], query: DhtQuery, now: u64) -> bool {
+    let epoch = now / DHT_TOKEN_EPOCH
+    let current = dht_token(key, query.contact.address, query.target, epoch)
+    let previous = dht_token(key, query.contact.address, query.target, epoch.saturating_sub(1))
+    let a = std.crypto.ct_eq(current[0..16], query.token)
+    let b = std.crypto.ct_eq(previous[0..16], query.token)
+    a || b
+}
+
+priv fn dht_peer_address(source: std.sys.SocketAddr, port: u16) -> std.sys.SocketAddr {
+    match source {
+        .V4 { ip, .. } => std.sys.SocketAddr.v4(ip, port),
+        .V6 { ip, .. } => std.sys.SocketAddr.v6(ip, port)
+    }
+}
+
+priv fn dht_publish(mut peers: Vec<DhtAnnouncement>, query: DhtQuery, now: u64) fails { Invalid } {
+    let address = dht_peer_address(query.contact.address, query.port)
+    peers.retain { p => now - p.seen < DHT_PEER_LIFE }
+    let count: u64 = 0
+    for peer in mut peers {
+        if !peer.hash.view_of().eq(query.target) { continue }
+        if peer.address == address {
+            peer.seen = now
+            return
+        }
+        count += 1
+    }
+    if count >= DHT_K || peers.len() >= DHT_PEER_CAP { fail Invalid {} }
+    peers.push(DhtAnnouncement { hash: query.target.clone(), address, seen: now })
+}
+
+priv fn dht_pack_contact(mut compact: std.bytes.Bytes, routes: [DhtContact], index: u64, mut extra: u64) {
+    if index >= routes.len() { return }
+    let route = routes[index]
+    let stride = 20 + dht_address_size(route.address.is_v6())
+    let old = compact.len()
+    // Each field already has room for one digit and the colon.
+    let digits = if old == 0 || (old < 100 && old + stride >= 100) { 1u64 } else { 0u64 }
+    if stride + digits > extra { return }
+    extra -= stride + digits
+    compact.push_bytes(route.id)
+    dht_write_address(mut compact, route.address)
+}
+
+priv fn dht_node_fields(mut out: std.bytes.Bytes, routing: DhtRouting, query: DhtQuery, want: DhtFamilies, mut extra: u64, now: u64, opposite: [DhtContact]) {
+    let v6 = query.contact.address.is_v6()
+    let local = if (v6 && want.v6) || (!v6 && want.v4) {
+        dht_nearest(routing, query.target, now, false, query.contact.address, DHT_K)
+    } else { [] }
+    let same = std.bytes.Bytes.new()
+    let other = std.bytes.Bytes.new()
+    for i in 0..DHT_K {
+        dht_pack_contact(mut same, local, i, mut extra)
+        dht_pack_contact(mut other, opposite, i, mut extra)
+    }
+    if want.v4 {
+        out.push_str("5:nodes")
+        if v6 { dht_write_blob(mut out, other) } else { dht_write_blob(mut out, same) }
+    }
+    if want.v6 {
+        out.push_str("6:nodes6")
+        if v6 { dht_write_blob(mut out, same) } else { dht_write_blob(mut out, other) }
+    }
+}
+
+priv fn dht_response(mut node: DhtNode, query: DhtQuery, limit: u64, now: u64, opposite: [DhtContact], dual: bool = false) -> std.bytes.Bytes fails { Invalid } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("d1:rd2:id20:")
+    out.push_bytes(node.routing.own.id)
+    let end = std.bytes.Bytes.new()
+    end.push_str("e1:t")
+    dht_write_blob(mut end, query.tx)
+    end.push_str("1:y1:re")
+    if out.len() + end.len() > limit { fail Invalid {} }
+    let room = limit - out.len() - end.len()
+    if query.method is .Announce {
+        if !dht_token_valid(node.secret, query, now) { fail Invalid {} }
+        dht_publish(mut node.peers, query, now)?
+    }
+    if query.method is .Find | .Get {
+        let token_field = std.bytes.Bytes.new()
+        if query.method is .Get {
+            let token = dht_token(node.secret, query.contact.address, query.target, now / DHT_TOKEN_EPOCH)
+            token_field.push_str("5:token16:")
+            token_field.push_bytes(token[0..16])
+        }
+        if token_field.len() > room { fail Invalid {} }
+        let remaining = room - token_field.len()
+        let addresses = std.bytes.Bytes.new()
+        let v6 = query.contact.address.is_v6()
+        let want = query.want ?? DhtFamilies { v4: !v6, v6 }
+        let fields_size = (if want.v4 { 9u64 } else { 0u64 }) + (if want.v6 { 10u64 } else { 0u64 })
+        let include_nodes = query.want.is_some() || v6 || dual
+        let reserved = if include_nodes { fields_size } else { 0 }
+        if reserved > remaining { fail Invalid {} }
+        if query.method is .Get {
+            for peer in node.peers {
+                if !peer.hash.view_of().eq(query.target) || now - peer.seen >= DHT_PEER_LIFE { continue }
+                let encoded = std.bytes.Bytes.new()
+                dht_write_address(mut encoded, peer.address)
+                let entry = std.bytes.Bytes.new()
+                dht_write_blob(mut entry, encoded)
+                if addresses.len() + entry.len() + 10 > remaining - reserved { break }
+                addresses.push_bytes(entry)
+            }
+        }
+        if include_nodes || addresses.is_empty() {
+            let values_size = if addresses.is_empty() { 0 } else { 10 + addresses.len() }
+            if fields_size + values_size > remaining { fail Invalid {} }
+            let extra = remaining - fields_size - values_size
+            dht_node_fields(mut out, node.routing, query, want, mut extra, now, opposite)
+        }
+        out.push_bytes(token_field)
+        if !addresses.is_empty() {
+            out.push_str("6:valuesl")
+            out.push_bytes(addresses)
+            out.push_byte(101)
+        }
+    }
+    out.push_bytes(end)
+    if out.len() > limit { fail Invalid {} }
+    if !query.read_only { dht_heard(mut node.routing, query.contact, now) }
+    out
+}

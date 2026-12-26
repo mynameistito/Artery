@@ -1,0 +1,78 @@
+namespace artery
+
+priv const FILE_STANDARD_INFO: u32 = 1
+priv const FILE_ALLOCATION_INFO: u32 = 5
+priv const FILE_END_OF_FILE_INFO: u32 = 6
+priv const FILE_ATTRIBUTE_TAG_INFO: u32 = 9
+
+priv fn windows_reservation_error() -> std.os.Errno needs { CompletionFs } {
+    windows_reservation_errno(CompletionFs.last_error())
+}
+
+priv fn windows_reservation_errno(code: u32) -> std.os.Errno {
+    // ERROR_INVALID_FUNCTION means the filesystem cannot handle the operation.
+    if code == 1 { return std.os.Errno { code: std.os.ENOTSUP } }
+    std.os.Errno { code: std.sys.win32_error_to_errno(code) }
+}
+
+priv fn windows_image_sizes(handle: u64) -> (u64, u64) needs { CompletionFs } fails { std.os.Errno } {
+    let info = [0u64; 3]
+    if CompletionFs.file_information(handle, FILE_STANDARD_INFO, mut info, 24) == 0 {
+        fail windows_reservation_error()
+    }
+    // The low 32 bits hold NumberOfLinks, followed by DeletePending and Directory.
+    if (info[2] & 0xffffffffffff) != 1 || info[0] > std.i64.MAX.to_u64() || info[1] > std.i64.MAX.to_u64() {
+        fail std.os.Errno { code: std.os.ENOTSUP }
+    }
+    (info[0], info[1])
+}
+
+priv fn validate_windows_image(handle: u64) needs { CompletionFs } fails { std.os.Errno } {
+    let root = windows_volume_root(handle, false) catch {
+        std.os.Errno { code } => {
+            // VOLUME_NAME_GUID reports PATH_NOT_FOUND for network handles.
+            if code == std.os.ENOENT { fail std.os.Errno { code: std.os.ENOTSUP } }
+            fail std.os.Errno { code }
+        }
+    }
+    if CompletionFs.drive_type(root.view_of()) != 3 { fail std.os.Errno { code: std.os.ENOTSUP } }
+    let filesystem = [0u16; 16]
+    if CompletionFs.volume_info(handle, 0, 0, 0, 0, 0, mut filesystem, 16) == 0 {
+        fail windows_reservation_error()
+    }
+    if filesystem[0] != 78 || filesystem[1] != 84 || filesystem[2] != 70 || filesystem[3] != 83 || filesystem[4] != 0 {
+        fail std.os.Errno { code: std.os.ENOTSUP }
+    }
+    let attributes = [0u64; 1]
+    if CompletionFs.file_information(handle, FILE_ATTRIBUTE_TAG_INFO, mut attributes, 8) == 0 {
+        fail windows_reservation_error()
+    }
+    // Sparse, reparse, compressed and offline files cannot support this claim.
+    if (attributes[0] & 0x1e00) != 0 { fail std.os.Errno { code: std.os.ENOTSUP } }
+}
+
+priv fn grow_windows_image(handle: u64, length: u64) needs { CompletionFs } fails { std.os.Errno } {
+    validate_windows_image(handle)?
+    let (allocation, eof) = windows_image_sizes(handle)?
+    let target = std.num.max(eof, length)
+    if target > MAX_IMAGE_BYTES { fail std.os.Errno { code: std.os.ENOTSUP } }
+    let size = target.to_i64()
+    if allocation < target && CompletionFs.set_file_size(handle, FILE_ALLOCATION_INFO, mut size, 8) == 0 {
+        fail windows_reservation_error()
+    }
+    if eof < target && CompletionFs.set_file_size(handle, FILE_END_OF_FILE_INFO, mut size, 8) == 0 {
+        fail windows_reservation_error()
+    }
+    let (allocated, new_eof) = windows_image_sizes(handle)?
+    if allocated < target || new_eof != target { fail std.os.Errno { code: std.os.ENOTSUP } }
+}
+
+priv fn reserve_windows_image(file: std.os.Fd, length: u64) needs { CompletionFs } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        if std.os.host_arch_raw() != .Some(std.os.CpuArch.X86_64) { fail std.os.Errno { code: std.os.ENOTSUP } }
+        let result = std.os.with_win32_handle(file.borrow()) { handle => grow_windows_image(handle, length)? }
+        if result.is_none() { fail std.os.Errno { code: std.os.ENOTSUP } }
+        return
+    }
+    fail std.os.Errno { code: std.os.ENOTSUP }
+}

@@ -1,0 +1,229 @@
+namespace interop
+
+priv fn private_announce(listener: std.os.Fd, hash: [u8], event: u32, left: u64, downloaded: u64, sharing: u16, seed: u16, interval: u64, redirect: u16 = 0) -> FixtureIdentity needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(listener)?
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = read_http_announce(fd, hash)?
+    let want: u32 = if event == 0 || event == 2 { 8 } else { 0 }
+    if got.event != event || got.left != left || got.downloaded != downloaded || got.uploaded != 0 || got.want != want
+        || got.port < 1024 || got.port == sharing { fail artery.Invalid {} }
+    if redirect != 0 {
+        std.sys.Net.send(fd, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$redirect/announce\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
+        return announce_identity(got)
+    }
+    let body = if seed == 0 { "d8:intervali${interval}e5:peers0:e" }
+        else { "d8:intervali${interval}e5:peersld2:ip9:127.0.0.14:porti${seed}eeee" }
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    announce_identity(got)
+}
+
+priv fn same_private_identity(a: FixtureIdentity, b: FixtureIdentity) fails { artery.Invalid } {
+    if a.port != b.port || a.key != b.key || !a.peer.view_of().eq(b.peer) { fail artery.Invalid {} }
+}
+
+priv fn private_seed(seed: std.os.Fd, hash: [u8], identity: FixtureIdentity, index: u32) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(seed)?
+    let fd = std.sys.Net.accept(seed)?
+    defer std.sys.Net.close_quiet(move fd)
+    let hello = fixture_recv(fd, 68)?
+    let escaped = ""
+    std.enc.push_percent_bytes(mut escaped, hello.view_range(48, 68), .Component)
+    if !hello.view_range(28, 48).eq(hash) || !identity.peer.view_of().eq(escaped) ||
+        hello.view_of()[25] & 16 != 0 || hello.view_of()[27] & 1 != 0 { fail artery.Invalid {} }
+    let response = std.bytes.Bytes.new()
+    response.push_bytes(hello.view_range(0, 20))
+    response.push_u64_be(0x100001)
+    response.push_bytes(hash)
+    response.push_str("-ARTEST-fixture-seed")
+    std.sys.Net.send(fd, response)?
+    std.sys.Net.send(fd, b"\x00\x00\x00\x02\x05\xc0\x00\x00\x00\x01\x01")?
+    if !fixture_recv(fd, 5)?.view_of().eq(b"\x00\x00\x00\x01\x02") { fail artery.Invalid {} }
+    let request = fixture_recv(fd, 17)?
+    if !request.view_range(0, 5).eq(b"\x00\x00\x00\x0d\x06") || std.bytes.load_u32_be(request, 5) != index
+        || !request.view_range(9, 17).eq(b"\x00\x00\x00\x00\x00\x00\x00\x03") { fail artery.Invalid {} }
+    let piece = std.bytes.Bytes.new()
+    piece.push_u32_be(12)
+    piece.push_byte(7)
+    piece.push_u32_be(index)
+    piece.push_u32_be(0)
+    piece.push_str(if index == 0 { "abc" } else { "def" })
+    std.sys.Net.send(fd, piece)?
+    if index == 1 && !fixture_recv(fd, 5)?.view_of().eq(b"\x00\x00\x00\x01\x03") { fail artery.Invalid {} }
+}
+
+priv fn private_wait_bytes(path: str) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    for _ in 0..1000u64 {
+        let bytes = std.sys.Fs.read(path)?
+        if bytes.len() >= 3 && bytes[0..3].eq("abc") { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail artery.Invalid {}
+}
+
+priv fn private_deny_share(port: u16, hash: [u8]) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(19)
+    hello.push_str("BitTorrent protocol")
+    hello.push_u64_be(0x100000)
+    hello.push_bytes(hash)
+    hello.push_str("-ARTEST-fixture-prob")
+    std.sys.Net.send(fd, hello)?
+    require_disconnected(fd)?
+}
+
+priv fn require_disconnected(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(fd)?
+    let reply = std.bytes.Bytes.new()
+    let received = std.sys.Net.recv_upto(fd, mut reply, 68) catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNRESET => 0u64,
+        _ => ?,
+    }
+    if received != 0 { fail artery.Invalid {} }
+}
+
+priv fn private_stop(mut child: std.sys.IoChild, root: str) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.write_text(std.path.join(root, "stop"), "")?
+    if !(child.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+}
+
+priv fn private_read_text(path: str) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn private_wait_listener(port: u16) needs { std.sys.Clock, std.sys.Net } fails { artery.Invalid } {
+    for _ in 0..400u64 {
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 100000000 }))) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail artery.Invalid {}
+}
+
+priv fn private_rejected(bt: str, move args: Vec<str>, secret: str, id: str) needs { std.sys.Process } fails { artery.Invalid, std.sys.IoError } {
+    let cmd = std.sys.command(bt)
+    cmd.args = move args
+    std.sys.timeout(mut cmd, 8000000000)
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code } && code != 0) || result.stdout.contains(secret) || result.stderr.contains(secret)
+        || result.stdout.contains(id) || result.stderr.contains(id) { fail artery.Invalid {} }
+}
+
+priv fn private_queue_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let seed = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move seed)
+    let trap = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+    defer std.sys.Net.close_quiet(move trap)
+    let dht = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move dht)
+    let tracker = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+    defer std.sys.Net.close_quiet(move tracker)
+    let seed_port = std.sys.Net.local_port(seed)?
+    let trap_port = std.sys.Net.local_port(trap)?
+    let approved = "http://127.0.0.1:${std.sys.Net.local_port(tracker)?}/announce"
+    let other = "http://127.0.0.1:$trap_port/announce"
+    let root = std.path.join(dir, "queue")
+    let meta = std.path.join(dir, "sample.torrent")
+    let torrent = tracker_fixture_metadata(meta, other, approved, true)?
+    let id = artery.identifier(torrent)
+    let hash = torrent.hash
+    let path = std.path.join(root, id)
+    let payload = std.path.join(path, "payload")
+    let job = std.path.join(path, "job.json")
+    let reference = std.path.join(dir, "reference")
+    std.sys.write_text(reference, "abcdef")?
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let exports = std.path.join(dir, "exports")
+    std.sys.Fs.create_dir_mode(exports, 448)?
+    if std.os.linux() || std.os.windows() {
+        let _ = storage_command(bt, ["queue", root.clone(), "completion", exports.clone()])?
+    }
+    private_rejected(bt, ["queue", root.clone(), "add-tracked", meta.clone(), approved.clone()], approved, id)?
+    private_rejected(bt, ["queue", root.clone(), "add-private", meta.clone(), approved.clone(), other.clone()], approved, id)?
+    let _ = storage_command(bt, ["queue", root.clone(), "add-private", meta.clone(), approved.clone()])?
+    private_rejected(bt, ["queue", root.clone(), "add", "magnet:?xt=urn:btih:$id", "$trap_port"], approved, id)?
+    private_rejected(bt, ["queue", root.clone(), "add", "magnet:?xt=urn:btih:$id", "--dht", "${std.sys.Net.local_port(dht)?}"], approved, id)?
+    private_rejected(bt, ["queue", root.clone(), "add-proxy", meta.clone(), "$seed_port", "$trap_port"], approved, id)?
+    private_rejected(bt, ["queue", root.clone(), "trackers-replace", id.clone(), other.clone()], approved, id)?
+    {
+        let sharing = storage_port()?
+        let child = storage_child(daemon, ["queue", root.clone(), "1", "$sharing"], std.path.join(dir, "first.log"))?
+        defer std.sys.IoChild.abort(move child)
+        let start = private_announce(tracker, hash, 2, 6, 0, sharing, seed_port, 60)?
+        private_seed(seed, hash, start, 0)?
+        private_wait_bytes(payload)?
+        let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+        same_private_identity(start, private_announce(tracker, hash, 3, 3, 3, sharing, 0, 60)?)?
+        storage_phase(root, id, "paused")?
+        private_deny_share(sharing, hash)?
+        private_stop(mut child, root)?
+    }
+    let saved = private_read_text(job)?
+    std.sys.Fs.write_atomic(job, saved.replace(approved, other))?
+    let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
+    let sharing = storage_port()?
+    let api = storage_port()?
+    let key = std.path.join(dir, "fixture-key")
+    let _ = storage_command(bt, ["keygen", key.clone()])?
+    let log = std.path.join(dir, "restarted.log")
+    let child = storage_child(daemon, ["queue", root.clone(), "1", "$sharing", "--api", "$api", key.clone(), "--compat", "--control"], log)?
+    defer std.sys.IoChild.abort(move child)
+    storage_phase(root, id, "error")?
+    require_quiet(trap)?
+    require_quiet(tracker)?
+    std.sys.Fs.write_atomic(job, saved)?
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+    let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
+    let interrupted = private_announce(tracker, hash, 2, 3, 0, sharing, 0, 1)?
+    same_private_identity(interrupted, private_announce(tracker, hash, 0, 3, 0, sharing, 0, 1, trap_port)?)?
+    same_private_identity(interrupted, private_announce(tracker, hash, 3, 3, 0, sharing, 0, 1)?)?
+    let restarted = private_announce(tracker, hash, 2, 3, 0, sharing, seed_port, 60)?
+    if interrupted.peer.view_of().eq(restarted.peer) { fail artery.Invalid {} }
+    private_seed(seed, hash, restarted, 1)?
+    same_private_identity(restarted, private_announce(tracker, hash, 1, 0, 3, sharing, 0, 60)?)?
+    same_private_identity(restarted, private_announce(tracker, hash, 3, 0, 3, sharing, 0, 60)?)?
+    storage_phase(root, id, "complete")?
+    let bytes = std.sys.Fs.read(payload)?
+    if !bytes.view_of().eq(std.sys.Fs.read(reference)?) { fail artery.Invalid {} }
+    private_deny_share(sharing, hash)?
+    let list = storage_command(bt, ["rpc", "$api", key.clone(), "list"])?
+    let events = storage_command(bt, ["rpc", "$api", key.clone(), "events"])?
+    let inspect = storage_command(bt, ["queue", root.clone(), "tracker-status", id.clone()])?
+    if !list.contains("\"result\":[]") || events.contains(id) || inspect.contains(approved) || inspect.contains(other) { fail artery.Invalid {} }
+    for op in ["status", "trackers", "tracker_status", "job_limits", "transport", "pause", "live"] {
+        private_rejected(bt, ["rpc", "$api", key.clone(), op.clone(), "{\"id\":\"$id\"}"], approved, id)?
+    }
+    for entry in ["live.json", "live-pieces", "verified-pieces"] {
+        if std.sys.Fs.exists(std.path.join(path, entry))? { fail artery.Invalid {} }
+    }
+    if std.sys.Fs.exists(std.path.join(root, "audit"))? { fail artery.Invalid {} }
+    let private_view: Option<Vec<u8>> = try artery.piece_report(root, id, .States)
+    if private_view.is_some() { fail artery.Invalid {} }
+    private_stop(mut child, root)?
+    let output = private_read_text(log)?
+    if output.contains(approved) || output.contains(other) || output.contains(id) { fail artery.Invalid {} }
+    {
+        let restored_port = storage_port()?
+        let restored = storage_child(daemon, ["queue", root.clone(), "1", "$restored_port", "--announce-seeds"], std.path.join(dir, "complete.log"))?
+        defer std.sys.IoChild.abort(move restored)
+        private_wait_listener(restored_port)?
+        private_deny_share(restored_port, hash)?
+        private_stop(mut restored, root)?
+    }
+    let state = artery.completion_status(root, id)?
+    if state.phase != "disabled" || !state.destination.is_empty() || !std.sys.Fs.list(exports)?.is_empty() { fail artery.Invalid {} }
+    if std.sys.Fs.exists(std.path.join(path, "completion.json"))? { fail artery.Invalid {} }
+    let backup = std.path.join(dir, "settings.json")
+    let _ = storage_command(bt, ["queue", root.clone(), "backup", backup.clone()])?
+    let settings = private_read_text(backup)?
+    if settings.contains(id) || settings.contains(approved) || settings.contains(other) { fail artery.Invalid {} }
+    require_quiet(dht)?
+    require_quiet(trap)?
+    require_quiet(tracker)?
+    std.sys.Stdio.write_out("Private queue verified ${bytes.len()} bytes across pause, restart and retry. Tracker, sharing and management privacy checks passed.\n")?
+}

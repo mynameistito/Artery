@@ -1,0 +1,219 @@
+namespace artery
+
+// Each lane has an ordered bitset per availability count. A summary bit marks
+// a nonempty word below it, so finding the first position never scans pieces.
+pub struct Rarity {
+    priv words: Vec<u64> = []
+    priv levels: Vec<u64> = []
+    priv stride: u64 = 0
+    priv positions: Vec<u64> = []
+    priv advertised: Vec<u8> = []
+    priv active: u8 = 0
+    priv unknown: u8 = 0
+    priv in_flight: u64 = 0
+    priv remaining: u64 = 0
+    priv serial: u64 = 0
+    priv solo: bool = false
+    priv flights: Vec<FlightPiece> = []
+}
+
+priv fn init_rarity(mut state: Progress, width: u64) {
+    if state.rarity.stride != 0 { return }
+    let count = if state.order.is_empty() { state.pieces.len() } else { state.order.len() }
+    let size = std.num.max(1, (count + 63) / 64)
+    while true {
+        state.rarity.levels.push(state.rarity.stride)
+        state.rarity.stride += size
+        if size == 1 { break }
+        size = (size + 63) / 64
+    }
+    let words = state.rarity.stride * width * 9
+    state.rarity.words = Vec.with_capacity(words)
+    for _ in 0..words { state.rarity.words.push(0) }
+    state.rarity.advertised = Vec.zeroed_u8(count)
+    for lane in 0..width {
+        state.rarity.flights.push(FlightPiece {})
+    }
+    for position in 0..count {
+        if state.pieces[rarity_index(state, position)] == 0 { state.rarity.remaining += 1 }
+    }
+    if !state.order.is_empty() {
+        for _ in 0..state.pieces.len() { state.rarity.positions.push(count) }
+        for p in 0..count { state.rarity.positions[state.order[p]] = p }
+    }
+}
+
+priv fn rarity_index(state: Progress, position: u64) -> u64 {
+    if state.order.is_empty() { position } else { state.order[position] }
+}
+
+priv fn lane_bit(lane: u64) -> u8 { 1u8 << lane.to_u8() }
+
+priv fn rarity_bucket(mask: u8) -> u64 {
+    let peers = mask
+    if peers == 0 { return 8 }
+    let count: u64 = 0
+    while peers != 0 {
+        peers &= peers - 1
+        count += 1
+    }
+    count - 1
+}
+
+priv fn mark_rarity(mut r: Rarity, lane: u64, bucket: u64, position: u64, present: bool) {
+    let base = (lane * 9 + bucket) * r.stride
+    let cursor = position
+    for offset in r.levels {
+        let word = cursor / 64
+        let index = base + offset + word
+        let mask = 1u64 << (cursor % 64).to_u8()
+        let before = r.words[index]
+        let after = if present { before | mask } else { before & ~mask }
+        r.words[index] = after
+        if (before == 0) == (after == 0) { break }
+        cursor = word
+    }
+}
+
+priv fn first_rarity(r: Rarity, lane: u64, bucket: u64) -> Option<u64> {
+    let base = (lane * 9 + bucket) * r.stride
+    let level = r.levels.len()
+    let word: u64 = 0
+    while level != 0 {
+        level -= 1
+        let bits = r.words[base + r.levels[level] + word]
+        if bits == 0 { return .None }
+        word = word * 64 + std.u64.trailing_zeros(bits)
+    }
+    .Some(word)
+}
+
+priv fn move_rarity(mut r: Rarity, position: u64, before: u8, old_unknown: u8, after: u8, new_unknown: u8) {
+    let old_bucket = rarity_bucket(before)
+    let bucket = rarity_bucket(after)
+    let old_lanes = before | old_unknown
+    let lanes = after | new_unknown
+    if old_bucket == bucket && old_lanes == lanes { return }
+    let changed = if old_bucket == bucket { old_lanes ^ lanes } else { old_lanes | lanes }
+    for lane in 0..8u64 {
+        let bit = lane_bit(lane)
+        if changed & bit == 0 { continue }
+        if old_lanes & bit != 0 { mark_rarity(mut r, lane, old_bucket, position, false) }
+        if lanes & bit != 0 { mark_rarity(mut r, lane, bucket, position, true) }
+    }
+}
+
+priv fn record_piece(mut state: Progress, position: u64, after: u8, old_unknown: u8, new_unknown: u8) {
+    let before = state.rarity.advertised[position]
+    state.rarity.advertised[position] = after
+    if state.pieces[rarity_index(state, position)] == 0 {
+        move_rarity(mut state.rarity, position, before, old_unknown, after, new_unknown)
+    }
+}
+
+// Called once per initial inventory, once when a legacy peer first supplies
+// inventory after unchoking, and on disconnect. HAVE updates use record_have.
+priv fn record_inventory(mut state: Progress, lane: u64, peer: Availability, connected: bool) {
+    let bit = lane_bit(lane)
+    if !connected && state.rarity.active & bit == 0 { return }
+    let before = state.rarity.unknown
+    let unknown = if connected && !peer.known { before | bit } else { before & ~bit }
+    state.rarity.unknown = unknown
+    if connected { state.rarity.active |= bit }
+    else { state.rarity.active &= ~bit }
+    for position in 0..state.rarity.advertised.len() {
+        let peers = state.rarity.advertised[position]
+        let has = connected && peer.known && available(peer, rarity_index(state, position))
+        let after = if has { peers | bit } else { peers & ~bit }
+        if peers != after || before != unknown {
+            record_piece(mut state, position, after, before, unknown)
+        }
+    }
+}
+
+priv fn record_have(mut state: Progress, lane: u64, index: u64) {
+    let position = if state.order.is_empty() { index } else { state.rarity.positions[index] }
+    if position >= state.rarity.advertised.len() { return }
+    let peers = state.rarity.advertised[position]
+    let unknown = state.rarity.unknown
+    record_piece(mut state, position, peers | lane_bit(lane), unknown, unknown)
+}
+
+priv fn claim_rarest(mut state: Progress, peer: Availability, lane: u64) -> Option<u64> {
+    if state.stopping { return .None }
+    let best: Option<u64> = .None
+    for bucket in 0..9u64 {
+        let .Some(position) = first_rarity(state.rarity, lane, bucket) else { continue }
+        if state.sequential {
+            if best is .Some(earlier) && earlier < position { continue }
+            best = .Some(position)
+            continue
+        }
+        if best.is_none() { best = .Some(position) }
+        if position < state.high_priority { best = .Some(position); break }
+    }
+    let .Some(position) = best else { return .None }
+    let index = rarity_index(state, position)
+    reserve_piece(mut state, peer, index, position)
+}
+
+priv fn exhausted_inventory(state: Progress, peer: Availability, lane: u64) -> bool {
+    if state.stopping || state.rarity.remaining == 0 { return false }
+    for bucket in 0..9u64 {
+        if first_rarity(state.rarity, lane, bucket).is_some() { return false }
+    }
+    // Claims are absent from the picker until they complete or are released.
+    for flight in state.rarity.flights {
+        if flight.serial != 0 && available(peer, flight.index) { return false }
+    }
+    true
+}
+
+priv fn earlier_piece(state: Progress, index: u64, other: u64) -> bool {
+    let pos = if state.order.is_empty() { index } else { state.rarity.positions[index] }
+    let previous = if state.order.is_empty() { other } else { state.rarity.positions[other] }
+    if !state.sequential && (pos < state.high_priority) == (previous < state.high_priority) {
+        let rank = rarity_bucket(state.rarity.advertised[pos])
+        let earlier = rarity_bucket(state.rarity.advertised[previous])
+        if rank != earlier { return rank < earlier }
+    }
+    pos < previous
+}
+
+priv fn claim_dispatchable(mut state: Progress, peer: Availability, lane: u64) -> Option<u64> {
+    if peer.ready { return claim_rarest(mut state, peer, lane) }
+    let best: Option<u64> = .None
+    for index in peer.allowed {
+        let position = if state.order.is_empty() { index } else { state.rarity.positions[index] }
+        if position >= state.rarity.advertised.len() || state.pieces[index] != 0 || !available(peer, index) { continue }
+        if best is .Some(other) && !earlier_piece(state, index, other) { continue }
+        best = .Some(index)
+    }
+    let .Some(index) = best else { return .None }
+    let position = if state.order.is_empty() { index } else { state.rarity.positions[index] }
+    reserve_piece(mut state, peer, index, position)
+}
+
+priv fn reserve_piece(mut state: Progress, peer: Availability, index: u64, position: u64) -> Option<u64> {
+    if !claim(mut state, peer, index) { return .None }
+    state.rarity.in_flight += 1
+    let peers = state.rarity.advertised[position]
+    move_rarity(mut state.rarity, position, peers, state.rarity.unknown, 0, 0)
+    .Some(index)
+}
+
+priv fn release_rarest(mut state: Progress, index: u64) {
+    let position = if state.order.is_empty() { index } else { state.rarity.positions[index] }
+    state.pieces[index] = 0
+    state.rarity.in_flight -= 1
+    let peers = state.rarity.advertised[position]
+    move_rarity(mut state.rarity, position, 0, 0, peers, state.rarity.unknown)
+}
+
+priv fn complete_rarest(mut state: Progress, index: u64, size: u64) {
+    state.pieces[index] = 2
+    state.rarity.in_flight -= 1
+    state.rarity.remaining -= 1
+    state.verified += 1
+    state.bytes += size
+}

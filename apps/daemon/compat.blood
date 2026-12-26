@@ -1,0 +1,152 @@
+namespace daemon
+
+priv struct Fields {
+    names: Vec<str> = []
+    values: Vec<str> = []
+}
+
+priv fn decode_form(text: str) -> str fails { artery.Invalid } {
+    let value = ""
+    std.enc.push_percent_decode_form(mut value, text) catch { std.Malformed { .. } => fail artery.Invalid {} }
+    if value.contains("\r") || value.contains("\n") || value.contains("\x00") { fail artery.Invalid {} }
+    value
+}
+
+priv fn fields(raw: [u8]) -> Fields fails { artery.Invalid } {
+    let out = Fields {}
+    if raw.is_empty() { return out }
+    if raw.len() > 16384 { fail artery.Invalid {} }
+    let form = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail artery.Invalid {} }
+    for entry in form.split("&") {
+        if out.names.len() >= 16 { fail artery.Invalid {} }
+        let pair = entry.split_once("=") catch { std.NotFound { .. } => fail artery.Invalid {} }
+        let name = decode_form(pair.before)?
+        if name.is_empty() || name.len() > 64 || out.names.contains(name) { fail artery.Invalid {} }
+        out.names.push(move name)
+        out.values.push(decode_form(pair.after)?)
+    }
+    out
+}
+
+priv fn form_only(f: Fields, keys: Vec<str>) fails { artery.Invalid } {
+    for name in f.names {
+        if !keys.contains(name) { fail artery.Invalid {} }
+    }
+}
+
+priv fn form_value(f: Fields, key: str, fallback: str = "") -> str {
+    for i in 0..f.names.len() {
+        if f.names[i] == key { return f.values[i].clone() }
+    }
+    fallback.clone()
+}
+
+priv fn form_number(f: Fields, key: str, fallback: u64) -> u64 fails { artery.Invalid } {
+    if !f.names.contains(key) { return fallback }
+    let n = std.num.parse_u64(form_value(f, key)) catch { _ => fail artery.Invalid {} }
+    n
+}
+
+priv fn compat_id(raw: str) -> str fails { artery.Invalid } {
+    let id = std.text.ascii_lower_str(raw)
+    if (id.len() != 40 && id.len() != 64) || !std.enc.is_lower_hex(id) { fail artery.Invalid {} }
+    id
+}
+
+priv fn compat_target(root: str, value: str) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let key = compat_id(value)?
+    let catalog = artery.public_catalog(root)?
+    let .Some(id) = catalog.resolve(key) else { fail artery.Invalid {} }
+    id
+}
+
+priv fn compat_json(move text: str) -> http.Response {
+    http.Response { status: 200, headers: "", content_type: "application/json", body: .Text(move text) }
+}
+
+priv fn compat_request(server: admin.Server, req: http.Request, action: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { artery.Invalid, std.sys.IoError } {
+    if req.method() is .Get {
+        if !req.body_bytes().is_empty() { return http.Response.status(400) }
+        let f = fields(req.query())?
+        if action == "app/version" { return http.Response.text(200, "Artery 0.1.0-dev") }
+        if action == "app/webapiVersion" { return http.Response.text(200, "2.0") }
+        if action == "app/preferences" {
+            form_only(f, [])?
+            let prefs = "{\"dl_limit\":${artery.download_limit(server.root)?}"
+            append_upload_limit(server.root, "up_limit", mut prefs)
+            prefs.push("}")
+            return compat_json(move prefs)
+        }
+        if action == "transfer/info" {
+            form_only(f, [])?
+            return compat_json(transfer_state(server.root, artery.queue_uploads(server.root)?)?)
+        }
+        if action == "transfer/downloadLimit" {
+            return compat_json(std.json.encode(artery.download_limit(server.root)?))
+        }
+        if action == "transfer/uploadLimit" {
+            form_only(f, [])?
+            return http.Response.text(200, "${artery.upload_limit(server.root)?}")
+        }
+        if action == "torrents/downloadLimit" || action == "torrents/uploadLimit" {
+            return compat_json(torrent_limits(server.root, f, action == "torrents/downloadLimit")?)
+        }
+        if action == "torrents/info" { return compat_json(info_rows(server.root, f)?) }
+        if action == "torrents/tags" {
+            form_only(f, [])?
+            return compat_json(torrent_tags(server.root)?)
+        }
+        if action == "torrents/categories" {
+            form_only(f, [])?
+            return compat_json(torrent_categories(server.root)?)
+        }
+        if action == "sync/maindata" { return compat_json(main_data(server.root, f)?) }
+        if action == "sync/torrentPeers" { return compat_json(peer_data(server.root, f)?) }
+        if action == "torrents/pieceHashes" || action == "torrents/pieceStates" || action == "torrents/pieceAvailability" {
+            form_only(f, ["hash"])?
+            let id = compat_target(server.root, form_value(f, "hash"))?
+            if action == "torrents/pieceHashes" { return compat_json(piece_hashes(server.root, id)?) }
+            let kind = if action == "torrents/pieceStates" { artery.PieceReport.States } else { artery.PieceReport.Availability }
+            return compat_json(piece_values(server.root, id, kind)?)
+        }
+        if action == "torrents/trackers" {
+            form_only(f, ["hash"])?
+            return compat_json(compat_trackers(server.root, compat_target(server.root, form_value(f, "hash"))?)?)
+        }
+        if action == "torrents/files" {
+            form_only(f, ["hash", "indexes"])?
+            let id = compat_target(server.root, form_value(f, "hash"))?
+            let indexes: Option<str> = if f.names.contains("indexes") { .Some(form_value(f, "indexes")) } else { .None }
+            let files = torrent_files(server.root, id, indexes, true) catch {
+                FileIndexConflict {} => return http.Response.status(409),
+                _ => ?
+            }
+            return compat_json(move files)
+        }
+        if action == "torrents/properties" {
+            form_only(f, ["hash"])?
+            return compat_json(torrent_properties(server.root, compat_target(server.root, form_value(f, "hash"))?)?)
+        }
+        return http.Response.status(404)
+    }
+    if !server.control { return http.Response.status(403) }
+    if !req.query().is_empty() { return http.Response.status(400) }
+    let media = std.text.ascii_lower_str(req.header("Content-Type") ?? "")
+    if media != "application/x-www-form-urlencoded" && media != "application/x-www-form-urlencoded; charset=utf-8" {
+        return http.Response.status(415)
+    }
+    compat_write(server, action, fields(req.body_bytes())?)?
+}
+
+priv fn compatible(server: admin.Server, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(group) = req.param(0) else { return http.Response.status(404) }
+    let .Some(name) = req.param(1) else { return http.Response.status(404) }
+    let result = compat_request(server, req, "$group/$name") catch {
+        artery.Invalid {} => http.Response.status(400)
+        std.sys.IoError { kind: .NotFound, .. } => http.Response.status(404)
+        std.sys.IoError { .. } => http.Response.status(409)
+    }
+    result.with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-Artery-Compatibility", "partial")
+}

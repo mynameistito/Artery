@@ -1,0 +1,222 @@
+namespace desktop
+
+priv struct FrameFailure { stage: str }
+
+// Separate build entry for native host verification. The interactive desktop
+// does not capture frames. Never exercise this against a personal queue.
+priv fn save_frame(path: str, w: u32, h: u32, pixels: [u8]) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let output = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.close_quiet(move output)
+    let header = std.bytes.Bytes.new()
+    header.push_str("BM")
+    header.push_u32_le(54 + pixels.len().to_u32())
+    header.push_u32_le(0)
+    header.push_u32_le(54)
+    header.push_u32_le(40)
+    header.push_u32_le(w)
+    header.push_u32_le(std.u32.MAX - h + 1)
+    header.push_u16_le(1)
+    header.push_u16_le(32)
+    header.push_u32_le(0)
+    header.push_u32_le(pixels.len().to_u32())
+    for _ in 0..4u64 { header.push_u32_le(0) }
+    artery.store(output, 0, header)?
+    artery.store(output, 54, pixels)?
+}
+
+priv fn native_frame(mut sh: ui.Window, mut scene: ui.Scene<Msg>, s: State, path: str, width: u32, height: u32) -> str needs { ui.WindowHost, std.sys.Fs } fails { artery.Invalid, std.sys.IoError, FrameFailure } {
+    let frame = scene.step_host_text_with(s, mut sh, sh.host_text(), draw)
+    let _ = sh.present_offscreen(mut scene, frame, false)
+    let size = sh.pixel_size()
+    if size.w != width || size.h != height { fail FrameFailure { stage: "offscreen surface size" } }
+    let bytes = size.w.to_u64() * size.h.to_u64() * 4
+    let pixels = std.buf.filled<u8>(bytes, 0u8)
+    let raw: [u8] = std.buf.slice_u8_mut(mut pixels, 0, bytes)
+    if sh.read_pixels(mut raw) != bytes { fail FrameFailure { stage: "offscreen readback" } }
+    let varied = for i in 1..(bytes / 4) {
+        if raw[i * 4] != raw[0] { break true }
+    } else { false }
+    if !varied { fail FrameFailure { stage: "uniform offscreen frame" } }
+    if !path.is_empty() { save_frame(path, size.w, size.h, raw)? }
+    std.enc.hex_str(std.crypto.sha256(raw))
+}
+
+priv fn frame_event(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut cmds)
+    move cmds
+}
+
+priv fn check_preferences_frame(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut s: State, settings: str) needs { ui.WindowHost, std.sys.Fs } fails { artery.Invalid, std.sys.IoError, FrameFailure } {
+    let previous = s.queue.details.id.clone()
+    scene.input_with(mut s, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw, frame_event)
+    let prefs = ui.key("app").child("preferences")
+    let theme = prefs.child("appearance").child("theme")
+    if s.screen != .Preferences { fail FrameFailure { stage: "preferences shortcut" } }
+    let dark = native_frame(mut sh, mut scene, s, "", 1120, 780)?
+    if scene.focused() != theme.child("dark") { fail FrameFailure { stage: "preferences initial focus" } }
+    scene.input_with(mut s, .Key { key: .Tab }, draw, frame_event)
+    if scene.focused() != theme.child("light") { fail FrameFailure { stage: "theme tab order" } }
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    if !s.prefs.light { fail FrameFailure { stage: "theme keyboard activation" } }
+    let .Some(graph) = scene.rect_of(prefs.child("transfer-columns").child("graph")) else { fail FrameFailure { stage: "graph control layout" } }
+    scene.input_with(mut s, .Down { x: graph.x + 8.0, y: graph.y + 8.0 }, draw, frame_event)
+    scene.input_with(mut s, .Up { x: graph.x + 8.0, y: graph.y + 8.0 }, draw, frame_event)
+    if s.prefs.show_graph { fail FrameFailure { stage: "graph pointer activation" } }
+    let native = prefs.child("windows-tray")
+    let tray = native.child("tray")
+    let notify = native.child("notify")
+    s.native_options = true
+    scene.invalidate()
+    let _ = native_frame(mut sh, mut scene, s, "", 1120, 780)?
+    scene.input_with(mut s, .Focus { id: prefs.child("transfer-columns").child("completion") }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Tab }, draw, frame_event)
+    if scene.focused() != tray { fail FrameFailure { stage: "tray tab order" } }
+    scene.input_with(mut s, .Key { key: .Space }, draw, frame_event)
+    if !s.prefs.tray || s.prefs.native_notify { fail FrameFailure { stage: "tray keyboard activation" } }
+    let _ = native_frame(mut sh, mut scene, s, "", 1120, 780)?
+    scene.input_with(mut s, .Key { key: .Tab }, draw, frame_event)
+    if scene.focused() != notify { fail FrameFailure { stage: "notification tab order" } }
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    if !s.prefs.native_notify { fail FrameFailure { stage: "notification keyboard activation" } }
+    let light = native_frame(mut sh, mut scene, s, "", 1120, 780)?
+    if light == dark { fail FrameFailure { stage: "theme rendered no change" } }
+    save_preferences(settings, s.prefs)?
+    let reopened = State {}
+    restore_preferences(mut reopened, settings)
+    if reopened.prefs != s.prefs { fail FrameFailure { stage: "saved preferences reload" } }
+    scene.input_with(mut s, .Key { key: .Escape }, draw, frame_event)
+    if s.screen != .Transfers || s.queue.details.id != previous || s.queue.details.tab != .Network { fail FrameFailure { stage: "return to the peer view" } }
+    let _ = native_frame(mut sh, mut scene, s, "", 1120, 780)?
+    if scene.focused() != ui.key("app").child("details").child("tabs").child("network") { fail FrameFailure { stage: "restore explorer focus" } }
+}
+
+priv fn check_small_frame(mut s: State) needs { ui.WindowHost, std.sys.Fs } fails { artery.Invalid, std.sys.IoError, FrameFailure } {
+    let sh = ui.Window.open(760.0, 580.0, "Artery small frame", .Light, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { fail FrameFailure { stage: "open compact offscreen window" } }
+    defer sh.close()
+    let scene = ui.Scene.new<Msg>(760.0, 580.0)
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    if s.queue.details.files.len() > 0 && !s.queue.details.files[0].padding {
+        let .Some(rank) = scene.rect_of(rank_key(0)) else { fail FrameFailure { stage: "compact file priority control missing" } }
+        if rank.x < 0.0 || rank.y < 0.0 || rank.x + rank.w > 760.0 || rank.y + rank.h > 580.0 { fail FrameFailure { stage: "compact file priority control clipped" } }
+    }
+    let id = s.queue.jobs[s.queue.visible[0]].id.clone()
+    click_frame(mut scene, mut s, detail_tab_key(.Options), "compact options tab")?
+    if s.queue.details.tab != .Options { fail FrameFailure { stage: "compact options pointer" } }
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    let caps = ui.key("app").child("details").child("options").child("caps")
+    let fields = caps.child("fields")
+    click_frame(mut scene, mut s, fields.child("receive").child("down"), "compact download limit")?
+    scene.input_with(mut s, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, frame_event)
+    scene.input_with(mut s, .Commit { text: "65536" }, draw, frame_event)
+    if s.queue.details.down != .Some("65536") { fail FrameFailure { stage: "download edit" } }
+    scene.input_with(mut s, .Key { key: .Tab }, draw, frame_event)
+    if scene.focused() != fields.child("send").child("up") { fail FrameFailure { stage: "limit tab order" } }
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    click_frame(mut scene, mut s, caps.child("actions").child("reset"), "discard limit edits")?
+    if s.queue.details.down.is_some() || s.pending.is_some() { fail FrameFailure { stage: "discard submitted work" } }
+    scene.input_with(mut s, .Key { key: .Escape }, draw, frame_event)
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    if !s.queue.details.id.is_empty() || scene.rect_of(row_key(id)).is_none() { fail FrameFailure { stage: "compact transfer row or file shortcut" } }
+    let queue = ui.key("app").child("queue")
+    let remove = queue.child("footer").child("actions").child("remove")
+    let edit = queue.child("edit")
+    scene.input_with(mut s, .Focus { id: remove }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    if scene.focused() != edit.child("cancel") || !scene.focus_visible() { fail FrameFailure { stage: "visible removal cancel focus" } }
+    scene.input_with(mut s, .Key { key: .Tab }, draw, frame_event)
+    if scene.focused() != edit.child("confirm") { fail FrameFailure { stage: "removal confirmation tab order" } }
+    let .Some(confirm) = scene.rect_of(edit.child("confirm")) else { fail FrameFailure { stage: "compact removal control missing" } }
+    if confirm.x < 0.0 || confirm.y < 0.0 || confirm.x + confirm.w > 760.0 || confirm.y + confirm.h > 580.0 {
+        fail FrameFailure { stage: "compact removal control clipped" }
+    }
+    scene.input_with(mut s, .Key { key: .Escape }, draw, frame_event)
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    if scene.focused() != remove || s.pending.is_some() { fail FrameFailure { stage: "cancel removal and restore focus" } }
+}
+
+priv fn check_views(args: Vec<str>, settings: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError, Superseded, FrameFailure } {
+    let sh = ui.Window.open(1120.0, 780.0, "Artery frame check", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { fail FrameFailure { stage: "open offscreen window" } }
+    defer sh.close()
+    let scene = ui.Scene.new<Msg>(1120.0, 780.0)
+    let epoch = std.sync.Atomic.new<u64>(1)
+    let s = State { queue: QueueView { root: args[0].clone() } }
+    let open = Request { epoch: 1, kind: .Open, root: args[0].clone() }
+    apply_snapshot(mut s.queue, read_queue(open, epoch)?)
+    let id = args[1]
+    if find_job(s.queue, id).is_none() { fail artery.Invalid {} }
+    let capture = args.len() == 3
+    let overview = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "overview.bmp") } else { "" }, 1120, 780)?
+    scene.input_with(mut s, .Focus { id: row_key(id) }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    if s.queue.active != id { fail FrameFailure { stage: "transfer keyboard activation" } }
+    s.queue.details = open_details(s.queue.root, id)?
+    scene.invalidate()
+    let files = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "files.bmp") } else { "" }, 1120, 780)?
+    let tab = ui.key("app").child("details").child("tabs").child("network")
+    if scene.rect_of(tab).is_none() { fail FrameFailure { stage: "peer tab missing" } }
+    scene.input_with(mut s, .Focus { id: tab }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    if s.queue.details.tab != .Network { fail FrameFailure { stage: "peer tab keyboard activation" } }
+    let network = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "peers.bmp") } else { "" }, 1120, 780)?
+    if overview == files || overview == network || files == network { fail FrameFailure { stage: "transfer frames are identical" } }
+    let count = if s.queue.details.live is .Some(live) { live.peers.len() } else { 0 }
+    let sending = if s.queue.sending is .Some(sample) { sample.peers.len() } else { 0 }
+    check_preferences_frame(mut sh, mut scene, mut s, settings)?
+    check_inspection_views(mut sh, mut scene, mut s, network)?
+    s.queue.details.tab = .Options
+    scene.invalidate()
+    let options = native_frame(mut sh, mut scene, s, if capture { std.path.join(args[2], "options.bmp") } else { "" }, 1120, 780)?
+    if options == overview || options == files || options == network { fail FrameFailure { stage: "options frame did not change" } }
+    s.queue.details.tab = .Files
+    check_small_frame(mut s)?
+    std.sys.Stdio.write_out("Rendered four distinct 1120x780 frames. Participating peers $count. Incoming peers $sending\n")?
+    std.sys.Stdio.write_out("Checked keyboard and mouse settings, Windows tray toggles, preference reload and compact-window file layout.\n")?
+    std.sys.Stdio.write_out("Checked removal confirmation focus, the tracker tab, activity frames, navigation and history refresh.\n")?
+}
+
+priv fn run_frame_checks(args: Vec<str>) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { artery.Invalid, std.sys.IoError, Superseded, FrameFailure } {
+    if args.len() == 1 { check_accessibility_frames()?; return }
+    if args.len() == 4 && args[0] == "--tracker-list" { check_tracker_form(args[1], args[2], args[3])?; return }
+    if args.len() == 4 { check_external_magnet(args)?; return }
+    let dir = std.r#test.TempDir.with_prefix("artery-native-frames")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let settings = dir.join("settings")?
+    if !args.is_empty() { check_views(args, settings)?; return }
+    let root = dir.join("queue")?
+    let data = dir.join("example.bin")?
+    let meta = dir.join("example.torrent")?
+    std.sys.write_text(data, "Native frame fixture")?
+    artery.create(data, meta)?
+    artery.queue_init(root)?
+    let bytes = std.sys.Fs.read(meta)?
+    let tracked = std.bytes.Bytes.new()
+    let url = "https://example:secret@tracker.test/passkey/announce?token=private"
+    tracked.push_str("d8:announce${url.len()}:$url")
+    tracked.push_bytes(bytes[1..bytes.len()])
+    let id = artery.enqueue(root, artery.parse(tracked)?, "51401")?
+    write_inspection_fixture(root, id)?
+    let approval_path = dir.join("approval-list")?
+    let tracker_root = dir.join("tracker-jobs")?
+    artery.queue_init(tracker_root)?
+    std.sys.write_text(approval_path, "http://127.0.0.1:51570/announce\nudp://127.0.0.1:51571/announce\n")?
+    check_tracker_form(tracker_root, meta, approval_path)?
+    check_discovery_form(dir.join("dht-jobs")?, meta, .PersistentDht)?
+    check_discovery_form(dir.join("pex-jobs")?, meta, .Exchange)?
+    check_discovery_form(dir.join("local-jobs")?, meta, .Local)?
+    check_author_frame(root, data, dir.join("created.torrent")?)?
+    std.sys.Stdio.write_out("Checked tracker review, local, DHT and PEX admission, magnet input and cancellation, v2 creation, and opening the result in Inspector at 760x580.\n")?
+    check_views([move root, move id], settings)?
+}
+
+pub fn check_frames(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } {
+    if (args.len() == 1 && args[0] != "--accessibility") || args.len() > 4 || (args.len() == 4 && args[0] != "--magnet" && args[0] != "--dht-magnet" && args[0] != "--lookup-magnet" && args[0] != "--pex-magnet" && args[0] != "--tracker-list") { return 2 }
+    try { run_frame_checks(args)?; 0 } catch {
+        FrameFailure { stage } => { std.sys.Stdio.eprintln("Native frame check failed at $stage"); 3 }
+        artery.Invalid {} => { std.sys.Stdio.eprintln("Native frame or interaction check failed"); 3 }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln(kind.message()); 4 }
+        Superseded {} => 5
+    }
+}

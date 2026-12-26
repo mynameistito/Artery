@@ -1,0 +1,69 @@
+namespace artery
+
+priv const PEX_PREFIX: str = "pex="
+
+priv fn pex_bootstrap(value: str) -> Vec<std.sys.SocketAddr> fails { Invalid } {
+    let peers = endpoints(value)?
+    if peers.is_empty() { fail Invalid {} }
+    pex_validate(peers, udp_tracker_loopback(peers[0]))?
+    peers
+}
+
+priv fn queued_pex(value: str) -> Option<Vec<std.sys.SocketAddr>> fails { Invalid } {
+    if !value.starts_with(PEX_PREFIX) { return .None }
+    .Some(pex_bootstrap(value[PEX_PREFIX.len()..value.len()])?)
+}
+
+pub fn approved_pex(root: str, value: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let peers = pex_bootstrap(value)?
+    let filter = queue_filter(root)?
+    for peer in peers { if !allowed_dial(filter, peer) { fail Invalid {} } }
+    peers
+}
+
+pub fn enqueue_pex(root: str, t: Torrent, value: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if t.restricted { fail Invalid {} }
+    let _ = approved_pex(root, value)?
+    enqueue_on(root, t, "$PEX_PREFIX$value")?
+}
+
+// Long handshake and write waits must also respond to a queue stop.
+priv struct PexAttempt {
+    root: str
+    path: str
+    revision: u64
+}
+
+priv layer PexPeerPoll(attempt: PexAttempt): std.sys.Poll needs { std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let limit = timeout ?? PEX_IDLE
+        if limit <= 100000000 {
+            let stopped: Option<bool> = try interrupted(attempt.root, attempt.path, attempt.revision)
+            if stopped ?? true { fail std.sys.io(.TimedOut, "stopped peer exchange") }
+            return std.sys.Poll.wait(mut poller, mut events, timeout)?
+        }
+        let start = std.sys.Clock.now()
+        let elapsed: u64 = 0
+        loop {
+            let stopped: Option<bool> = try interrupted(attempt.root, attempt.path, attempt.revision)
+            if stopped ?? true { fail std.sys.io(.TimedOut, "stopped peer exchange") }
+            let slice = std.num.min(100000000, limit - elapsed)
+            let count = std.sys.Poll.wait(mut poller, mut events, .Some(slice))?
+            if count != 0 { return count }
+            let now = std.sys.Clock.now()
+            if now < start || now - start >= limit { return 0 }
+            elapsed = now - start
+        }
+    }
+    ..
+}
+
+priv fn queue_pex_workers(peers: Vec<std.sys.SocketAddr>, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, filter: IpFilter, id: [u8]) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let pool = std.sync.Mutex.new(PexPool { approved: peers.clone(), filter: IpFilter { ranges: filter.ranges.clone() } })
+    defer { let _ = std.sync.Mutex.into_inner(move pool) }
+    progress.with { mut state =>
+        for _ in 0..PEX_PEERS { state.pex_sources.push(std.sys.SocketAddr.localhost(0)) }
+    }
+    let _ = pex_download_lanes(pool, t, file, progress, 0, id)
+}

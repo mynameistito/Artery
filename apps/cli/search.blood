@@ -1,0 +1,179 @@
+namespace bt
+
+priv const SEARCH_USAGE: str = "bt search CONFIG --list | bt search CONFIG PROVIDER QUERY [--json] | bt search CONFIG --providers=NAME,NAME QUERY [--json]"
+priv const SEARCH_PROVIDER_PREFIX: str = "--providers="
+
+@derive(Copy)
+priv struct SearchRequestFailed {}
+
+@derive(Copy)
+priv struct SearchResponseInvalid {}
+
+@derive(std.Json)
+priv struct SearchReport {
+    provider: str
+    results: Vec<artery.SearchResult>
+}
+
+@derive(std.Json)
+priv struct SearchProviderStatus {
+    provider: str
+    status: str
+    candidates: u64
+}
+
+@derive(std.Json)
+priv struct MultiSearchReport {
+    providers: Vec<SearchProviderStatus>
+    results: Vec<artery.AttributedSearchResult>
+}
+
+priv struct SelectedSearch {
+    name: str
+    target: artery.SearchTarget
+}
+
+priv fn fetch_search(url: str) -> Vec<u8> needs { http.Client } fails { SearchRequestFailed } {
+    let request = http.ClientRequest.get(url)
+        .with_max_response_bytes(artery.SEARCH_BYTES)
+        .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 3000, idle_ms: 2000, total_ms: 10000 })
+    let identity = request.with_header("Accept-Encoding", "identity") catch { _ => fail SearchRequestFailed {} }
+    let reply = http.Client.execute(identity) catch { _ => fail SearchRequestFailed {} }
+    if reply.status != 200 || reply.body.len() > artery.SEARCH_BYTES || reply.headers.contains("Content-Range") {
+        fail SearchRequestFailed {}
+    }
+    for header in reply.headers.entries() {
+        if !std.text.eq_ignore_ascii_case(header.name, "Content-Encoding") { continue }
+        let encoding = std.text.from_utf8_slice(header.value) catch { std.Malformed { .. } => fail SearchRequestFailed {} }
+        if !std.text.eq_ignore_ascii_case(encoding.trim(), "identity") { fail SearchRequestFailed {} }
+    }
+    move reply.body
+}
+
+priv fn fetch_search_target(target: artery.SearchTarget) -> Vec<u8> needs { std.sys.Host } fails { SearchRequestFailed } {
+    if target.loopback {
+        provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            fetch_search(target.url)?
+        }
+    } else {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
+            fetch_search(target.url)?
+        }
+    }
+}
+
+priv fn search_provider(provider: artery.SearchProvider, query: str) -> SearchReport needs { std.sys.Host } fails { artery.Invalid, SearchRequestFailed, SearchResponseInvalid } {
+    let body = fetch_search_target(artery.search_target(provider, query)?)?
+    let results = artery.parse_search_results(body) catch { artery.Invalid {} => fail SearchResponseInvalid {} }
+    SearchReport { provider: provider.name.clone(), results: move results }
+}
+
+priv fn append_search_result(mut text: str, result: artery.SearchResult) {
+    text.push(result.title)
+    if result.size_bytes is .Some(size) { text.push(" ($size bytes)") }
+    if result.seeders is .Some(count) { text.push(" [$count seeders]") }
+    text.push("\n  ${result.magnet}\n")
+}
+
+priv fn search_text(report: SearchReport) -> str {
+    if report.results.is_empty() { return "No public magnet results from ${report.provider}\n" }
+    let text = ""
+    for result in report.results {
+        append_search_result(mut text, result)
+    }
+    text
+}
+
+priv fn select_search_targets(providers: Vec<artery.SearchProvider>, selection: str, query: str) -> Vec<SelectedSearch> fails { artery.Invalid } {
+    if selection.len() > artery.SEARCH_PROVIDER_LIMIT * 33 - 1 { fail artery.Invalid {} }
+    let names = selection.split(",")
+    if names.len() < 2 || names.len() > artery.SEARCH_PROVIDER_LIMIT { fail artery.Invalid {} }
+    let selected: Vec<SelectedSearch> = []
+    let seen: Vec<str> = []
+    for name in names {
+        if seen.contains(name) { fail artery.Invalid {} }
+        seen.push(name.clone())
+        for provider in providers {
+            if provider.name == name {
+                selected.push(SelectedSearch { name: name.clone(), target: artery.search_target(provider, query)? })
+                break
+            }
+        }
+        if selected.len() != seen.len() { fail artery.Invalid {} }
+    }
+    selected
+}
+
+priv fn multi_search_text(report: MultiSearchReport) -> str {
+    let text = ""
+    for provider in report.providers {
+        if provider.status == "ok" { text.push("${provider.provider}: ${provider.candidates} public magnet candidates\n") }
+        else { text.push("${provider.provider}: ${provider.status}\n") }
+    }
+    if report.results.is_empty() { text.push("No public magnet results\n") }
+    for hit in report.results {
+        text.push("[${std.text.join(hit.providers, ", ")}] ")
+        append_search_result(mut text, hit.result)
+    }
+    text
+}
+
+priv fn run_multi_search(args: Vec<str>) -> u8 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let providers = artery.load_search_config(args[1])?
+    let selection = args[2][SEARCH_PROVIDER_PREFIX.len()..args[2].len()].clone()
+    let selected = select_search_targets(providers, selection, args[3])?
+    let statuses: Vec<SearchProviderStatus> = []
+    let batches: Vec<artery.SearchBatch> = []
+    let exit_code: u8 = 0
+    for selection in selected {
+        let body = fetch_search_target(selection.target) catch {
+            SearchRequestFailed {} => {
+                statuses.push(SearchProviderStatus { provider: selection.name.clone(), status: "request failed", candidates: 0 })
+                exit_code = 7
+                continue
+            }
+        }
+        let batch = artery.parse_search_batch(selection.name, body) catch {
+            artery.Invalid {} => {
+                statuses.push(SearchProviderStatus { provider: selection.name.clone(), status: "invalid RSS", candidates: 0 })
+                exit_code = 7
+                continue
+            }
+        }
+        statuses.push(SearchProviderStatus { provider: selection.name.clone(), status: "ok", candidates: artery.search_batch_count(batch) })
+        batches.push(move batch)
+    }
+    let report = MultiSearchReport { providers: move statuses, results: artery.merge_search_batches(batches)? }
+    let output = if args.len() == 5 { "${std.json.encode(report)}\n" } else { multi_search_text(report) }
+    std.sys.Stdio.write_out(output)?
+    exit_code
+}
+
+priv fn run_search(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Usage, artery.Invalid, std.sys.IoError, SearchRequestFailed, SearchResponseInvalid } {
+    if args.len() == 3 && args[2] == "--list" {
+        let providers = artery.load_search_config(args[1])?
+        for provider in providers { std.sys.Stdio.write_out("${provider.name}\n")? }
+        return 0
+    }
+    if args.len() != 4 && !(args.len() == 5 && args[4] == "--json") { fail Usage {} }
+    if args[2].starts_with(SEARCH_PROVIDER_PREFIX) { return run_multi_search(args)? }
+    let providers = artery.load_search_config(args[1])?
+    for provider in providers {
+        if provider.name != args[2] { continue }
+        let report = search_provider(provider, args[3])?
+        let output = if args.len() == 5 { "${std.json.encode(report)}\n" } else { search_text(report) }
+        std.sys.Stdio.write_out(output)?
+        return 0
+    }
+    fail artery.Invalid {}
+}
+
+priv fn search_main(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    run_search(args) catch {
+        Usage {} => { std.sys.Stdio.eprintln(SEARCH_USAGE); 2 }
+        artery.Invalid {} => { std.sys.Stdio.eprintln("Invalid search configuration, provider or query"); 3 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Search could not read configuration or write results"); 4 }
+        SearchRequestFailed {} => { std.sys.Stdio.eprintln("Search request failed or returned an unsupported HTTP response"); 5 }
+        SearchResponseInvalid {} => { std.sys.Stdio.eprintln("Search provider returned invalid RSS"); 6 }
+    }
+}

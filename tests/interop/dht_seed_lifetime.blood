@@ -1,0 +1,141 @@
+namespace interop
+
+priv const LIFETIME_SECOND: u64 = 1000000000
+
+priv fn lifetime_wait(at: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < at { std.sys.Clock.sleep(std.time.millis(((at - now) / 1000000).to_i64() + 1)) }
+}
+
+priv fn lifetime_observe(t: artery.Torrent, node: std.sys.SocketAddr, peer: std.sys.SocketAddr, identity: str) -> bool needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    // Require a get_peers reply even when there is no seed to return.
+    let fd = std.sys.bind_udp(node.with_port(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let packet = std.bytes.Bytes.new()
+    packet.push_str("d1:ad2:id20:ArteryFixtureNode0009:info_hash20:")
+    packet.push_bytes(t.hash)
+    packet.push_str("e1:p64:")
+    packet.push_bytes(Vec.zeroed_u8(64))
+    packet.push_str("1:q9:get_peers2:roi1e1:t2:lt1:y1:qe")
+    if std.sys.Net.send_to(fd, node, packet)? != packet.len() { fail artery.Invalid {} }
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(LIFETIME_SECOND))? == 0 {
+        fail std.sys.io(.TimedOut, "DHT lifetime get_peers")
+    }
+    let out = std.bytes.Bytes.new()
+    let sender = std.sys.Net.recv_from(fd, mut out, 1025)?
+    if sender.addr != node || out.len() > packet.len() { fail artery.Invalid {} }
+    artery.validate(out)?
+    let tx = artery.string_field(out, "t")?
+    let kind = artery.string_field(out, "y")?
+    if !out.view_range(tx.start, tx.end).eq("lt") || !out.view_range(kind.start, kind.end).eq("r") { fail artery.Invalid {} }
+    let response = artery.required(out, "r")?
+    let body = out.view_range(response.start, response.end)
+    let id = artery.string_field(body, "id")?
+    let token = artery.string_field(body, "token")?
+    if std.enc.hex_str(body[id.start..id.end]) != identity || token.start == token.end { fail artery.Invalid {} }
+    let .Some(values) = artery.field(body, "values")? else { return false }
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("l6:")
+    expected.push_u32_be(0x7f000001)
+    expected.push_u16_be(peer.port())
+    expected.push_byte(101)
+    if !body[values.start..values.end].eq(expected) { fail artery.Invalid {} }
+    true
+}
+
+priv fn dht_seed_lifetime(bt: str, daemon: str, dir: str, check_expiry: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "jobs")
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let original: Vec<u8> = []
+    for i in 0..180003u64 { original.push((i % 251).to_u8()) }
+    std.sys.Fs.write(source, original)?
+    let _ = storage_command(bt, ["create-hybrid", source.clone(), meta.clone()])?
+    let t = artery.load(meta)?
+    let id = artery.identifier(t)
+    let node = route_endpoint(false)?
+    let peer = route_endpoint(false, true)?
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let _ = storage_command(bt, ["queue", root.clone(), "add-dht", meta.clone(), node.text()])?
+    std.sys.Fs.write(std.path.join(std.path.join(root, id), "payload"), original)?
+    let publisher_start: u64 = 0
+    let initial: u64 = 0
+    let first_identity: str = ""
+    let child = {
+        let first = storage_child(bt, ["dht-node", std.path.join(dir, "first.snapshot"), node.text()], std.path.join(dir, "first.log"))?
+        defer std.sys.IoChild.abort(move first)
+        first_identity = route_identity(node)?
+        publisher_start = std.sys.Clock.now()
+        let publisher = storage_child(daemon, ["queue", root.clone(), "1", peer.text(), "--dht-seeds", node.text()], std.path.join(dir, "publish.log"))?
+        errdefer std.sys.IoChild.abort(move publisher)
+        await_dht_seed(t, node, peer)?
+        initial = std.sys.Clock.now()
+        let ms = (initial - publisher_start) / 1000000
+        std.sys.Stdio.write_out("Initial announcement visible at ${ms} ms\n")?
+        move publisher
+    }
+    defer std.sys.IoChild.abort(move child)
+    let second = storage_child(bt, ["dht-node", std.path.join(dir, "second.snapshot"), node.text()], std.path.join(dir, "second.log"))?
+    defer std.sys.IoChild.abort(move second)
+    let identity = route_identity(node)?
+    if identity == first_identity || lifetime_observe(t, node, peer, identity)? { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("Replacement node has a new identity and no seed\n")?
+
+    lifetime_wait(publisher_start + 298 * LIFETIME_SECOND)
+    let lower = std.sys.Clock.now()
+    if lifetime_observe(t, node, peer, identity)? { fail artery.Invalid {} }
+    let refresh_deadline = initial + 10 * LIFETIME_SECOND + 300 * LIFETIME_SECOND
+    let upper: u64 = 0
+    let last_absent = lower
+    while std.sys.Clock.now() < refresh_deadline {
+        std.sys.Clock.sleep(std.time.millis(500))
+        let before = std.sys.Clock.now()
+        if lifetime_observe(t, node, peer, identity)? {
+            upper = std.sys.Clock.now()
+            break
+        }
+        last_absent = before
+    }
+    if upper < publisher_start + 300 * LIFETIME_SECOND || upper > refresh_deadline { fail artery.Invalid {} }
+    let earliest_ms = (last_absent - publisher_start) / 1000000
+    let latest_ms = (upper - publisher_start) / 1000000
+    std.sys.Stdio.write_out("Fresh announcement bracket: ${earliest_ms} to ${latest_ms} ms after publisher start\n")?
+
+    let copy = std.path.join(dir, "refreshed.bin")
+    let _ = storage_command(bt, ["dht-fetch", meta.clone(), copy.clone(), node.text()])?
+    source_matches(copy, source)?
+    let _ = storage_command(bt, ["recheck", meta.clone(), copy.clone()])?
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+    storage_phase(root, id, "paused")?
+    if !lifetime_observe(t, node, peer, identity)? { fail artery.Invalid {} }
+    private_deny_share(peer.port(), t.hash)?
+    let paused_copy = std.path.join(dir, "paused.bin")
+    stale_dht_seed_refuses(bt, meta, paused_copy, node)?
+    if !std.sys.Fs.read(paused_copy)?.is_empty() { fail artery.Invalid {} }
+    if std.sys.Clock.now() > upper + 30 * LIFETIME_SECOND { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("Refreshed payload matched byte for byte. Paused seed remained visible but refused transfer.\n")?
+
+    if !check_expiry {
+        private_stop(mut child, root)?
+        std.sys.Stdio.write_out("Refresh and pause checks complete. Expiry was not tested.\n")?
+        return
+    }
+    lifetime_wait(last_absent + 1798 * LIFETIME_SECOND)
+    let present = std.sys.Clock.now()
+    if !lifetime_observe(t, node, peer, identity)? { fail artery.Invalid {} }
+    if present >= last_absent + 1800 * LIFETIME_SECOND { fail artery.Invalid {} }
+    lifetime_wait(upper + 1801 * LIFETIME_SECOND)
+    if lifetime_observe(t, node, peer, identity)? { fail artery.Invalid {} }
+    let absent = std.sys.Clock.now()
+    if absent > upper + 1805 * LIFETIME_SECOND { fail artery.Invalid {} }
+    let present_ms = (present - upper) / 1000000
+    let absent_ms = (absent - last_absent) / 1000000
+    if artery.probe_dht(node)? != identity { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("Expiry bracket: ${present_ms} to ${absent_ms} ms after announcement. The same node answered get_peers and ping.\n")?
+    private_stop(mut child, root)?
+}

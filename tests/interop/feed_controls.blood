@@ -1,0 +1,158 @@
+namespace interop
+
+priv struct FeedControls {
+    priv bt: str
+    priv daemon: str
+    priv interop: str
+    priv source: str
+    priv meta: str
+    priv id: str
+}
+
+priv fn feed_control_expect(ok: bool, step: str) needs { std.sys.Stdio } fails { artery.Invalid } {
+    if !ok {
+        std.sys.Stdio.eprintln("Feed controls: $step")
+        fail artery.Invalid {}
+    }
+}
+
+priv fn feed_control_snapshot(root: str, relative: str, mut stamps: Vec<str>) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let dir = std.path.join(root, relative)
+    for entry in std.sys.Fs.list(dir)? {
+        let leaf = std.path.join(relative, entry.name)
+        if entry.kind == .Dir {
+            stamps.push("directory $leaf")
+            feed_control_snapshot(root, leaf, mut stamps)?
+        } else if entry.kind == .File {
+            let path = std.path.join(root, leaf)
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.close_quiet(move fd)
+            let modified = std.sys.Fs.stat_fd(fd)?.modified.ns
+            let digest = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(path)?))
+            stamps.push("$modified $digest $leaf")
+        } else { fail artery.Invalid {} }
+    }
+}
+
+priv fn feed_control_stamps(root: str) -> Vec<str> needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let stamps: Vec<str> = []
+    feed_control_snapshot(root, ".", mut stamps)?
+    stamps.sort()
+    stamps
+}
+
+priv fn feed_control_preview(trial: FeedControls, root: str, expected: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let before = feed_control_stamps(root)?
+    let actual = storage_command(trial.bt, ["feeds", root.clone(), "preview", "local"])?
+    feed_control_expect(actual.trim() == expected, "unexpected preview: $actual")?
+    feed_control_expect(feed_control_stamps(root)? == before, "preview changed queue files")?
+}
+
+priv fn feed_control_poll(trial: FeedControls, root: str, feeds: u64, added: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let report = storage_command(trial.bt, ["feeds", root.clone(), "poll"])?
+    feed_control_expect(report.trim() == "{\"feeds\":$feeds,\"added\":$added,\"existing\":0,\"refused\":0,\"retry\":0}", "unexpected poll: $report")?
+}
+
+priv fn feed_control_ready(log: str, expected: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 5000000000 {
+        let line: Option<str> = try std.sys.Fs.read_text(log)
+        if line is .Some(value) && value.trim() == expected { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, "feed fixture readiness")
+}
+
+priv fn feed_control_quiet(trial: FeedControls, dir: str, root: str, kind: str, port: u16) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let _ = storage_command(trial.bt, ["feeds", root.clone(), "pause", "local"])?
+    let log = std.path.join(dir, "quiet.log")
+    let child = storage_child(trial.interop, ["feed", trial.meta.clone(), "$port", "$kind-quiet"], log)?
+    defer std.sys.IoChild.abort(move child)
+    feed_control_ready(log, "Listening for unexpected $kind connections on $port")?
+    feed_control_preview(trial, root, "{\"paused\":true,\"enclosures\":[]}")?
+    feed_control_poll(trial, root, 0, 0)?
+    let before = feed_control_stamps(root)?
+    let cmd = std.sys.command(trial.bt)
+    cmd.args = ["--interface", "1", "127.0.0.1", "feeds", root.clone(), "preview", "local"]
+    std.sys.timeout(mut cmd, 5000000000)
+    let refused = std.sys.Process.run_status(cmd)?
+    feed_control_expect(refused.status is .Code { code: 2 } && refused.stdout.trim().is_empty() && refused.stderr.trim() == "Feed networking cannot use --interface", "unexpected interface refusal: ${refused.stderr}")?
+    feed_control_expect(feed_control_stamps(root)? == before, "interface refusal changed queue files")?
+    // A zero exit before this point cannot prove that all commands ran under observation.
+    feed_control_expect(child.wait_within(1000000)?.is_none(), "quiet listener exited during the refusal check")?
+    feed_control_expect(child.wait_within(11000000000)? is .Some(.Code { code: 0 }), "quiet listener observed a connection or timed out")?
+    let _ = storage_command(trial.bt, ["feeds", root.clone(), "resume", "local"])?
+}
+
+priv fn feed_control_receipt(trial: FeedControls, root: str, paused: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let report = storage_command(trial.bt, ["feeds", root.clone(), "list"])?
+    let entries = std.json.decode<Vec<artery.FeedState>>(report) catch { std.json.Bad { .. } => fail artery.Invalid {} }
+    let receipt = std.enc.hex_str(std.crypto.sha256("id:fixture-id-secret"))
+    feed_control_expect(entries.len() == 1 && entries[0].paused == paused && entries[0].receipts.len() == 1 && entries[0].receipts[0] == receipt, "receipt did not identify the eligible release")?
+}
+
+priv fn feed_control_active(trial: FeedControls, dir: str, root: str, kind: str, port: u16, trailing: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let log = std.path.join(dir, "active.log")
+    let child = storage_child(trial.interop, ["feed", trial.meta.clone(), "$port", "$kind-controls"], log)?
+    defer std.sys.IoChild.abort(move child)
+    feed_control_ready(log, "Listening for $kind polls on $port")?
+    feed_control_preview(trial, root, "{\"paused\":false,\"enclosures\":[0]}")?
+    feed_control_poll(trial, root, 1, 1)?
+    let _ = storage_command(trial.bt, ["feeds", root.clone(), "pause", "local"])?
+    feed_control_receipt(trial, root, true)?
+    let _ = storage_command(trial.bt, ["feeds", root.clone(), "resume", "local"])?
+    feed_control_receipt(trial, root, false)?
+    feed_control_poll(trial, root, 1, 0)?
+    feed_control_preview(trial, root, "{\"paused\":false,\"enclosures\":[]}")?
+    if trailing {
+        // Successful connect proves that the listener was still accepting attempts.
+        let extra = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        std.sys.Net.close_quiet(move extra)
+        feed_control_expect(child.wait_within(5000000000)? is .Some(.Code { code: 2 }), "trailing connection was not rejected")?
+    } else {
+        feed_control_expect(child.wait_within(5000000000)? is .Some(.Code { code: 0 }), "active listener rejected request order or saw extra traffic")?
+    }
+}
+
+priv fn feed_control_trial(trial: FeedControls, dir: str, kind: str, trailing: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "queue")
+    let port = storage_port()?
+    let peer = storage_port()?
+    feed_control_expect(port != peer, "feed and peer ephemeral ports overlap")?
+    let base = "http://127.0.0.1:$port"
+    let _ = storage_command(trial.bt, ["queue", root.clone(), "init"])?
+    let _ = storage_command(trial.bt, ["feeds", root.clone(), "add", "local", "$base/feed.$kind", "$peer", "release", "Releases", "fixture,$kind", "$base/payload.torrent", "--exclude-title", "preview"])?
+    if !trailing { feed_control_quiet(trial, dir, root, kind, port)? }
+    feed_control_active(trial, dir, root, kind, port, trailing)?
+    if trailing {
+        std.sys.Stdio.write_out("$kind fixture rejected an extra connection\n")?
+        return
+    }
+    let seed = storage_seed(trial.bt, trial.source, trial.meta, peer, std.path.join(dir, "seed.log"))?
+    defer std.sys.IoChild.abort(move seed)
+    let log = std.path.join(dir, "daemon.log")
+    let daemon = storage_child(trial.daemon, ["queue", root.clone()], log)?
+    defer std.sys.IoChild.abort(move daemon)
+    storage_phase(root, trial.id, "complete")?
+    private_stop(mut daemon, root)?
+    feed_control_expect(seed.wait_within(5000000000)? is .Some(.Code { code: 0 }), "seeder did not finish cleanly")?
+    source_matches(std.path.join(std.path.join(root, trial.id), "payload"), trial.source)?
+    feed_control_receipt(trial, root, false)?
+    std.sys.Stdio.write_out("$kind feed controls and transfer passed\n")?
+}
+
+priv fn feed_controls(bt: str, daemon: str, fixture: str, dir: str, trailing: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let data = std.bytes.Bytes.with_capacity(540013)
+    for i in 0..540013u64 { data.push_byte((i % 251).to_u8()) }
+    std.sys.Fs.write(source, std.bytes.Bytes.into_vec(move data))?
+    let _ = storage_command(bt, ["create", source.clone(), meta.clone()])?
+    let id = artery.identifier(artery.load(meta)?)
+    let trial = FeedControls { bt: bt.clone(), daemon: daemon.clone(), interop: fixture.clone(), source: move source, meta: move meta, id: move id }
+    feed_control_trial(trial, std.path.join(dir, "rss"), "rss", false)?
+    feed_control_trial(trial, std.path.join(dir, "atom"), "atom", false)?
+    if trailing { feed_control_trial(trial, std.path.join(dir, "trailing"), "rss", true)? }
+}

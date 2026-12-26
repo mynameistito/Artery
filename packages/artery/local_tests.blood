@@ -1,0 +1,83 @@
+namespace artery
+
+priv shareable service LocalDiscoveryProbe {
+    fn record()
+    fn count() -> u64
+}
+
+priv layer LocalDiscoveryProbe.Live(): LocalDiscoveryProbe {
+    let sends: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn record() { let _ = sends.fetch_add(1, .Relaxed) }
+    fn count() -> u64 { sends.load(.Relaxed) }
+}
+
+priv layer LocalDiscoveryNet: std.sys.Net needs { std.sys.Net, LocalDiscoveryProbe } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        assert family is .V6 && kind is .Datagram
+        std.os.from_raw(-1i32)
+    }
+    fn bind(_fd: std.os.Fd, address: std.sys.SocketAddr) fails { std.sys.IoError } {
+        assert address == std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0, scope_id: 3 }
+    }
+    fn send_to(_fd: std.os.Fd, address: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        assert address == std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr { hi: 0xff15000000000000, lo: 0xefc0988f }, port: 6771, scope_id: 3 }
+        let text = std.text.from_utf8_slice(bytes) catch { std.Malformed {} => fail std.sys.io_of(std.os.EINVAL, "test announcement") }
+        assert text.contains("Host: [ff15::efc0:988f]:6771\r\nPort: 51378\r\n")
+        LocalDiscoveryProbe.record()
+        bytes.len()
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
+    ..
+}
+
+test "local discovery matches multiple infohash headers and refuses private data" {
+    let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+    let text = local_message(t, 51378, false)?
+    assert announced_port(t, text, false)? == 51378
+    let multi = text.replace("Infohash:", "Infohash: 0000000000000000000000000000000000000000\r\nINFOHASH:")
+    assert announced_port(t, multi, false)? == 51378
+    for bad in [text.replace("Port:", "Port: 51500\r\nPort:"), text.replace("51378", "80"), text.replace("6771", "80"), text.replace("Infohash", "other"), text.replace("Port:", "\r\nPort:")] {
+        assert (try announced_port(t, bad, false)).is_err()
+    }
+    t.restricted = true
+    assert (try local_message(t, 51378, false)).is_err()
+    assert (try announced_port(t, text, false)).is_err()
+}
+
+test "local discovery derives TCP address from the UDP sender" {
+    provide { std.sys.Host } {
+        let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move b)
+        let dest = std.sys.SocketAddr.localhost(std.sys.Net.local_port(b)?)
+        let _ = std.sys.Net.send_to(a, dest, "bogus")?
+        let _ = std.sys.Net.send_to(a, dest, local_message(t, 51505, false)?)?
+        assert wait_local(b, t, std.sys.SocketAddr.localhost(6771))? == std.sys.SocketAddr.localhost(51505)
+    }
+}
+
+test "local discovery selects the scoped IPv6 group and budgets five-minute announcements" {
+    let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+    let address = std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 51378, scope_id: 3 }
+    let text = local_message(t, 51378, true)?
+    assert text.contains("Host: [ff15::efc0:988f]:6771\r\n")
+    assert announced_port(t, text, true)? == 51378
+    assert (try announced_port(t, text, false)).is_err()
+    provide { std.sys.Net.Live, LocalDiscoveryNet, LocalDiscoveryProbe.Live(), std.sys.Clock.Test } {
+        local_announce(t, address)?
+        let last: u64 = 0
+        std.sys.Clock.Test.advance(std.time.seconds(299))
+        local_refresh(t, address, mut last)?
+        assert LocalDiscoveryProbe.count() == 1
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        local_refresh(t, address, mut last)?
+        local_refresh(t, address, mut last)?
+        assert LocalDiscoveryProbe.count() == 2
+        std.sys.Clock.Test.advance(std.time.seconds(300))
+        t.restricted = true
+        let rejected: Option<()> = try local_refresh(t, address, mut last)
+        assert rejected.is_none() && LocalDiscoveryProbe.count() == 2
+    }
+}

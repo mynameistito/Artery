@@ -1,0 +1,95 @@
+namespace desktop
+
+@derive(Copy, Eq)
+priv enum IntakeKind { Torrent, Magnet }
+
+@derive(Copy, Eq)
+priv enum PeerSource { Direct, Exchange, Local, LoopbackDht, PersistentDht, Trackers }
+
+priv struct IntakeForm {
+    kind: IntakeKind = .Torrent
+    source: PeerSource = .Direct
+    path: str = ""
+    magnet: str = ""
+    peers: str = ""
+    bootstrap: str = ""
+    local_ip: str = ""
+    approval_path: str = ""
+    review: Option<artery.TrackerReview> = .None
+}
+
+priv struct CreateForm {
+    source: str = ""
+    output: str = ""
+    name: str = ""
+    tracker_path: str = ""
+    restricted: bool = false
+    format: artery.TorrentFormat = .Hybrid
+    verify: bool = true
+}
+
+priv const PREPARING: u64 = 0
+priv const DISCOVERING: u64 = 1
+priv const RESOLVING: u64 = 2
+priv const HASHING: u64 = 3
+priv const VERIFYING: u64 = 4
+priv const STAGING: u64 = 5
+priv const PUBLISHING: u64 = 6
+priv const CANCELLING: u64 = 7
+
+priv fn workflow_kind(kind: WorkKind) -> bool { kind == .Intake || kind == .Author }
+
+priv fn workflow_cancel(progress: std.sync.Atomic<u64>) {
+    loop {
+        let prior = progress.load(.Acquire)
+        if prior >= PUBLISHING { return }
+        let (_, changed) = progress.compare_exchange(prior, CANCELLING, .AcqRel, .Acquire)
+        if changed { return }
+    }
+}
+
+priv fn workflow_stage(progress: std.sync.Atomic<u64>, next: u64) fails { Superseded } {
+    let prior = progress.load(.Acquire)
+    if prior == CANCELLING { fail Superseded {} }
+    let (_, changed) = progress.compare_exchange(prior, next, .AcqRel, .Acquire)
+    if !changed { fail Superseded {} }
+}
+
+priv fn workflow_checkpoint(progress: std.sync.Atomic<u64>) fails { std.sys.IoError } {
+    if progress.load(.Acquire) == CANCELLING { fail std.sys.io_of(std.os.EINTR, "") }
+}
+
+priv fn workflow_status(phase: u64, creating: bool) -> str {
+    match phase {
+        DISCOVERING => "Querying the trusted loopback DHT node…"
+        RESOLVING => "Fetching and checking metadata from peers…"
+        HASHING => "Reading source files and hashing pieces…"
+        VERIFYING => "Reading the source again to verify every piece…"
+        STAGING => "Writing metainfo to a temporary file…"
+        PUBLISHING => if creating { "Publishing the new torrent…" } else { "Adding the transfer to the queue…" }
+        CANCELLING => "Cancelling…"
+        _ => if creating { "Checking source and output paths…" } else { "Checking queue and endpoints…" }
+    }
+}
+
+priv fn run_workflow(r: Request, progress: std.sync.Atomic<u64>) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } {
+    try {
+        if r.kind == .Intake && r.intake.source == .Trackers { return tracked_intake(r.root, r.intake, progress)? }
+        let note = if r.kind == .Intake { intake(r.root, r.intake, progress)? } else { author_torrent(r.author, progress)? }
+        .Workflow(move note)
+    } catch {
+        Superseded {} => .Cancelled
+        WorkflowError { message } => .Error(move message)
+        artery.Invalid {} => {
+            if progress.load(.Acquire) == CANCELLING { .Cancelled }
+            else { .Error(if r.kind == .Intake { "Could not add the transfer. Check the metadata, peers and existing jobs." } else { "The source is unsupported, changed during creation, or exceeds torrent limits." }) }
+        }
+        std.sys.IoError { kind, .. } => {
+            if progress.load(.Acquire) == CANCELLING { .Cancelled }
+            else { .Error(kind.message()) }
+        }
+        std.os.Errno { code } => .Error(std.sys.io_of(code, "").kind.message())
+    }
+}
+
+priv struct WorkflowError { message: str }

@@ -1,0 +1,226 @@
+namespace artery
+
+priv const DHT_PACKET: u64 = 1200
+
+@derive(Copy)
+priv enum DhtMethod { Ping, Find, Get, Announce }
+
+priv struct DhtContact {
+    priv address: std.sys.SocketAddr
+    priv id: Vec<u8> = []
+}
+
+priv struct DhtReply {
+    priv contact: DhtContact
+    priv nodes: Vec<DhtContact> = []
+    priv peers: Vec<std.sys.SocketAddr> = []
+    priv token: Vec<u8> = []
+}
+
+@derive(Copy)
+priv struct DhtFamilies {
+    priv v4: bool = false
+    priv v6: bool = false
+}
+
+priv struct DhtQuery {
+    priv method: DhtMethod
+    priv contact: DhtContact
+    priv tx: Vec<u8>
+    priv read_only: bool
+    priv target: Vec<u8> = []
+    priv token: Vec<u8> = []
+    priv port: u16 = 0
+    priv want: Option<DhtFamilies> = .None
+}
+
+priv fn dht_scope(address: std.sys.SocketAddr, own: std.sys.SocketAddr) -> bool {
+    address.is_v6() == own.is_v6() && udp_tracker_allowed(address)
+        && udp_tracker_loopback(address) == udp_tracker_loopback(own)
+}
+
+priv fn dht_identity(address: std.sys.SocketAddr, id: [u8]) -> bool {
+    id.len() == 20 && (udp_tracker_loopback(address) || (std.bytes.load_u32_be(id, 0) >> 11) == dht_prefix(address, id[19]))
+}
+
+priv fn dht_address_size(v6: bool) -> u64 { if v6 { 18 } else { 6 } }
+
+priv fn dht_write_ip(mut out: std.bytes.Bytes, address: std.sys.SocketAddr) {
+    match address {
+        .V4 { ip, .. } => out.push_bytes(ip.octets()),
+        .V6 { ip, .. } => {
+            out.push_u64_be(ip.hi)
+            out.push_u64_be(ip.lo)
+        }
+    }
+}
+
+priv fn dht_write_address(mut out: std.bytes.Bytes, address: std.sys.SocketAddr) {
+    dht_write_ip(mut out, address)
+    out.push_u16_be(address.port())
+}
+
+priv fn dht_read_address(data: [u8], v6: bool) -> std.sys.SocketAddr fails { Invalid } {
+    let width = dht_address_size(v6)
+    if data.len() != width { fail Invalid {} }
+    let port = std.bytes.load_u16_be(data, width - 2)
+    if v6 {
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(data, 0), lo: std.bytes.load_u64_be(data, 8) }, port)
+    } else {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(data, 0)), port)
+    }
+}
+
+priv fn dht_peer_value(data: [u8]) -> std.sys.SocketAddr fails { Invalid } {
+    dht_read_address(data, data.len() == 18)?
+}
+
+priv fn dht_write_blob(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u64(data.len())
+    out.push_byte(58)
+    out.push_bytes(data)
+}
+
+priv fn dht_pad_query(mut out: std.bytes.Bytes) {
+    // The loopback responder fits compact contacts into the request size.
+    out.push_str("1:p320:")
+    out.push_bytes(Vec.zeroed_u8(320))
+}
+
+priv fn dht_binary(data: [u8], key: str, min: u64, max: u64) -> Vec<u8> fails { Invalid } {
+    let s = string_field(data, key)?
+    let len = s.end - s.start
+    if len < min || len > max { fail Invalid {} }
+    let result: Vec<u8> = []
+    result.push_bytes(data[s.start..s.end])
+    result
+}
+
+priv fn dht_want(body: [u8]) -> Option<DhtFamilies> fails { Invalid } {
+    let .Some(list) = field(body, "want")? else { return .None }
+    if body[list.start] != 108 || list.end - list.start <= 2 { fail Invalid {} }
+    let want = DhtFamilies {}
+    let pos = list.start + 1
+    while pos < list.end - 1 {
+        let item = blob(body, mut pos)?
+        let flag = body[item.start..item.end]
+        if flag.eq(b"n4") { want.v4 = true }
+        if flag.eq(b"n6") { want.v6 = true }
+    }
+    .Some(want)
+}
+
+priv fn dht_decode_query(data: [u8], address: std.sys.SocketAddr) -> DhtQuery fails { Invalid } {
+    if data.len() > DHT_PACKET { fail Invalid {} }
+    validate(data)?
+    if !dht_binary(data, "y", 1, 1)?.view_of().eq("q") { fail Invalid {} }
+    let name = dht_binary(data, "q", 4, 13)?
+    let method: DhtMethod = match std.text.from_utf8_slice(name) ?? "" {
+        "ping" => .Ping,
+        "find_node" => .Find,
+        "get_peers" => .Get,
+        "announce_peer" => .Announce,
+        _ => fail Invalid {}
+    }
+    let span = required(data, "a")?
+    let body = data[span.start..span.end]
+    let id = dht_binary(body, "id", 20, 20)?
+    if !dht_identity(address, id) { fail Invalid {} }
+    let ro = if field(data, "ro")?.is_some() { natural(data, "ro")? } else { 0 }
+    if ro > 1 { fail Invalid {} }
+    let query = DhtQuery { method, contact: DhtContact { address, id: move id }, tx: dht_binary(data, "t", 1, 16)?, read_only: ro == 1 }
+    if method is .Find | .Get { query.want = dht_want(body)? }
+    if method is .Find { query.target = dht_binary(body, "target", 20, 20)? }
+    if method is .Get | .Announce { query.target = dht_binary(body, "info_hash", 20, 20)? }
+    if method is .Announce {
+        let implied = if field(body, "implied_port")?.is_some() { natural(body, "implied_port")? } else { 0 }
+        if implied > 1 { fail Invalid {} }
+        let port = if implied == 1 { address.port().to_u64() } else { natural(body, "port")? }
+        if port < 1024 || port > 65535 { fail Invalid {} }
+        query.port = port.to_u16()
+        query.token = dht_binary(body, "token", 16, 16)?
+    }
+    query
+}
+
+priv fn dht_encode_query(method: DhtMethod, own: DhtContact, target: [u8], tx: [u8], read_only: bool, port: u16, token: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("d1:ad2:id20:")
+    out.push_bytes(own.id)
+    if method is .Find {
+        out.push_str("6:target20:")
+        out.push_bytes(target)
+    }
+    if method is .Get | .Announce {
+        out.push_str("9:info_hash20:")
+        out.push_bytes(target)
+    }
+    if method is .Announce {
+        out.push_str("4:porti")
+        out.push_u64(port.to_u64())
+        out.push_str("e5:token")
+        dht_write_blob(mut out, token)
+    }
+    out.push_byte(101)
+    if (method is .Find | .Get) && udp_tracker_loopback(own.address) {
+        dht_pad_query(mut out)
+    }
+    out.push_str(match method {
+        .Ping => "1:q4:ping",
+        .Find => "1:q9:find_node",
+        .Get => "1:q9:get_peers",
+        .Announce => "1:q13:announce_peer"
+    })
+    if read_only { out.push_str("2:roi1e") }
+    out.push_str("1:t")
+    dht_write_blob(mut out, tx)
+    out.push_str("1:y1:qe")
+    out
+}
+
+priv fn dht_decode_reply(data: [u8], expected: DhtContact, sender: std.sys.SocketAddr, tx: [u8], method: DhtMethod) -> DhtReply fails { Invalid } {
+    if sender != expected.address || data.len() > DHT_PACKET { fail Invalid {} }
+    validate(data)?
+    if !dht_binary(data, "y", 1, 1)?.view_of().eq("r") || !dht_binary(data, "t", 1, 16)?.view_of().eq(tx) { fail Invalid {} }
+    let span = required(data, "r")?
+    let body = data[span.start..span.end]
+    let id = dht_binary(body, "id", 20, 20)?
+    if !dht_identity(sender, id) || (!expected.id.is_empty() && !expected.id.view_of().eq(id)) { fail Invalid {} }
+    let reply = DhtReply { contact: DhtContact { address: sender, id: move id } }
+    if !(method is .Find | .Get) { return reply }
+    let v6 = sender.is_v6()
+    let key = if v6 { "nodes6" } else { "nodes" }
+    let stride = 20 + dht_address_size(v6)
+    if field(body, key)?.is_some() {
+        let nodes = string_field(body, key)?
+        let size = nodes.end - nodes.start
+        if size % stride != 0 || size > 32 * stride { fail Invalid {} }
+        for i in 0..(size / stride) {
+            let pos = nodes.start + i * stride
+            let address = dht_read_address(body[pos + 20..pos + stride], v6)?
+            let node = body[pos..pos + 20]
+            if !dht_scope(address, sender) || !dht_identity(address, node) { continue }
+            let identity: Vec<u8> = []
+            identity.push_bytes(node)
+            reply.nodes.push(DhtContact { address, id: move identity })
+        }
+    }
+    if method is .Find {
+        if field(body, key)?.is_none() { fail Invalid {} }
+        return reply
+    }
+    if field(body, "token")?.is_some() { reply.token = dht_binary(body, "token", 1, 64)? }
+    if field(body, "values")? is .Some(values) {
+        if body[values.start] != 108 { fail Invalid {} }
+        let pos = values.start + 1
+        let count: u64 = 0
+        while pos < values.end - 1 {
+            count += 1
+            if count > 32 { fail Invalid {} }
+            let entry = blob(body, mut pos)?
+            let address = dht_peer_value(body[entry.start..entry.end])?
+            if dht_scope(address, sender) && !reply.peers.contains(address) && reply.peers.len() < 8 { reply.peers.push(address) }
+        }
+    }
+    reply
+}

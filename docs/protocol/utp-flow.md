@@ -1,0 +1,61 @@
+# uTP flow control
+
+Artery uses the existing [BEP 29](https://github.com/bittorrent/bittorrent.org/blob/7b7b41f46d57ff1d1cb1e24ed6e9bacfbf958c06/beps/bep_0029.rst) version 1 packets on the selected UDP endpoint. Receive credit covers unread and reordered bytes within the same 64 KiB budget. The receiver advertises freed space when draining a low window and responds to data with its current window and cumulative ACK.
+
+When a write has no usable receive credit, Artery starts a timer using the current retransmission timeout. It sends one byte of pending data if nothing is outstanding, or retries the oldest blocked packet with its existing sequence number and payload. The one-byte probe enters the ordinary send queue and consumes one sequence number. A rejected probe leaves the receive sequence unchanged. Retries back off up to four seconds, within the existing ten-second write deadline and the queue's cancellation checks. Valid window updates resume normal sends within the available credit and congestion window.
+
+Blood 0.0.22 exposes `EMSGSIZE` from UDP `send_to`. A synchronous size rejection of new data lowers the session's payload ceiling and retries before assigning the sequence number. Retransmissions retain the original stream bytes, as required by BEP 29. The bounds are 1,500 bytes per incoming datagram, 1,226 bytes per outgoing datagram, and 32 queued packets.
+
+## IPv4 path-size discovery
+
+Native Linux and Windows IPv4 transfer sessions begin with a 1,024-byte stream payload ceiling. With an empty send queue, enough application data, and sufficient window credit, the sender makes one attempt to send a 1,226-byte UDP datagram with fragmentation disabled. The probe starts its extension chain with type 1 (SACK), a four-byte mask, and a link to the skippable type 255 padding extension. This ordering lets the tested libutp implementations accept the first extension. BEP 29 specifies sending SACK only after a gap in the receive sequence. When there is no gap, Artery's probe retains the type 1 header for compatibility and puts four zero bytes in the mask. It acknowledges no additional sequence numbers. A probe with a gap carries the current SACK mask. Ordinary packets include SACK only when the mask is nonzero.
+
+The full UDP datagram counts against congestion credit, and its 1,024 stream bytes count against receive credit. Linux uses `IP_MTU_DISCOVER` with `IP_PMTUDISC_PROBE`, and Windows uses `IP_DONTFRAGMENT`. Blood must identify the socket as native before either option is used. The caller grants exclusive use of the socket, including its options. If restoring the saved option fails, the session stops without sending a RESET or retrying. A shared listener stops serving on that socket. A caller of `utp_seed` or `utp_seed_filtered` that receives an I/O error with path `restore uTP socket` must close the borrowed socket without further use.
+
+A valid ACK of a confirmed DF send raises the session ceiling to 1,200 stream bytes. A synchronous rejection sends the original stream bytes immediately without padding. A missing ACK uses the ordinary retransmission timer to send those same bytes under the original sequence. Once fallback starts, an ACK cannot raise the ceiling. An unsupported socket option leaves the session at its base ceiling. IPv6, other platforms, and the dedicated outgoing uTP magnet path use ordinary uTP without path probes. The discovery has one candidate per session.
+
+After promotion, a timeout or size rejection when retrying a packet above 1,024 stream bytes lowers the ceiling for new data. The retry uses the same sequence and complete payload with temporary IPv4 fragmentation enabled when available. This preserves stream order even if the receiver already buffered the packet. The existing deadline still applies. Paths that discard fragments or cannot carry base datagrams can stall the write. [Recovery boundary](../adr/0069-utp-path-recovery.md)
+
+When the advertised window is smaller than the oldest outstanding packet, the first timed persist attempt uses the ordinary retry path. If the next persist timer fires with the same sequence still outstanding, an oversized packet uses fragmentation recovery. Reopening the window resets this persist history.
+
+## Loopback verification
+
+Run `interop utp-flow BT NEW_DIRECTORY` with absolute paths. The relay tests a zero window, a lost persist probe and a 31-byte reopening. It then forwards the padded path probe on v1 and hybrid and checks that subsequent datagrams use the larger ceiling. For v2 it drops the padded probe, checks the smaller retransmission's bytes and sequence, and checks that the sender stays at base size. The fixture uses separate downloader and seeder processes, compares their files and runs `bt recheck` for each 700,013-byte transfer.
+
+With `ARTERY_UTP_PATH_SHRINK=1` on native Linux or Windows, the v1 relay drops the first larger packet after promotion and withholds gap ACKs until the timer retry arrives. It verifies that retries of outstanding oversized sequences preserve their bytes and that newly assigned sequences stay at base size. This simulates packet loss after promotion.
+
+Set `ARTERY_UTP_PATH_SHRINK=persist` for a v1-only run that advertises 31 bytes of credit after dropping the first oversized packet. The relay also drops its first byte-identical retry. It requires the next retry to carry the same sequence and complete payload, then passes the receiver's actual window only after an ACK covers the recovered sequence. The relay gives recovery and reopening eight seconds from the initial drop. The fixture still compares the completed image and runs `bt recheck`.
+
+These wire assertions verify recovery while the relay advertises reduced credit. Both sender timers can emit the same two retries within the fixture's deadline. Timing and the absence of fresh DATA during that interval cannot establish which timer ran, since either congestion or receive credit can limit fresh sends.
+
+### Native Linux MTU reduction
+
+Prepare absolute paths to the Linux `bt` and `interop` binaries and a new output directory under a disposable workspace. From an unprivileged account, start a private namespace with `unshare --user --map-root-user --mount --pid --fork --kill-child --mount-proc --net bash`. Inside that shell, verify that both `$$` and the first field in `/proc/self/stat` are 1 by reading the latter with the Bash builtin `read`. Confirm that `ip -o link show` lists only `lo` and that both IPv4 and IPv6 main routing tables are empty. Stop if any guard fails. Bring up only loopback at MTU 65,536.
+
+Start a loopback packet capture with `tcpdump -i lo -n -s 0 -U -w /absolute/scratch/shrink.pcap ip`. In the same private namespace, start a second capture using `tcpdump -i lo -n -l -c 1 'ip and udp[4:2] > 1052 and udp[4:2] <= 1228 and udp[8] = 1'`. This selects oversized DATA while excluding the padded probe. Once both captures are listening, run the v1-only fixture under `strace`.
+
+```sh
+ARTERY_UTP_PATH_SHRINK=only strace -f -tt -e trace=setsockopt,sendto,sendmsg -o /absolute/scratch/shrink.trace \
+  /absolute/bin/interop utp-flow /absolute/bin/bt /absolute/scratch/shrink-output
+```
+
+As soon as the second capture observes the first oversized DATA packet, run `ip link set dev lo mtu 1140` inside that namespace. The capture and MTU command can run as one prestarted background shell job joined by `&&`. Check the trace for `IP_MTU_DISCOVER` changing to `IP_PMTUDISC_DONT` around the oversized retry and then restoring the saved value. Check the capture for IPv4 fragments with `tcpdump -nr /absolute/scratch/shrink.pcap 'ip[6:2] & 0x3fff != 0'`. Require fragments for the retry, a successful v1 fixture byte comparison and `bt recheck`. If the MTU change misses the retry, repeat with a fresh namespace and output directory. Exit the private shell to tear down the namespace.
+
+On 26 December 2026 an isolated Debian 13 x86-64 guest at `095e0b9` started
+with MTU 65,536. A capture of a 1,220-byte DATA datagram triggered the
+change to 1,140. The sender set `IP_MTU_DISCOVER` to 0, retried 1,220 bytes
+on that socket and restored 1. The capture showed two IPv4 fragments on the
+sender-to-relay hop with one IP identifier, offsets 0 and 1,120, and total
+lengths 1,140 and 128. The relay observed the original sequence and payload.
+The copy matched all 700,013 bytes and passed `bt recheck`. The separate
+reduced-credit trial also passed. Both files had SHA-256
+`aeda56c56a88cd07cd599ca313d65bcb7bb156302107970b844a3a8aa5ccec81`.
+The test covers a path that delivers IPv4 fragments.
+
+### Initially small MTU
+
+In a disposable Linux network namespace with only loopback, lower the loopback MTU to 1,140 and set `ARTERY_UTP_REDUCED_MTU=1` for the fixture. This makes the 1,226-byte UDP candidate exceed the interface MTU after IPv4 and UDP headers. The relay checks that there is no padded datagram or promotion and verifies all three files.
+
+Blood 0.0.22 built both Artery fixture executables on Windows x64 build 26300 and Ubuntu 26.04.1 x86-64 under WSL2, kernel 6.18.58.1. Independent Artery processes passed all three formats on Windows and on Linux at loopback MTU 65,536 and 1,140. An isolated Linux socket check at MTU 1,140 returned `EMSGSIZE` for the DF candidate and delivered the 1,044-byte base datagram.
+
+On the same WSL2 release, Artery seeded a 700,013-byte v1 torrent to Transmission 4.1.1 (56442e2929) and qBittorrent 5.1.4 in separate loopback-only namespaces. A local UDP tracker advertised the relay on a second loopback address. Each client ran twice with a separate disposable profile. In the forwarded case, the relay observed an ACK covering the padded sequence before any fallback, followed by larger unpadded packets. In the dropped case, it observed the original sequence and stream bytes in the base-size retransmission and no promotion. All four payloads matched SHA-256 `aeda56c56a88cd07cd599ca313d65bcb7bb156302107970b844a3a8aa5ccec81` and passed `bt recheck`. The controller stopped the processes after checking the completed images, so these runs cover delivery and path decisions.

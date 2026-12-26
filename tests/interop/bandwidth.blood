@@ -1,0 +1,176 @@
+namespace interop
+
+priv fn ceiling_block(fd: std.os.Fd, expected: [u8], at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    choking_request(fd, at)?
+    let frame = choking_frame(fd)?
+    let reply = frame.view_of()
+    if reply.len() != 4105 || reply[0] != 7 || std.bytes.load_u32_be(reply, 1) != 0 ||
+        std.bytes.load_u32_be(reply, 5).to_u64() != at || !reply[9..4105].eq(expected[at..at + 4096]) { fail artery.Invalid {} }
+}
+
+priv fn live_upload_ceiling(bt: str, daemon: str, dir: str, key: str, key_path: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let root = std.path.join(dir, "active-rate")
+    let source = std.path.join(dir, "active.bin")
+    let meta = std.path.join(dir, "active.torrent")
+    let data = Vec.zeroed_u8(200704)
+    for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    artery.queue_init(root)?
+    let (port, api) = {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        (std.sys.Net.local_port(listener)?, storage_port()?)
+    }
+    let id = artery.enqueue(root, t, "$port")?
+    std.sys.Fs.write(std.path.join(std.path.join(root, id), "payload"), data)?
+    let worker = storage_child(daemon, ["queue", root.clone(), "1", "$port", "--adaptive-choking",
+        "--api", "$api", key_path.clone(), "--compat", "--control"], std.path.join(dir, "active-rate.log"))?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(api)?
+    storage_phase(root, id, "complete")?
+    {
+        let fd = stalled_peer_socket(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        choking_hello(fd, t.hash, 7)?
+        std.sys.Net.send(fd, [0, 0, 0, 1, 2])?
+        if !choking_frame(fd)?.view_of().eq([1]) { fail artery.Invalid {} }
+        ceiling_block(fd, data, 0)?
+        let _ = compat_exchange(api, key, "setUploadLimit", "limit=32768", 200, "transfer")?
+        std.sys.Clock.sleep(std.time.millis(550))
+        let start = std.sys.Clock.now()
+        for i in 1..17u64 { ceiling_block(fd, data, i * 4096)? }
+        let elapsed = (std.sys.Clock.now() - start) / 1000000
+        if elapsed < 1950 { fail artery.Invalid {} }
+        let saved = storage_command(bt, ["queue", root.clone(), "upload-limit"])?
+        let cleared = storage_command(bt, ["--queue", root.clone(), "--json", "config", "upload-limit", "0"])?
+        if saved.trim() != "32768" || cleared.trim() != "{\"uploadLimit\":0}" ||
+            compat_exchange(api, key, "uploadLimit", "", 200, "transfer")? != "0" { fail artery.Invalid {} }
+        std.sys.Clock.sleep(std.time.millis(550))
+        let resumed = std.sys.Clock.now()
+        for i in 17..49u64 { ceiling_block(fd, data, i * 4096)? }
+        let uncapped = (std.sys.Clock.now() - resumed) / 1000000
+        // With the old cap, even a full 32 KiB bucket needs three seconds to deliver 128 KiB.
+        if uncapped >= 2750 { fail artery.Invalid {} }
+        std.sys.Stdio.write_out("Live WebUI cap paced 65536 bytes in ${elapsed}ms. After CLI clear, the same peer got 131072 bytes in ${uncapped}ms.\n")?
+    }
+    private_stop(mut worker, root)?
+    if artery.uploaded(root, id)? != data.len() { fail artery.Invalid {} }
+}
+
+priv fn minute_text(minute: u64) -> str {
+    let hours = minute / 60
+    let mins = minute % 60
+    let hh = if hours < 10 { "0$hours" } else { "$hours" }
+    let mm = if mins < 10 { "0$mins" } else { "$mins" }
+    "$hh:$mm"
+}
+
+priv fn wait_wall(target: i64) needs { std.sys.Clock } {
+    while std.time.wall_ns() < target { std.sys.Clock.sleep(std.time.millis(25)) }
+}
+
+priv fn verified_upload_bytes(dir: str, image: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sum: u64 = 0
+    for name in ["one", "two", "three", "four"] {
+        let path = std.path.join(dir, name)
+        if !std.sys.Fs.exists(path)? { continue }
+        let actual = std.sys.Fs.read(path)?
+        // The receivers can extend their images before they write verified pieces.
+        for piece in 0..((image.len() - 1) / 262144 + 1) {
+            let start = piece * 262144
+            let end = std.num.min(image.len(), start + 262144)
+            if end <= actual.len() && actual.view_range(start, end).eq(image[start..end]) { sum += end - start }
+        }
+    }
+    sum
+}
+
+priv fn bandwidth_images(dir: str, image: [u8]) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    for name in ["one", "two", "three", "four"] {
+        let path = std.path.join(dir, name)
+        if !std.sys.Fs.read(path)?.view_of().eq(image) { fail artery.Invalid {} }
+    }
+}
+
+priv fn bandwidth_clients(bt: str, meta: str, dir: str, port: u16, root: str, id: str, boundary: i64, image: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let one = share_get(bt, meta, dir, port, "one")?
+    defer std.sys.IoChild.abort(move one)
+    let two = share_get(bt, meta, dir, port, "two")?
+    defer std.sys.IoChild.abort(move two)
+    let three = share_get(bt, meta, dir, port, "three")?
+    defer std.sys.IoChild.abort(move three)
+    let four = share_get(bt, meta, dir, port, "four")?
+    defer std.sys.IoChild.abort(move four)
+    wait_wall(boundary - 1000000000)
+    let before = artery.status(root, id)?
+    let sent_before = verified_upload_bytes(dir, image)?
+    std.sys.Stdio.write_out("Before UTC boundary: ${before.bytes} verified download bytes and $sent_before verified upload bytes.\n")?
+    if before.phase != "downloading" || before.bytes < 262144 || before.bytes > 655360 || sent_before > 655360 { fail artery.Invalid {} }
+    wait_wall(boundary + 5000000000)
+    let after = artery.status(root, id)?
+    let sent_after = verified_upload_bytes(dir, image)?
+    std.sys.Stdio.write_out("After UTC boundary: ${after.bytes} verified download bytes and $sent_after verified upload bytes.\n")?
+    if after.phase != "downloading" || after.bytes < before.bytes + 786432 || after.bytes > before.bytes + 1572864 { fail artery.Invalid {} }
+    if sent_after < sent_before + 1048576 || sent_after > 3407872 { fail artery.Invalid {} }
+    if !(one.wait_within(24000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    if !(two.wait_within(24000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    if !(three.wait_within(24000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    if !(four.wait_within(24000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let elapsed = (std.time.wall_ns() - boundary) / 1000000
+    if elapsed < 14000 || elapsed > 24000 { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("All four uploads completed ${elapsed}ms after the boundary.\n")?
+    bandwidth_images(dir, image)?
+}
+
+priv fn bandwidth_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source")
+    let share = std.path.join(dir, "share")
+    let source_meta = std.path.join(dir, "source.torrent")
+    let share_meta = std.path.join(dir, "share.torrent")
+    let root = std.path.join(dir, "queue")
+    let data = Vec.zeroed_u8(2097171)
+    for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, source_meta)?
+    data[0] = 251
+    std.sys.Fs.write(share, data)?
+    artery.create(share, share_meta)?
+    artery.queue_init(root)?
+    let seed_port = storage_port()?
+    let seed = storage_seed(bt, source, source_meta, seed_port, std.path.join(dir, "external-seed.log"))?
+    defer std.sys.IoChild.abort(move seed)
+    let port = storage_port()?
+    let download = artery.enqueue(root, artery.load(source_meta)?, "$seed_port")?
+    let upload = artery.enqueue(root, artery.load(share_meta)?, "$port")?
+    artery.control(root, upload, "pause")?
+    let _ = storage_command(bt, ["queue", root.clone(), "adopt", upload.clone(), share.clone()])?
+    artery.control(root, upload, "resume")?
+    let _ = storage_command(bt, ["queue", root.clone(), "limit", "131072"])?
+    let _ = storage_command(bt, ["queue", root.clone(), "job-limit", download.clone(), "262144", "0"])?
+    let _ = storage_command(bt, ["queue", root.clone(), "job-limit", upload.clone(), "0", "524288"])?
+    let minute_ns: i64 = 60000000000
+    let next_minute = (std.time.wall_ns() + 13000000000) / minute_ns + 1
+    let boundary = next_minute * minute_ns
+    let start = minute_text((next_minute % 1440).to_u64())
+    let end = minute_text(((next_minute + 2) % 1440).to_u64())
+    let _ = storage_command(bt, ["queue", root.clone(), "schedule", "daily", start, end, "1048576", "1048576"])?
+    wait_wall(boundary - 10000000000)
+    let service = storage_child(daemon, ["queue", root.clone(), "2", "$port", "4000", "65536"], std.path.join(dir, "daemon.log"))?
+    defer std.sys.IoChild.abort(move service)
+    storage_phase(root, upload, "complete")?
+    storage_phase(root, download, "downloading")?
+    bandwidth_clients(bt, share_meta, dir, port, root, download, boundary, data)?
+    storage_phase(root, download, "complete")?
+    let path = std.path.join(std.path.join(root, download), "payload")
+    if !std.sys.Fs.read(path)?.view_of().eq(std.sys.Fs.read(source)?) { fail artery.Invalid {} }
+    let blocked = share_get(bt, share_meta, dir, port, "ratio-blocked")?
+    defer std.sys.IoChild.abort(move blocked)
+    if !(blocked.wait_within(5000000000)? is .Some(.Code { code: 3 })) { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["queue", root.clone(), "stop"])?
+    if !(service.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    if artery.uploaded(root, upload)? != 4 * data.len() { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("Verified one queue download and four independent uploads of ${data.len()} bytes each, with persistent ratio enforcement.\n")?
+}

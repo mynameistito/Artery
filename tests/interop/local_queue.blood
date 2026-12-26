@@ -1,0 +1,102 @@
+namespace interop
+
+priv fn local_group_gone(path: str, group: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, artery.Invalid } {
+    for _ in 0..200u64 {
+        if !std.text.ascii_lower_str(private_read_text(path)?).contains(group) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, "discovery membership release")
+}
+
+priv fn local_address(v6: bool, port: u16) -> std.sys.SocketAddr fails { artery.Invalid } {
+    artery.endpoint(if v6 { "[::1%1]:$port" } else { "127.0.0.1:$port" })?
+}
+
+priv fn filtered_discovery(daemon: str, root: str, t: artery.Torrent, second: str, membership: str, group: str, v6: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let id = artery.identifier(t)
+    let deny = std.path.join(root, "deny.txt")
+    std.sys.write_text(deny, if v6 { "::1/128\n" } else { "127.0.0.1/32\n" })?
+    artery.import_queue_filter(root, deny)?
+    let runner = storage_child(daemon, ["queue", root.clone(), "1"], std.path.join(root, "blocked.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    storage_phase(root, id, "discovering")?
+    storage_phase(root, second, "discovering")?
+    group_ready(membership, group)?
+    let trap = std.sys.Net.listen(if v6 { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.localhost(0) }, std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move trap)
+    artery.local_announce(t, local_address(v6, std.sys.Net.local_port(trap)?)?)?
+    std.sys.Clock.sleep(std.time.millis(400))
+    require_quiet(trap)?
+    if artery.status(root, id)?.phase != "discovering" { fail artery.Invalid {} }
+    artery.control(root, id, "pause")?
+    storage_phase(root, id, "paused")?
+    group_ready(membership, group)?
+    artery.control(root, second, "pause")?
+    storage_phase(root, second, "paused")?
+    local_group_gone(membership, group)?
+    private_stop(mut runner, root)?
+    require_quiet(trap)?
+    artery.clear_queue_filter(root)?
+}
+
+priv fn local_queue_trial(bt: str, daemon: str, dir: str, family: str, interface: str, membership: str, group: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    check_isolation()?
+    let v6 = family == "6"
+    let root = std.path.join(dir, "queue-$family")
+    let source = std.path.join(dir, "payload.bin")
+    let meta = std.path.join(dir, "hybrid.torrent")
+    let t = artery.load(meta)?
+    let id = artery.identifier(t)
+    let other = std.path.join(dir, "other-$family.bin")
+    let v2 = std.path.join(dir, "other-$family.torrent")
+    std.sys.write_text(other, "second local transfer on IPv$family")?
+    artery.create_v2(other, v2, false)?
+    let second = artery.identifier(artery.load(v2)?)
+    artery.queue_init(root)?
+    let first = storage_command(bt, ["--queue", root.clone(), "--json", "add-local", meta.clone(), interface.clone()])?
+    let last = storage_command(bt, ["queue", root.clone(), "add-local", v2.clone(), interface.clone()])?
+    if first.trim() != "{\"id\":\"$id\",\"accepted\":true}" || last.trim() != second { fail artery.Invalid {} }
+    if artery.configured_peers(root, id)? != "local=$interface" { fail artery.Invalid {} }
+    filtered_discovery(daemon, root, t, second, membership, group, v6)?
+    // A restored discovery route cannot bypass an outbound interface restriction.
+    artery.control(root, id, "resume")?
+    {
+        let bound = if v6 { "::1" } else { "127.0.0.1" }
+        let runner = storage_child(daemon, ["--interface", "1", bound, "queue", root.clone()], std.path.join(root, "bound.log"))?
+        defer std.sys.IoChild.abort(move runner)
+        storage_phase(root, id, "retrying")?
+        if std.text.ascii_lower_str(private_read_text(membership)?).contains(group) { fail artery.Invalid {} }
+        private_stop(mut runner, root)?
+    }
+    artery.control(root, id, "resume")?
+    artery.control(root, second, "resume")?
+    {
+        let runner = storage_child(daemon, ["queue", root.clone(), "1"], std.path.join(root, "one-slot.log"))?
+        defer std.sys.IoChild.abort(move runner)
+        storage_phase(root, id, "discovering")?
+        storage_phase(root, second, "discovering")?
+        group_ready(membership, group)?
+        // The first job has no seed. The second transfer must still be able to use the only slot.
+        let target = local_address(v6, sharing_port(v6)?)?
+        let _ = storage_command(bt, ["local-seed", v2.clone(), other.clone(), target.text()])?
+        storage_phase(root, second, "complete")?
+        source_matches(std.path.join(std.path.join(root, second), "payload"), other)?
+        if artery.status(root, id)?.phase != "discovering" { fail artery.Invalid {} }
+        group_ready(membership, group)?
+        private_stop(mut runner, root)?
+    }
+    local_group_gone(membership, group)?
+    // The foreground queue runner must subscribe again from the saved route after restart.
+    let runner = storage_child(bt, ["queue", root.clone(), "run"], std.path.join(root, "restart.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    group_ready(membership, group)?
+    let target = local_address(v6, sharing_port(v6)?)?
+    let _ = storage_command(bt, ["local-seed", meta.clone(), source.clone(), target.text()])?
+    storage_phase(root, id, "complete")?
+    local_group_gone(membership, group)?
+    private_stop(mut runner, root)?
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    source_matches(payload, source)?
+    let _ = storage_command(bt, ["recheck", meta, payload])?
+    std.sys.Stdio.write_out("IPv$family queue blocked a filtered notice, shared one membership between two jobs, completed v2 first and recovered ${t.length} hybrid bytes after restart.\n")?
+}

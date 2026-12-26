@@ -1,0 +1,144 @@
+namespace bt
+
+priv fn operator_daemon(root: str, action: str, options: CommandOptions, binding: Option<artery.NetworkBinding>) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, artery.LocalMembership, artery.CompletionPlatform } fails { CommandError, artery.Invalid, std.sys.IoError } {
+    if action == "supervise" { return supervise_queue(root, binding)? }
+    if action == "start" {
+        let slots = options.slots ?? 1
+        {
+            let (lease, lifetime) = acquire_daemon_queue(root) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => fail CommandError { code: 5, message: "Queue is already locked by a runner or an offline operation" },
+                _ => ?
+            }
+            defer artery.release_queue(move lease)
+            defer close_foreground_lifetime(move lifetime)
+            if !options.json { std.sys.Stdio.write_out("Running queue in the foreground with $slots download slots.\n")? }
+            provide { artery.SeedAddress.Socket, trackerclient.Client(5000) } { artery.run_locked(lease, slots, artery.Sharing {})? }
+        }
+        print_result(options.json, "Queue stopped.", "{\"running\":false}")?
+        return 0
+    }
+    if action == "health" {
+        let active = artery.running(root)?
+        let label = if active { "Queue runner is active." } else { "Queue runner is offline." }
+        print_result(options.json, label, "{\"running\":$active}")?
+        return if active { 0 } else { 5 }
+    }
+    let windows = std.os.target() is .Windows
+    let target: Option<WindowsStop> = if windows { request_windows_stop(root, 30000000000, options.wait)? } else { .None }
+    let requested = if windows { target.is_some() } else { request_runner_stop(root)? }
+    if !requested {
+        print_result(options.json, "Queue runner is already offline.", "{\"running\":false,\"stopRequested\":false}")?
+        return 0
+    }
+    if options.wait {
+        let since = std.sys.Clock.now()
+        loop {
+            let elapsed = std.sys.Clock.now() - since
+            let remaining = 30000000000 - std.num.min(30000000000, elapsed)
+            let active = if target is .Some(stop) {
+                windows_stop_running(root, stop, remaining)?
+            } else { artery.running(root)? }
+            if !active { break }
+            if std.sys.Clock.now() - since >= 30000000000 {
+                fail CommandError { code: 5, message: "Shutdown requested. Queue runner still holds the lock after 30 seconds" }
+            }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        print_result(options.json, "Queue stopped.", "{\"running\":false,\"stopRequested\":true}")?
+    } else {
+        print_result(options.json, "Queue shutdown requested.", "{\"stopRequested\":true}")?
+    }
+    0
+}
+
+priv fn request_runner_stop(root: str) -> bool needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    if !artery.running(root)? { return false }
+    request_stop(root)?
+    true
+}
+
+priv fn request_stop(root: str) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    write_stop_marker(std.path.join(root, "stop"), false)?
+}
+
+priv fn write_stop_marker(marker: str, durable: bool) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(marker, .CreateNew) catch {
+        std.sys.IoError { kind: .Exists, .. } => {
+            let stat = std.sys.Fs.lstat(marker) catch {
+                std.sys.IoError { kind: .NotFound, .. } => return,
+                _ => ?
+            }
+            if !(stat.kind is .File) || stat.nlink != 1 || stat.len != 0 { fail artery.Invalid {} }
+            return
+        }
+        _ => ?
+    }
+    if durable {
+        std.sys.Fs.sync(fd, .Stable) catch {
+            error => { std.sys.close_quiet(move fd); fail error }
+        }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn unit_path(path: str) -> bool {
+    if !local_queue_path(path, false) { return false }
+    for byte in std.bytes.of_str(path) {
+        // systemd interprets percent specifiers, variable expansion and escapes even without a shell.
+        if std.text.is_ascii_alnum(byte) || byte == '/' || byte == '_' || byte == '-' || byte == '.' || byte == ' ' { continue }
+        return false
+    }
+    true
+}
+
+priv fn systemd_unit(executable: str, root: str, binding: Option<artery.NetworkBinding> = .None) -> str fails { CommandError } {
+    if !unit_path(executable) || !unit_path(root) {
+        fail input_error("Provide absolute Linux paths for the executable and queue. Use only letters, digits, spaces, underscores, periods, hyphens and slashes")
+    }
+    let prefix = if binding is .Some(route) { " --interface ${route.interface_index()} ${route.local_ip()}" } else { "" }
+    let unit = "[Unit]\nDescription=Artery queue\nStartLimitIntervalSec=60s\nStartLimitBurst=3\n\n"
+    let service = "[Service]\nType=exec\nUMask=0077\nRestart=on-failure\nRestartSec=5s\nRestartPreventExitStatus=2 3 5\n"
+    "${unit}${service}ExecStart=\"$executable\"$prefix --queue \"$root\" daemon start\n\n[Install]\nWantedBy=default.target\n"
+}
+
+priv fn task_sid(sid: str) -> bool {
+    if sid.len() > 184 || !sid.starts_with("S-1-") { return false }
+    let parts = sid.split("-")
+    if parts.len() < 4 || parts.len() > 18 { return false }
+    for i in 2..parts.len() {
+        let value: Option<u64> = try std.num.parse_u64(parts[i])
+        let .Some(n) = value else { return false }
+        if parts[i] != "$n" || n > (if i == 2 { 281474976710655u64 } else { 4294967295u64 }) { return false }
+    }
+    true
+}
+
+priv fn task_path(path: str) -> str fails { CommandError } {
+    if !local_queue_path(path, true) || path.contains("%") || path.contains("$$(") {
+        fail input_error("Use an absolute local Windows path without variable or task argument substitutions")
+    }
+    for c in path.chars() {
+        if c == 65534 || c == 65535 { fail input_error("Path contains a character unsupported by Task Scheduler XML") }
+    }
+    path.replace("&", "&amp;")
+}
+
+priv fn windows_task(executable: str, root: str, sid: str, binding: Option<artery.NetworkBinding> = .None) -> str fails { CommandError } {
+    if !task_sid(sid) { fail input_error("Supply the interactive user's Windows SID, such as S-1-5-21-1-2-3-1001") }
+    let exe_units = std.utf16.utf8_to_utf16(executable).len()
+    if exe_units > 260 || !std.text.ascii_lower_str(executable).ends_with(".exe") {
+        fail input_error("Supply a Windows .exe path within Task Scheduler's 260-character limit")
+    }
+    let command = task_path(executable)?
+    let queue = task_path(root)?
+    let prefix = if binding is .Some(route) { "--interface ${route.interface_index()} ${route.local_ip()} " } else { "" }
+    let arg_units = prefix.len() + "--queue \"\" daemon supervise".len() + std.utf16.utf8_to_utf16(root).len()
+    // Include the quoted program, separator and terminating UTF-16 NUL.
+    if exe_units + arg_units + 4 > 32767 { fail input_error("Queue command exceeds the Windows command line limit") }
+    let header = "<?xml version=\"1.0\"?>\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
+    let trigger = "  <Triggers><LogonTrigger><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><UserId>$sid</UserId></LogonTrigger></Triggers>\n"
+    let principal = "  <Principals><Principal id=\"Owner\"><UserId>$sid</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\n"
+    let settings = "  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>\n"
+    let action = "  <Actions Context=\"Owner\"><Exec><Command>$command</Command><Arguments>${prefix}--queue &quot;$queue&quot; daemon supervise</Arguments></Exec></Actions>\n"
+    "$header$trigger$principal$settings$action</Task>\n"
+}

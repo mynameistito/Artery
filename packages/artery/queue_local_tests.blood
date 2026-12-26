@@ -1,0 +1,142 @@
+namespace artery
+
+test "local notice preserves the exact wire identifier and port" (seed: u64, mut tape: std.Tape) {
+    let wire = std.enc.hex_str(std.crypto.sha1(tape.bytes(64)))
+    let port = (1024 + seed % 64512).to_u16()
+    let ipv6 = seed % 2 == 0
+    let value = "BT-SEARCH * HTTP/1.1\r\nHost: ${local_host(ipv6)}\r\nPort: $port\r\nInfohash: $wire\r\n\r\n\r\n"
+    let parsed = local_notice(value, ipv6)?
+    assert parsed.port == port && parsed.hashes == [wire.clone()]
+    assert (try local_notice(value, !ipv6)).is_err()
+    assert (try local_notice(value.replace("Port:", "Port: 40000\r\nPort:"), ipv6)).is_err()
+    assert (try local_notice(value.replace("Infohash:", "Infohash: a\r\nInfohash:"), ipv6)).is_err()
+    let raw = tape.bytes(1401)
+    if (try std.text.from_utf8_slice(raw)) is .Ok(text) {
+        let notice: Option<LocalNotice> = try local_notice(text, ipv6)
+        if notice is .Some(message) {
+            assert message.port >= 1024 && !message.hashes.is_empty()
+            for hash in message.hashes { assert hash.len() == 40 && std.enc.is_lower_hex(hash) }
+        }
+    }
+}
+
+priv fn local_test_job(id: str) -> Job {
+    Job { id: id.clone(), peers: "local=127.0.0.1", action: "resume", revision: 2 }
+}
+
+test "queued local discovery requires one explicit canonical interface and public TCP" {
+    for value in ["", "localhost", "127.0.0.2", "127.0.0.1:6771", "0.0.0.0", "10.0.0.1,10.0.0.2", "8.8.8.8",
+                  "::1", "fe80::1%0", "fe80::1%lo", "[::1%1]", "ff15::efc0:988f%1", "::ffff:127.0.0.1%1", "dht=51413"] {
+        let invalid: Option<Option<std.sys.SocketAddr>> = try queued_local("local=$value")
+        assert invalid.is_none()
+    }
+    assert queued_local("127.0.0.1:51413")?.is_none()
+    assert queued_local("local=10.0.0.1")? == .Some(endpoint("10.0.0.1:6771")?)
+    assert queued_local("local=fe80::1%3")? == .Some(endpoint("[fe80::1%3]:6771")?)
+    let job = local_test_job("aabbccddeeff00112233445566778899aabbccdd")
+    check_job_transport(job, "tcp")?
+    assert (try check_job_transport(job, "utp")).is_err()
+    job.private_tracker = .Some("http://127.0.0.1:51413/t")
+    assert (try check_job_transport(job, "tcp")).is_err()
+}
+
+test "queued local discovery wakes matching revisions and shares one receiver" {
+    let s = scheduler(1)
+    let a = local_test_job("aabbccddeeff00112233445566778899aabbccdd")
+    let b = local_test_job("0000000000000000000000000000000000000000ffffffffffffffffffffffff")
+    let wire = b.id[0..40].clone()
+    let interface = local_interface("127.0.0.1")?
+    let peer = std.sys.SocketAddr.localhost(52001)
+    assert request_local(mut s.local_peers, a, interface, 0) is .Waiting
+    assert request_local(mut s.local_peers, b, interface, 0) is .Waiting
+    assert s.local_peers.groups.len() == 1 && s.local_peers.groups[0].users == 2
+    assert request_local(mut s.local_peers, local_test_job(wire), interface, 0) is .Unavailable
+    assert local_pending(s.local_peers, a) && local_pending(s.local_peers, b)
+    let msg = local_notice("BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 52000\r\nInfohash: ${a.id}\r\nInfohash: $wire\r\nInfohash: $wire\r\n\r\n\r\n", false)?
+    assert msg.hashes.len() == 2
+    let blocked = parse_filter("127.0.0.1/32")?
+    receive_local(mut s, interface, peer, msg, blocked, 40)
+    receive_local(mut s, interface, std.sys.SocketAddr.localhost_v6(52002), msg, IpFilter.disabled(), 41)
+    assert s.dispatch.ready.is_empty()
+    for _ in 0..2u64 { receive_local(mut s, interface, peer, msg, IpFilter.disabled(), 44) }
+    assert s.dispatch.ready.len() == 2 && !local_pending(s.local_peers, b)
+    assert claim_ready(mut s) == .Some(a.id.clone())
+    let .Found(found) = request_local(mut s.local_peers, a, interface, 50) else { fail Invalid {} }
+    assert found == [std.sys.SocketAddr.localhost(52000)]
+    release_job(mut s, a.id)
+    assert claim_ready(mut s) == .Some(b.id.clone())
+    b.revision += 1
+    assert request_local(mut s.local_peers, b, interface, 51) is .Waiting
+    assert local_pending(s.local_peers, b)
+    receive_local(mut s, interface, peer, msg, IpFilter.disabled(), 100)
+    release_job(mut s, b.id)
+    assert claim_ready(mut s) == .Some(b.id.clone())
+    assert request_local(mut s.local_peers, b, interface, 100 + LOCAL_NOTICE_LIFETIME) is .Waiting
+    forget_local(mut s.local_peers, b.id)
+    assert s.local_peers.groups.is_empty() && s.local_peers.interests.is_empty()
+}
+
+test "queued local discovery bounds referral sets and isolates interface failures" {
+    let s = scheduler(2)
+    let a = local_test_job("aabbccddeeff00112233445566778899aabbccdd")
+    let b = local_test_job("0000000000000000000000000000000000000000")
+    let loopback = local_interface("127.0.0.1")?
+    let other = local_interface("10.9.8.1")?
+    assert request_local(mut s.local_peers, a, loopback, 0) is .Waiting
+    assert request_local(mut s.local_peers, b, other, 0) is .Waiting
+    assert next_local_group(s.local_peers, true, .None).is_none()
+    assert next_local_group(s.local_peers, false, .None) == .Some(loopback)
+    assert next_local_group(s.local_peers, false, .Some(loopback)) == .Some(other)
+    assert next_local_group(s.local_peers, false, .Some(other)) == .Some(loopback)
+    let msg = LocalNotice { hashes: [a.id.clone(), b.id.clone()], port: 52000 }
+    for i in 0..20u64 {
+        msg.port = (52000 + i).to_u16()
+        receive_local(mut s, loopback, loopback, msg, IpFilter.disabled(), i)
+    }
+    assert local_pending(s.local_peers, b)
+    failed_local_group(mut s, other)
+    assert request_local(mut s.local_peers, b, other, 60) is .Unavailable
+    let .Found(peers) = request_local(mut s.local_peers, a, loopback, 60) else { fail Invalid {} }
+    assert peers.len() == 8 && peers[7].port() == 52007
+    assert s.local_peers.groups.is_empty()
+}
+
+test "queued local discovery releases the slot across pause restart recheck and removal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("queue-local")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = tmp.join("source")?
+        let meta = tmp.join("hybrid")?
+        let root = tmp.join("jobs")?
+        queue_init(root)?
+        std.sys.write_text(source, "verified")?
+        create_v2(source, meta, true)?
+        let t = load(meta)?
+        t.restricted = true
+        let denied: Option<str> = try enqueue_local(root, t, "127.0.0.1")
+        assert denied.is_none()
+        t.restricted = false
+        let id = enqueue_local(root, t, "::1%1")?
+        assert configured_peers(root, id)? == "local=::1%1"
+        let switched: Option<()> = try set_queue_transport(root, id, "utp")
+        assert switched.is_none() && queue_transport(root, id)? == "tcp"
+        // A single tick schedules interest only. It never joins a multicast group.
+        queue_tick(root)?
+        assert status(root, id)?.phase == "discovering"
+        queue_tick(root)?
+        assert status(root, id)?.phase == "discovering"
+        control(root, id, "pause")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "paused"
+        control(root, id, "recheck")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "incomplete"
+        std.sys.write_text(std.path.join(folder(root, id)?, "payload"), "verified")?
+        control(root, id, "resume")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "complete"
+        control(root, id, "remove")?
+        queue_tick(root)?
+        assert enqueue(root, t, "51413")? == id && configured_peers(root, id)? == "51413"
+    }
+}

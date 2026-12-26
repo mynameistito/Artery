@@ -1,0 +1,200 @@
+namespace interop
+
+// 513 zero-filled 16 KiB pieces. These fixture nodes describe the first
+// piece, the first 512 pieces, the padded tail, and the complete file.
+priv const PARTIAL_NODE: str = "4fe7b59af6de3b665b67788cc2f99892ab827efae3a467342b3bb4e3bc8e5bfe"
+priv const PARTIAL_HEAD: str = "513cdcbb60a04b9c56bcc9c9706c400947158e174bbebf2005535c5cde387d95"
+priv const PARTIAL_TAIL: str = "d728565a0dda5a64b8fdaf36ec910eba8d77751024c514e6701d48b0b026352d"
+priv const PARTIAL_ROOT: str = "d3ba470669303d621b3205a9bf7bcf9a9bb7d0a6cc56ffe14a0293a63e2956c2"
+
+priv fn partial_hex(value: str) -> Vec<u8> fails { artery.Invalid } {
+    std.enc.hex_decode_vec(value) catch { std.Malformed { .. } => fail artery.Invalid {} }
+}
+
+priv fn partial_packet(fd: std.os.Fd, id: u8, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let packet = std.bytes.Bytes.new()
+    packet.push_u32_be((1 + body.len()).to_u32())
+    packet.push_byte(id)
+    packet.push_bytes(body)
+    std.sys.Net.send(fd, packet)?
+}
+
+priv fn partial_frame(fd: std.os.Fd, limit: u64) -> std.bytes.Bytes needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let header = endgame_read(fd, 4, start)?
+    let size = std.bytes.load_u32_be(header, 0).to_u64()
+    if size == 0 || size > limit { fail artery.Invalid {} }
+    endgame_read(fd, size, start)?
+}
+
+priv fn partial_request(fd: std.os.Fd, index: u32, count: u32) -> std.bytes.Bytes needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let expected = std.bytes.Bytes.new()
+    expected.push_byte(21)
+    expected.push_bytes(partial_hex(PARTIAL_ROOT)?)
+    expected.push_u32_be(0)
+    expected.push_u32_be(index)
+    expected.push_u32_be(count)
+    expected.push_u32_be(9)
+    let request = partial_frame(fd, 49)?
+    if !request.view_of().eq(expected) { fail artery.Invalid {} }
+    let response = std.bytes.Bytes.new()
+    response.push_bytes(request.view_range(1, 49))
+    response
+}
+
+priv fn partial_tail(fd: std.os.Fd, node: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let tail = partial_request(fd, 512, 2)?
+    tail.push_bytes(node)
+    let padding = std.bytes.Bytes.zeroed(64)
+    for _ in 0..9u64 {
+        tail.push_bytes(padding.view_range(0, 32))
+        let parent = std.crypto.sha256(padding)
+        padding.copy_from_slice(0, parent, 0, 32)
+        padding.copy_from_slice(32, parent, 0, 32)
+    }
+    tail.push_bytes(partial_hex(PARTIAL_HEAD)?)
+    partial_packet(fd, 22, tail)?
+}
+
+priv fn partial_peer(listener: std.os.Fd, info: [u8], metadata: bool, mode: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = mixed_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let hello = endgame_read(fd, 68, std.sys.Clock.now())?
+    if !hello.view_range(28, 48).eq(std.crypto.sha256(info)[0..20]) { fail artery.Invalid {} }
+    let response = std.bytes.Bytes.new()
+    response.push_bytes(hello.view_range(0, 20))
+    response.push_bytes([0, 0, 0, 0, 0, if metadata { 16 } else { 0 }, 0, 0])
+    response.push_bytes(hello.view_range(28, 48))
+    response.push_str("-ARTEST-PartialProof")
+    std.sys.Net.send(fd, response)?
+    let node = partial_hex(PARTIAL_NODE)?
+    if metadata {
+        if !partial_frame(fd, 128)?.view_range(0, 2).eq([20, 0]) { fail artery.Invalid {} }
+        let greeting = std.bytes.Bytes.new()
+        greeting.push_byte(0)
+        greeting.push_str("d1:md11:ut_metadatai1ee13:metadata_sizei${info.len()}ee")
+        partial_packet(fd, 20, greeting)?
+        if !partial_frame(fd, 128)?.view_of().eq(b"\x14\x01d8:msg_typei0e5:piecei0ee") { fail artery.Invalid {} }
+        let block = std.bytes.Bytes.new()
+        block.push_byte(1)
+        block.push_str("d8:msg_typei1e5:piecei0e10:total_sizei${info.len()}ee")
+        block.push_bytes(info)
+        partial_packet(fd, 20, block)?
+        let reject = partial_request(fd, 0, 512)?
+        let noise = std.bytes.Bytes.zeroed(40 * 4)
+        if mode == "noisy" { std.sys.Net.send(fd, noise)? }
+        partial_packet(fd, 23, reject)?
+        if mode == "noisy" {
+            let _ = partial_request(fd, 512, 2)?
+            std.sys.Net.send(fd, noise)?
+            // Wait for the resolver to abandon this socket while it is still open.
+            let start = std.sys.Clock.now()
+            let frame: Option<std.bytes.Bytes> = try endgame_read(fd, 1, start)
+            if frame.is_some() || std.sys.Clock.now() - start >= 5000000000 { fail artery.Invalid {} }
+        } else { partial_tail(fd, node)? }
+    } else {
+        let head = partial_request(fd, 0, 512)?
+        for _ in 0..512u64 { head.push_bytes(node) }
+        head.push_bytes(partial_hex(PARTIAL_TAIL)?)
+        if mode == "bad-proof" { head.set(head.len() - 1, 0) }
+        partial_packet(fd, 22, head)?
+        if mode == "noisy" { partial_tail(fd, node)? }
+        if (mode == "valid" || mode == "noisy") && !partial_frame(fd, 1)?.view_of().eq([3]) { fail artery.Invalid {} }
+        if mode == "get" {
+            partial_payload_inventory(fd)?
+            let request = partial_payload_request(fd)?
+            if std.bytes.load_u32_be(request, 1) != 0 { fail artery.Invalid {} }
+            endgame_piece(fd, request, std.bytes.Bytes.zeroed(16384))?
+            // A request for the next piece confirms the first was verified and synced.
+            if std.bytes.load_u32_be(partial_payload_request(fd)?, 1) != 1 { fail artery.Invalid {} }
+        }
+    }
+}
+
+priv fn partial_layers_fixture(bt: str, directory: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(directory, 448)?
+    let info = std.bytes.Bytes.new()
+    info.push_str("d9:file treed1:xd0:d6:lengthi8404992e11:pieces root32:")
+    info.push_bytes(partial_hex(PARTIAL_ROOT)?)
+    info.push_str("eee12:meta versioni2e4:name1:x12:piece lengthi16384ee")
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("d4:info")
+    expected.push_bytes(info)
+    expected.push_str("12:piece layersd32:")
+    expected.push_bytes(partial_hex(PARTIAL_ROOT)?)
+    expected.push_str("16416:")
+    let node = partial_hex(PARTIAL_NODE)?
+    for _ in 0..513u64 { expected.push_bytes(node) }
+    expected.push_str("ee")
+    let magnet = "magnet:?xt=urn:btmh:1220${std.enc.hex_str(std.crypto.sha256(info))}"
+    let source = std.path.join(directory, "source")
+    std.sys.Fs.write(source, Vec.zeroed_u8(8404992))?
+    for mode in ["valid", "bad-proof", "noisy", "get"] {
+        partial_layers_case(bt, directory, magnet, info, expected, source, mode)?
+    }
+    std.sys.Stdio.write_out("Verified complementary TCP peers, aggregate frame limits, corrupt proof refusal and payload failover.\n")?
+}
+
+priv fn partial_payload(listener: std.os.Fd, info: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = mixed_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let hello = endgame_read(fd, 68, std.sys.Clock.now())?
+    if !hello.view_range(28, 48).eq(std.crypto.sha256(info)[0..20]) { fail artery.Invalid {} }
+    for i in 20..28u64 { hello.set(i, 0) }
+    hello.copy_from_slice(48, "-ARTEST-PayloadPeer0", 0, 20)
+    std.sys.Net.send(fd, hello)?
+    partial_payload_inventory(fd)?
+    let piece = std.bytes.Bytes.zeroed(16384)
+    for _ in 1..513u64 {
+        let request = partial_payload_request(fd)?
+        if std.bytes.load_u32_be(request, 1) == 0 { fail artery.Invalid {} }
+        endgame_piece(fd, request, piece)?
+    }
+    if !endgame_frame(fd)?.view_of().eq([3]) { fail artery.Invalid {} }
+}
+
+priv fn partial_payload_inventory(fd: std.os.Fd) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let available = std.bytes.Bytes.zeroed(65)
+    for i in 0..64u64 { available.set(i, 255) }
+    available.set(64, 128)
+    partial_packet(fd, 5, available)?
+    partial_packet(fd, 1, b"")?
+    if !endgame_frame(fd)?.view_of().eq([2]) { fail artery.Invalid {} }
+}
+
+priv fn partial_payload_request(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let request = endgame_frame(fd)?
+    if request.len() != 13 || request.view_of()[0] != 6 || std.bytes.load_u32_be(request, 1) >= 513 || std.bytes.load_u32_be(request, 5) != 0 || std.bytes.load_u32_be(request, 9) != 16384 { fail artery.Invalid {} }
+    request
+}
+
+priv fn partial_layers_case(bt: str, directory: str, magnet: str, info: [u8], expected: [u8], source: str, mode: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let target = std.path.join(directory, mode)
+    let payload_peer = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move payload_peer)
+    let child = {
+        let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move second)
+        let peers = "${std.sys.Net.local_port(first)?},${std.sys.Net.local_port(second)?}"
+        if mode == "get" { peers.push(",${std.sys.Net.local_port(payload_peer)?}") }
+        let command = if mode == "get" { "get" } else { "resolve" }
+        let runner = storage_child(bt, [command, magnet.clone(), target.clone(), peers], std.path.join(directory, "$mode.log"))?
+        errdefer std.sys.IoChild.abort(move runner)
+        partial_peer(first, info, true, mode)?
+        partial_peer(second, info, false, mode)?
+        move runner
+    }
+    defer std.sys.IoChild.abort(move child)
+    if mode == "get" { partial_payload(payload_peer, info)? }
+    let status = child.wait_within(if mode == "get" { 30000000000 } else { 10000000000 })?
+    if mode == "bad-proof" {
+        if !(status is .Some(.Code { code: 3 })) || std.sys.Fs.exists(target)? { fail artery.Invalid {} }
+    } else if mode == "get" {
+        if !(status is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+        source_matches(target, source)?
+    } else {
+        if !(status is .Some(.Code { code: 0 })) || !std.sys.Fs.read(target)?.view_of().eq(expected) { fail artery.Invalid {} }
+    }
+}

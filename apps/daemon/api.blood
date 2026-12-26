@@ -1,0 +1,150 @@
+namespace daemon
+
+priv struct Policy {
+    port: u16
+    key: str
+    server: admin.Server
+    compat: bool = false
+    authority: str = ""
+}
+
+priv fn safe_headers(req: http.Request, authority: str) -> bool {
+    if req.head.authority.len != 0 || req.head.chunked || req.head.upgrade || req.head.header_count > 32 { return false }
+    if (req.header("Host") ?? "") != authority { return false }
+    let span = req.head.headers
+    let begin = span.off.to_u64()
+    let raw = req.rx.to_str_range(begin, begin + span.len.to_u64()) catch { std.Malformed { .. } => return false }
+    let auth = false
+    let host = false
+    let media = false
+    let cursor = false
+    for line in raw.split("\r\n") {
+        if line.is_empty() { continue }
+        let parts = line.split_once(":") catch { std.NotFound { .. } => return false }
+        let name = std.text.ascii_lower_str(parts.before)
+        if name == "origin" || name == "referer" || name == "cookie" || name.starts_with("sec-fetch-") { return false }
+        if name == "authorization" || name == "x-api-key" {
+            if auth { return false }
+            auth = true
+        }
+        if name == "host" {
+            if host { return false }
+            host = true
+        }
+        if name == "last-event-id" {
+            if cursor { return false }
+            cursor = true
+        }
+        if name == "content-type" {
+            if media { return false }
+            media = true
+        }
+    }
+    host
+}
+
+priv layer Gateway(move policy: Policy): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/api/v1/rpc", 1)?
+        if policy.authority.is_empty() { b.add_stream(.Get, "/api/v1/events", 4)? }
+        if policy.compat {
+            b.add(.Get, "/api/v2/{group}/{action}", 2)?
+            b.add(.Post, "/api/v2/{group}/{action}", 3)?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let authority = if policy.authority.is_empty() { "127.0.0.1:${policy.port}" } else { policy.authority.clone() }
+        if !safe_headers(req, authority) { return http.Response.status(403) }
+        let compat = policy.compat && (req.route_id == 2 || req.route_id == 3)
+        let token = if compat { req.bearer() ?? (req.header("X-API-Key") ?? "") } else { req.bearer() ?? "" }
+        if !admin.permits(policy.key, token) {
+            return http.Response.status(401).with_header("WWW-Authenticate", "Bearer")
+        }
+        if http.unmatched_response(req) is .Some(res) { return res }
+        if compat { return compatible(policy.server, req) }
+        if req.head.path_len != req.head.target.len { return http.Response.status(400) }
+        if req.route_id == 4 {
+            if req.method() != .Get || req.body_bytes().len() != 0 || event_cursor(req).is_none() { return http.Response.status(400) }
+            return http.Response.status(200)
+        }
+        let media = std.text.ascii_lower_str(req.header("Content-Type") ?? "")
+        if media != "application/json" && media != "application/json; charset=utf-8" { return http.Response.status(415) }
+        if req.body_bytes().len() > 65536 { return http.Response.status(413) }
+        let result = admin.network_request(policy.server, req.body_bytes())
+        http.Response {
+            status: 200
+            content_type: "application/json"
+            headers: "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+            body: .Text(move result)
+        }
+    }
+}
+
+priv fn api_limits() -> http.Config {
+    http.Config {
+        max_body: 65536, max_chunked_wire: 131072, idle_ms: 5000, read_progress_ms: 2000,
+        write_ms: 5000, linger_ms: 200, linger_max_bytes: 65536, max_requests: 16
+    }
+}
+
+priv fn stop_api_queue(root: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.open(std.path.join(root, "stop"), .CreateNew)) is .Ok(fd) {
+        std.sys.close_quiet(move fd)
+    }
+}
+
+priv fn manage(move policy: Policy, slots: u64, sharing: artery.Sharing) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, artery.SeedAddress, artery.TrackerHttp, artery.LocalMembership, artery.CompletionPlatform } fails { artery.Invalid, std.sys.IoError } {
+    let root = policy.server.root.clone()
+    let lease = artery.acquire_queue(root)?
+    defer artery.release_queue(move lease)
+    let listener = http.listen(policy.port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let done = std.sync.Atomic.new<bool>(false)
+    let options = http.ServeOptions { tick_ms: .Some(200), max_conns: 8, drain_ms: 1000, config: api_limits() }
+    let ok = scope {
+        let task = fork {
+            let ran: Option<()> = try artery.run_locked(lease, slots, sharing)
+            done.store(true, .Release)
+            ran.is_some()
+        }
+        let served: Option<()> = provide { Gateway(move policy) } {
+            try serve_events(root, listener, options, done)
+        }
+        if served.is_none() && !done.load(.Acquire) {
+            stop_api_queue(root)
+            std.tasks.Task.cancel(move task)
+            false
+        } else {
+            std.tasks.Task.join_ok(move task) && served.is_some()
+        }
+    }
+    if !ok { fail artery.Invalid {} }
+}
+
+priv fn start_api(args: Vec<str>, at: u64, slots: u64, sharing: artery.Sharing) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, artery.SeedAddress, artery.TrackerHttp, artery.LocalMembership, artery.CompletionPlatform } fails { artery.Invalid, std.sys.IoError } {
+    if args.len() < at + 3 { fail artery.Invalid {} }
+    let port = std.num.parse_u64(args[at + 1]) ?? 0
+    if port < 1024 || port > 65535 || port == sharing.port.to_u64() { fail artery.Invalid {} }
+    let compat = args.len() > at + 3 && args[at + 3] == "--compat"
+    let pos = if compat { at + 4 } else { at + 3 }
+    let server = api_server(args, pos)?
+    let key = admin.load_key(args[at + 2])?
+    manage(Policy { port: port.to_u16(), key: move key, server: move server, compat }, slots, sharing)?
+}
+
+priv fn api_server(args: Vec<str>, pos: u64) -> admin.Server needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let server = admin.Server { root: args[1].clone(), api: true, listener: true }
+    if args.len() > pos {
+        if args[pos] != "--control" || (args.len() != pos + 1 && args.len() != pos + 3) { fail artery.Invalid {} }
+        server.control = true
+        if args.len() == pos + 3 {
+            let _ = artery.endpoints(args[pos + 2])?
+            let t = artery.load(args[pos + 1])?
+            if t.restricted { fail artery.Invalid {} }
+            server.approved = .Some(move t)
+            server.peers = args[pos + 2].clone()
+        }
+    }
+    server
+}

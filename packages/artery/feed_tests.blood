@@ -1,0 +1,128 @@
+namespace artery
+
+priv fn test_subscription() -> FeedSubscription {
+    FeedSubscription {
+        name: "releases",
+        source: "https://publisher.example/releases.rss",
+        peers: "51780",
+        title_contains: "freebsd",
+        labels: Labels { category: "Releases", tags: ["BSD"] },
+        enclosures: ["https://publisher.example/one.torrent", "https://publisher.example/two.torrent"],
+    }
+}
+
+test "feed rules only match exact approved enclosures and deduplicate handled URLs" {
+    let prior = std.enc.hex_str(std.crypto.sha256("id:previous"))
+    let entry = FeedState { subscription: test_subscription(), receipts: ["", prior] }
+    entry.subscription.title_excludes = "preview"
+    let items: Vec<FeedItem> = [
+        FeedItem { title: "FreeBSD release", enclosures: ["https://publisher.example/one.torrent/"] },
+        FeedItem { title: "FreeBSD PREVIEW", enclosures: ["https://publisher.example/one.torrent"] },
+        FeedItem { title: "Linux", enclosures: ["https://publisher.example/one.torrent"] },
+        FeedItem { id: "previous", title: "FreeBSD release", enclosures: ["https://publisher.example/two.torrent", "file:///tmp/drop"] },
+    ]
+    assert feed_matches(entry, items).is_empty()
+    items.push(FeedItem { title: "New FreeBSD release", enclosures: ["https://publisher.example/one.torrent"] })
+    let matches = feed_matches(entry, items)
+    assert matches.len() == 1 && matches[0].enclosure == 0
+    assert matches[0].key == std.enc.hex_str(std.crypto.sha256("title:New FreeBSD release"))
+}
+
+test "feed store persists subscriptions, serializes mutations and rejects unsafe options" {
+    assert feed_loopback("http://127.0.0.1:51400/feed.atom", false)
+    assert feed_loopback("http://127.0.0.1:51400/payload.torrent", true)
+    for url in [
+        "http://127.0.0.1:51400/feed.atom?k=1", "http://127.0.0.1:80/feed.atom",
+        "http://127.0.0.1:51400/payload.torrent", "https://user@publisher.example/feed",
+        "https://publisher.example/feed#fragment", "file:///tmp/feed", "http://publisher.example/feed",
+    ] {
+        assert !feed_url_allowed(url, false)
+    }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let sub = test_subscription()
+        sub.title_excludes = "bad\nfilter"
+        let invalid: Option<()> = try add_feed(root, sub)
+        assert invalid.is_none()
+        sub.title_excludes = "preview"
+        add_feed(root, sub)?
+        let duplicate: Option<()> = try add_feed(root, sub)
+        assert duplicate.is_none()
+        let entries = list_feeds(root)?
+        assert entries.len() == 1 && entries[0].subscription.labels.tags == ["BSD"]
+        assert entries[0].subscription.title_excludes == "preview"
+        let key = std.enc.hex_str(std.crypto.sha256("id:previous"))
+        {
+            let poll = begin_feed_poll(root)?
+            defer FeedPoll.close(move poll)
+            let blocked: Option<()> = try remove_feed(root, sub.name)
+            assert blocked.is_none()
+            let blocked_pause: Option<()> = try set_feed_paused(root, sub.name, true)
+            assert blocked_pause.is_none()
+            poll.record(0, FeedMatch { enclosure: 1, key: key.clone() })?
+        }
+        assert list_feeds(root)?[0].receipts == ["", key]
+        remove_feed(root, sub.name)?
+        assert list_feeds(root)?.is_empty()
+        sub.peers = "publisher.example:51780"
+        let unsafe: Option<()> = try add_feed(root, sub)
+        assert unsafe.is_none()
+    }
+}
+
+test "feed store reads version one subscriptions without an exclusion and retains receipts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-legacy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let key = std.enc.hex_str(std.crypto.sha256("id:previous"))
+        let json = "{\"version\":1,\"entries\":[{\"subscription\":{\"name\":\"legacy\",\"source\":\"https://publisher.example/feed\",\"peers\":\"51780\",\"title_contains\":\"release\",\"labels\":{\"category\":\"\",\"tags\":[]},\"enclosures\":[\"https://publisher.example/one.torrent\"]},\"receipts\":[\"$key\"]}]}"
+        std.sys.write_text(std.path.join(root, "feeds.json"), json)?
+        add_feed(root, test_subscription())?
+        let legacy = list_feeds(root)?[0].clone()
+        assert !legacy.paused
+        assert legacy.subscription.title_excludes == ""
+        assert legacy.receipts == [key.clone()]
+        let items: Vec<FeedItem> = [
+            FeedItem { id: "previous", title: "Release Preview", enclosures: ["https://publisher.example/one.torrent"] },
+        ]
+        assert feed_matches(legacy, items).is_empty()
+        items[0].id = "new"
+        assert feed_matches(legacy, items).len() == 1
+        set_feed_paused(root, "legacy", true)?
+        set_feed_paused(root, "legacy", true)?
+        let paused = list_feeds(root)?[0].clone()
+        assert paused.paused && paused.receipts == [key.clone()]
+        let missing: Option<()> = try set_feed_paused(root, "missing", true)
+        assert missing.is_none()
+        set_feed_paused(root, "legacy", false)?
+        let resumed = list_feeds(root)?[0].clone()
+        assert !resumed.paused && resumed.receipts == [key]
+        assert !list_feeds(root)?[1].paused
+    }
+}
+
+test "feed downloads refuse private torrents and preserve removed queue jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("feed-queue")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let sub = test_subscription()
+        let private_meta = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:012345678901234567897:privatei1eee")?
+        let refused: Option<bool> = try enqueue_feed(root, private_meta, sub)
+        assert refused.is_none() && queue_list(root)?.is_empty()
+        let public_meta = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        assert enqueue_feed(root, public_meta, sub)?
+        let id = identifier(public_meta)
+        control(root, id, "remove")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "removed"
+        assert !enqueue_feed(root, public_meta, sub)?
+        assert status(root, id)?.phase == "removed"
+    }
+}

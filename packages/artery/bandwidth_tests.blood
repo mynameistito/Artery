@@ -1,0 +1,106 @@
+namespace artery
+
+test "bandwidth schedule selects UTC weekdays with inclusive start and exclusive end" {
+    let rates = JobRates { download: 32768, upload: 65536 }
+    let rule = speed_schedule("thu,sat", "01:00", "02:00", rates)?
+    assert !schedule_active(rule, week_minute(3599999999999))
+    assert schedule_active(rule, week_minute(3600000000000))
+    assert schedule_active(rule, week_minute(7199999999999))
+    assert !schedule_active(rule, week_minute(7200000000000))
+    assert !schedule_active(rule, week_minute(90000000000000))
+    assert schedule_active(rule, week_minute(176400000000000))
+    let daily = speed_schedule("daily", "01:00", "02:00", rates)?
+    assert schedule_active(daily, week_minute(90000000000000))
+    assert week_minute(-1).day == 2 && week_minute(-1).minute == 1439
+}
+
+test "bandwidth schedule carries Sunday overnight into Monday and combines directional caps" {
+    let normal = JobRates { download: 262144, upload: 524288 }
+    let rule = speed_schedule("sun", "22:00", "06:00", JobRates { download: 0, upload: 65536 })?
+    assert !schedule_active(rule, WeekMinute { day: 6, minute: 1319 })
+    assert schedule_active(rule, WeekMinute { day: 6, minute: 1320 })
+    let start = WeekMinute { day: 0, minute: 359 }
+    let end = WeekMinute { day: 0, minute: 360 }
+    let download = DownloadRate { slots: 2, job: 32768, schedule: .Some(rule) }
+    let active = scheduled_rates(normal, .Some(rule), start)
+    assert download_rate_at(normal.download, download, start) == 32768
+    assert cap_rate(active.upload, 131072) == 65536
+    let inactive = scheduled_rates(normal, .Some(rule), end)
+    download.job = 262144
+    assert download_rate_at(normal.download, download, end) == 131072
+    assert cap_rate(inactive.upload, 0) == 524288
+    let defaults = scheduled_rates(JobRates {}, .None, WeekMinute { day: 0, minute: 0 })
+    assert cap_rate(defaults.download, 0) == 0 && cap_rate(defaults.upload, 0) == 0
+}
+
+test "bandwidth settings reject malformed and unsafe values" {
+    assert (try speed_schedule("mon,mon", "01:00", "02:00", JobRates {})).is_err()
+    assert (try speed_schedule("", "01:00", "02:00", JobRates {})).is_err()
+    assert (try speed_schedule("daily", "24:00", "02:00", JobRates {})).is_err()
+    assert (try speed_schedule("daily", "é:00", "02:00", JobRates {})).is_err()
+    assert (try speed_schedule("daily", "02:00", "02:00", JobRates {})).is_err()
+    assert (try speed_schedule("daily", "01:00", "02:00", JobRates { upload: 32767 })).is_err()
+    assert (try rate_limit("1099511627777")).is_err()
+    assert (try rate_limit("foo")).is_err()
+}
+
+test "bandwidth settings round-trip and remain clear on legacy jobs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("queue-bandwidth")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("queue")?
+        let source = tmp.join("source")?
+        let meta = tmp.join("source.torrent")?
+        std.sys.write_text(source, "synthetic queue payload")?
+        create(source, meta)?
+        queue_init(root)?
+        let id = enqueue(root, load(meta)?, "51420")?
+        assert queue_schedule(root)?.is_none()
+        let defaults = job_rates(root, id)?
+        assert defaults.download == 0 && defaults.upload == 0
+        let rates = JobRates { download: 32768, upload: 65536 }
+        let rule = speed_schedule("tue", "22:30", "03:00", rates)?
+        set_queue_schedule(root, .Some(rule))?
+        set_job_rates(root, id, rates)?
+        let .Some(saved) = queue_schedule(root)? else { fail Invalid {} }
+        assert saved.days == 2 && saved.start_minute == 1350 && saved.end_minute == 180
+        assert job_rates(root, id)?.upload == 65536
+        let rejected = try { set_job_rates(root, id, JobRates { download: 1 })?; false } catch { Invalid {} => true, _ => ? }
+        assert rejected
+        assert job_rates(root, id)?.download == 32768
+        let changed = update_job_rates(root, id, .None, .Some(131072))?
+        assert changed.download == 32768 && changed.upload == 131072
+        let cleared = update_job_rates(root, id, .Some(0), .None)?
+        assert cleared.download == 0 && cleared.upload == 131072
+        let empty: Option<JobRates> = try update_job_rates(root, id, .None, .None)
+        let invalid: Option<JobRates> = try update_job_rates(root, id, .Some(32767), .Some(0))
+        assert empty.is_none() && invalid.is_none() && job_rates(root, id)?.upload == 131072
+        let file = std.path.join(std.path.join(root, id), "bandwidth.json")
+        std.sys.write_text(file, "{bad")?
+        let partial: Option<JobRates> = try update_job_rates(root, id, .None, .Some(32768))
+        assert partial.is_none()
+        set_queue_schedule(root, .None)?
+        set_job_rates(root, id, JobRates {})?
+        assert queue_schedule(root)?.is_none() && job_rates(root, id)?.upload == 0
+        std.sys.write_text(std.path.join(root, "speed-schedule"), "{invalid")?
+        let rejected_rule = try { let _ = queue_schedule(root)?; false } catch { Invalid {} => true, _ => ? }
+        assert rejected_rule
+    }
+}
+
+test "bandwidth waits refuse stopped downloads and uploads without sleeping" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let progress = std.sync.Mutex.new(Progress { pieces: [], limit: 32768, stopping: true })
+        defer { let _ = std.sync.Mutex.into_inner(move progress) }
+        assert (try pace_download(progress, 0, 16384)).is_err()
+        let root = "/queue"
+        queue_init(root)?
+        std.sys.write_text(std.path.join(root, "stop"), "")?
+        let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}] })
+        defer { let _ = std.sync.Mutex.into_inner(move budget) }
+        let policy = SharePolicy { root: move root, limit: 32768 }
+        let before = std.sys.Clock.now()
+        let stopped = try { provide { OrdinaryUpload } { pace_upload(budget, policy, 16384)? }; false } catch { Invalid {} => true, _ => ? }
+        assert stopped && std.sys.Clock.now() == before
+    }
+}

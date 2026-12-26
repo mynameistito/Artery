@@ -1,0 +1,214 @@
+namespace interop
+
+// The isolated fixture hands out one controlled seed, only after its own announce.
+@derive(std.Json)
+priv struct SwarmReport {
+    registered: u64 = 0
+    started: u64 = 0
+    scrapes: u64 = 0
+    rejected: u64 = 0
+    referred: u64 = 0
+    completed: u64 = 0
+    seed_stopped: u64 = 0
+    client_stopped: u64 = 0
+    seed_sent: u64 = 0
+    received: u64 = 0
+    source_stopped: u64 = 0
+    source_referrals: u64 = 0
+    secondary_announces: u64 = 0
+    receiver_left: u64 = 0
+    handoff_completed: u64 = 0
+    identity_verified: u64 = 0
+    violations: u64 = 0
+}
+
+@derive(Copy)
+priv struct SwarmCounts {
+    seed: bool = false
+    receiver: bool = false
+    finished: bool = false
+    completed: u32 = 0
+}
+
+priv struct PrivateSwarm {
+    seed: u16
+    alias: bool
+    primary: str
+    secondary: str
+    handoff: SwarmHandoff = SwarmHandoff {}
+    first: SwarmCounts = SwarmCounts {}
+    other: SwarmCounts = SwarmCounts {}
+    report: SwarmReport = SwarmReport {}
+}
+
+@derive(Copy)
+priv struct TrackerTicket {
+    client: std.sys.SocketAddr
+    cookie: u64
+    issued: u64
+}
+
+priv fn knows_cookie(tickets: Vec<TrackerTicket>, source: std.sys.SocketAddr, cookie: u64, now: u64) -> bool {
+    for ticket in tickets {
+        if ticket.client == source && ticket.cookie == cookie && now >= ticket.issued && now - ticket.issued <= 120000000000 { return true }
+    }
+    false
+}
+
+priv fn swarm_counts(state: PrivateSwarm, wire: str) -> SwarmCounts fails { artery.Invalid } {
+    if wire == state.primary {
+        let counts = state.first
+        if state.report.source_stopped == 1 { counts.seed = state.report.seed_stopped == 0 }
+        return counts
+    }
+    if !state.secondary.is_empty() && wire == state.secondary { return state.other }
+    fail artery.Invalid {}
+}
+
+priv fn append_counts(mut reply: std.bytes.Bytes, counts: SwarmCounts, scrape: bool) {
+    let seeds: u32 = if counts.seed { 1 } else { 0 }
+    if counts.receiver && counts.finished { seeds += 1 }
+    let active: u32 = if counts.receiver && !counts.finished { 1 } else { 0 }
+    if scrape {
+        reply.push_u32_be(seeds)
+        reply.push_u32_be(counts.completed)
+        reply.push_u32_be(active)
+    } else {
+        reply.push_u32_be(10)
+        reply.push_u32_be(active)
+        reply.push_u32_be(seeds)
+    }
+}
+
+priv fn swarm_scrape(mut state: PrivateSwarm, data: [u8]) -> std.bytes.Bytes fails { artery.Invalid } {
+    if data.len() != 36 && data.len() != 56 { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(data[8..16])
+    for i in 0..((data.len() - 16) / 20) {
+        let offset = 16 + i * 20
+        let counts = swarm_counts(state, std.enc.hex_str(data[offset..offset + 20]))?
+        append_counts(mut reply, counts, true)
+    }
+    state.report.scrapes += 1
+    reply
+}
+
+priv fn swarm_announce(mut state: PrivateSwarm, data: [u8]) -> std.bytes.Bytes fails { artery.Invalid } {
+    if data.len() < 98 || data.len() > 1200 || std.bytes.load_u32_be(data, 8) != 1 { fail artery.Invalid {} }
+    let wire = std.enc.hex_str(data[16..36])
+    let counts = swarm_counts(state, wire)?
+    let event = std.bytes.load_u32_be(data, 80)
+    let port = std.bytes.load_u16_be(data, 96)
+    if port < 1024 || event > 3 { fail artery.Invalid {} }
+    let left = std.bytes.load_u64_be(data, 64)
+    if state.handoff.source != 0 { return handoff_announce(mut state, data, wire, event, port, left)? }
+    let seed = port == state.seed
+    if seed {
+        if event == 3 { state.report.seed_stopped += 1 }
+        let available = event != 3 && left == 0
+        if available && !counts.seed && wire == state.primary { state.report.registered += 1 }
+        counts.seed = available
+        state.report.seed_sent = std.num.max(state.report.seed_sent, std.bytes.load_u64_be(data, 72))
+    } else {
+        if event == 3 { state.report.client_stopped += 1 }
+        if event == 2 { state.report.started += 1 }
+        if event == 1 && left == 0 && !counts.finished {
+            counts.completed += 1
+            state.report.completed += 1
+        }
+        counts.receiver = event != 3
+        counts.finished = left == 0
+        state.report.received = std.num.max(state.report.received, std.bytes.load_u64_be(data, 56))
+    }
+    if wire == state.primary { state.first = counts } else { state.other = counts }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(data[8..16])
+    append_counts(mut reply, counts, false)
+    if !seed && counts.seed && left > 0 && event != 3 && std.bytes.load_u32_be(data, 92) != 0 {
+        reply.push_u32_be(if state.alias { 0xc0000214 } else { 0x7f000001 })
+        reply.push_u16_be(state.seed)
+        state.report.referred += 1
+    }
+    reply
+}
+
+priv fn swarm_response(mut state: PrivateSwarm, mut tickets: Vec<TrackerTicket>, data: [u8], source: std.sys.SocketAddr, now: u64) -> std.bytes.Bytes needs { std.sys.Random } fails { artery.Invalid } {
+    if data.len() < 16 || data.len() > 1200 || source != std.sys.SocketAddr.localhost(source.port()) { fail artery.Invalid {} }
+    let action = std.bytes.load_u32_be(data, 8)
+    let cookie = std.bytes.load_u64_be(data, 0)
+    if action == 0 {
+        if data.len() != 16 || cookie != 0x41727101980 { fail artery.Invalid {} }
+        let random = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail artery.Invalid {} }
+        if tickets.len() == 32 { let _ = try tickets.remove(0) }
+        tickets.push(TrackerTicket { client: source, cookie: std.bytes.load_u64_be(random, 0), issued: now })
+        let reply = std.bytes.Bytes.new()
+        reply.push_bytes(data[8..16])
+        reply.push_bytes(random)
+        return reply
+    }
+    if !knows_cookie(tickets, source, cookie, now) { fail artery.Invalid {} }
+    if action == 2 { return swarm_scrape(mut state, data)? }
+    if action != 1 { fail artery.Invalid {} }
+    swarm_announce(mut state, data)?
+}
+
+priv fn private_swarm(meta: str, dir: str, seed: str, mode: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let port = std.num.parse_u64(seed) ?? 0
+    if port < 1024 || port > 65535 { fail artery.Invalid {} }
+    let source = if mode.starts_with("handoff:") { std.num.parse_u64(mode[8..mode.len()]) ?? 0 } else { 0 }
+    if mode != "local" && mode != "alias" && (source < 1024 || source > 65535 || source == port) { fail artery.Invalid {} }
+    let (t, tiers) = artery.load_with_trackers(meta)?
+    if !t.restricted || tiers.len() != 1 || tiers[0].len() != 1 { fail artery.Invalid {} }
+    if source != 0 && (t.length == 0 || t.length > std.u64.MAX / 2) { fail artery.Invalid {} }
+    let address = artery.udp_tracker_endpoint(tiers[0][0])?
+    if address != std.sys.SocketAddr.localhost(address.port()) || tiers[0][0] != "udp://127.0.0.1:${address.port()}/announce" { fail artery.Invalid {} }
+    if mode == "alias" {
+        let local = std.sys.SocketAddr.parse_ip("192.0.2.20", 0) catch { std.Malformed { .. } => fail artery.Invalid {} }
+        let proof = std.sys.bind_udp(local)?
+        std.sys.Net.close_quiet(move proof)
+    }
+    let other = if !t.hashes.is_empty() && t.merkle is .Some(tree) { tree.digest[0..40].clone() } else { "" }
+    if !other.is_empty() && other == std.enc.hex_str(t.hash) { fail artery.Invalid {} }
+    let state = PrivateSwarm { seed: port.to_u16(), alias: mode == "alias", primary: std.enc.hex_str(t.hash), secondary: move other,
+        handoff: SwarmHandoff { source: source.to_u16(), size: t.length, padded: handoff_span(t.length, t.piece, t.merkle.is_some())? } }
+    let fd = std.sys.bind_udp(address)?
+    defer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let tickets: Vec<TrackerTicket> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let packet = std.bytes.Bytes.new()
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let report = std.path.join(dir, "state.json")
+    let stop = std.path.join(dir, "stop")
+    std.sys.Fs.write_atomic(report, std.json.encode(state.report))?
+    let start = std.sys.Clock.now()
+    let received: u64 = 0
+    while std.sys.Clock.now() - start < 75000000000 && received < 256 {
+        if std.sys.Fs.exists(stop)? { return }
+        if std.sys.Poll.wait(mut poll, mut events, .Some(100000000))? == 0 { continue }
+        packet.clear()
+        let src = std.sys.Net.recv_from(fd, mut packet, 1201)?
+        received += 1
+        let response: Option<std.bytes.Bytes> = try swarm_response(mut state, mut tickets, packet, src.addr, std.sys.Clock.now())
+        let .Some(reply) = response else {
+            state.report.rejected += 1
+            std.sys.Fs.write_atomic(report, std.json.encode(state.report))?
+            continue
+        }
+        if source != 0 && state.report.identity_verified == 0 && state.report.referred > 0 {
+            // Leave room for the bounded two-second connect and ten-second handshake.
+            let matched: Option<()> = if std.sys.Clock.now() - start < 63000000000 { try verify_handoff_identity(state, t.hash) } else { .None }
+            if matched.is_none() {
+                state.report.violations += 1
+                std.sys.Fs.write_atomic(report, std.json.encode(state.report))?
+                fail artery.Invalid {}
+            }
+            state.report.identity_verified = 1
+        }
+        if std.sys.Net.send_to(fd, src.addr, reply)? != reply.len() { fail artery.Invalid {} }
+        if reply.len() >= 20 { std.sys.Fs.write_atomic(report, std.json.encode(state.report))? }
+    }
+    fail std.sys.io(.TimedOut, "isolated private tracker")
+}

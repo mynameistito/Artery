@@ -1,0 +1,192 @@
+namespace artery
+
+@derive(std.Json)
+pub struct UploadPeer {
+    pub id: str
+    pub revision: u64
+    pub slot: u64
+    pub ip: Option<str>
+    pub sent: u64
+    pub bytes_per_second: u64
+    pub connected_ms: u64
+    pub v2: bool
+    pub fast: bool
+    pub transport: str = "tcp"
+}
+
+@derive(std.Json)
+pub struct AdaptiveUploadProgress {
+    pub id: str
+    pub first_at: u64
+    pub handoff_at: u64 = 0
+}
+
+@derive(std.Json)
+pub struct UploadActivity {
+    pub run: str
+    pub sampled_ms: u64
+    pub sent: u64
+    pub peers: Vec<UploadPeer> = []
+    pub adaptive_progress: Vec<AdaptiveUploadProgress> = []
+}
+
+priv struct Sending {
+    id: str = ""
+    revision: u64 = 0
+    ip: Option<u32> = .None
+    started: u64 = 0
+    measured: u64 = 0
+    sent: u64 = 0
+    baseline: u64 = 0
+    fast: bool = false
+    utp: bool = false
+    v2: bool = false
+}
+
+priv fn sending(id: str, policy: SharePolicy, negotiated: Negotiated, now: u64) -> Sending {
+    Sending {
+        id: id.clone(), revision: policy.revision, ip: policy.ipv4, started: now, measured: now,
+        fast: negotiated.fast, v2: negotiated.v2, utp: policy.utp
+    }
+}
+
+priv fn attach_sender(budget: std.sync.Mutex<UploadBudget>, id: str, policy: SharePolicy, negotiated: Negotiated) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1000000
+    budget.with { mut pool => pool.sending[policy.lane] = sending(id, policy, negotiated, now) }
+}
+
+priv fn detach_sender(budget: std.sync.Mutex<UploadBudget>, lane: u64) {
+    budget.with { mut pool => pool.sending[lane] = Sending {} }
+}
+
+// Record bytes after the complete payload frame has been handed to the socket.
+// Reservations and durable ratio accounting are independent of these samples.
+priv fn sent_block(mut pool: UploadBudget, lane: u64, size: u64) {
+    pool.sending[lane].sent += size
+    if pool.sent <= std.u64.MAX - size { pool.sent += size }
+}
+
+priv fn record_adaptive_progress(mut pool: UploadBudget, id: str, rotated: bool) {
+    for i in 0..pool.adaptive_progress.len() {
+        if pool.adaptive_progress[i].id != id { continue }
+        if rotated && pool.adaptive_progress[i].handoff_at == 0 {
+            pool.adaptive_progress[i].handoff_at = pool.sent
+        }
+        return
+    }
+    // Keep run-local evidence bounded even when the queue serves many jobs.
+    if pool.adaptive_progress.len() < CHOKE_CANDIDATES {
+        pool.adaptive_progress.push(AdaptiveUploadProgress {
+            id: id.clone(), first_at: pool.sent, handoff_at: if rotated { pool.sent } else { 0 }
+        })
+    }
+}
+
+priv fn measure_sender(mut peer: Sending, slot: u64, now: u64) -> UploadPeer {
+    let elapsed = if now > peer.measured { now - peer.measured } else { 0 }
+    let rate = if elapsed == 0 { 0 } else { (peer.sent - peer.baseline) * 1000 / elapsed }
+    peer.measured = now
+    peer.baseline = peer.sent
+    let ip: Option<str> = if peer.ip is .Some(bits) { .Some(std.sys.Ipv4Addr.from_bits(bits).text()) } else { .None }
+    UploadPeer {
+        id: peer.id.clone(), revision: peer.revision, slot, ip: move ip, sent: peer.sent,
+        bytes_per_second: rate, connected_ms: now - std.num.min(now, peer.started), v2: peer.v2, fast: peer.fast,
+        transport: if peer.utp { "utp" } else { "tcp" }
+    }
+}
+
+priv fn measure_senders(mut pool: UploadBudget, run: str, now: u64) -> UploadActivity {
+    let sample = UploadActivity {
+        run: run.clone(), sampled_ms: now, sent: pool.sent, adaptive_progress: pool.adaptive_progress.clone()
+    }
+    for lane in 0..pool.sending.len() {
+        if !pool.sending[lane].id.is_empty() {
+            sample.peers.push(measure_sender(mut pool.sending[lane], lane + 1, now))
+        }
+    }
+    sample
+}
+
+priv fn monitor_uploads(root: str, pool: std.sync.Mutex<UploadBudget>, done: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let run = read_record(std.path.join(root, "run-id"))?
+    let path = std.path.join(root, "uploads.json")
+    let idle = false
+    let previous: u64 = 0
+    while true {
+        let ending = done.load(.Acquire)
+        let sample = pool.with { mut budget =>
+            measure_senders(mut budget, run, std.sys.Clock.now() / 1000000)
+        }
+        if !idle || !sample.peers.is_empty() || sample.sent != previous {
+            let text = std.json.encode(sample)
+            if text.len() > 4096 { fail Invalid {} }
+            let written: Option<()> = try std.sys.Fs.write_atomic(path, text)
+            idle = sample.peers.is_empty() && written.is_some()
+            previous = sample.sent
+        }
+        if ending { return }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+priv fn valid_uploads(sample: UploadActivity, run: str, now: u64) -> bool {
+    if sample.run != run || run.len() != 24 || !std.enc.is_lower_hex(run) || sample.sampled_ms > now { return false }
+    if !sample.peers.is_empty() && now - sample.sampled_ms > 3500 { return false }
+    if sample.peers.len() > UPLOAD_SLOTS { return false }
+    if sample.adaptive_progress.len() > CHOKE_CANDIDATES { return false }
+    for progress in sample.adaptive_progress {
+        if !valid_id(progress.id) || progress.first_at == 0 || progress.first_at > sample.sent { return false }
+        if progress.handoff_at != 0 && (progress.handoff_at < progress.first_at || progress.handoff_at > sample.sent) { return false }
+    }
+    let last: u64 = 0
+    let remaining = sample.sent
+    for peer in sample.peers {
+        if !valid_id(peer.id) || peer.revision == 0 || peer.slot <= last || peer.slot > UPLOAD_SLOTS { return false }
+        if peer.sent > 13421772832766 || peer.sent > remaining || peer.bytes_per_second > peer.sent * 1000 { return false }
+        if peer.connected_ms > sample.sampled_ms { return false }
+        if peer.transport != "tcp" && (peer.transport != "utp" || peer.fast) { return false }
+        if peer.ip is .Some(text) {
+            let addr = std.sys.Ipv4Addr.parse(text) catch { std.Malformed { .. } => return false }
+            if addr.text() != text { return false }
+        }
+        last = peer.slot
+        remaining -= peer.sent
+    }
+    true
+}
+
+priv fn current_upload(root: str, peer: UploadPeer) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = folder(root, peer.id)?
+    let job = job_at(path)?
+    if job.id != peer.id || job.revision != peer.revision || (job.action != "resume" && job.action != "recheck") { return false }
+    let row = snapshot_at(path, peer.id)?
+    row.phase == "complete" && row.revision == peer.revision && row.bytes == row.total && row.verified == row.pieces
+}
+
+pub fn queue_uploads(root: str) -> Option<UploadActivity> needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, "uploads.json")
+    if !std.sys.Fs.exists(path)? || !running(root)? { return .None }
+    let run = read_record(std.path.join(root, "run-id"))?
+    let text = read_record(path)?
+    let sample = std.json.decode<UploadActivity>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if !valid_uploads(sample, run, std.sys.Clock.now() / 1000000) { return .None }
+    let selected: Vec<UploadPeer> = []
+    for peer in sample.peers {
+        let current: Option<bool> = try current_upload(root, peer)
+        if current ?? false { selected.push(peer.clone()) }
+    }
+    sample.peers = move selected
+    .Some(move sample)
+}
+
+pub fn upload_peers(root: str, id: str) -> Vec<UploadPeer> needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let row = status(root, id)?
+    if row.phase != "complete" { return [] }
+    let result: Vec<UploadPeer> = []
+    if queue_uploads(root)? is .Some(sample) {
+        for peer in sample.peers {
+            if peer.id == id && peer.revision == row.revision { result.push(peer.clone()) }
+        }
+    }
+    result
+}

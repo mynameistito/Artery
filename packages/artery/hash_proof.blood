@@ -1,0 +1,119 @@
+namespace artery
+
+priv const HASH_HEADER: u64 = 49
+priv const HASH_BATCH: u64 = 512
+// The file limit is 400,000 pieces of at most 1,024 blocks each.
+priv const HASH_DEPTH: u64 = 29
+
+@derive(Copy)
+priv struct HashWindow {
+    base: u64
+    index: u64
+    count: u64
+    proof: u64
+}
+
+priv fn hash_height(count: u64) -> u64 {
+    let height: u64 = 0
+    let width: u64 = 1
+    while width < count {
+        width *= 2
+        height += 1
+    }
+    height
+}
+
+priv fn block_count(size: u64) -> u64 {
+    (size - 1) / 16384 + 1
+}
+
+priv fn hash_window(frame: [u8]) -> HashWindow {
+    HashWindow {
+        base: std.bytes.load_u32_be(frame, 33).to_u64()
+        index: std.bytes.load_u32_be(frame, 37).to_u64()
+        count: std.bytes.load_u32_be(frame, 41).to_u64()
+        proof: std.bytes.load_u32_be(frame, 45).to_u64()
+    }
+}
+
+priv fn valid_window(w: HashWindow, size: u64, piece_base: u64) -> bool {
+    if w.count == 0 || w.count > HASH_BATCH || (w.count & (w.count - 1)) != 0 || w.index % w.count != 0 { return false }
+    if w.base != 0 && w.base != piece_base { return false }
+    let height = hash_height(block_count(size))
+    if w.base >= height || w.proof >= height - w.base { return false }
+    // libtorrent sends a single hash when its last 512-node piece batch has one node.
+    if w.count == 1 {
+        let last = (block_count(size) - 1) >> piece_base.to_u8()
+        return w.base == piece_base && w.index == last && last % HASH_BATCH == 0
+    }
+    w.index + w.count <= (1u64 << (height - w.base).to_u8())
+}
+
+priv fn proof_count(w: HashWindow) -> u64 {
+    let height = hash_height(w.count)
+    if w.proof + 1 > height { w.proof + 1 - height } else { 0 }
+}
+
+priv fn hash_pair(left: [u8], right: [u8]) -> [u8; 32] {
+    let pair = std.bytes.Bytes.with_capacity(64)
+    pair.push_bytes(left)
+    pair.push_bytes(right)
+    std.crypto.sha256(pair)
+}
+
+priv fn hash_padding(level: u64) -> [u8; 32] {
+    let zero: [u8; 32] = [0; 32]
+    for _ in 0..level { zero = hash_pair(zero, zero) }
+    zero
+}
+
+// Hash only present nodes. Padding beyond the last node is derived on demand.
+priv fn hash_levels(nodes: [u8], base: u64) -> Vec<std.bytes.Bytes> {
+    let levels: Vec<std.bytes.Bytes> = []
+    let layer = std.bytes.Bytes.with_capacity(nodes.len())
+    layer.push_bytes(nodes)
+    let pad = hash_padding(base)
+    while layer.len() > 32 {
+        let count = layer.len() / 32
+        let parent = std.bytes.Bytes.with_capacity(((count + 1) / 2) * 32)
+        for i in 0..(count / 2) {
+            parent.push_bytes(std.crypto.sha256(layer.view_range(i * 64, i * 64 + 64)))
+        }
+        if count % 2 != 0 {
+            parent.push_bytes(hash_pair(layer.view_range(layer.len() - 32, layer.len()), pad))
+        }
+        levels.push(move layer)
+        layer = move parent
+        pad = hash_pair(pad, pad)
+    }
+    levels.push(move layer)
+    levels
+}
+
+priv fn append_hash_node(mut out: std.bytes.Bytes, layer: std.bytes.Bytes, level: u64, index: u64) {
+    if index < layer.len() / 32 { out.push_bytes(layer.view_range(index * 32, (index + 1) * 32)) }
+    else { out.push_bytes(hash_padding(level)) }
+}
+
+priv fn authenticate_hashes(w: HashWindow, size: u64, root: [u8], hashes: [u8]) fails { Invalid } {
+    let subtree = hash_height(w.count)
+    let proofs = proof_count(w)
+    if hashes.len() != (w.count + proofs) * 32 || w.base + subtree + proofs != hash_height(block_count(size)) { fail Invalid {} }
+    let blocks = block_count(size)
+    let base_pad = hash_padding(w.base)
+    for i in 0..w.count {
+        if ((w.index + i) << w.base.to_u8()) >= blocks && !hashes[i * 32..(i + 1) * 32].eq(base_pad) { fail Invalid {} }
+    }
+    let node = reduce_tree(hashes[0..w.count * 32], 1)?
+    let index = w.index / w.count
+    for i in 0..proofs {
+        let level = w.base + subtree + i
+        let sibling = hashes[(w.count + i) * 32..(w.count + i + 1) * 32]
+        if ((index ^ 1) << level.to_u8()) >= blocks && !sibling.eq(hash_padding(level)) { fail Invalid {} }
+        let parent = if index % 2 == 0 { hash_pair(node, sibling) } else { hash_pair(sibling, node) }
+        node.clear()
+        node.push_bytes(parent)
+        index /= 2
+    }
+    if !node.view_of().eq(root) { fail Invalid {} }
+}

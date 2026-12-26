@@ -1,0 +1,112 @@
+namespace interop
+
+priv fn check_wanted_routes(entry: std.sys.SocketAddr, storage: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let fd = std.sys.bind_udp(entry.with_port(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let local_key = if entry.is_v6() { "nodes6" } else { "nodes" }
+    let other_key = if entry.is_v6() { "nodes" } else { "nodes6" }
+    for both in [true, false] {
+        let packet = std.bytes.Bytes.new()
+        packet.push_str("d1:ad2:id20:ArteryFixtureNode0006:target20:ArteryFixtureHash0004:want")
+        packet.push_str(if both { "l2:n62:xx2:n4e" } else if entry.is_v6() { "l2:n4e" } else { "l2:n6e" })
+        packet.push_str("e1:p64:")
+        packet.push_bytes(Vec.zeroed_u8(64))
+        let tx = if both { "wv" } else { "wo" }
+        packet.push_str("1:q9:find_node2:roi1e1:t2:$tx")
+        packet.push_str("1:y1:qe")
+        if std.sys.Net.send_to(fd, entry, packet)? != packet.len() { fail artery.Invalid {} }
+        let events: Vec<std.sys.PollEvent> = []
+        if std.sys.Poll.wait(mut poller, mut events, .Some(2000000000))? == 0 { fail artery.Invalid {} }
+        let out = std.bytes.Bytes.new()
+        let sender = std.sys.Net.recv_from(fd, mut out, 1025)?
+        if sender.addr != entry || out.len() > packet.len() || out.len() > 1024 { fail artery.Invalid {} }
+        artery.validate(out)?
+        let echoed = artery.string_field(out, "t")?
+        if !out.view_range(echoed.start, echoed.end).eq(tx) { fail artery.Invalid {} }
+        let r = artery.required(out, "r")?
+        let body = out.view_range(r.start, r.end)
+        let other = artery.string_field(body, other_key)?
+        if other.start != other.end || artery.field(body, local_key)?.is_some() != both { fail artery.Invalid {} }
+        if both {
+            let local = artery.string_field(body, local_key)?
+            let width = if entry.is_v6() { 38u64 } else { 26u64 }
+            if local.end - local.start != width || std.bytes.load_u16_be(body, local.end - 2) != storage.port() { fail artery.Invalid {} }
+        }
+    }
+}
+
+priv fn pause_before_token(root: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    for _ in 0..20u64 {
+        artery.control(root, id, "pause") catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue
+            },
+            _ => ?,
+        }
+        return
+    }
+    fail std.sys.io(.TimedOut, "pause before DHT token")
+}
+
+priv fn answer(fd: std.os.Fd, id: [u8], t: artery.Torrent, referral: [u8], port: u16, pause_root: str = "") needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut p, mut events, .Some(15000000000))? == 0 { fail artery.Invalid {} }
+    let data = std.bytes.Bytes.new()
+    let sender = std.sys.Net.recv_from(fd, mut data, 1201)?
+    if sender.addr != std.sys.SocketAddr.localhost(sender.addr.port()) || data.len() > 1200 { fail artery.Invalid {} }
+    artery.validate(data)?
+    let method = artery.string_field(data, "q")?
+    let tx = artery.string_field(data, "t")?
+    if !data.view_range(method.start, method.end).eq("get_peers") || tx.end - tx.start != 8 || artery.natural(data, "ro")? != 1 { fail artery.Invalid {} }
+    let args = artery.required(data, "a")?
+    let a = data.view_range(args.start, args.end)
+    let hash = artery.string_field(a, "info_hash")?
+    let src = artery.string_field(a, "id")?
+    if !a[hash.start..hash.end].eq(t.hash) || !artery.node_matches(std.sys.Ipv4Addr.LOCALHOST, a[src.start..src.end]) { fail artery.Invalid {} }
+    let response = std.bytes.Bytes.new()
+    response.push_str("d1:rd2:id20:")
+    response.push_bytes(id)
+    if referral.is_empty() {
+        response.push_str("5:token2:ok6:valuesl18:")
+        response.push_u64_be(0)
+        response.push_u64_be(1)
+        response.push_u16_be(port)
+        response.push_str("6:")
+        response.push_u32_be(0x7f000001)
+        response.push_u16_be(port)
+        response.push_byte(101)
+    } else {
+        response.push_str("5:nodes26:")
+        response.push_bytes(referral)
+        response.push_u32_be(0x7f000001)
+        response.push_u16_be(port)
+        response.push_str("5:token2:ok")
+    }
+    response.push_str("e1:t8:")
+    response.push_bytes(data.view_range(tx.start, tx.end))
+    response.push_str("1:y1:re")
+    if !pause_root.is_empty() { pause_before_token(pause_root, artery.identifier(t))? }
+    let _ = std.sys.Net.send_to(fd, sender.addr, response)?
+}
+
+priv fn fixture_dht(args: Vec<str>) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let t = artery.load(args[1])?
+    let bootstrap = artery.endpoint(args[2])?
+    let seed = artery.endpoint(args[3])?
+    if t.restricted || bootstrap != std.sys.SocketAddr.localhost(bootstrap.port()) || seed != std.sys.SocketAddr.localhost(seed.port()) { fail artery.Invalid {} }
+    let first = std.sys.bind_udp(bootstrap)?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move second)
+    let first_id = artery.node_id(std.sys.Ipv4Addr.LOCALHOST)?
+    let second_id = artery.node_id(std.sys.Ipv4Addr.LOCALHOST)?
+    answer(first, first_id, t, second_id, std.sys.Net.local_port(second)?)?
+    answer(second, second_id, t, b"", seed.port())?
+}

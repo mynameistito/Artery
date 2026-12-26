@@ -1,0 +1,81 @@
+namespace artery
+
+priv fn tracker_once(fd: std.os.Fd, t: Torrent) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poll, mut events, .Some(5000000000))? == 0 { return false }
+    let data = std.bytes.Bytes.new()
+    let sender = std.sys.Net.recv_from(fd, mut data, 256)?
+    if data.len() != 16 || std.bytes.load_u64_be(data, 0) != 0x41727101980 { return false }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(data.view_range(8, 16))
+    reply.push_u64_be(13579)
+    let _ = std.sys.Net.send_to(fd, sender.addr, reply)?
+    data.clear()
+    events.clear()
+    if std.sys.Poll.wait(mut poll, mut events, .Some(5000000000))? == 0 { return false }
+    let next = std.sys.Net.recv_from(fd, mut data, 256)?
+    if next.addr != sender.addr || data.len() != 98 || std.bytes.load_u64_be(data, 0) != 13579 { return false }
+    if !data.view_range(16, 36).eq(t.hash) || std.bytes.load_u16_be(data, 96) != 51378 || std.bytes.load_u32_be(data, 84) != 0 { return false }
+    reply.clear()
+    reply.push_bytes(data.view_range(8, 16))
+    reply.push_u32_be(600)
+    reply.push_u32_be(2)
+    reply.push_u32_be(1)
+    if sender.addr.is_v6() {
+        reply.push_u64_be(0)
+        reply.push_u64_be(1)
+        reply.push_u16_be(51379)
+        reply.push_u64_be(0x2606470000000000)
+        reply.push_u64_be(1)
+        reply.push_u16_be(5000)
+        return std.sys.Net.send_to(fd, sender.addr, reply)? == 56
+    }
+    reply.push_u32_be(0x7f000001)
+    reply.push_u16_be(51379)
+    reply.push_u32_be(0xc0000201)
+    reply.push_u16_be(5000)
+    std.sys.Net.send_to(fd, sender.addr, reply)? == 32
+}
+
+test "UDP tracker IPv6 connect and started announce return only IPv6 loopback peers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost_v6(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port = std.sys.Net.local_port(fd)?
+        let tracker = udp_tracker_endpoint("udp://[::1]:$port/announce")?
+        let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let id = peer_id()?
+        scope {
+            let task = fork { tracker_once(fd, t) ?? false }
+            let reply: Option<std.bytes.Bytes> = try announce_udp(t, tracker, 51378, id, 0)
+            assert std.tasks.Task.join_ok(move task)
+            assert reply.is_some()
+            if reply is .Some(response) {
+                let peers = udp_tracker_peers(tracker, response)?
+                assert peers.len() == 1 && peers[0] == std.sys.SocketAddr.localhost_v6(51379)
+            }
+        }
+    }
+}
+
+test "UDP tracker connect and started announce filter non-loopback peers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port = std.sys.Net.local_port(fd)?
+        let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        scope {
+            let task = fork { tracker_once(fd, t) ?? false }
+            let result: Option<Announce> = try announce_seed(t, 51378, port)
+            assert std.tasks.Task.join_ok(move task)
+            assert result.is_some()
+            if result is .Some(a) {
+                assert a.interval == 600 && a.seeders == 1 && a.leechers == 2
+                assert a.local_ports.len() == 1 && a.local_ports[0] == 51379
+            }
+        }
+    }
+}

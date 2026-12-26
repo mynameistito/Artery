@@ -1,0 +1,198 @@
+namespace artery
+
+priv const UTP_SHARE_SLOTS: u64 = 2
+priv const UTP_INBOX_PACKETS: u64 = 32
+
+@derive(Copy)
+priv struct UtpRoute {
+    peer: std.sys.SocketAddr
+    syn_id: u16
+    syn_seq: u16
+}
+
+priv struct UtpInbox {
+    route: Option<UtpRoute> = .None
+    packets: Vec<std.bytes.Bytes> = []
+}
+
+priv struct UtpEndpoint {
+    closed: bool = false
+    poisoned: bool = false
+    inboxes: Vec<UtpInbox>
+}
+
+priv fn utp_route(mut endpoint: UtpEndpoint, peer: std.sys.SocketAddr, header: UtpHeader, move packet: std.bytes.Bytes) {
+    if endpoint.closed { return }
+    let free: Option<u64> = .None
+    for index in 0..endpoint.inboxes.len() {
+        if endpoint.inboxes[index].route is .Some(route) {
+            if route.peer != peer { continue }
+            let syn = header.kind == UTP_SYN
+            let matches = if syn { header.id == route.syn_id && header.seq == route.syn_seq }
+                else { header.id == utp_next(route.syn_id) }
+            if matches {
+                if endpoint.inboxes[index].packets.len() < UTP_INBOX_PACKETS {
+                    endpoint.inboxes[index].packets.push(move packet)
+                }
+                return
+            }
+            // Reserve both IDs, including across 16-bit wrap.
+            if syn && (header.id == route.syn_id || header.id == utp_next(route.syn_id) || utp_next(header.id) == route.syn_id) { return }
+        } else if free.is_none() { free = .Some(index) }
+    }
+    if header.kind != UTP_SYN { return }
+    let .Some(index) = free else { return }
+    endpoint.inboxes[index].route = .Some(UtpRoute { peer, syn_id: header.id, syn_seq: header.seq })
+    endpoint.inboxes[index].packets.push(move packet)
+}
+
+priv fn utp_take_packet(mut endpoint: UtpEndpoint, lane: u64) -> Option<(std.sys.SocketAddr, std.bytes.Bytes)> {
+    if endpoint.closed { return .None }
+    let .Some(route) = endpoint.inboxes[lane].route else { return .None }
+    let packet = endpoint.inboxes[lane].packets.remove(0) catch { std.NotFound { .. } => return .None }
+    .Some((route.peer, move packet))
+}
+
+priv layer SeedUtpWait(schedule: view std.sync.Mutex<Scheduler>, endpoint: view std.sync.Mutex<UtpEndpoint>, lane: u64): UtpWait needs { std.sys.Net, UtpPathOptions, std.sys.Clock } {
+    fn send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> u64 fails { std.sys.IoError } {
+        endpoint.with { shared =>
+            if shared.closed { fail std.sys.io(.Invalid, "closed uTP endpoint") }
+            std.sys.Net.send_to(fd, peer, data)?
+        }
+    }
+    fn recv(_fd: std.os.Fd, mut _poll: std.sys.Poller, mut data: std.bytes.Bytes, until: u64) -> Option<std.sys.SocketAddr> {
+        while std.sys.Clock.now() < until {
+            let .Some((peer, packet)) = endpoint.with({ mut shared => utp_take_packet(mut shared, lane) }) else {
+                if endpoint.with({ shared => shared.closed }) { return .None }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+            data.push_bytes(packet)
+            return .Some(peer)
+        }
+        .None
+    }
+    fn until(now: u64, deadline: u64) -> u64 fails { Invalid } {
+        if schedule.with({ mut s => s.stopping }) || endpoint.with({ shared => shared.closed }) { fail Invalid {} }
+        std.num.min(deadline, now + 100000000)
+    }
+    fn path_send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8], fragment: bool) -> bool fails { std.sys.IoError } {
+        endpoint.with { mut shared =>
+            if shared.closed { fail std.sys.io(.Invalid, "closed uTP endpoint") }
+            utp_path_send_with(fd, peer, data, fragment) catch {
+                std.sys.IoError { kind, path } => {
+                    if path == UTP_PATH_RESTORE {
+                        shared.poisoned = true
+                        shared.closed = true
+                    }
+                    fail std.sys.IoError { kind, path }
+                }
+            }
+        }
+    }
+}
+
+priv fn utp_share_connection(root: str, fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut state: UtpState, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    try {
+        utp_path_enable(mut state, peer)
+        let other = utp_read_hello(fd, peer, mut poll, mut state)?
+        let target = share_target(root, other, settings, schedule)?
+        let file = share_file(target.path, target.torrent)?
+        defer std.sys.close_quiet(move file)
+        let rate_slot = attach_upload_rate(budget, target.path)?
+        defer detach_upload_rate(budget, rate_slot)
+        let (hello, negotiated) = seed_response(target.torrent, other, target.local, false)?
+        if interrupted(root, target.path, target.revision)? { fail Invalid {} }
+        utp_write(fd, peer, mut poll, mut state, hello, false)?
+        let ipv4: Option<u32> = match peer {
+            .V4 { ip, .. } => .Some(ip.bits()),
+            .V6 { .. } => .None,
+        }
+        let policy = SharePolicy {
+            root: root.clone(), path: target.path.clone(), revision: target.revision, limit: settings.limit,
+            rate_slot, lane, maximum: target.maximum, ipv4, utp: true
+        }
+        attach_sender(budget, target.id, policy, negotiated)
+        defer detach_sender(budget, lane)
+        let ticket = UploadTicket {}
+        defer finish_upload(budget, target.path, ticket)
+        let _ = utp_upload(fd, peer, mut poll, mut state, target.torrent, file, negotiated, policy, budget, mut ticket)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if path != UTP_PATH_RESTORE { utp_share_reset(fd, peer, state) }
+            fail std.sys.IoError { kind, path }
+        }
+        Invalid {} => {
+            utp_share_reset(fd, peer, state)
+            fail Invalid {}
+        }
+    }
+}
+
+priv fn utp_share_reset(fd: std.os.Fd, peer: std.sys.SocketAddr, state: UtpState) needs { std.sys.Clock, UtpWait } {
+    let header = utp_header(state, UTP_RESET, state.next, std.sys.Clock.now())
+    header.sack = 0
+    let _sent: Option<()> = try utp_emit(fd, peer, header, b"")
+}
+
+priv fn utp_share_worker(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, endpoint: std.sync.Mutex<UtpEndpoint>, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpPathOptions } fails { Invalid, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _closed: Option<()> = try std.sys.Poll.close(mut poll) }
+    let data = std.bytes.Bytes.new()
+    provide { SeedUtpWait(schedule, endpoint, lane) } {
+        while !endpoint.with({ shared => shared.closed }) {
+            data.clear()
+            let .Some(peer) = UtpWait.recv(fd, mut poll, mut data, std.sys.Clock.now() + 100000000)? else { continue }
+            defer { endpoint.with { mut shared => shared.inboxes[lane] = UtpInbox {} } }
+            let header = utp_decode(data)?
+            let now = std.sys.Clock.now()
+            let state = utp_accepted(header, utp_nonce()?, now)
+            let _served: Option<()> = try {
+                utp_state_packet(fd, peer, state, now)?
+                utp_share_connection(root, fd, peer, mut poll, mut state, settings, schedule, budget, UPLOAD_SLOTS - UTP_SHARE_SLOTS + lane)?
+            }
+            if budget.with({ mut pool => pool.failed }) { fail Invalid {} }
+        }
+    }
+}
+
+priv fn utp_share_dispatch(root: str, fd: std.os.Fd, schedule: std.sync.Mutex<Scheduler>, endpoint: std.sync.Mutex<UtpEndpoint>, filter: IpFilter) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _closed: Option<()> = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let stop = std.path.join(root, "stop")
+    while !endpoint.with({ shared => shared.closed }) && !schedule.with({ mut s => s.stopping }) && !std.sys.Fs.exists(stop)? {
+        let packet = std.bytes.Bytes.new()
+        let .Some(peer) = utp_recv(fd, mut poll, mut packet, std.sys.Clock.now() + 100000000) catch {
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNRESET || code == std.os.ECONNABORTED => continue
+            _ => ?
+        } else { continue }
+        let header = utp_decode(packet) catch { Invalid {} => continue }
+        if header.kind == UTP_SYN && (peer.port() == 0 || !unicast(peer) || !allowed_dial(filter, peer)) { continue }
+        endpoint.with { mut shared => utp_route(mut shared, peer, header, move packet) }
+    }
+}
+
+priv fn utp_share_task(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, endpoint: std.sync.Mutex<UtpEndpoint>, budget: std.sync.Mutex<UploadBudget>, lane: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpPathOptions } {
+    let served: Option<()> = try utp_share_worker(root, fd, settings, schedule, endpoint, budget, lane)
+    if served.is_none() { endpoint.with { mut shared => shared.closed = true } }
+    served.is_some()
+}
+
+priv fn utp_share_group(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, budget: std.sync.Mutex<UploadBudget>) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpPathOptions, std.tasks.Tasks } {
+    let endpoint = std.sync.Mutex.new(UtpEndpoint { inboxes: [UtpInbox {}, UtpInbox {}] })
+    defer { let _ = std.sync.Mutex.into_inner(move endpoint) }
+    scope {
+        let first = fork { utp_share_task(root, fd, settings, schedule, endpoint, budget, 0) }
+        let second = fork { utp_share_task(root, fd, settings, schedule, endpoint, budget, 1) }
+        let read: Option<()> = try utp_share_dispatch(root, fd, schedule, endpoint, filter)
+        let healthy = endpoint.with { mut shared =>
+            shared.closed = true
+            !shared.poisoned
+        }
+        schedule.with { mut s => s.stopping = true }
+        let first_ok = std.tasks.Task.join_ok(move first)
+        let second_ok = std.tasks.Task.join_ok(move second)
+        healthy && read.is_some() && first_ok && second_ok
+    }
+}

@@ -1,0 +1,275 @@
+namespace artery
+
+@derive(std.Json)
+pub struct Job {
+    pub id: str
+    pub peers: str
+    pub action: str
+    pub revision: u64
+    pub transport: str = "tcp"
+    priv tracker_approvals: Option<TrackerApprovals> = .None
+    priv private_tracker: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Status {
+    pub id: str
+    pub name: str
+    pub phase: str
+    pub revision: u64
+    pub bytes: u64
+    pub total: u64
+    pub verified: u64
+    pub pieces: u64
+}
+
+pub fn configured_peers(root: str, id: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let job = job_at(folder(root, id)?)?
+    if job.id != id { fail Invalid {} }
+    if job.private_tracker.is_some() { return "" }
+    job.peers
+}
+
+priv fn valid_id(id: str) -> bool {
+    (id.len() == 40 || id.len() == 64) && std.enc.is_lower_hex(id)
+}
+
+priv fn folder(root: str, id: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if !valid_id(id) { fail Invalid {} }
+    let path = std.path.join(root, id)
+    if !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail Invalid {} }
+    path
+}
+
+priv fn read_record(path: str, maximum: u64 = 4096) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.len > maximum { fail Invalid {} }
+    let data = read_range(fd, 0, stat.len)?
+    data.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+}
+
+priv fn job_at(path: str) -> Job needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let text = read_record(std.path.join(path, "job.json"), 65536)?
+    let job = std.json.decode<Job>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    check_job_transport(job, job.transport)?
+    job
+}
+
+priv fn publish(path: str, status: Status) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(std.path.join(path, "status.json"), std.json.encode(status))?
+}
+
+priv fn snapshot_at(path: str, id: str) -> Status needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let text = read_record(std.path.join(path, "status.json"))?
+    let record = std.json.decode<Status>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if record.id != id || record.total > 6710886400000 || record.bytes > record.total || record.verified > record.pieces { fail Invalid {} }
+    if record.phase == "removed" {
+        let job = job_at(path)?
+        if job.action != "remove" && job.revision > record.revision { record.phase = "queued" }
+    }
+    record
+}
+
+priv fn new_status(t: Torrent, id: str) -> Status fails { Invalid } {
+    let span = string_field(t.info, "name")?
+    let label = t.info.to_str_range(span.start, span.end) catch { std.Malformed { .. } => id.clone() }
+    let name = if safe_component(label) { label.clone() } else if t.restricted { "Private transfer" } else { id.clone() }
+    Status { id: id.clone(), name: move name, phase: "queued", revision: 0, bytes: 0, total: payload_size(t), verified: 0, pieces: t.count }
+}
+
+pub fn status(root: str, id: str) -> Status needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = folder(root, id)?
+    let saved: Option<Status> = try snapshot_at(path, id)
+    if saved is .Some(record) { return record }
+    // A snapshot is disposable. Only a matching committed job authorizes recovery.
+    let job = job_at(path)?
+    if job.id != id || job.revision == 0 { fail Invalid {} }
+    let t = load_queue_torrent(path, job)?
+    new_status(t, id)?
+}
+
+priv fn queue_command_lock(root: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(std.path.join(root, "commands.lock"), .ReadWriteCreateNoFollow)?
+    errdefer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    move fd
+}
+
+priv fn command_lock(root: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = queue_command_lock(root)?
+    errdefer std.sys.close_quiet(move fd)
+    require_no_pending_restore(root)?
+    move fd
+}
+
+pub fn running(root: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let path = std.path.join(root, "daemon.lock")
+    if !std.sys.Fs.exists(path)? { return false }
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return true
+        _ => ?
+    }
+    false
+}
+
+pub fn queue_list(root: str) -> Vec<Status> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let records: Vec<Status> = []
+    let entries = std.sys.Fs.list(root)?
+    if entries.len() > 10032 { fail Invalid {} }
+    for entry in entries {
+        if !(entry.kind is .Dir) || !valid_id(entry.name) { continue }
+        let path = std.path.join(root, entry.name)
+        if !std.sys.Fs.exists(std.path.join(path, "job.json"))? { continue }
+        let read: Option<Status> = try status(root, entry.name)
+        let .Some(record) = read else {
+            records.push(Status { id: entry.name.clone(), name: entry.name.clone(), phase: "damaged", revision: 0, bytes: 0, total: 0, verified: 0, pieces: 0 })
+            continue
+        }
+        if record.phase != "removed" { records.push(move record) }
+    }
+    records.sort_by { a, b => a.id.cmp(b.id) }
+    records
+}
+
+pub fn public_queue_job(root: str, id: str) -> bool needs { std.sys.Fs } {
+    public_entry(root, id, false)
+}
+
+// Only event delivery can include a removal after its command is committed.
+priv fn public_entry(root: str, id: str, include_removed: bool) -> bool needs { std.sys.Fs } {
+    let allowed: Option<bool> = try {
+        let path = folder(root, id)?
+        let job = job_at(path)?
+        if job.id != id || job.private_tracker.is_some() || (!include_removed && job.action == "remove") { return false }
+        let t = load(std.path.join(path, "meta.torrent"))?
+        !t.restricted && identifier(t) == id
+    }
+    allowed ?? false
+}
+
+pub fn public_queue_list(root: str) -> Vec<Status> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let public: Vec<Status> = []
+    for item in move queue_list(root)? {
+        if public_queue_job(root, item.id) { public.push(move item) }
+    }
+    public
+}
+
+pub fn queue_init(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.write_text(std.path.join(root, "artery.queue"), "1")?
+}
+
+pub fn check_root(root: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if !(std.sys.Fs.lstat(root)?.kind is .Dir) || read_record(std.path.join(root, "artery.queue"))? != "1" { fail Invalid {} }
+}
+
+pub fn enqueue(root: str, t: Torrent, peers: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let _ = endpoints(peers)?
+    enqueue_on(root, t, peers)?
+}
+
+pub fn enqueue_proxy(root: str, t: Torrent, peers: str, listener: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let _ = parse_proxy_peers(listener, peers)?
+    // Older runners reject the whole string instead of dialing a separate peer list.
+    enqueue_on(root, t, "$PROXY_PREFIX$listener;$peers")?
+}
+
+priv fn enqueue_on(root: str, t: Torrent, peers: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    if t.restricted { fail Invalid {} }
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let id = identifier(t)
+    let path = std.path.join(root, id)
+    if std.sys.Fs.exists(path)? {
+        let record = status(root, id)?
+        let job = job_at(path)?
+        if record.phase != "removed" || job.id != id || job.private_tracker.is_some() || job.action != "remove" || job.revision != record.revision || job.revision == std.u64.MAX { fail Invalid {} }
+        let old = load(std.path.join(path, "meta.torrent"))?
+        if !old.info.view_of().eq(t.info.view_of()) { fail Invalid {} }
+        job.action = "resume"
+        job.peers = peers.clone()
+        job.tracker_approvals = .None
+        job.transport = "tcp"
+        job.revision += 1
+        std.sys.Fs.write_atomic(std.path.join(path, "job.json"), std.json.encode(job))?
+        wake_job(root, id)
+        return id
+    }
+    insert_job(path, t, id, peers, ImportOptions {})?
+    wake_job(root, id)
+    id
+}
+
+priv struct ImportOptions {
+    paused: bool = false
+    labels: Labels = Labels {}
+    ranks: str = ""
+    sequential: bool = false
+    tracker_approvals: Option<TrackerApprovals> = .None
+    private_tracker: Option<str> = .None
+}
+
+// The command lock serializes publishers. Ignore interrupted stages and
+// never truncate or recursively remove a prior writer's files.
+priv fn unused_stage(target: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    for n in 0..32u64 {
+        let candidate = "$target.pending-$n"
+        if !std.sys.Fs.exists(candidate)? { return candidate }
+    }
+    fail Invalid {}
+}
+
+priv fn discard_staged_job(path: str) needs { std.sys.Fs } {
+    // Clean up known files while preserving the publication error.
+    for leaf in ["job.json", "status.json", "selection", "priorities", "labels.json", "meta.torrent", "trackers.json", "payload"] {
+        std.sys.Fs.remove(std.path.join(path, leaf)) catch { std.sys.IoError { .. } => continue }
+    }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn insert_job(target: str, t: Torrent, id: str, peers: str, options: ImportOptions) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = unused_stage(target)?
+    let record = new_status(t, id)?
+    let action = if options.paused { "pause" } else { "resume" }
+    if options.paused {
+        record.phase = "paused"
+        record.revision = 1
+    }
+    std.sys.Fs.create_dir_mode(path, 448)?
+    errdefer discard_staged_job(path)
+    let fd = std.sys.Fs.open(std.path.join(path, "payload"), .ReadWriteCreateNew)?
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_atomic(std.path.join(path, "meta.torrent"), encode_metainfo(t, options.private_tracker))?
+    if !t.restricted { std.sys.Fs.write_atomic(std.path.join(path, "trackers.json"), std.json.encode(t.tracker_inventory))? }
+    if options.paused {
+        std.sys.Fs.write_atomic(std.path.join(path, "labels.json"), std.json.encode(options.labels))?
+        std.sys.Fs.write_atomic(std.path.join(path, "priorities"), options.ranks)?
+        if options.sequential { std.sys.Fs.write_atomic(std.path.join(path, "selection"), "sequential")? }
+    }
+    let job = Job { id: id.clone(), peers: peers.clone(), action, revision: 1,
+        tracker_approvals: options.tracker_approvals.clone(), private_tracker: options.private_tracker.clone() }
+    publish(path, record)?
+    std.sys.Fs.write_atomic(std.path.join(path, "job.json"), std.json.encode(job))?
+    std.sys.Fs.rename(path, target)?
+}
+
+pub fn control(root: str, id: str, action: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    if action != "pause" && action != "resume" && action != "remove" && action != "recheck" { fail Invalid {} }
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let path = folder(root, id)?
+    let job = job_at(path)?
+    if job.id != id || job.revision == std.u64.MAX || job.action == "remove" { fail Invalid {} }
+    job.action = action.clone()
+    job.revision += 1
+    std.sys.Fs.write_atomic(std.path.join(path, "job.json"), std.json.encode(job))?
+    wake_job(root, id)
+}

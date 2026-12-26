@@ -1,0 +1,146 @@
+namespace artery
+
+priv layer FailFinalPayloadSync(payload: std.sys.Stat): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let stamp = std.sys.Fs.stat_fd(fd)?
+        if stamp.dev == payload.dev && stamp.inode == payload.inode && stamp.inode_hi == payload.inode_hi && stamp.len == 6 {
+            fail std.sys.io(.Other { code: std.os.ENOSPC }, "fixture final payload sync")
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv fn check_queue_payload_flush(full: bool) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Invalid, std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("queue-payload-flush")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("queue")?
+    queue_init(root)?
+    let info = std.bytes.Bytes.new()
+    info.push_str(if full { "d6:lengthi6e4:name1:x12:piece lengthi3e6:pieces40:" } else { "d6:lengthi9e4:name1:x12:piece lengthi3e6:pieces60:" })
+    info.push_bytes(std.crypto.sha1("abc"))
+    info.push_bytes(std.crypto.sha1("def"))
+    if !full { info.push_bytes(std.crypto.sha1("ghi")) }
+    info.push_byte(101)
+    let t = parse(envelope(info))?
+    let id = enqueue(root, t, "51501")?
+    let path = std.path.join(folder(root, id)?, "payload")
+    let stamp = std.sys.Fs.lstat(path)?
+    {
+        let file = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move file)
+        store(file, 0, b"abc")?
+    }
+    control(root, id, "recheck")?
+    queue_tick(root)?
+    assert status(root, id)?.verified == 1
+    provide { FailFinalPayloadSync(stamp) } {
+        {
+            let file = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move file)
+            let state = empty_progress(t)
+            let result = try store_download(mut state, file, 3, b"def")
+            assert result.err() == .Some(std.sys.io(.Other { code: std.os.ENOSPC }, "fixture final payload sync"))
+            assert read_range(file, 0, 6)?.view_of().eq(b"abcdef")
+        }
+        for action in ["resume", "recheck"] {
+            control(root, id, action)?
+            queue_tick(root)?
+            let blocked = status(root, id)?
+            assert blocked.phase == "storage-full"
+            // The changed stamp invalidates the previously published count.
+            assert blocked.verified == 0 && blocked.bytes == 0
+        }
+    }
+    control(root, id, "recheck")?
+    queue_tick(root)?
+    let recovered = status(root, id)?
+    assert recovered.phase == (if full { "complete" } else { "incomplete" })
+    assert recovered.verified == 2 && recovered.bytes == 6
+    assert std.sys.Fs.read_text(path)? == "abcdef"
+}
+
+test "queue resume and recheck require durable partial and complete payloads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        check_queue_payload_flush(true)?
+        check_queue_payload_flush(false)?
+    }
+}
+
+test "queue storage budget blocks new writes and still permits manual recheck" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queue-budget")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        assert queue_storage(root)?.allocation == "sparse"
+        assert queue_storage(root)?.max_image_bytes == 0
+        let bad: Option<()> = try set_storage_policy(root, "reserve", "18446744073709551616")
+        assert bad.is_none()
+        std.sys.write_text(std.path.join(root, "storage.json"), "{\"allocation\":\"sparse\"}")?
+        let missing: Option<StoragePolicy> = try queue_storage(root)
+        assert missing.is_none()
+        set_storage_policy(root, "sparse", "4294967297")?
+        assert queue_storage(root)?.max_image_bytes == 4294967297
+        set_storage_policy(root, "sparse", "2")?
+        let meta = dir.join("meta")?
+        let source = dir.join("source")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let id = enqueue(root, load(meta)?, "51501")?
+        let payload = std.path.join(folder(root, id)?, "payload")
+        queue_tick(root)?
+        assert status(root, id)?.phase == "storage-limit"
+        assert std.sys.Fs.lstat(payload)?.len == 0
+        control(root, id, "pause")?
+        queue_tick(root)?
+        let refused: Option<Status> = try adopt(root, id, source)
+        assert refused.is_none()
+        assert std.sys.Fs.lstat(payload)?.len == 0
+        std.sys.write_text(payload, "abc")?
+        control(root, id, "recheck")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "complete"
+        assert std.sys.Fs.read_text(payload)? == "abc"
+    }
+}
+
+test "total queue payload budget counts retained files and concurrent growth" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("total-budget")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let source = dir.join("source")?
+        let meta = dir.join("meta")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let first = enqueue(root, load(meta)?, "51501")?
+        control(root, first, "pause")?
+        let second = complete_fixture(root, dir.join("other")?, dir.join("second")?, "defg")?
+        control(root, second, "remove")?
+        queue_tick(root)?
+        let staging = std.path.join(folder(root, second)?, "payload.pending-0")
+        std.sys.write_text(staging, "de")?
+        set_queue_budget(root, "8")?
+        let budget = queue_budget(root)?
+        assert budget.observed_payload_bytes == 6 && budget.max_payload_bytes == 8
+        if completion_supported() { assert (budget.available_volume_bytes ?? 0) > 0 }
+        control(root, first, "resume")?
+        queue_tick(root)?
+        assert status(root, first)?.phase == "storage-budget"
+        assert std.sys.Fs.lstat(std.path.join(folder(root, first)?, "payload"))?.len == 0
+        control(root, first, "pause")?
+        let refused: Option<Status> = try adopt(root, first, source)
+        assert refused.is_none()
+        set_queue_budget(root, "10")?
+        let promises = std.BTreeMap.new<str, u64>()
+        assert budget_fits(root, first, 3, mut promises)?
+        assert !budget_fits(root, second, 6, mut promises)?
+        assert promises.get_cloned(first) == .Some(3)
+        assert promises.get_cloned(second).is_none()
+        let adopted = adopt(root, first, source)?
+        assert adopted.bytes == 3
+        assert queue_budget(root)?.observed_payload_bytes == 9
+    }
+}

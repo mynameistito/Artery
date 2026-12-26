@@ -1,0 +1,194 @@
+namespace interop
+
+priv const FIXTURE_BYTES: u64 = 33554439
+
+priv fn storage_command(program: str, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    std.sys.timeout(mut cmd, 10000000000)
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln(result.stderr)
+        fail artery.Invalid {}
+    }
+    result.stdout.clone()
+}
+
+priv fn storage_child(program: str, move args: Vec<str>, log: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone() }, stderr: .Inherit,
+        own_group: true, reset_sigpipe: true
+    })?
+}
+
+priv fn storage_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+priv fn storage_seed(bt: str, source: str, meta: str, port: u16, log: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let seed = storage_child(bt, ["seed", meta.clone(), source.clone(), "$port"], log)?
+    errdefer std.sys.IoChild.abort(move seed)
+    for _ in 0..1000u64 {
+        let text: Option<str> = try std.sys.Fs.read_text(log)
+        if text is .Some(value) && value.contains("Listening on") { return move seed }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail artery.Invalid {}
+}
+
+priv fn storage_phase(root: str, id: str, phase: str) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    for _ in 0..3000u64 {
+        let record = artery.status(root, id)?
+        if record.phase == phase { return }
+        if record.phase == "error" { fail artery.Invalid {} }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail std.sys.io(.TimedOut, phase)
+}
+
+priv fn storage_interrupt(bt: str, daemon: str, root: str, id: str, file: str, source: str, meta: str, port: u16) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let seed = storage_seed(bt, source, meta, port, std.path.join(root, "seed-first.log"))?
+    defer std.sys.IoChild.abort(move seed)
+    let run = storage_child(daemon, ["queue", root.clone()], std.path.join(root, "daemon-first.log"))?
+    defer std.sys.IoChild.abort(move run)
+    storage_phase(root, id, "downloading")?
+    for _ in 0..1000u64 {
+        let n = artery.status(root, id)?.bytes
+        if n >= 1048576 {
+            if n >= FIXTURE_BYTES { fail artery.Invalid {} }
+            return n
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail std.sys.io(.TimedOut, file)
+}
+
+priv fn storage_restart(daemon: str, root: str, id: str, phase: str) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let run = storage_child(daemon, ["queue", root.clone()], std.path.join(root, "daemon-restart.log"))?
+    defer std.sys.IoChild.abort(move run)
+    storage_phase(root, id, phase)?
+    (std.sys.Clock.now() - start) / 1000000
+}
+
+// File length includes holes when rarest-first writes a piece out of order.
+priv fn reusable_bytes(source: str, payload: str) -> u64 needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let expected = std.sys.Fs.read(source)?
+    let actual = std.sys.Fs.read(payload)?
+    let reusable: u64 = 0
+    for i in 0..129u64 {
+        let offset = i * 262144
+        let end = std.num.min(FIXTURE_BYTES, offset + 262144)
+        if end > actual.len() { break }
+        if expected.view_range(offset, end).eq(actual.view_range(offset, end)) { reusable += end - offset }
+    }
+    if reusable < 1048576 || reusable >= FIXTURE_BYTES { fail artery.Invalid {} }
+    reusable
+}
+
+priv fn storage_fixture(bt: str, daemon: str, dir: str, reserve: bool = false) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source")
+    let meta = std.path.join(dir, "test.torrent")
+    let root = std.path.join(dir, "queue")
+    {
+        let out = std.sys.Fs.open(source, .CreateNew)?
+        defer std.sys.close_quiet(move out)
+        let block = Vec.zeroed_u8(262144)
+        for i in 0..128u64 {
+            block[0] = (i + 1).to_u8()
+            artery.store(out, i * block.len(), block)?
+        }
+        artery.store(out, FIXTURE_BYTES - 7, "fixture")?
+    }
+    artery.create(source, meta)?
+    artery.queue_init(root)?
+    if reserve {
+        let _ = storage_command(bt, ["queue", root.clone(), "storage", "reserve", "$FIXTURE_BYTES"])?
+    }
+    if std.os.linux() {
+        let _ = storage_command(bt, ["queue", root.clone(), "fast-resume-enable"])?
+    } else {
+        let cmd = std.sys.command(bt)
+        cmd.args = ["queue", root.clone(), "fast-resume-enable"]
+        std.sys.timeout(mut cmd, 10000000000)
+        let refused = std.sys.Process.run_status(cmd)?
+        if !(refused.status is .Code { code: 3 }) || std.sys.Fs.exists(std.path.join(root, "fast-resume.key"))? { fail artery.Invalid {} }
+    }
+    artery.set_download_limit(root, "2097152")?
+    let port = storage_port()?
+    let id = artery.enqueue(root, artery.load(meta)?, "$port")?
+    let job = std.path.join(root, id)
+    let payload = std.path.join(job, "payload")
+    let status = std.path.join(job, "status.json")
+    let checkpoint = std.path.join(job, "fast-resume")
+    let _ = storage_interrupt(bt, daemon, root, id, payload, source, meta, port)?
+    let stopped = reusable_bytes(source, payload)?
+    if reserve && std.sys.Fs.lstat(payload)?.len != FIXTURE_BYTES { fail artery.Invalid {} }
+    if std.sys.Fs.exists(checkpoint)? { fail artery.Invalid {} }
+    artery.set_download_limit(root, "0")?
+    let recovery = {
+        let seed = storage_seed(bt, source, meta, port, std.path.join(root, "seed-second.log"))?
+        defer std.sys.IoChild.abort(move seed)
+        let elapsed = storage_restart(daemon, root, id, "complete")?
+        let exit = seed.wait_within(2000000000)?
+        if !(exit is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+        let sent = std.sys.Fs.read_text(std.path.join(root, "seed-second.log")) catch { std.Malformed { .. } => fail artery.Invalid {}, _ => ? }
+        if !sent.contains("Sent ${FIXTURE_BYTES - stopped} payload bytes") { fail artery.Invalid {} }
+        elapsed
+    }
+    if !std.sys.Fs.read(source)?.view_of().eq(std.sys.Fs.read(payload)?) { fail artery.Invalid {} }
+    let fast: u64 = 0
+    let full: u64 = 0
+    let rejected: u64 = 0
+    if std.os.linux() {
+        let original = std.sys.Fs.lstat(checkpoint)?
+        std.sys.write_text(status, "{")?
+        fast = storage_restart(daemon, root, id, "complete")?
+        if std.sys.Fs.lstat(checkpoint)? != original { fail artery.Invalid {} }
+
+        artery.control(root, id, "recheck")?
+        std.sys.write_text(status, "{")?
+        full = storage_restart(daemon, root, id, "complete")?
+        if std.sys.Fs.lstat(checkpoint)? == original { fail artery.Invalid {} }
+
+        let saved = std.sys.Fs.read(checkpoint)?
+        let last = saved.len() - 1
+        saved[last] = saved[last] ^ 1
+        std.sys.Fs.write(checkpoint, saved)?
+        let forged = std.sys.Fs.lstat(checkpoint)?
+        artery.control(root, id, "resume")?
+        std.sys.write_text(status, "{")?
+        rejected = storage_restart(daemon, root, id, "complete")?
+        if std.sys.Fs.lstat(checkpoint)? == forged { fail artery.Invalid {} }
+    } else {
+        if std.sys.Fs.exists(checkpoint)? { fail artery.Invalid {} }
+        std.sys.write_text(status, "{")?
+        full = storage_restart(daemon, root, id, "complete")?
+        if std.sys.Fs.exists(checkpoint)? { fail artery.Invalid {} }
+    }
+
+    {
+        let file = std.sys.Fs.open(payload, .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move file)
+        let stat = std.sys.Fs.stat_fd(file)?
+        artery.store(file, 0, "broken")?
+        std.sys.Fs.set_times_fd(file, .Omit, .At { value: stat.modified })?
+        let changed = std.sys.Fs.stat_fd(file)?
+        if changed.len != stat.len || changed.modified != stat.modified { fail artery.Invalid {} }
+    }
+    artery.set_storage_policy(root, "sparse", "1")?
+    artery.control(root, id, "resume")?
+    let stale = storage_restart(daemon, root, id, "storage-limit")?
+    if artery.status(root, id)?.bytes != FIXTURE_BYTES - 262144 { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("$FIXTURE_BYTES bytes matched. Killed at $stopped bytes. Recovery ${recovery}ms. Full recheck ${full}ms. Stale image ${stale}ms.\n")?
+    if std.os.linux() {
+        std.sys.Stdio.write_out("Linux fast restart ${fast}ms. Bad tag ${rejected}ms.\n")?
+    } else {
+        std.sys.Stdio.write_out("Fast resume declined. Restored malformed status by rechecking the image.\n")?
+    }
+}

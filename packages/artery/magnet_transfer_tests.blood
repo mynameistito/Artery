@@ -1,0 +1,175 @@
+namespace artery
+
+priv fn test_magnet_info(restricted: bool) -> std.bytes.Bytes {
+    let info = std.bytes.Bytes.new()
+    info.push_str("d6:lengthi3e4:name1:x12:piece lengthi3e6:pieces20:")
+    info.push_bytes(std.crypto.sha1("abc"))
+    if restricted { info.push_str("7:privatei1e") }
+    info.push_byte(101)
+    info
+}
+
+priv fn test_magnet_offer(listener: std.os.Fd, hash: [u8], info: [u8], bad_payload: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    if !handshake(fd, hash, false, true, "-ARTEST-000000000000")?.extended { fail Invalid {} }
+    let greeting = read_frame(fd, 128)?
+    if greeting.len() < 2 || !greeting.view_range(0, 2).eq([20u8, 0u8]) { fail Invalid {} }
+    send_extension(fd, 0, "d1:md11:ut_metadatai7ee13:metadata_sizei${info.len()}ee", b"")?
+    let request = read_frame(fd, 128)?
+    if request.len() < 2 || !request.view_range(0, 2).eq([20u8, 7u8]) { fail Invalid {} }
+    send_extension(fd, 1, "d8:msg_typei1e5:piecei0e10:total_sizei${info.len()}ee", info)?
+    if bad_payload {
+        if !read_frame(fd, 128)?.view_of().eq([2u8]) { fail Invalid {} }
+        send_peer(fd, packet(7, 1))?
+    }
+}
+
+test "magnet verifies every full topic and prefers the hybrid v1 wire key" {
+    let info = test_magnet_info(false)
+    let v1 = std.enc.hex_str(std.crypto.sha1(info))
+    let v2 = std.enc.hex_str(std.crypto.sha256(info))
+    let wrong_v1 = "0000000000000000000000000000000000000000"
+    let wrong_v2 = "${v2[0..40]}000000000000000000000000"
+    assert magnet_wire_hash(v1, v2)?.view_of().eq(std.crypto.sha1(info))
+    assert magnet_wire_hash("", v2)?.view_of().eq(std.crypto.sha256(info)[0..20])
+    let terminal = false
+    assert magnet_info_allowed(info, v1, v2, mut terminal)?
+    assert (try magnet_info_allowed(info, v1, wrong_v2, mut terminal)).is_err()
+    assert !terminal
+    assert (try magnet_info_allowed(info, "", wrong_v2, mut terminal)).is_err()
+    assert (try magnet_info_allowed(info, wrong_v1, v2, mut terminal)).is_err()
+}
+
+test "magnet refuses digest-matching malformed metadata without dialing a second peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let info = b"d4:name1:x"
+        let hash = std.crypto.sha1(info)
+        let uri = "magnet:?xt=urn:btih:${std.enc.hex_str(hash)}"
+        let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move second)
+        let peers: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(std.sys.Net.local_port(first)?), std.sys.SocketAddr.localhost(std.sys.Net.local_port(second)?)]
+        scope {
+            let offer = fork { let result: Option<()> = try test_magnet_offer(first, hash, info, false); result }
+            let result: Option<Torrent> = try resolve_magnet(uri, peers)
+            assert std.tasks.Task.join_ok(move offer).is_some()
+            assert result.is_none()
+        }
+        let poller = dht_poll(second)?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+    }
+}
+
+test "magnet handshake shares the shortened lookup deadline" {
+    provide { std.sys.Host } {
+        let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move second)
+        let peers: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(std.sys.Net.local_port(first)?), std.sys.SocketAddr.localhost(std.sys.Net.local_port(second)?)]
+        let start = std.sys.Clock.now()
+        let result: Option<()> = try {
+            let (fd, _, _) = connect_magnet("magnet:?xt=urn:btih:0000000000000000000000000000000000000000", peers, 150000000)?
+            std.sys.Net.close_quiet(move fd)
+        }
+        assert result.is_none()
+        let elapsed = std.sys.Clock.now() - start
+        assert elapsed >= 100000000 && elapsed < 2000000000
+        let poller = dht_poll(second)?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+        let first_poll = dht_poll(first)?
+        defer { let _ = try std.sys.Poll.close(mut first_poll) }
+        assert std.sys.Poll.wait(mut first_poll, mut events, .Some(0))? != 0
+    }
+}
+
+priv fn check_magnet_failover(bad_metadata: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Invalid, std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("magnet-failover")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let source = dir.join("payload")?
+    let output = dir.join("download")?
+    std.sys.write_text(source, "abc")?
+    let info = test_magnet_info(false)
+    let offered = if bad_metadata { test_magnet_info(true) } else { info.clone() }
+    let t = parse(envelope(info))?
+    let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move second)
+    let peers: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(std.sys.Net.local_port(first)?), std.sys.SocketAddr.localhost(std.sys.Net.local_port(second)?)]
+    let uri = "magnet:?xt=urn:btih:${std.enc.hex_str(t.hash)}"
+    scope {
+        let hostile = fork { try { test_magnet_offer(first, t.hash, offered, !bad_metadata)?; true } catch { Invalid {} | std.sys.IoError { .. } => false } }
+        let seed = fork { try { seed_once(second, source, t)?; true } catch { Invalid {} | std.sys.IoError { .. } => false } }
+        let result: Option<Torrent> = try fetch_magnet(uri, peers, output)
+        assert std.tasks.Task.join_ok(move hostile)
+        assert std.tasks.Task.join_ok(move seed)
+        assert result.is_some()
+        assert std.sys.Fs.read_text(output)? == "abc"
+    }
+}
+
+test "magnet download tries another peer when metadata has the wrong identity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { check_magnet_failover(true)? }
+}
+
+test "magnet download tries another peer after a verified metadata peer fails the payload protocol" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { check_magnet_failover(false)? }
+}
+
+test "magnet refuses verified private metadata before another connection or output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("magnet-private")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let output = dir.join("download")?
+        let info = test_magnet_info(true)
+        let hash = std.crypto.sha1(info)
+        let uri = "magnet:?xt=urn:btih:${std.enc.hex_str(hash)}"
+        let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move second)
+        let peers: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(std.sys.Net.local_port(first)?), std.sys.SocketAddr.localhost(std.sys.Net.local_port(second)?)]
+        let poller = dht_poll(second)?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        scope {
+            let seed = fork { try { test_magnet_offer(first, hash, info, false)?; true } catch { Invalid {} | std.sys.IoError { .. } => false } }
+            let result: Option<Torrent> = try fetch_magnet(uri, peers, output)
+            assert std.tasks.Task.join_ok(move seed)
+            assert result.is_none()
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+        assert !std.sys.Fs.exists(output)?
+    }
+}
+
+test "magnet DHT filter refuses a blocked bootstrap without a datagram" {
+    provide { std.sys.Host } {
+        let node = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move node)
+        let poller = dht_poll(node)?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(node)?)
+        let uri = "magnet:?xt=urn:btih:0000000000000000000000000000000000000000"
+        let filter = parse_filter("127.0.0.0/8\n")?
+        let peers: Option<Vec<std.sys.SocketAddr>> = try magnet_dht_peers(uri, address, filter)
+        assert peers.is_none()
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+    }
+}
+
+test "magnet DHT refuses a non-loopback bootstrap before sending" {
+    provide { std.sys.Host } {
+        let uri = "magnet:?xt=urn:btih:0000000000000000000000000000000000000000"
+        let peers: Option<Vec<std.sys.SocketAddr>> = try magnet_dht_peers(uri, std.sys.SocketAddr.unspecified(51000), IpFilter.disabled())
+        assert peers.is_none()
+    }
+}

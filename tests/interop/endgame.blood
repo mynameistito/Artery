@@ -1,0 +1,132 @@
+namespace interop
+
+priv fn endgame_read(fd: std.os.Fd, size: u64, start: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let data = std.bytes.Bytes.new()
+    while data.len() < size {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= 10000000000 { fail artery.Invalid {} }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(10000000000 - elapsed))? == 0 { fail artery.Invalid {} }
+        let received = std.sys.Net.recv_upto(fd, mut data, size - data.len()) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            _ => ?
+        }
+        if received == 0 { fail artery.Invalid {} }
+    }
+    data
+}
+
+priv fn endgame_frame(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let header = endgame_read(fd, 4, start)?
+    let size = std.bytes.load_u32_be(header, 0).to_u64()
+    if size > 13 { fail artery.Invalid {} }
+    endgame_read(fd, size, start)?
+}
+
+priv fn endgame_block(frame: [u8], opcode: u8) -> u64 fails { artery.Invalid } {
+    if frame.len() != 13 || frame[0] != opcode || std.bytes.load_u32_be(frame, 1) != 0 { fail artery.Invalid {} }
+    let begin = std.bytes.load_u32_be(frame, 5).to_u64()
+    if begin % 16384 != 0 || begin > 131072 { fail artery.Invalid {} }
+    let size = std.bytes.load_u32_be(frame, 9).to_u64()
+    if size != std.num.min(16384, 131073 - begin) { fail artery.Invalid {} }
+    begin / 16384
+}
+
+priv fn endgame_piece(fd: std.os.Fd, request: [u8], payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be((9 + payload.len()).to_u32())
+    frame.push_byte(7)
+    frame.push_bytes(request[1..9])
+    frame.push_bytes(payload)
+    std.sys.Net.send(fd, frame)?
+}
+
+priv fn endgame_signal(path: str) needs { std.sys.Clock, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while !std.sys.Fs.exists(path)? {
+        if std.sys.Clock.now() - start >= 10000000000 { fail artery.Invalid {} }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+priv fn stalled_peer(fd: std.os.Fd, data: [u8], root: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Net.send(fd, [0, 0, 0, 1, 14, 0, 0, 0, 1, 1])?
+    for i in 0..9u64 {
+        let request = endgame_frame(fd)?
+        if endgame_block(request, 6)? != i { fail artery.Invalid {} }
+        if i == 0 { endgame_piece(fd, request, data[0..16384])? }
+    }
+    std.sys.Fs.write_atomic(std.path.join(root, "pending"), "eight held blocks")?
+    let cancelled: Vec<u64> = []
+    for i in 0..8u64 {
+        let cancel = endgame_frame(fd)?
+        let block = endgame_block(cancel, 8)?
+        if block == 0 || cancelled.contains(block) { fail artery.Invalid {} }
+        cancelled.push(block)
+        if i == 0 {
+            let late = std.bytes.Bytes.zeroed(std.num.min(16384, 131073 - block * 16384))
+            endgame_piece(fd, cancel, late)?
+            std.sys.Fs.write_atomic(std.path.join(root, "late"), "late response sent")?
+        } else {
+            let reject = std.bytes.Bytes.new()
+            reject.push_u32_be(13)
+            reject.push_byte(16)
+            reject.push_bytes(cancel.view_range(1, 13))
+            let _ = try std.sys.Net.send(fd, reject)
+        }
+    }
+    if !endgame_frame(fd)?.view_of().eq([3]) { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("Stalled peer received eight Cancels and sent late data\n")?
+}
+
+priv fn backup_peer(fd: std.os.Fd, data: [u8], root: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    endgame_signal(std.path.join(root, "pending"))?
+    // Have All, then Allowed Fast for piece 0 while remaining choked.
+    std.sys.Net.send(fd, [0, 0, 0, 1, 14, 0, 0, 0, 5, 17, 0, 0, 0, 0])?
+    for i in 1..9u64 {
+        let request = endgame_frame(fd)?
+        if endgame_block(request, 6)? != i { fail artery.Invalid {} }
+        let begin = i * 16384
+        endgame_piece(fd, request, data[begin..std.num.min(data.len(), begin + 16384)])?
+        if i == 1 { endgame_signal(std.path.join(root, "late"))? }
+    }
+    if !endgame_frame(fd)?.view_of().eq([3]) { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("Backup peer served eight missing blocks while choked\n")?
+}
+
+priv fn fixture_endgame(args: Vec<str>) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if args.len() != 5 || (args[1] != "slow" && args[1] != "fast") { fail artery.Invalid {} }
+    let t = artery.load(args[2])?
+    if t.restricted || t.count != 1 || t.length != 131073 { fail artery.Invalid {} }
+    let file = std.sys.Fs.open(args[3], .Read)?
+    defer std.sys.close_quiet(move file)
+    let data = artery.read_range(file, 0, t.length)?
+    artery.verify(t, 0, data)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let prefix = args[1]
+    std.sys.Fs.write_atomic(std.path.join(args[4], "$prefix.port"), "$port")?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(30000000000))? == 0 { fail artery.Invalid {} }
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let hello = endgame_read(fd, 68, std.sys.Clock.now())?
+    if !hello.view_range(1, 20).eq(b"BitTorrent protocol") || !hello.view_range(28, 48).eq(t.hash) || hello.view_of()[27] & 4 == 0 { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(hello.view_range(0, 48))
+    if prefix == "slow" { reply.push_str("-FE0001-SLOW00000000") }
+    else { reply.push_str("-FE0001-FAST00000000") }
+    std.sys.Net.send(fd, reply)?
+    if !endgame_frame(fd)?.view_of().eq([15]) || !endgame_frame(fd)?.view_of().eq([2]) { fail artery.Invalid {} }
+    if prefix == "slow" { stalled_peer(fd, data, args[4])? }
+    else { backup_peer(fd, data, args[4])? }
+}

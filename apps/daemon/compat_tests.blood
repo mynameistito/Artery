@@ -1,0 +1,83 @@
+namespace daemon
+
+test "compatibility refuses malformed and repeated fields" {
+    for sample in ["a", "a=1&a=1", "a=1&%61=2", "%=x", "a=%00", "a=%F0", "a=%0Dnew", "a=b&"] {
+        let parsed: Option<Fields> = try fields(sample)
+        assert parsed.is_none()
+    }
+    let f = fields("tag=one+two%2B%26%3D")?
+    assert form_value(f, "tag") == "one two+&="
+}
+
+test "compatibility is opt-in and usernames or browser cookies grant no access" {
+    provide { std.sys.Host } {
+        let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let host = "Host: 127.0.0.1:47809\r\n"
+        let headers = "${host}X-API-Key: $key\r\n"
+        let uri = "/api/v2/app/version"
+        for enabled in [false, true] {
+            let server = admin.Server { root: "unused", api: true, listener: true }
+            let config = Policy { port: 47809, key: key.clone(), server: move server, compat: enabled }
+            provide { Gateway(move config) } {
+                assert http.call(.Get, uri, host).status == 401
+                assert http.call(.Get, uri, "${headers}Authorization: Bearer $key\r\n").status == 403
+                assert http.call(.Get, uri, "${headers}Cookie: SID=abc\r\n").status == 403
+                assert http.call(.Post, "/api/v1/rpc", headers, "{}").status == 401
+                if enabled {
+                    assert http.call(.Get, uri, headers).status == 200
+                    assert http.call(.Post, "/api/v2/torrents/stop", headers, "hashes=all").status == 403
+                } else {
+                    assert http.call(.Get, uri, "${host}Authorization: Bearer $key\r\n").status == 404
+                }
+            }
+        }
+    }
+}
+
+test "compatible torrent operations and polling reflect queue state and preserve files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-compat")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let src = dir.join("file")?
+        let meta = dir.join("file.torrent")?
+        std.sys.write_text(src, "payload")?
+        artery.create(src, meta)?
+        let t = artery.load(meta)?
+        let id = artery.identifier(t)
+        let server = admin.Server { root: root.clone(), api: true, listener: true, control: true, approved: .Some(move t), peers: "53960" }
+        let key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let headers = "Host: 127.0.0.1:47809\r\nAuthorization: Bearer $key\r\n"
+        let form = "${headers}Content-Type: application/x-www-form-urlencoded\r\n"
+        let config = Policy { port: 47809, key: move key, server: move server, compat: true }
+        provide { Gateway(move config) } {
+            let url = "/api/v2/torrents"
+            assert http.call(.Post, "$url/add", form, "urls=http%3A%2F%2F127.0.0.1").status == 400
+            assert http.call(.Post, "$url/add", form, "urls=magnet%3A%3Fxt%3Durn%3Abtih%3A$id").status == 200
+            let info = http.call(.Get, "$url/info?hashes=$id", headers)
+            assert info.status == 200
+            let row = std.json.Cursor.new(info.body.as_bytes()).index(0)?
+            assert row.field("hash")?.as_str()? == id && row.field("size")?.as_u64()? == 7
+            let sync = http.call(.Get, "/api/v2/sync/maindata?rid=0", headers)
+            let rid = std.json.Cursor.new(sync.body.as_bytes()).field("rid")?.as_u64()?
+            let same = http.call(.Get, "/api/v2/sync/maindata?rid=$rid", headers)
+            assert std.json.Cursor.new(same.body.as_bytes()).get_field("torrents")?.is_none()
+            assert http.call(.Post, "$url/setCategory", form, "hashes=$id&category=New+Files").status == 200
+            assert http.call(.Post, "$url/addTags", form, "hashes=$id&tags=one%2Ctwo").status == 200
+            assert http.call(.Post, "$url/removeTags", form, "hashes=$id&tags=ONE").status == 200
+            let changed = http.call(.Get, "/api/v2/sync/maindata?rid=$rid", headers)
+            let detail = std.json.Cursor.new(changed.body.as_bytes()).field("torrents")?.field(id)?
+            assert detail.field("tags")?.as_str()? == "two" && detail.field("category")?.as_str()? == "New Files"
+            assert http.call(.Post, "$url/filePrio", form, "hash=$id&id=0&priority=6").status == 200
+            assert http.call(.Post, "$url/filePrio", form, "hash=$id&id=0%7C9&priority=0").status == 400
+            let files = http.call(.Get, "$url/files?hash=$id", headers)
+            assert std.json.Cursor.new(files.body.as_bytes()).index(0)?.field("priority")?.as_u64()? == 6
+            assert http.call(.Post, "$url/delete", form, "hashes=$id&deleteFiles=true").status == 403
+            assert http.call(.Post, "$url/stop", form, "hashes=all").status == 400
+            assert http.call(.Post, "$url/stop", form, "hashes=$id").status == 200
+            assert http.call(.Post, "$url/delete", form, "hashes=$id&deleteFiles=false").status == 200
+            assert std.sys.Fs.exists(std.path.join(std.path.join(root, id), "payload"))?
+        }
+    }
+}

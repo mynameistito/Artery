@@ -1,0 +1,243 @@
+namespace desktop
+
+@derive(Copy, Eq, std.Json)
+priv enum Column { Name, State, Progress, Size, Category }
+
+priv fn column_title(c: Column) -> str {
+    match c {
+        .Name => "Name"
+        .State => "State"
+        .Progress => "Verified"
+        .Size => "Size"
+        .Category => "Category"
+    }
+}
+
+priv fn shows(p: Preferences, c: Column) -> bool {
+    match c {
+        .Name => true
+        .State => p.phase
+        .Progress => p.progress
+        .Size => p.size
+        .Category => p.category
+    }
+}
+
+priv fn row_height(p: Preferences) -> f32 { if p.compact { 32.0 } else { 42.0 } }
+
+priv struct QueueView {
+    root: str = ""
+    details: Details = Details {}
+    limit: str = ""
+    saved_limit: Option<u64> = .None
+    limit_dirty: bool = false
+    limit_note: str = ""
+    upload_limit: Option<u64> = .None
+    upload_draft: Option<str> = .None
+    upload_limit_note: str = ""
+    search: str = ""
+    filter: str = ""
+    note: str = ""
+    read_error: str = ""
+    jobs: Vec<artery.Status> = []
+    seen_complete: Set<str> = Set.new()
+    completion_tracking_full: bool = false
+    labels: Vec<artery.Labels> = []
+    uploads: Vec<Option<u64>> = []
+    bandwidth: Bandwidth = Bandwidth {}
+    sending: Option<artery.UploadActivity> = .None
+    editing: str = ""
+    category: str = ""
+    tags: str = ""
+    visible: Vec<u64> = []
+    sort: Column = .Name
+    descending: bool = false
+    offset: f32 = 0.0
+    active: str = ""
+    selecting: bool = false
+    selected: Set<str> = Set.new()
+    confirm: str = ""
+    watching: bool = false
+    online: bool = false
+    opened: bool = false
+    show_graph: bool = true
+}
+
+priv fn find_job(q: QueueView, id: str) -> Option<u64> {
+    // Queue snapshots are ordered by identifier and never sort their records in place.
+    let low: u64 = 0
+    let high = q.jobs.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        match q.jobs[mid].id.cmp(id) {
+            .Less => low = mid + 1
+            .Greater => high = mid
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}
+
+priv fn seeding(q: QueueView, job: artery.Status) -> bool {
+    if job.phase == "complete" && q.sending is .Some(sample) {
+        for peer in sample.peers {
+            if peer.id == job.id && peer.revision == job.revision { return true }
+        }
+    }
+    false
+}
+
+priv fn display_phase(q: QueueView, job: artery.Status) -> str {
+    if seeding(q, job) { "seeding" } else { job.phase.clone() }
+}
+
+priv fn failed_phase(phase: str) -> bool {
+    phase == "error" || phase == "damaged" || phase == "storage-limit" || phase == "storage-full"
+}
+
+priv fn job_match(q: QueueView, i: u64, query: str) -> bool {
+    let job = q.jobs[i]
+    if q.filter == "seeding" {
+        if !seeding(q, job) { return false }
+    } else if q.filter == "downloading" {
+        if job.phase != "downloading" && job.phase != "discovering" { return false }
+    } else if q.filter == "error" {
+        if !failed_phase(job.phase) { return false }
+    } else if !q.filter.is_empty() && q.filter != job.phase { return false }
+    if query.is_empty() || job.id.contains(query) || std.text.ascii_lower_str(job.name).contains(query) { return true }
+    let labels = q.labels[i]
+    if std.text.ascii_lower_str(labels.category).contains(query) { return true }
+    for tag in labels.tags {
+        if std.text.ascii_lower_str(tag).contains(query) { return true }
+    }
+    false
+}
+
+priv fn fraction(job: artery.Status) -> f64 {
+    if job.total == 0 { 0.0 } else { job.bytes.to_f64() / job.total.to_f64() }
+}
+
+priv fn compare_rows(q: QueueView, a: u64, b: u64) -> Ordering {
+    let left = q.jobs[a]
+    let right = q.jobs[b]
+    let order = match q.sort {
+        .Name => left.name.cmp(right.name)
+        .State => display_phase(q, left).cmp(display_phase(q, right))
+        .Progress => {
+            let x = fraction(left)
+            let y = fraction(right)
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        .Size => left.total.cmp(right.total)
+        .Category => q.labels[a].category.cmp(q.labels[b].category)
+    }
+    if order is .Equal { return left.id.cmp(right.id) }
+    if q.descending {
+        return if order is .Less { .Greater } else { .Less }
+    }
+    order
+}
+
+priv fn filter_jobs(mut q: QueueView) {
+    let query = std.text.ascii_lower_str(q.search.trim())
+    let rows: Vec<u64> = []
+    let had_active = false
+    let selected = Set.new<str>()
+    for i in 0..q.jobs.len() {
+        if !job_match(q, i, query) { continue }
+        rows.push(i)
+        let id = q.jobs[i].id
+        if id == q.active { had_active = true }
+        if q.selected.contains(id) { let _ = selected.insert(id.clone()) }
+    }
+    rows.sort_by { a, b => compare_rows(q, a, b) }
+    q.visible = move rows
+    q.selected = move selected
+    if !had_active { q.active = "" }
+}
+
+priv fn display_order(mut q: QueueView, c: Column) {
+    q.descending = q.sort == c && !q.descending
+    q.sort = c
+    q.offset = 0.0
+    filter_jobs(mut q)
+}
+
+priv fn filter_changed(mut q: QueueView) {
+    q.offset = 0.0
+    q.active = ""
+    q.selected.clear()
+    q.editing = ""
+    q.confirm = ""
+    filter_jobs(mut q)
+}
+
+priv fn apply_snapshot(mut q: QueueView, move snapshot: Snapshot) {
+    sample_bandwidth(mut q.bandwidth, snapshot.jobs, snapshot.uploads, snapshot.at, snapshot.sending)
+    q.sending = if snapshot.online { move snapshot.sending } else { .None }
+    q.jobs = move snapshot.jobs
+    q.labels = move snapshot.labels
+    q.uploads = move snapshot.uploads
+    q.online = snapshot.online
+    if snapshot.missing_details && q.details.id == snapshot.details_id {
+        q.details = Details {}
+        q.note = "This transfer is no longer available."
+    } else if q.details.id == snapshot.details_id {
+        q.details.live = move snapshot.live
+        q.details.options = move snapshot.options
+        if q.details.tab == .Pieces { q.details.piece_sample = move snapshot.pieces }
+    }
+    if !q.online { q.details.live = .None }
+    q.opened = true
+    q.read_error = ""
+    q.upload_limit = snapshot.upload_limit
+    q.saved_limit = snapshot.limit
+    if !q.limit_dirty {
+        q.limit = if snapshot.limit is .Some(limit) { "$limit" } else { "" }
+    }
+    if find_job(q, q.editing).is_none() { q.editing = "" }
+    if find_job(q, q.confirm).is_none() { q.confirm = "" }
+    filter_jobs(mut q)
+}
+
+// The queue permits at most 10,032 entries. Refuse further alerts after enough churn to fill the set.
+priv const COMPLETION_TRACK_LIMIT: u64 = 10032
+
+priv fn observe_completions(mut q: QueueView, snapshot: Snapshot, refresh: bool) -> u64 {
+    if q.completion_tracking_full { return 0 }
+    let can_report = refresh && q.opened && q.online && q.read_error.is_empty()
+    let count: u64 = 0
+    for job in snapshot.jobs {
+        if job.phase != "complete" || q.seen_complete.contains(job.id) { continue }
+        if q.seen_complete.len() >= COMPLETION_TRACK_LIMIT {
+            q.completion_tracking_full = true
+            return 0
+        }
+        let _ = q.seen_complete.insert(job.id.clone())
+        if !can_report || job.pieces == 0 || job.verified != job.pieces || job.bytes != job.total { continue }
+        if find_job(q, job.id) is .Some(i) {
+            let previous = q.jobs[i]
+            if previous.revision == job.revision && previous.verified < previous.pieces && (previous.phase == "downloading" || previous.phase == "discovering" || previous.phase == "retrying") {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn upload_text(uploaded: Option<u64>, downloaded: u64) -> str {
+    let .Some(bytes) = uploaded else { return "Upload data unavailable" }
+    let prefix = "Uploaded $bytes bytes  ·  Ratio"
+    if downloaded == 0 { return "$prefix —" }
+    let whole = bytes / downloaded
+    let remainder = bytes % downloaded
+    let fraction: u64 = 0
+    for digit in 1..100 {
+        // Compare against ceil(downloaded * digit / 100) without overflowing.
+        let threshold = (downloaded / 100) * digit + ((downloaded % 100) * digit + 99) / 100
+        if remainder < threshold { break }
+        fraction = digit
+    }
+    let padding = if fraction < 10 { "0" } else { "" }
+    "$prefix $whole.$padding$fraction"
+}

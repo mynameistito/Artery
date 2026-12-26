@@ -1,0 +1,224 @@
+namespace artery
+
+priv const HASH_PEER_TIME: u64 = 120000000000
+priv const HASH_LOOKUP_TIME: u64 = 480000000000
+
+priv fn hash_request(root: [u8], w: HashWindow) -> std.bytes.Bytes {
+    let request = packet(21, HASH_HEADER)
+    request.push_bytes(root)
+    request.push_u32_be(w.base.to_u32())
+    request.push_u32_be(w.index.to_u32())
+    request.push_u32_be(w.count.to_u32())
+    request.push_u32_be(w.proof.to_u32())
+    request
+}
+
+priv fn hash_reject(frame: [u8]) -> std.bytes.Bytes fails { Invalid } {
+    if frame.len() != HASH_HEADER { fail Invalid {} }
+    let reject = packet(23, HASH_HEADER)
+    reject.push_bytes(frame[1..HASH_HEADER])
+    reject
+}
+
+priv fn hash_response(reply: [u8], request: std.bytes.Bytes, w: HashWindow, size: u64) -> bool fails { Invalid } {
+    if reply.len() < HASH_HEADER || !reply[1..HASH_HEADER].eq(request.view_range(5, 4 + HASH_HEADER)) { fail Invalid {} }
+    if reply[0] == 23 {
+        if reply.len() != HASH_HEADER { fail Invalid {} }
+        return false
+    }
+    if reply[0] != 22 { fail Invalid {} }
+    authenticate_hashes(w, size, reply[1..33], reply[HASH_HEADER..reply.len()])?
+    true
+}
+
+priv struct PendingWindow {
+    request: HashWindow
+    file_size: u64
+    root_at: u64
+    output_at: u64
+    output_size: u64
+    verified: bool = false
+}
+
+priv struct PendingLayers {
+    // Reserved layer bytes are filled only after authenticating the entire window.
+    result: std.bytes.Bytes = std.bytes.Bytes.new()
+    windows: Vec<PendingWindow> = []
+    lookup_until: Option<u64> = .None
+    terminal: bool = false
+}
+
+priv struct ProofBudget {
+    until: Option<u64>
+    incidental: u64
+}
+
+priv fn proof_timeout(limit: Option<u64>, start: u64) -> u64 fails { Invalid } {
+    let .Some(until) = limit else { return 10000000000 }
+    if start >= until { fail Invalid {} }
+    std.num.min(10000000000, until - start)
+}
+
+priv fn send_hash_frame(fd: std.os.Fd, mut stream: MagnetStream, data: std.bytes.Bytes, until: Option<u64>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    if until.is_none() { return magnet_send(fd, mut stream, data)? }
+    let start = std.sys.Clock.now()
+    send_peer_by(fd, data, start, proof_timeout(until, start)?)?
+}
+
+priv fn receive_hash_window(fd: std.os.Fd, mut stream: MagnetStream, root: [u8], w: HashWindow, size: u64, mut budget: ProofBudget) -> Option<std.bytes.Bytes> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    let request = hash_request(root, w)
+    send_hash_frame(fd, mut stream, request, budget.until)?
+    let start = std.sys.Clock.now()
+    let timeout = proof_timeout(budget.until, start)?
+    for _ in 0..64u64 {
+        let frame = if budget.until.is_some() { read_frame_by(fd, 50001, start, timeout)? } else { magnet_read(fd, mut stream, start)? }
+        let id = if frame.is_empty() { 0 } else { frame.view_of()[0] }
+        if id == 7 { fail Invalid {} }
+        if id == 22 || id == 23 {
+            if !hash_response(frame, request, w, size)? { return .None }
+            return .Some(move frame)
+        }
+        if budget.until.is_some() {
+            if budget.incidental == 0 { fail Invalid {} }
+            budget.incidental -= 1
+        }
+        if id == 21 { send_hash_frame(fd, mut stream, hash_reject(frame)?, budget.until)? }
+    }
+    fail Invalid {}
+}
+
+priv fn plan_layers(info: [u8]) -> PendingLayers fails { Invalid } {
+    let piece = natural(info, "piece length")?
+    if natural(info, "meta version")? != 2 || piece < 16384 || piece > 16777216 || (piece & (piece - 1)) != 0 { fail Invalid {} }
+    let merkle = Merkle { hashes: std.bytes.Bytes.new(), layers: std.bytes.Bytes.new() }
+    let tree = TreeIndex { layer: std.BTreeMap.new(), used: std.BTreeSet.new(), merkle: move merkle, piece, collecting: true }
+    let span = required(info, "file tree")?
+    walk_tree(mut tree, [], info[span.start..span.end], 0)?
+    tree.roots.sort()
+    let plan = PendingLayers {}
+    plan.result.push_str("d4:info")
+    plan.result.push_bytes(info)
+    plan.result.push_str("12:piece layersd")
+    let base = hash_height(piece / 16384)
+    for key in tree.roots {
+        let .Some(range) = tree.layer.get_cloned(key) else { fail Invalid {} }
+        let .Some(file) = tree.merkle.roots.get_cloned(key) else { fail Invalid {} }
+        let root = std.enc.hex_decode_vec(key) catch { std.Malformed { .. } => fail Invalid {} }
+        let count = range.end
+        if plan.result.len() + 48 + count * 32 > 8388608 { fail Invalid {} }
+        plan.result.push_str("32:")
+        let root_at = plan.result.len()
+        plan.result.push_bytes(root)
+        plan.result.push_str("${count * 32}:")
+        let output_at = plan.result.len()
+        plan.result.resize(output_at + count * 32, 0)
+        let proof = hash_height(block_count(file.size)) - base - 1
+        let index: u64 = 0
+        while index < count {
+            let length = 1u64 << std.num.clamp(hash_height(count - index), 1, 9).to_u8()
+            plan.windows.push(PendingWindow {
+                request: HashWindow { base, index, count: length, proof },
+                file_size: file.size,
+                root_at,
+                output_at: output_at + index * 32,
+                output_size: 32 * std.num.min(count - index, length)
+            })
+            index += length
+        }
+    }
+    plan.result.push_str("ee")
+    plan
+}
+
+priv fn resolve_layers(fd: std.os.Fd, mut stream: MagnetStream, mut plan: PendingLayers, v2_session: bool, more_peers: bool) -> Torrent needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    if !v2_session && !plan.windows.is_empty() { fail Invalid {} }
+    let incomplete = false
+    let budget = ProofBudget { until: .None, incidental: 64 + 2 * plan.windows.len() }
+    if plan.lookup_until is .Some(until) {
+        let now = std.sys.Clock.now()
+        budget.until = .Some(std.num.min(now + HASH_PEER_TIME, until))
+    }
+    for window in mut plan.windows {
+        if window.verified { continue }
+        let root = plan.result.view_range(window.root_at, window.root_at + 32)
+        let .Some(frame) = receive_hash_window(fd, mut stream, root, window.request, window.file_size, mut budget)? else {
+            if !more_peers { fail Invalid {} }
+            incomplete = true
+            continue
+        }
+        plan.result.copy_from_slice(window.output_at, frame, HASH_HEADER, window.output_size)
+        window.verified = true
+    }
+    if incomplete { fail Invalid {} }
+    plan.terminal = true
+    parse(plan.result)?
+}
+
+priv struct HashServing {
+    upper: std.BTreeMap<str, Vec<std.bytes.Bytes>> = std.BTreeMap.new()
+    leaf_piece: u64 = std.u64.MAX
+    leaf_levels: Vec<std.bytes.Bytes> = []
+    read_budget: u64
+}
+
+priv fn seed_hash_node(mut out: std.bytes.Bytes, mut cache: HashServing, t: Torrent, tree: Merkle, file: std.os.Fd, entry: HashFile, key: str, level: u64, index: u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let block = index << level.to_u8()
+    if block >= block_count(entry.size) {
+        out.push_bytes(hash_padding(level))
+        return
+    }
+    let base = std.num.min(hash_height(t.piece / 16384), hash_height(block_count(entry.size)))
+    let first = entry.offset / t.piece
+    if level >= base {
+        if !cache.upper.contains(key) {
+            let count = (entry.size - 1) / t.piece + 1
+            let nodes = tree.hashes.view_range(first * 32, (first + count) * 32)
+            cache.upper.insert(key.clone(), hash_levels(nodes, base))
+        }
+        let .Some(layers) = cache.upper.get_view(key) else { fail Invalid {} }
+        append_hash_node(mut out, layers[level - base], level, index)
+        return
+    }
+    let piece = first + (block >> base.to_u8())
+    if cache.leaf_piece != piece {
+        let size = tree.sizes[piece]
+        if size > cache.read_budget { fail Invalid {} }
+        cache.read_budget -= size
+        let data = read_range(file, piece * t.piece, size)?
+        let leaves = hash_blocks(data)
+        leaves.resize((1u64 << base.to_u8()) * 32, 0)
+        let layers = hash_levels(leaves, 0)
+        if !layers[base].view_of().eq(tree.hashes.view_range(piece * 32, (piece + 1) * 32)) { fail Invalid {} }
+        cache.leaf_levels = move layers
+        cache.leaf_piece = piece
+    }
+    let width = 1u64 << (base - level).to_u8()
+    append_hash_node(mut out, cache.leaf_levels[level], level, index % width)
+}
+
+priv fn seed_hashes(t: Torrent, tree: Merkle, file: std.os.Fd, entry: HashFile, key: str, frame: [u8], w: HashWindow, mut cache: HashServing) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let proofs = proof_count(w)
+    let out = packet(22, HASH_HEADER + (w.count + proofs) * 32)
+    out.push_bytes(frame[1..HASH_HEADER])
+    for i in 0..w.count {
+        seed_hash_node(mut out, mut cache, t, tree, file, entry, key, w.base, w.index + i)?
+    }
+    let height = hash_height(w.count)
+    for i in 0..proofs {
+        let sibling = (w.index >> (height + i).to_u8()) ^ 1
+        seed_hash_node(mut out, mut cache, t, tree, file, entry, key, w.base + height + i, sibling)?
+    }
+    out
+}
+
+priv fn layer_reply(t: Torrent, file: std.os.Fd, frame: [u8], mut cache: HashServing) -> std.bytes.Bytes needs { std.sys.Fs } fails { Invalid } {
+    if frame.len() != HASH_HEADER { fail Invalid {} }
+    if t.restricted { return hash_reject(frame)? }
+    let .Some(tree) = t.merkle else { return hash_reject(frame)? }
+    let key = std.enc.hex_str(frame[1..33])
+    let .Some(entry) = tree.roots.get_cloned(key) else { return hash_reject(frame)? }
+    let w = hash_window(frame)
+    if !valid_window(w, entry.size, hash_height(t.piece / 16384)) { return hash_reject(frame)? }
+    let reply: Option<std.bytes.Bytes> = try seed_hashes(t, tree, file, entry, key, frame, w, mut cache)
+    reply ?? hash_reject(frame)?
+}

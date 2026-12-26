@@ -1,0 +1,235 @@
+namespace interop
+
+@derive(Copy)
+priv struct ChokeFixtureReport {
+    bytes: u64 = 0
+    chokes: u64 = 0
+    unchokes: u64 = 0
+    first_ms: u64 = 0
+}
+
+priv fn choking_frame(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let header = endgame_read(fd, 4, start)?
+    let size = std.bytes.load_u32_be(header, 0).to_u64()
+    if size == 0 || size > 4105 { fail artery.Invalid {} }
+    endgame_read(fd, size, start)?
+}
+
+priv fn choking_hello(fd: std.os.Fd, hash: [u8], peer: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(19)
+    hello.push_str("BitTorrent protocol")
+    hello.push_u64_be(0)
+    hello.push_bytes(hash)
+    hello.push_str("-AC0001-00000000000$peer")
+    std.sys.Net.send(fd, hello)?
+    let reply = endgame_read(fd, 68, std.sys.Clock.now())?
+    if !reply.view_range(0, 48).eq(hello.view_range(0, 48)) { fail artery.Invalid {} }
+    let bits = choking_frame(fd)?
+    if bits.view_of()[0] != 5 { fail artery.Invalid {} }
+}
+
+priv fn choking_request(fd: std.os.Fd, offset: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let request = std.bytes.Bytes.new()
+    request.push_u32_be(13)
+    request.push_byte(6)
+    request.push_u32_be(0)
+    request.push_u32_be(offset.to_u32())
+    request.push_u32_be(4096)
+    std.sys.Net.send(fd, request)?
+}
+
+priv fn choking_receiver(port: u16, hash: [u8], expected: [u8], start: u64, peer: u64) -> ChokeFixtureReport needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let fd = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    choking_hello(fd, hash, peer)?
+    std.sys.Net.send(fd, [0, 0, 0, 1, 2])?
+    let report = ChokeFixtureReport {}
+    let ready = false
+    let pending = false
+    while std.sys.Clock.now() - start < 8000000000 || report.bytes == 0 {
+        if ready && !pending {
+            choking_request(fd, report.bytes % 16384)?
+            pending = true
+        }
+        let frame = choking_frame(fd)?
+        let m = frame.view_of()
+        if m[0] == 1 && m.len() == 1 && !ready {
+            ready = true
+            report.unchokes += 1
+        } else if m[0] == 0 && m.len() == 1 && ready {
+            ready = false
+            pending = false
+            report.chokes += 1
+        } else if m[0] == 7 && m.len() == 4105 && ready && pending {
+            let offset = report.bytes % 16384
+            if std.bytes.load_u32_be(m, 1) != 0 || std.bytes.load_u32_be(m, 5).to_u64() != offset || !m[9..4105].eq(expected[offset..offset + 4096]) {
+                std.sys.Stdio.eprintln("Peer $peer received an unexpected block at offset $offset")
+                fail artery.Invalid {}
+            }
+            if report.bytes == 0 { report.first_ms = (std.sys.Clock.now() - start) / 1000000 }
+            report.bytes += 4096
+            pending = false
+            std.sys.Clock.sleep(std.time.millis(200))
+        } else {
+            std.sys.Stdio.eprintln("Peer $peer received opcode ${m[0]} while ready=$ready and pending=$pending")
+            fail artery.Invalid {}
+        }
+        if std.sys.Clock.now() - start >= 15000000000 { fail artery.Invalid {} }
+    }
+    report
+}
+
+priv fn choking_receivers(port: u16, hash: [u8], expected: [u8], start: u64, count: u64) -> ChokeFixtureReport needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { artery.Invalid } {
+    scope {
+        let peer = fork {
+            let report: Option<ChokeFixtureReport> = try { .Some(choking_receiver(port, hash, expected, start, count)?) } catch {
+                artery.Invalid {} => { std.sys.Stdio.eprintln("Peer $count failed its wire assertions"); .None }
+                std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Peer $count I/O: ${kind.message()}"); .None }
+            }
+            report
+        }
+        let others: Option<ChokeFixtureReport> = if count == 1 { .Some(ChokeFixtureReport {}) } else { try choking_receivers(port, hash, expected, start, count - 1) }
+        let current = std.tasks.Task.join_ok(move peer)
+        let .Some(report) = current else { fail artery.Invalid {} }
+        let .Some(rest) = others else { fail artery.Invalid {} }
+        ChokeFixtureReport {
+            bytes: report.bytes + rest.bytes, chokes: report.chokes + rest.chokes,
+            unchokes: report.unchokes + rest.unchokes, first_ms: std.num.max(report.first_ms, rest.first_ms)
+        }
+    }
+}
+
+priv fn choking_closed(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    ready_socket(fd)?
+    if std.sys.Net.recv_upto(fd, mut bytes, 1)? != 0 { fail artery.Invalid {} }
+}
+
+priv fn choking_quiet(fd: std.os.Fd) needs { std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(500000000))? != 0 { fail artery.Invalid {} }
+}
+
+priv fn choking_probe(port: u16, hash: [u8], expected: [u8]) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let fd = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    choking_hello(fd, hash, 9)?
+    std.sys.Net.send(fd, [0, 0, 0, 1, 2])?
+    if !choking_frame(fd)?.view_of().eq([1]) { fail artery.Invalid {} }
+    choking_request(fd, 0)?
+    let frame = choking_frame(fd)?
+    if frame.len() != 4105 || frame.view_of()[0] != 7 || !frame.view_range(9, 4105).eq(expected[0..4096]) { fail artery.Invalid {} }
+}
+
+priv fn choking_peak(root: str, id: str) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let peak: u64 = 0
+    for _ in 0..30u64 {
+        let active = artery.upload_peers(root, id)?.len()
+        if active > 4 { fail artery.Invalid {} }
+        peak = std.num.max(peak, active)
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    peak
+}
+
+priv fn choking_check_ratio(daemon: str, root: str, dir: str, hash: [u8], id: str, settled: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let port = storage_port()?
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "1", "--adaptive-choking"], std.path.join(dir, "ratio.log"))?
+    defer std.sys.IoChild.abort(move service)
+    let fd = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(19)
+    hello.push_str("BitTorrent protocol")
+    hello.push_u64_be(0)
+    hello.push_bytes(hash)
+    hello.push_str("-AC0001-000000000007")
+    std.sys.Net.send(fd, hello)?
+    choking_closed(fd)?
+    private_stop(mut service, root)?
+    if artery.uploaded(root, id)? != settled { fail artery.Invalid {} }
+}
+
+priv fn choking_active_stop(daemon: str, root: str, dir: str, hash: [u8], id: str, expected: [u8], settled: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let port = storage_port()?
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "--adaptive-choking"], std.path.join(dir, "active-stop.log"))?
+    defer std.sys.IoChild.abort(move service)
+    let fd = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    choking_hello(fd, hash, 8)?
+    std.sys.Net.send(fd, [0, 0, 0, 1, 2])?
+    if !choking_frame(fd)?.view_of().eq([1]) { fail artery.Invalid {} }
+    choking_request(fd, 0)?
+    let reply = choking_frame(fd)?
+    if reply.len() != 4105 || reply.view_of()[0] != 7 || !reply.view_range(9, 4105).eq(expected[0..4096]) { fail artery.Invalid {} }
+    private_stop(mut service, root)?
+    choking_closed(fd)?
+    if artery.uploaded(root, id)? != settled + 4096 { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("Active stop verified and settled a separate 4096-byte block before closing the unchoked connection.\n")?
+}
+
+priv fn choking_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "queue")
+    let source = std.path.join(dir, "source")
+    let meta = "$source.torrent"
+    let data = Vec.zeroed_u8(524288)
+    for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    artery.queue_init(root)?
+    let id = artery.enqueue(root, t, "51420")?
+    artery.control(root, id, "pause")?
+    let _ = storage_command(bt, ["queue", root.clone(), "adopt", id.clone(), source.clone()])?
+    artery.control(root, id, "resume")?
+    let port = storage_port()?
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "5000", "131072", "--adaptive-choking"], std.path.join(dir, "daemon.log"))?
+    defer std.sys.IoChild.abort(move service)
+    storage_phase(root, id, "complete")?
+    let silent = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move silent)
+    let stalled = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move stalled)
+    choking_hello(stalled, t.hash, 0)?
+    // Interested, one complete request and a second request split across writes.
+    std.sys.Net.send(stalled, [
+        0, 0, 0, 1, 2,
+        0, 0, 0, 13, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0,
+        0, 0, 0, 13, 6, 0, 0, 0, 0
+    ])?
+    choking_quiet(stalled)?
+    choking_probe(port, t.hash, data)?
+    choking_quiet(stalled)?
+    std.sys.Net.send(stalled, [0, 0, 0, 0, 0, 0, 16, 0])?
+    if !choking_frame(stalled)?.view_of().eq([1]) { fail artery.Invalid {} }
+    let start = std.sys.Clock.now()
+    let (report, peak) = scope {
+        let receivers = fork {
+            let result: Option<ChokeFixtureReport> = try choking_receivers(port, t.hash, data, start, 6)
+            result
+        }
+        let peak: Option<u64> = try choking_peak(root, id)
+        let result = std.tasks.Task.join_ok(move receivers)
+        let .Some(observed) = result else { fail artery.Invalid {} }
+        let .Some(maximum) = peak else { fail artery.Invalid {} }
+        (observed, maximum)
+    }
+    if peak != 4 || report.chokes == 0 || report.unchokes < 6 {
+        std.sys.Stdio.eprintln("Expected four active slots and rotation, observed peak $peak, ${report.unchokes} unchokes and ${report.chokes} chokes")
+        fail artery.Invalid {}
+    }
+    choking_closed(stalled)?
+    choking_closed(silent)?
+    private_stop(mut service, root)?
+    let settled = artery.uploaded(root, id)?
+    if settled != report.bytes + 4096 { fail artery.Invalid {} }
+    choking_check_ratio(daemon, root, dir, t.hash, id, settled)?
+    std.sys.Stdio.write_out("A waiting peer verified 4096 bytes while the pipelined request was incomplete. Six contention peers verified ${report.bytes} bytes with ${report.unchokes} unchokes and ${report.chokes} chokes. Last first block at ${report.first_ms}ms. Peak $peak upload slots. Settled $settled bytes including the probe. Silent and stalled sockets closed.\n")?
+    choking_active_stop(daemon, root, dir, t.hash, id, data, settled)?
+}

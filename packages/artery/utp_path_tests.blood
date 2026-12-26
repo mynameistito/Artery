@@ -1,0 +1,317 @@
+namespace artery
+
+test "uTP path padding preserves stream bytes and selective ACK extension" {
+    let payload = Vec.zeroed_u8(UTP_PATH_BASE)
+    payload[0] = 17
+    payload[UTP_PATH_BASE - 1] = 23
+    for sack in [0u32, 5] {
+        let packet = utp_encode(UtpHeader { kind: UTP_DATA, id: 7, seq: 65535, sack }, payload, true)
+        assert packet.len() == UTP_PATH_SIZE
+        assert packet.view_of()[1] == 1 && packet.view_of()[20] == UTP_PATH_EXTENSION
+        let h = utp_decode(packet)?
+        assert h.sack == sack && h.seq == 65535
+        assert packet.view_range(h.body, packet.len()).eq(payload)
+        let original = utp_encode(h, payload)
+        assert original.len() < packet.len()
+    }
+}
+
+priv fn utp_test_path_state() -> UtpState {
+    let s = UtpState {
+        send_id: 9, recv_id: 8, next: 65535, ack: 12, remote_ack: 65534
+        remote_window: 2400, payload_limit: UTP_PATH_BASE, path_seq: .Some(65535)
+    }
+    utp_record_send(mut s, UTP_DATA, Vec.zeroed_u8(UTP_PATH_BASE), 1)
+    s
+}
+
+test "uTP path promotion requires ACK of a pending DF sequence" {
+    let s = utp_test_path_state()
+    let ack = UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 65534, window: 2400, sack: 1 }
+    utp_ack(mut s, ack, 2)
+    assert s.payload_limit == UTP_PATH_BASE
+    assert s.path_seq == .Some(65535)
+    s.congestion = 1600
+    assert utp_write_size(s, 2000) == 1600 - UTP_PATH_SIZE
+    ack.ack = 65535
+    ack.sack = 0
+    utp_ack(mut s, ack, 3)
+    assert s.payload_limit == UTP_PAYLOAD
+    assert s.path_seq.is_none() && s.flight == 0
+}
+
+test "uTP path fallback makes a late ACK ineligible for promotion" {
+    let s = utp_test_path_state()
+    utp_path_fallback(mut s, 65535)
+    utp_record_send(mut s, UTP_DATA, b"next", 2)
+    utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 0, window: 2400 }, 3)
+    assert s.payload_limit == UTP_PATH_BASE
+    assert s.path_seq.is_none() && s.flight == 0 && s.remote_ack == 0
+}
+
+test "uTP path promotes a pending probe on cumulative ACK across sequence wrap" {
+    let s = utp_test_path_state()
+    utp_record_send(mut s, UTP_DATA, b"next", 2)
+    assert s.path_seq == .Some(65535) && s.payload_limit == UTP_PATH_BASE
+    utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 0, window: 2400 }, 3)
+    assert s.payload_limit == UTP_PAYLOAD && s.path_seq.is_none()
+    assert s.send.is_empty() && s.flight == 0 && s.remote_ack == 0
+}
+
+priv layer UtpShrunkPath(reject: bool, fragments: bool, fast: bool): UtpWait {
+    fn send(_fd: std.os.Fd, _peer: std.sys.SocketAddr, data: [u8]) -> u64 fails { std.sys.IoError } {
+        assert data[20] == 17 && data.len() == UTP_HEADER + UTP_PAYLOAD
+        if reject { fail std.sys.io_of(std.os.EMSGSIZE, "fixture path") }
+        assert fast
+        data.len()
+    }
+    fn recv(_fd: std.os.Fd, mut _poll: std.sys.Poller, mut _data: std.bytes.Bytes, _until: u64) -> Option<std.sys.SocketAddr> { .None }
+    fn until(_now: u64, deadline: u64) -> u64 { deadline }
+    fn path_send(_fd: std.os.Fd, _peer: std.sys.SocketAddr, data: [u8], fragment: bool) -> bool {
+        assert fragment && (!fast || reject)
+        assert data.len() == UTP_HEADER + UTP_PAYLOAD
+        assert std.bytes.load_u16_be(data, 16) == 0
+        assert data[20] == 17 && data[data.len() - 1] == 23
+        fragments
+    }
+}
+
+test "uTP path recovery preserves outstanding stream bytes across reordered ACKs" {
+    provide { std.sys.Host } {
+        let peer = std.sys.SocketAddr.localhost(0)
+        let fd = std.sys.bind_udp(peer)?
+        defer std.sys.Net.close_quiet(move fd)
+        for fast in [false, true] {
+            let s = utp_test_path_state()
+            utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 65535, window: 8192 }, 2)
+            let payload = Vec.zeroed_u8(UTP_PAYLOAD)
+            payload[0] = 17
+            payload[UTP_PAYLOAD - 1] = 23
+            utp_record_send(mut s, UTP_DATA, payload, 3)
+            utp_record_send(mut s, UTP_DATA, b"later", 4)
+            utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 65535, window: 8192, sack: 1 }, 5)
+            assert s.flight == UTP_PAYLOAD && s.send[1].acked
+            s.duplicates = 3
+            let now = if fast { 6 } else { 3 + s.rto }
+            provide { UtpShrunkPath(false, true, fast) } {
+                let _ = utp_retransmit(fd, peer, mut s, now, UTP_DEADLINE)?
+            }
+            let ceiling = if fast { UTP_PAYLOAD } else { UTP_PATH_BASE }
+            assert s.payload_limit == ceiling && s.send[0].retries == 1
+            assert s.send[0].data.view_of().eq(payload) && s.flight == UTP_PAYLOAD && s.next == 2
+            utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 1, window: 8192 }, now + 1)
+            utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 65535, window: 8192, sack: 1 }, now + 2)
+            assert s.send.is_empty() && s.flight == 0 && s.payload_limit == ceiling
+        }
+    }
+}
+
+test "uTP path recovery retains packet accounting if fragmentation is unavailable" {
+    provide { std.sys.Host } {
+        let peer = std.sys.SocketAddr.localhost(0)
+        let fd = std.sys.bind_udp(peer)?
+        defer std.sys.Net.close_quiet(move fd)
+        let s = utp_test_path_state()
+        utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 65535, window: 8192 }, 2)
+        let payload = Vec.zeroed_u8(UTP_PAYLOAD)
+        payload[0] = 17
+        payload[UTP_PAYLOAD - 1] = 23
+        utp_record_send(mut s, UTP_DATA, payload, 3)
+        provide { UtpShrunkPath(true, false, true) } {
+            let rejected = try {
+                utp_retry_packet(fd, peer, mut s, 4, false)?
+                false
+            } catch {
+                std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EMSGSIZE => true
+                _ => ?
+            }
+            assert rejected
+        }
+        assert s.payload_limit == UTP_PATH_BASE && s.flight == UTP_PAYLOAD && s.next == 1
+        assert s.send[0].retries == 0 && s.send[0].data.view_of().eq(payload)
+    }
+}
+
+test "uTP path recovery escalates only after a persist attempt for the same packet" {
+    provide { std.sys.Host } {
+        let peer = std.sys.SocketAddr.localhost(0)
+        let fd = std.sys.bind_udp(peer)?
+        defer std.sys.Net.close_quiet(move fd)
+        let s = utp_test_path_state()
+        utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 65535, window: 0 }, 2)
+        let payload = Vec.zeroed_u8(UTP_PAYLOAD)
+        payload[0] = 17
+        payload[UTP_PAYLOAD - 1] = 23
+        utp_record_send(mut s, UTP_DATA, payload, 3)
+        assert utp_flow_blocked(s, 0)
+        let timer = UtpPersist {}
+        assert !utp_probe_due(mut timer, 3, s.rto)
+        assert utp_probe_due(mut timer, 3 + UTP_SECOND, s.rto)
+        provide { UtpShrunkPath(false, true, true) } {
+            assert utp_probe(fd, peer, mut s, b"", 3 + UTP_SECOND, .Some(65535))? == 0
+        }
+        assert s.payload_limit == UTP_PAYLOAD && timer.next == 3 + 3 * UTP_SECOND
+        assert utp_probe_due(mut timer, 3 + 3 * UTP_SECOND, s.rto)
+        provide { UtpShrunkPath(false, true, false) } {
+            assert utp_probe(fd, peer, mut s, b"", 3 + 3 * UTP_SECOND, .Some(0))? == 0
+        }
+        assert s.payload_limit == UTP_PATH_BASE && s.flight == UTP_PAYLOAD && s.next == 1
+        assert s.send[0].retries == 0 && s.send[0].data.view_of().eq(payload)
+    }
+}
+
+priv layer RejectUtpRestore: UtpPathOptions {
+    fn get(_fd: std.os.Fd, _option: i32) -> i32 { 0 }
+    fn set(_fd: std.os.Fd, _option: i32, value: i32) fails { std.os.Errno } {
+        if value == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    }
+}
+
+priv fn utp_restore_listener_peer(peer: std.sys.SocketAddr, t: Torrent, reject: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    let other = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move other)
+    let other_poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut other_poll) }
+    utp_setup(other, mut other_poll)?
+    if reject {
+        // Occupy the other slot before poisoning the shared socket.
+        let syn = UtpHeader { kind: UTP_SYN, id: 1233, seq: 1, window: 8192 }
+        utp_emit(other, peer, syn, b"")?
+        let reply = std.bytes.Bytes.new()
+        assert utp_recv(other, mut other_poll, mut reply, std.sys.Clock.now() + UTP_SECOND)?.is_some()
+        assert utp_decode(reply)?.kind == UTP_STATE
+    }
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let s = utp_connect(fd, peer, mut poll, 65535)?
+    utp_handshake(fd, peer, mut poll, mut s, t, true)?
+    assert utp_frame(fd, peer, mut poll, mut s, t)?.is_some()
+    utp_write(fd, peer, mut poll, mut s, packet(2, 1), false)?
+    assert utp_frame(fd, peer, mut poll, mut s, t)?.is_some()
+    let piece = assembly(0, 4096)
+    utp_write(fd, peer, mut poll, mut s, requests(mut piece, 1), false)?
+    let data = std.bytes.Bytes.new()
+    if reject {
+        assert utp_recv(fd, mut poll, mut data, std.sys.Clock.now() + UTP_SECOND)?.is_some()
+        assert data.len() == UTP_PATH_SIZE && utp_decode(data)?.kind == UTP_DATA
+        // A listener that swallows the error can still accept a fresh connection.
+        utp_emit(fd, peer, UtpHeader { kind: UTP_SYN, id: 1234, seq: 1, window: 8192 }, b"")?
+        utp_emit(other, peer, UtpHeader { kind: UTP_SYN, id: 1233, seq: 1, window: 8192 }, b"")?
+        data.clear()
+        assert utp_recv(fd, mut poll, mut data, std.sys.Clock.now() + 400000000)?.is_none()
+        assert utp_recv(other, mut other_poll, mut data, std.sys.Clock.now() + 400000000)?.is_none()
+    } else {
+        assert utp_frame(fd, peer, mut poll, mut s, t)?.is_some()
+        // A downloader cannot send a PIECE message to the seeder.
+        utp_write(fd, peer, mut poll, mut s, packet(7, 1), false)?
+        assert utp_recv(fd, mut poll, mut data, std.sys.Clock.now() + UTP_SECOND)?.is_some()
+        assert utp_decode(data)?.kind == UTP_RESET
+    }
+}
+
+priv fn utp_restore_listener(root: str, listener: std.os.Fd, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, reject: bool) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, std.tasks.Tasks } {
+    let settings = Sharing { port: 0, utp: true }
+    let filter = IpFilter.disabled()
+    if reject {
+        provide { RejectUtpRestore } {
+            return !utp_share_group(root, listener, settings, schedule, filter, budget)
+        }
+    }
+    provide { NativeUtpPathOptions } {
+        utp_share_group(root, listener, settings, schedule, filter, budget)
+    }
+}
+
+test "uTP shared listener retires the socket on failed restore and resets ordinary errors" {
+    if utp_path_option().is_none() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("utp-restore-listener")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let metadata = dir.join("source.torrent")?
+        std.sys.Fs.write(source, Vec.zeroed_u8(4096))?
+        create(source, metadata)?
+        let t = load(metadata)?
+        for reject in [true, false] {
+            let root = dir.join(if reject { "reject" } else { "control" })?
+            queue_init(root)?
+            let id = enqueue(root, t, "51720")?
+            std.sys.Fs.write(std.path.join(folder(root, id)?, "payload"), Vec.zeroed_u8(4096))?
+            queue_tick(root)?
+            let state = scheduler(1)
+            restore_shares(root, mut state)?
+            let schedule = std.sync.Mutex.new(move state)
+            defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+            let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}], sending: [Sending {}, Sending {}, Sending {}, Sending {}] })
+            defer { let _ = std.sync.Mutex.into_inner(move budget) }
+            let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move listener)
+            let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+            scope {
+                let seed = fork { utp_restore_listener(root, listener, schedule, budget, reject) }
+                let result: Option<()> = provide { StandaloneUtpWait } { try utp_restore_listener_peer(address, t, reject) }
+                schedule.with { mut s => s.stopping = true }
+                assert std.tasks.Task.join_ok(move seed)
+                assert result.is_some()
+            }
+        }
+    }
+}
+
+priv layer NonNativeUtpSocket: std.sys.Net needs { std.sys.Net } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn send_to(_fd: std.os.Fd, _peer: std.sys.SocketAddr, _bytes: [u8]) -> u64 {
+        assert false
+        0
+    }
+    ..
+}
+
+test "uTP path refuses a socket without a native witness" {
+    provide { std.sys.Host, std.os.Libc, NonNativeUtpSocket } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        assert !utp_path_send(fd, peer, Vec.zeroed_u8(UTP_PATH_SIZE))?
+    }
+}
+
+test "uTP path rejection restores the socket option and sends unchanged base bytes" {
+    assert utp_path_option().is_some() == (std.os.target() is .Linux || std.os.target() is .Windows)
+    let .Some((option, _)) = utp_path_option() else { return }
+    provide { std.sys.Host, std.os.Libc, LimitedUtpDatagram(UTP_HEADER + UTP_PATH_BASE), NativeUtpWait } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let receiver = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move receiver)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(receiver)?)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        utp_setup(receiver, mut poll)?
+        let before = std.os.get_option(fd, 0, option)?
+
+        let s = utp_test_state()
+        s.send.clear()
+        s.flight = 0
+        s.next = 65535
+        s.path_seq = .None
+        utp_path_enable(mut s, peer)
+        let payload = Vec.zeroed_u8(UTP_PATH_BASE)
+        payload[1023] = 17
+        let now = std.sys.Clock.now()
+        assert utp_send_data(fd, peer, mut s, payload, now)? == UTP_PATH_BASE
+        assert !s.path_ready && s.path_seq.is_none()
+        assert std.os.get_option(fd, 0, option)? == before
+
+        let datagram = std.bytes.Bytes.new()
+        assert utp_recv(receiver, mut poll, mut datagram, now + UTP_SECOND)?.is_some()
+        let h = utp_decode(datagram)?
+        assert h.seq == 65535 && h.body == UTP_HEADER
+        assert datagram.view_range(h.body, datagram.len()).eq(payload)
+        utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 65535, window: 2400 }, now + 1)
+        assert s.payload_limit == UTP_PATH_BASE && s.flight == 0
+    }
+}

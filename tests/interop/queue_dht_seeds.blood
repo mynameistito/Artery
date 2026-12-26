@@ -1,0 +1,123 @@
+namespace interop
+
+priv fn dht_seed_visible(t: artery.Torrent, node: std.sys.SocketAddr, peer: std.sys.SocketAddr) -> bool needs { std.sys.Host } {
+    let peers: Option<Vec<std.sys.SocketAddr>> = try artery.find_dht_peers(t, node, node, artery.IpFilter.disabled())
+    peers is .Some(found) && found.contains(peer)
+}
+
+priv fn await_dht_seed(t: artery.Torrent, node: std.sys.SocketAddr, peer: std.sys.SocketAddr) needs { std.sys.Host } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 10000000000 {
+        if dht_seed_visible(t, node, peer) { return }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail std.sys.io(.TimedOut, "queue DHT seed publication")
+}
+
+priv fn stale_dht_seed_refuses(bt: str, meta: str, copy: str, node: std.sys.SocketAddr) needs { std.sys.Process } fails { artery.Invalid, std.sys.IoError } {
+    let command = std.sys.command(bt)
+    command.args = ["dht-fetch", meta.clone(), copy.clone(), node.text()]
+    std.sys.timeout(mut command, 8000000000)
+    let result = std.sys.Process.run_status(command)?
+    if !(result.status is .Code { code } && code != 0) { fail artery.Invalid {} }
+}
+
+priv fn fetch_published_seed(bt: str, meta: str, source: str, copy: str, node: std.sys.SocketAddr) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let _ = storage_command(bt, ["dht-fetch", meta.clone(), copy.clone(), node.text()])?
+    source_matches(copy, source)?
+    let _ = storage_command(bt, ["recheck", meta.clone(), copy.clone()])?
+}
+
+priv fn queue_dht_seed_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "jobs")
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let original: Vec<u8> = []
+    for i in 0..180003u64 { original.push((i % 251).to_u8()) }
+    std.sys.Fs.write(source, original)?
+    let _ = storage_command(bt, ["create-hybrid", source.clone(), meta.clone()])?
+    let t = artery.load(meta)?
+    let id = artery.identifier(t)
+    let node = route_endpoint(false)?
+    let peer = route_endpoint(false, true)?
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let _ = storage_command(bt, ["queue", root.clone(), "add-dht", meta.clone(), node.text()])?
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    std.sys.Fs.write(payload, original)?
+    let pure_source = std.path.join(dir, "pure.bin")
+    let pure_meta = std.path.join(dir, "pure.torrent")
+    let pure_payload: Vec<u8> = []
+    for i in 0..70007u64 { pure_payload.push((i % 241).to_u8()) }
+    std.sys.Fs.write(pure_source, pure_payload)?
+    let _ = storage_command(bt, ["create-v2", pure_source.clone(), pure_meta.clone()])?
+    let pure = artery.load(pure_meta)?
+    let pure_id = artery.identifier(pure)
+    let _ = storage_command(bt, ["queue", root.clone(), "add-dht", pure_meta.clone(), node.text()])?
+    std.sys.Fs.write(std.path.join(std.path.join(root, pure_id), "payload"), pure_payload)?
+    {
+        let dht = storage_child(bt, ["dht-node", std.path.join(dir, "node.snapshot"), node.text()], std.path.join(dir, "node.log"))?
+        defer std.sys.IoChild.abort(move dht)
+        let _ = route_identity(node)?
+        {
+            let child = storage_child(daemon, ["queue", root.clone(), "1", peer.text()], std.path.join(dir, "default.log"))?
+            defer std.sys.IoChild.abort(move child)
+            storage_phase(root, id, "complete")?
+            storage_phase(root, pure_id, "complete")?
+            if dht_seed_visible(t, node, peer) || dht_seed_visible(pure, node, peer) { fail artery.Invalid {} }
+            private_stop(mut child, root)?
+        }
+        {
+            let child = storage_child(daemon, ["queue", root.clone(), "1", peer.text(), "--dht-seeds", node.text()], std.path.join(dir, "publish.log"))?
+            defer std.sys.IoChild.abort(move child)
+            await_dht_seed(t, node, peer)?
+            let copy = std.path.join(dir, "discovered.bin")
+            fetch_published_seed(bt, meta, source, copy, node)?
+            await_dht_seed(pure, node, peer)?
+            fetch_published_seed(bt, pure_meta, pure_source, std.path.join(dir, "pure-copy.bin"), node)?
+            let _ = storage_command(bt, ["queue", root.clone(), "pause", pure_id.clone()])?
+            storage_phase(root, pure_id, "paused")?
+            let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+            storage_phase(root, id, "paused")?
+            if !dht_seed_visible(t, node, peer) { fail artery.Invalid {} }
+            stale_dht_seed_refuses(bt, meta, "$copy.paused", node)?
+            private_stop(mut child, root)?
+        }
+        let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
+        let child = storage_child(daemon, ["queue", root.clone()], std.path.join(dir, "disabled.log"))?
+        defer std.sys.IoChild.abort(move child)
+        storage_phase(root, id, "complete")?
+        if !dht_seed_visible(t, node, peer) { fail artery.Invalid {} }
+        stale_dht_seed_refuses(bt, meta, std.path.join(dir, "disabled.bin"), node)?
+        private_stop(mut child, root)?
+    }
+    {
+        let delayed = std.sys.bind_udp(node)?
+        defer std.sys.Net.close_quiet(move delayed)
+        let child = storage_child(daemon, ["queue", root.clone(), "1", peer.text(), "--dht-seeds", node.text()], std.path.join(dir, "delayed.log"))?
+        defer std.sys.IoChild.abort(move child)
+        let node_id = artery.node_id(std.sys.Ipv4Addr.LOCALHOST)?
+        // Commit pause after receiving get_peers and before returning its token.
+        answer(delayed, node_id, t, b"", peer.port(), root)?
+        storage_phase(root, id, "paused")?
+        std.sys.Clock.sleep(std.time.millis(250))
+        private_stop(mut child, root)?
+        require_quiet(delayed)?
+        let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
+        std.sys.Stdio.write_out("Paused between get_peers and its token reply. No announce_peer arrived.\n")?
+    }
+    let fresh = storage_child(bt, ["dht-node", std.path.join(dir, "fresh.snapshot"), node.text()], std.path.join(dir, "fresh.log"))?
+    defer std.sys.IoChild.abort(move fresh)
+    let _ = route_identity(node)?
+    if dht_seed_visible(t, node, peer) { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["queue", root.clone(), "resume", pure_id.clone()])?
+    let next = route_endpoint(false, true)?
+    let child = storage_child(daemon, ["queue", root.clone(), "1", next.text(), "--dht-seeds", node.text(), "--adaptive-choking"], std.path.join(dir, "restart.log"))?
+    defer std.sys.IoChild.abort(move child)
+    storage_phase(root, pure_id, "complete")?
+    await_dht_seed(t, node, next)?
+    fetch_published_seed(bt, meta, source, std.path.join(dir, "restored.bin"), node)?
+    if dht_seed_visible(pure, node, next) || !dht_seed_visible(t, node, next) { fail artery.Invalid {} }
+    private_stop(mut child, root)?
+    std.sys.Stdio.write_out("DHT discovery transferred a 70007-byte v2 image and a 180003-byte hybrid twice. All copies matched. Default publication stayed off and stale endpoints refused access. Adaptive restart published only the hybrid.\n")?
+}

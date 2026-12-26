@@ -1,0 +1,585 @@
+name: Verify Blood workspace
+on: [push, pull_request]
+permissions:
+  contents: read
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BLOOD_JOBS: '2'
+  BLOOD_TOOLCHAIN_AUTO: '0'
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify and unpack Blood 0.0.22
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz -o blood.tar.gz
+          echo 'f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  blood.tar.gz' | sha256sum -c -
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - name: Scan tracked files and verify reviewed security inputs
+        shell: bash
+        run: |
+          gate=$(mktemp -d "$RUNNER_TEMP/artery-quality.XXXXXX")
+          cp tools/distribution/{quality,benchmark_check}.blood "$gate/"
+          printf '%s\n' 'Package { name: "quality" }' > "$gate/package.blood"
+          (cd "$gate" && blood build quality.main -o "$RUNNER_TEMP/artery-quality")
+          git ls-files --stage -z > "$gate/tracked"
+          "$RUNNER_TEMP/artery-quality" "$PWD" "$gate/tracked"
+      - name: Verify workspace
+        run: |
+          blood --version
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood check
+          blood lint
+          blood test --timeout 30
+          blood test -k "binary strings retain" --engine vm --fuzz 256
+      - name: Compare v1 metadata parsing against the pinned reference
+        shell: bash
+        env:
+          BLOOD_CPU: generic
+          BLOOD_OFFLINE: '1'
+          BLOOD_THREADS: '1'
+        run: |
+          reference=8df1be71cb247b7c049c421377d39f956dc2c7dc
+          benchmark=benchmarks/quality_fixture.blood
+          trial=$(mktemp -d "$RUNNER_TEMP/artery-bench.XXXXXX")
+          mkdir "$trial/base"
+          git archive "$reference" | tar -x -C "$trial/base"
+          cp "$trial/base/package.lock" "$trial/reference.lock"
+          cp "$benchmark" "$trial/base/$benchmark"
+          cpu=$(awk '/^Cpus_allowed_list:/ { split($2, cpus, /[-,]/); print cpus[1] }' /proc/self/status)
+          options=(-k quality_parse_v1 --samples 15 --warmup-ms 300 --min-ms 100 --hw "$benchmark")
+          printf 'Candidate %s, reference %s, CPU %s\n' "$(git rev-parse HEAD)" "$reference" "$cpu"
+          clang --version
+          (
+            cd "$trial/base"
+            blood pkg fetch --offline
+            cmp package.lock "$trial/reference.lock"
+            taskset --cpu-list "$cpu" blood bench "${options[@]}" --save "$trial/reference.json"
+          )
+          taskset --cpu-list "$cpu" blood bench "${options[@]}" --compare "$trial/reference.json" --save "$trial/candidate.json"
+          result=0
+          "$RUNNER_TEMP/artery-quality" compare "$trial/reference.json" "$trial/candidate.json" || result=$?
+          if [ "$result" = 0 ]; then exit 0; fi
+          if [ "$result" != 5 ]; then exit "$result"; fi
+          printf '%s\n' 'Timing exceeded the limit. Repeat with candidate first to confirm.'
+          taskset --cpu-list "$cpu" blood bench "${options[@]}" --save "$trial/recheck-candidate.json"
+          (
+            cd "$trial/base"
+            taskset --cpu-list "$cpu" blood bench "${options[@]}" --save "$trial/recheck-reference.json"
+          )
+          "$RUNNER_TEMP/artery-quality" compare "$trial/recheck-reference.json" "$trial/recheck-candidate.json"
+      - name: Build headless executables
+        run: |
+          blood build bt.main -o bt
+          blood build daemon.main -o arteryd
+          blood build management.main -o management
+          blood build interop.main -o interop
+          blood build migrate.main -o artery-migrate
+          sha256sum bt arteryd management interop artery-migrate
+      - name: Verify independent local processes and large offsets
+        run: |
+          ./interop large-file "$RUNNER_TEMP/boundary.bin"
+          head -c 700013 /dev/urandom > payload.bin
+          ./bt create-hybrid payload.bin sample.torrent
+          ./bt seed sample.torrent payload.bin 51378 > seed.log &
+          seed=$!
+          trap 'kill "$seed" 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            grep -q Listening seed.log && break
+            sleep 0.1
+          done
+          grep -q Listening seed.log
+          ./interop dht sample.torrent 51379 51378 &
+          fixture=$!
+          trap 'kill "$seed" "$fixture" 2>/dev/null || true' EXIT
+          sleep 0.5
+          timeout 60 ./bt dht sample.torrent copy.bin 51379
+          wait "$fixture"
+          cmp payload.bin copy.bin
+          wait "$seed"
+          trap - EXIT
+      - name: Recover an offline job and enforce its share ratio
+        run: |
+          ./bt queue jobs init
+          id=$(./bt queue jobs add sample.torrent 51380)
+          ./bt keygen "$RUNNER_TEMP/test.artery-key"
+          ./arteryd queue jobs 2 51381 1000 524288 --api 51382 "$RUNNER_TEMP/test.artery-key" --control &
+          worker=$!
+          trap 'kill "$worker" 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            ./bt queue jobs status "$id" | grep -q retrying && break
+            sleep 0.1
+          done
+          ./bt queue jobs status "$id" | grep -q retrying
+          timeout 70 ./bt rpc 51382 "$RUNNER_TEMP/test.artery-key" follow 1 > event-feed.log &
+          events=$!
+          ./bt seed sample.torrent payload.bin 51380 &
+          seed=$!
+          trap 'kill "$worker" "$seed" 2>/dev/null || true' EXIT
+          for i in {1..200}; do
+            ./bt queue jobs status "$id" | grep -q complete && break
+            sleep 0.1
+          done
+          ./bt queue jobs status "$id" | grep -q complete
+          wait "$seed"
+          trap 'kill "$worker" 2>/dev/null || true' EXIT
+          timeout 30 ./bt get sample.torrent shared.bin 51381
+          cmp payload.bin shared.bin
+          for i in {1..50}; do
+            test "$(./bt queue jobs uploaded "$id")" = 700013 && break
+            sleep 0.1
+          done
+          test "$(./bt queue jobs uploaded "$id")" = 700013
+          rc=0
+          timeout 10 ./bt get sample.torrent capped.bin 51381 || rc=$?
+          test "$rc" = 3
+          test ! -s capped.bin
+          ./bt rpc 51382 "$RUNNER_TEMP/test.artery-key" stats | grep -q '"uploadedBytes":700013'
+          ./bt rpc 51382 "$RUNNER_TEMP/test.artery-key" shutdown | grep -q '"accepted":true'
+          wait "$worker"
+          wait "$events"
+          grep -q '"phase":"retrying"' event-feed.log
+          grep -q '"phase":"complete"' event-feed.log
+          grep -q '"phase":"stopped"' event-feed.log
+          if grep -q '"phase":"started"' event-feed.log; then exit 1; fi
+          ./bt queue jobs events 1 | grep -q '"reset":false'
+          trap - EXIT
+      - name: Transfer a v2 tree over IPv6 and recover its queue settings
+        run: |
+          mkdir -p tree/nested
+          cp payload.bin tree/nested/source
+          touch tree/empty
+          printf abc > tree/alpha
+          ./bt create-tree-v2 tree tree.torrent tree.img
+          ./bt seed tree.torrent tree.img '[::1]:51382' > ipv6.log &
+          seed=$!
+          ./interop tree.torrent local.torrent 51383 51382 udp6 &
+          tracker=$!
+          trap 'kill "$seed" "$tracker" 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            if grep -q Listening ipv6.log && test -s local.torrent; then break; fi
+            sleep 0.1
+          done
+          timeout 45 ./bt tracked tree.torrent received.img 'udp://[::1]:51383/announce'
+          wait "$seed"
+          wait "$tracker"
+          trap - EXIT
+          cmp tree.img received.img
+          ./bt extract tree.torrent received.img unpacked
+          cmp tree/alpha unpacked/alpha
+          cmp tree/nested/source unpacked/nested/source
+          test -f unpacked/empty
+          test ! -s unpacked/empty
+          mkdir archive
+          cp tree.torrent archive/
+          ./bt queue imported init
+          ./bt queue imported migrate archive 51382 | grep -q '"added":1'
+          id=$(basename "$(find imported -mindepth 1 -maxdepth 1 -type d -print -quit)")
+          ./bt queue imported adopt "$id" received.img
+          cmp tree.img "imported/$id/payload"
+          ./bt queue imported limit 65536
+          ./bt queue imported backup settings.json
+          ./bt queue imported limit 0
+          ./bt queue imported restore settings.json
+          test "$(./bt queue imported limit)" = 65536
+          ./bt queue imported resume "$id"
+          ./arteryd queue imported 1 51384 1000 &
+          worker=$!
+          trap 'kill "$worker" 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            ./bt queue imported status "$id" | grep -q complete && break
+            sleep 0.1
+          done
+          ./bt queue imported status "$id" | grep -q '"total":700016'
+          timeout 30 ./bt get tree.torrent tree-shared.img 51384
+          cmp tree.img tree-shared.img
+          ./bt queue imported stop
+          wait "$worker"
+          trap - EXIT
+      - name: Recover DHT routes and transfer over TCP and uTP on both loopback families
+        run: |
+          for family in 4 6; do
+            (
+              prefix=
+              if [ "$family" = 6 ]; then prefix='[::1]:'; fi
+              ./bt dht-node "storage$family.snapshot" "${prefix}51385" &
+              storage=$!
+              trap 'kill "$storage" 2>/dev/null || true' EXIT
+              for i in {1..100}; do
+                test -s "storage$family.snapshot" && break
+                sleep 0.1
+              done
+              timeout 10 ./bt dht-test "${prefix}51385"
+              ./bt dht-node "entry$family.snapshot" "${prefix}51386" "${prefix}51385" &
+              entry=$!
+              trap 'kill "$entry" "$storage" 2>/dev/null || true' EXIT
+              for i in {1..100}; do
+                if test -s "entry$family.snapshot" && test "$(stat -c %s "entry$family.snapshot")" -gt 43; then break; fi
+                sleep 0.1
+              done
+              test "$(stat -c %s "entry$family.snapshot")" -gt 43
+              identity=$(timeout 10 ./bt dht-test "${prefix}51386")
+              kill "$entry"
+              wait "$entry" || test "$?" = 143
+              ./bt dht-node "entry$family.snapshot" "${prefix}51386" &
+              entry=$!
+              ./bt dht-seed sample.torrent payload.bin "${prefix}51387" "${prefix}51385" > announcement.log &
+              seed=$!
+              trap 'kill "$seed" "$entry" "$storage" 2>/dev/null || true' EXIT
+              for i in {1..100}; do
+                grep -q Announced announcement.log && break
+                sleep 0.1
+              done
+              grep -q Announced announcement.log
+              test "$(timeout 10 ./bt dht-test "${prefix}51386")" = "$identity"
+              timeout 45 ./bt dht-fetch sample.torrent "dht$family.bin" "${prefix}51386"
+              wait "$seed"
+              cmp payload.bin "dht$family.bin"
+              ./bt utp-seed sample.torrent payload.bin "${prefix}51388" > utp.log &
+              seed=$!
+              for i in {1..100}; do
+                grep -q Listening utp.log && break
+                sleep 0.1
+              done
+              grep -q Listening utp.log
+              timeout 60 ./bt utp-get sample.torrent "utp$family.bin" "${prefix}51388"
+              wait "$seed"
+              cmp payload.bin "utp$family.bin"
+              kill "$entry" "$storage"
+              wait "$entry" || test "$?" = 143
+              wait "$storage" || test "$?" = 143
+              trap - EXIT
+            )
+          done
+      - name: Verify tracker lifecycle, private boundaries and tier fallback
+        run: |
+          for scenario in "http private" "http tiers" "http recover" "http abort" "udp public"; do
+            (
+              read -r protocol mode <<< "$scenario"
+              dir="tracker-$protocol-$mode"
+              mkdir "$dir"
+              ./interop tracker-lifecycle "$dir" "$protocol" "$mode" &
+              fixture=$!
+              trap 'kill "$fixture" 2>/dev/null || true' EXIT
+              for i in {1..100}; do
+                test -s "$dir/ready" && break
+                sleep 0.1
+              done
+              mapfile -t urls < "$dir/ready"
+              file="$dir/sample.torrent"
+              dest="$dir/received.bin"
+              case "$mode" in
+                private)
+                  rc=0
+                  timeout 10 ./bt tracked "$file" "$dir/blocked.bin" "${urls[0]}" || rc=$?
+                  test "$rc" = 3
+                  test ! -e "$dir/blocked.bin"
+                  timeout 40 ./bt tracked-private "$file" "$dest" "${urls[0]}" ;;
+                tiers)
+                  timeout 40 ./bt tiers "$file" "$dest" "${urls[@]}" ;;
+                abort)
+                  rc=0
+                  timeout 40 ./bt tracked "$file" "$dest" "${urls[0]}" || rc=$?
+                  test "$rc" = 3 ;;
+                *) timeout 40 ./bt tracked "$file" "$dest" "${urls[0]}" ;;
+              esac
+              wait "$fixture"
+              trap - EXIT
+              if [ "$mode" != abort ]; then cmp "$dir/payload.bin" "$dest"; fi
+            )
+          done
+      - name: Queue approved RSS and Atom releases exactly once
+        run: |
+          for kind in rss atom; do
+            (
+              ./bt queue "$kind" init
+              ./interop feed sample.torrent 51389 "$kind" > "$kind.log" &
+              fixture=$!
+              trap 'kill "$fixture" 2>/dev/null || true' EXIT
+              for i in {1..100}; do
+                grep -q Listening "$kind.log" && break
+                sleep 0.1
+              done
+              ./bt feeds "$kind" add builds "http://127.0.0.1:51389/feed.$kind" 51390 release Builds stable,local http://127.0.0.1:51389/payload.torrent
+              ./bt feeds "$kind" poll | grep -q '"added":1'
+              ./bt feeds "$kind" poll | grep -q '"added":0'
+              wait "$fixture"
+              trap - EXIT
+              id=$(./bt inspect sample.torrent | sed -n 's/.*"btih":"\([a-f0-9]*\)".*/\1/p')
+              test "${#id}" -eq 40
+              ./bt queue "$kind" labels "$id" | grep -q '"category":"Builds"'
+              ./bt seed sample.torrent payload.bin 51390 > "$kind-seed.log" &
+              seed=$!
+              ./arteryd queue "$kind" &
+              worker=$!
+              trap 'kill "$worker" "$seed" 2>/dev/null || true' EXIT
+              for i in {1..200}; do
+                ./bt queue "$kind" status "$id" | grep -q complete && break
+                sleep 0.1
+              done
+              ./bt queue "$kind" status "$id" | grep -q complete
+              ./bt queue "$kind" stop
+              wait "$worker"
+              wait "$seed"
+              trap - EXIT
+              cmp "payload.bin" "$kind/$id/payload"
+            )
+          done
+      - name: Verify Fast endgame with two independent TCP peers
+        run: |
+          mkdir endgame
+          head -c 131073 /dev/urandom > endgame/payload
+          ./bt create endgame/payload endgame/sample.torrent
+          timeout 40 ./interop endgame slow endgame/sample.torrent endgame/payload endgame &
+          slow=$!
+          timeout 40 ./interop endgame fast endgame/sample.torrent endgame/payload endgame &
+          fast=$!
+          trap 'kill "$slow" "$fast" 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            test -s endgame/slow.port && test -s endgame/fast.port && break
+            sleep 0.05
+          done
+          peers="$(cat endgame/slow.port),$(cat endgame/fast.port)"
+          timeout 35 ./bt get endgame/sample.torrent endgame/result "$peers"
+          wait "$slow"
+          wait "$fast"
+          trap - EXIT
+          ./bt recheck endgame/sample.torrent endgame/result
+          cmp endgame/payload endgame/result
+      - name: Recover a killed writer and verify the remaining bytes
+        run: |
+          timeout 120 ./interop queue-storage "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/storage-trial"
+          timeout 120 ./interop queue-storage-reserve "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/storage-reserve"
+          timeout 120 ./interop queue-completion "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/completion-trial"
+          timeout 75 ./interop management "$PWD/bt" "$PWD/arteryd" "$PWD/management" "$RUNNER_TEMP/management-trial"
+          timeout 120 ./interop interface "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/interface-trial"
+      - name: Filter TCP candidates and resolve a hybrid directory through its v2 magnet
+        run: |
+          mkdir -p hybrid/nested
+          head -c 824411 /dev/urandom > hybrid/nested/data
+          printf abc > hybrid/first
+          touch hybrid/empty
+          ./bt create-tree-hybrid hybrid hybrid.torrent hybrid.img
+          digest=$(./bt inspect hybrid.torrent | sed -n 's/.*"sha256":"\([0-9a-f]*\)".*/\1/p')
+          test "${#digest}" = 64
+          magnet="magnet:?xt=urn:btmh:1220$digest"
+          echo "127.0.0.0/8" > denied.txt
+          echo "127.0.0.2/32" > allowed.txt
+          ./bt filter import allowed.txt current.txt
+          ./bt filter verify current.txt 127.0.0.2 | grep -qx blocked
+          ./bt filter verify current.txt 127.0.0.1 | grep -qx allowed
+          ./bt --ip-filter current.txt seed hybrid.torrent hybrid.img 51553 > hybrid.log &
+          seed=$!
+          trap 'kill "$seed" 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            grep -q Listening hybrid.log && break
+            sleep 0.05
+          done
+          grep -q Listening hybrid.log
+          rc=0
+          ./bt --ip-filter denied.txt get "$magnet" denied.img 51553 || rc=$?
+          test "$rc" -eq 3
+          test ! -e denied.img
+          timeout 35 ./bt --ip-filter current.txt get "$magnet" hybrid-copy.img 51553
+          wait "$seed"
+          trap - EXIT
+          cmp hybrid.img hybrid-copy.img
+          ./bt extract hybrid.torrent hybrid-copy.img hybrid-result
+          diff -r hybrid hybrid-result
+      - name: Verify the shared upload limit and ratio recovery
+        run: |
+          timeout 50 ./interop queue-sharing "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/share-trial"
+      - name: Verify mixed sources, failure recovery and dual-stack peer exchange
+        run: |
+          timeout 120 ./interop sources "$PWD/bt" "$PWD/interop" "$RUNNER_TEMP/sources"
+      - name: Exercise BEP 14 on an isolated loopback network
+        run: |
+          trial=$(mktemp -d "$RUNNER_TEMP/multicast.XXXXXX")
+          mkdir -m 700 "$trial"/{home,config,cache,data,runtime}
+          sudo -n timeout 90 unshare --net --pid --fork --kill-child --mount-proc bash -se -- "$PWD" "$trial" <<'ISOLATED'
+          set -euo pipefail
+          bin=$1
+          trial=$2
+          test "$SUDO_UID" -ne 0
+          ip link set dev lo multicast on up
+          ip -6 route add local ff15::efc0:988f/128 dev lo table local
+          ip route add 239.192.152.143/32 dev lo
+          test "$(ip -o link show | wc -l)" = 1
+          ip -o link show
+          ip -6 route
+          ip route
+          export HOME="$trial/home" XDG_CONFIG_HOME="$trial/config" XDG_CACHE_HOME="$trial/cache" XDG_DATA_HOME="$trial/data" XDG_RUNTIME_DIR="$trial/runtime"
+          cd "$trial"
+          exec setpriv --reuid "$SUDO_UID" --regid "$SUDO_GID" --clear-groups --bounding-set=-all --no-new-privs \
+            "$bin/interop" multicast "$bin/bt" "$trial/test" "$bin/arteryd"
+          ISOLATED
+      - name: Verify private tracker TLS in an isolated network and mount namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          trial=$(mktemp -d "$RUNNER_TEMP/https.XXXXXX")
+          mkdir -m 700 "$trial"/{material,home,config,cache,data,runtime}
+          sudo -n timeout 120 unshare --net --mount --propagation private --pid --fork --kill-child --mount-proc \
+            bash -se -- "$PWD" "$trial" "$(readlink /proc/self/ns/mnt)" <<'NS'
+          set -euo pipefail
+          bin=$1
+          trial=$2
+          parent_mnt=$3
+          test "$SUDO_UID" -ne 0
+          umask 077
+          test "$(readlink /proc/self/ns/mnt)" != "$parent_mnt"
+          test "$(findmnt -no PROPAGATION /)" = private
+          test "$(ip -o link show | wc -l)" = 1
+          ip link set lo up
+          ip addr add 11.64.123.1/32 dev lo
+          test -z "$(ip -4 route show table main)"
+          test -z "$(ip -6 route show table main | grep -v 'dev lo' || true)"
+          ip -4 route get 11.64.123.1 | grep 'local .* dev lo'
+          cd "$trial"
+          mount -t tmpfs -o mode=0711,nodev,nosuid,noexec,size=4m tmpfs "$trial/material"
+          export HOME="$trial/home" XDG_CONFIG_HOME="$trial/config" XDG_CACHE_HOME="$trial/cache" XDG_DATA_HOME="$trial/data" XDG_RUNTIME_DIR="$trial/runtime"
+          cd material
+          printf '127.0.0.1 localhost\n11.64.123.1 tracker.artery.test\n' > hosts
+          for issuer in trusted different; do
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 -keyout "$issuer.key" -out "$issuer.pem" -days 1 -subj "/CN=Test-$issuer" -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
+          done
+          openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -out csr.pem -subj /CN=tracker.artery.test
+          for host in tracker other; do
+            printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:%s.artery.test\n' "$host" > ext
+            openssl x509 -req -in csr.pem -CA trusted.pem -CAkey trusted.key -CAcreateserial -out "$host.pem" -days 1 -sha256 -extfile ext
+            openssl verify -CAfile trusted.pem -verify_hostname "$host.artery.test" "$host.pem"
+          done
+          chmod 644 hosts trusted.pem different.pem
+          chown "$SUDO_UID:$SUDO_GID" key.pem tracker.pem other.pem
+          chmod 600 key.pem tracker.pem other.pem
+          cd "$trial"
+          mount --bind "$trial/material/hosts" /etc/hosts
+          for scenario in trusted unknown-issuer wrong-name; do
+            trust=trusted
+            leaf=tracker
+            mode=reject
+            case "$scenario" in
+              trusted) mode=accept ;;
+              unknown-issuer) trust=different ;;
+              wrong-name) leaf=other ;;
+            esac
+            echo "$scenario"
+            mount --bind "$trial/material/$trust.pem" /etc/ssl/certs/ca-certificates.crt
+            setpriv --reuid "$SUDO_UID" --regid "$SUDO_GID" --clear-groups --bounding-set=-all --no-new-privs \
+              "$bin/interop" private-https "$bin/bt" "$bin/arteryd" "$trial/$scenario" "$trial/material/$leaf.pem" "$trial/material/key.pem" "$mode"
+          done
+          NS
+          test -z "$(ls -A "$trial/material")"
+      - name: Verify authorized discovery, proxy routing, bandwidth and search
+        run: |
+          for protocol in http udp; do
+            timeout 90 ./interop queue-tracker "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/tracked-$protocol" "$protocol"
+          done
+          timeout 90 ./interop queue-pex "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/queue-pex"
+          timeout 120 ./interop peer-proxy "$PWD/bt" "$PWD/interop" "$RUNNER_TEMP/peer-proxy"
+          timeout 120 ./interop queue-bandwidth "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/queue-bandwidth"
+          timeout 120 ./interop private-queue "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/private-trial"
+          timeout 120 ./interop tracked-seed "$PWD/bt" "$RUNNER_TEMP/tracked-seed"
+          timeout 120 ./interop tracked-queue "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/tracked-queue"
+          timeout 120 ./interop tracked-queue-scale "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/tracked-queue-scale"
+          timeout 120 ./interop adaptive-choking "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/adaptive-choking"
+          timeout 120 ./interop queue-dht-seeds "$PWD/bt" "$PWD/arteryd" "$RUNNER_TEMP/queue-dht-seeds"
+          timeout 120 ./interop partial-layers "$PWD/bt" "$RUNNER_TEMP/partial-layers"
+          timeout 120 ./interop utp-metadata "$PWD/bt" "$RUNNER_TEMP/utp-metadata"
+          timeout 120 ./interop utp-flow "$PWD/bt" "$RUNNER_TEMP/utp-flow"
+          timeout 60 ./interop search "$PWD/bt"
+          for family in 4 6; do
+            timeout 90 ./interop routed-magnet "$PWD/bt" "$RUNNER_TEMP/routed-$family" "$family"
+          done
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify and unpack Blood 0.0.22
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP blood.zip
+          curl.exe -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-windows-x86_64.zip -o $zip
+          if ((Get-FileHash $zip).Hash -ne '52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff') { throw 'Blood checksum mismatch' }
+          $root = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP toolchain)
+          tar.exe -xf $zip -C $root.FullName
+          if ($LASTEXITCODE) { throw 'Extraction failed' }
+          Join-Path $root.FullName bin | Out-File -Append $env:GITHUB_PATH
+      - name: Test and build Windows applications
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          blood --version
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood check
+          blood lint
+          blood test --timeout 30
+          blood build bt.main -o bt.exe
+          blood build daemon.main -o arteryd.exe
+          blood build management.main -o management.exe
+          blood build desktop.main -o Artery.exe
+          blood build interop.main -o interop.exe
+          blood build migrate.main -o artery-migrate.exe
+          $bt = (Resolve-Path bt.exe).Path
+          $daemon = (Resolve-Path arteryd.exe).Path
+          $fixtures = (Resolve-Path interop.exe).Path
+          ./interop.exe queue-sharing $bt $daemon (Join-Path $env:RUNNER_TEMP share-trial)
+          ./interop.exe sources $bt $fixtures (Join-Path $env:RUNNER_TEMP sources)
+          ./interop.exe peer-proxy $bt $fixtures (Join-Path $env:RUNNER_TEMP peer-proxy)
+          ./interop.exe search $bt
+          ./interop.exe queue-storage $bt $daemon (Join-Path $env:RUNNER_TEMP storage-trial)
+          ./interop.exe queue-storage-reserve $bt $daemon (Join-Path $env:RUNNER_TEMP storage-reserve)
+          ./interop.exe queue-completion $bt $daemon (Join-Path $env:RUNNER_TEMP completion-trial)
+          ./interop.exe management $bt $daemon (Resolve-Path management.exe).Path (Join-Path $env:RUNNER_TEMP management-trial)
+          ./interop.exe interface $bt $daemon (Join-Path $env:RUNNER_TEMP interface-trial)
+          ./interop.exe private-queue $bt $daemon (Join-Path $env:RUNNER_TEMP private-trial)
+          ./interop.exe tracked-seed $bt (Join-Path $env:RUNNER_TEMP tracked-seed)
+          ./interop.exe tracked-queue $bt $daemon (Join-Path $env:RUNNER_TEMP tracked-queue)
+          ./interop.exe tracked-queue-scale $bt $daemon (Join-Path $env:RUNNER_TEMP tracked-queue-scale)
+          ./interop.exe adaptive-choking $bt $daemon (Join-Path $env:RUNNER_TEMP adaptive-choking)
+          ./interop.exe queue-dht-seeds $bt $daemon (Join-Path $env:RUNNER_TEMP queue-dht-seeds)
+          ./interop.exe partial-layers $bt (Join-Path $env:RUNNER_TEMP partial-layers)
+          ./interop.exe utp-metadata $bt (Join-Path $env:RUNNER_TEMP utp-metadata)
+          ./interop.exe utp-flow $bt (Join-Path $env:RUNNER_TEMP utp-flow)
+          ./interop.exe queue-pex $bt $daemon (Join-Path $env:RUNNER_TEMP queue-pex)
+          ./interop.exe queue-bandwidth $bt $daemon (Join-Path $env:RUNNER_TEMP queue-bandwidth)
+          foreach ($protocol in 'http', 'udp') {
+            ./interop.exe queue-tracker $bt $daemon (Join-Path $env:RUNNER_TEMP "tracked-$protocol") $protocol
+          }
+          foreach ($family in '4', '6') {
+            ./interop.exe routed-magnet $bt (Join-Path $env:RUNNER_TEMP "routed-$family") $family
+          }
+          Get-FileHash bt.exe,arteryd.exe,management.exe,Artery.exe,artery-migrate.exe
+          # The isolated picker check uses a hidden owner and never opens a valid dialog.
+          $p = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP picker-check)
+          Copy-Item -LiteralPath tests/picker-check/package.blood,tests/picker-check/main.blood,apps/desktop/picker_windows.blood -Destination $p.FullName
+          Set-Location -LiteralPath $p.FullName
+          blood check
+          blood lint
+          blood build desktop.main --dev -o picker-check.exe
+          $fixture = (New-Item -ItemType Directory (Join-Path $p.FullName 'fixture')).FullName
+          $name = "ArteryPicker-$([guid]::NewGuid().ToString('N'))"
+          $log = Join-Path $p.FullName probe.log
+          $probe = Start-Process -FilePath (Join-Path $p.FullName picker-check.exe) -WorkingDirectory $fixture -WindowStyle Hidden -RedirectStandardError $log -PassThru -ArgumentList @('"' + $fixture + '" ' + $name)
+          if (!$probe.WaitForExit(15000)) { $probe.Kill(); throw "Controlled picker probe timed out" }
+          Get-Content -LiteralPath $log
+          if ($probe.ExitCode) { throw "Picker probe exited with $($probe.ExitCode)" }

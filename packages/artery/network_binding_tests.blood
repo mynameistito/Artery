@@ -1,0 +1,102 @@
+namespace artery
+
+test "interface binding rejects aliases, automatic routing, multicast and mapped addresses" {
+    for index in ["", "0", "-1", "01", " 1", "2147483648", "4294967296", "eth0"] {
+        let refused: Option<NetworkBinding> = try network_binding(index, "127.0.0.1")
+        assert refused.is_none()
+    }
+    for address in ["", "0.0.0.0", "0.1.2.3", "127.0.0.1:1", "127.00.0.1", "localhost", "255.255.255.255", "224.0.0.1", "::", "ff02::1", "::ffff:127.0.0.1", "fe80::1", "fe80::1%1"] {
+        let refused: Option<NetworkBinding> = try network_binding("1", address)
+        assert refused.is_none()
+    }
+    assert network_binding("1", "127.0.0.1")?.source == std.sys.SocketAddr.localhost(0)
+    assert network_binding("1", "::1")?.source == std.sys.SocketAddr.localhost_v6(0)
+    provide { NumericHosts } {
+        assert std.sys.Dns.resolve("::1")? == ["::1"]
+        let refused: Option<Vec<str>> = try std.sys.Dns.resolve("example.test")
+        assert refused.is_none()
+    }
+}
+
+priv fn loopback_binding(source: str) needs { std.sys.Net, std.os.Libc, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let binding = network_binding("1", source)?
+    verify_binding(binding)?
+    let loopback = binding.source
+    let listener = std.sys.Net.listen(loopback, std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let receiver = std.sys.bind_udp(loopback)?
+    defer std.sys.Net.close_quiet(move receiver)
+    let peer = loopback.with_port(std.sys.Net.local_port(listener)?)
+    let endpoint = loopback.with_port(std.sys.Net.local_port(receiver)?)
+    let wildcard = if loopback.is_v6() { std.sys.SocketAddr.unspecified_v6(0) } else { std.sys.SocketAddr.unspecified(0) }
+    let (level, option, _) = binding_option(binding)?
+    provide { InterfaceNetwork(binding) } {
+        let stream = std.sys.Net.connect(peer, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move stream)
+        let readback: Option<i32> = try std.os.get_option(stream, level, option)
+        assert readback == .Some(1)
+        let incoming = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move incoming)
+        std.sys.Net.send(stream, b"t")?
+        let buf = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(incoming, mut buf, 1)? == 1 && buf.view_of()[0] == 116
+        let udp = std.sys.bind_udp(wildcard)?
+        defer std.sys.Net.close_quiet(move udp)
+        let udp_option: Option<i32> = try std.os.get_option(udp, level, option)
+        assert udp_option == .Some(1)
+        assert std.sys.Net.send_to(udp, endpoint, b"u")? == 1
+        let data = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(receiver, mut data, 2)?
+        assert from.addr.with_port(0) == loopback && data.len() == 1 && data.view_of()[0] == 117
+    }
+}
+
+test "interface binding applies to IPv4 TCP and UDP sockets before sending" {
+    provide { std.sys.Host, std.os.Libc } { loopback_binding("127.0.0.1")? }
+    assert network_binding("1", "127.0.0.1")?.index == 1
+}
+
+test "interface binding applies to IPv6 TCP and UDP sockets before sending" {
+    provide { std.sys.Host, std.os.Libc } { loopback_binding("::1")? }
+    assert network_binding("1", "::1")?.index == 1
+}
+
+test "interface binding fails without opening a listener or dialing on the other family" {
+    provide { std.sys.Host, std.os.Libc } {
+        let binding = network_binding("1", "127.0.0.1")?
+        let inaccessible = network_binding("2147483647", "127.0.0.1")?
+        let bad: Option<()> = try verify_binding(inaccessible)
+        assert bad.is_none()
+        let trap = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move trap)
+        let peer = std.sys.SocketAddr.localhost_v6(std.sys.Net.local_port(trap)?)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        std.sys.Poll.register_fd(mut poll, trap.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        provide { InterfaceNetwork(binding) } {
+            let dial: Option<()> = try {
+                let fd = std.sys.Net.connect(peer, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+                std.sys.Net.close_quiet(move fd)
+            }
+            assert dial.is_none()
+            let wrong: Option<()> = try {
+                let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified_v6(0))?
+                std.sys.Net.close_quiet(move fd)
+            }
+            assert wrong.is_none()
+            let other = std.sys.SocketAddr.parse_ip("127.0.0.2", 0)?
+            let substituted: Option<()> = try {
+                let fd = std.sys.bind_udp(other)?
+                std.sys.Net.close_quiet(move fd)
+            }
+            assert substituted.is_none()
+            let wildcard: Option<()> = try {
+                let fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), std.sys.ListenOptions {})?
+                std.sys.Net.close_quiet(move fd)
+            }
+            assert wildcard.is_none()
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(0))? == 0
+    }
+}

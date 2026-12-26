@@ -1,0 +1,208 @@
+namespace artery
+
+priv const UPLOAD_SLOTS: u64 = 4
+priv const UPLOAD_WINDOW: u64 = 262144
+priv const UPLOAD_LIMIT_REFRESH: u64 = 500000000
+
+// One durable reservation per connection. A failed send can include a partial block.
+@derive(Copy)
+priv struct UploadTicket {
+    reserved: u64 = 0
+    attempted: u64 = 0
+    sent: u64 = 0
+}
+
+priv struct UploadRate {
+    path: str = ""
+    users: u64 = 0
+    limit: u64 = 0
+    bucket: Pacer = Pacer {}
+}
+
+priv enum CeilingReading {
+    Rate(u64)
+    Malformed
+    Unreadable(std.sys.IoError)
+}
+
+priv struct UploadBudget {
+    sending: Vec<Sending> = []
+    sent: u64 = 0
+    adaptive_progress: Vec<AdaptiveUploadProgress> = []
+    queue: Pacer = Pacer {}
+    ceiling: CeilingReading = .Rate(0)
+    ceiling_checked: Option<u64> = .None
+    schedule: Option<SpeedSchedule> = .None
+    jobs: Vec<UploadRate> = []
+    pending: Vec<PacedBlock> = []
+    failed: bool = false
+    closing: bool = false
+}
+
+priv fn grant_upload(charged: u64, maximum: u64, need: u64, window: u64) -> u64 {
+    if maximum <= charged || need == 0 || need > window { return 0 }
+    let available = maximum - charged
+    if need > available { return 0 }
+    // Near the cap another worker may also need a final short block.
+    if available / UPLOAD_SLOTS <= window { return need }
+    window
+}
+
+priv fn reconcile_upload(sent: u64, charged: u64, ticket: UploadTicket) -> (u64, u64) fails { Invalid } {
+    if sent > charged || ticket.reserved > charged - sent || ticket.attempted > ticket.reserved || ticket.sent > ticket.attempted { fail Invalid {} }
+    (sent + ticket.sent, charged - (ticket.reserved - ticket.attempted))
+}
+
+priv fn upload_counters(path: str) -> (u64, u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let sent = counter(std.path.join(path, "uploaded"))?
+    (sent, std.num.max(sent, counter(std.path.join(path, "upload-charge"))?))
+}
+
+priv fn claim_upload(policy: SharePolicy, need: u64, held: u64) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (_, charged) = upload_counters(policy.path)?
+    let grant = grant_upload(charged, policy.maximum, need, UPLOAD_WINDOW - held)
+    if grant != 0 {
+        std.sys.Fs.write_atomic(std.path.join(policy.path, "upload-charge"), "${charged + grant}")?
+    }
+    grant
+}
+
+priv fn reserve_upload(budget: std.sync.Mutex<UploadBudget>, policy: SharePolicy, mut ticket: UploadTicket, size: u64) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if policy.root.is_empty() { return true }
+    if ticket.sent > ticket.reserved || size == 0 || size > 16384 { fail Invalid {} }
+    let held = ticket.reserved - ticket.sent
+    if size <= held { return true }
+    let grant = budget.with { mut pool =>
+        if pool.failed { 0u64 } else { claim_upload(policy, size - held, held)? }
+    }
+    if grant == 0 { return false }
+    ticket.reserved += grant
+    true
+}
+
+priv fn settle_upload(path: str, ticket: UploadTicket) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (sent, charged) = upload_counters(path)?
+    let (total, cost) = reconcile_upload(sent, charged, ticket)?
+    // Persist delivered bytes before releasing unused credit. A crash between the
+    // two writes can overcharge the job but cannot make quota available twice.
+    if total != sent { std.sys.Fs.write_atomic(std.path.join(path, "uploaded"), "$total")? }
+    if cost != charged { std.sys.Fs.write_atomic(std.path.join(path, "upload-charge"), "$cost")? }
+}
+
+priv fn finish_upload(budget: std.sync.Mutex<UploadBudget>, path: str, ticket: UploadTicket) needs { std.sys.Fs } {
+    if ticket.reserved == 0 { return }
+    budget.with { mut pool =>
+        let saved: Option<()> = try settle_upload(path, ticket)
+        if saved.is_none() { pool.failed = true }
+    }
+}
+
+priv fn attach_upload_rate(budget: std.sync.Mutex<UploadBudget>, path: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    budget.with { mut pool =>
+        let vacant: Option<u64> = .None
+        for i in 0..pool.jobs.len() {
+            if pool.jobs[i].path == path {
+                pool.jobs[i].users += 1
+                return i
+            }
+            if pool.jobs[i].users == 0 { vacant = .Some(i) }
+        }
+        let .Some(i) = vacant else { fail Invalid {} }
+        pool.jobs[i] = UploadRate { path: path.clone(), users: 1, limit: job_rates_at(path)?.upload }
+        i
+    }
+}
+
+priv fn detach_upload_rate(budget: std.sync.Mutex<UploadBudget>, i: u64) {
+    budget.with { mut pool =>
+        pool.jobs[i].users -= 1
+        if pool.jobs[i].users == 0 { pool.jobs[i] = UploadRate {} }
+    }
+}
+
+priv fn upload_delay(mut queue: Pacer, mut job: UploadRate, now: u64, rate: u64, size: u64) -> u64 {
+    let queue_wait = pace_delay(mut queue, now, rate, size)
+    let job_wait = pace_delay(mut job.bucket, now, job.limit, size)
+    if queue_wait == 0 && job_wait == 0 {
+        pay_block(mut queue, size)
+        pay_block(mut job.bucket, size)
+    }
+    std.num.max(queue_wait, job_wait)
+}
+
+priv fn upload_rate(normal: u64, schedule: Option<SpeedSchedule>) -> u64 needs { std.sys.Clock } {
+    if schedule.is_none() { return normal }
+    scheduled_rates(JobRates { upload: normal }, schedule, week_minute(std.time.wall_ns())).upload
+}
+
+// A settings change also has to reach connections that started without a rate limit.
+priv fn queue_upload_rate(mut pool: UploadBudget, policy: SharePolicy, now: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let recent = pool.ceiling_checked is .Some(at) && now >= at && now - at < UPLOAD_LIMIT_REFRESH
+    if !recent {
+        // Cache failures too, so four busy workers cannot retry the same broken record for each block.
+        pool.ceiling = try { CeilingReading.Rate(upload_limit(policy.root)?) } catch {
+            Invalid {} => CeilingReading.Malformed,
+            std.sys.IoError { kind, path } => CeilingReading.Unreadable(std.sys.io(kind, path))
+        }
+        pool.ceiling_checked = .Some(now)
+    }
+    let ceiling = match pool.ceiling {
+        .Rate(n) => n,
+        .Malformed => fail Invalid {},
+        .Unreadable(error) => fail std.sys.io(error.kind, error.path)
+    }
+    cap_rate(upload_rate(policy.limit, pool.schedule), ceiling)
+}
+
+priv fn queued_upload_delay(mut pool: UploadBudget, now: u64, rate: u64, lane: u64) -> u64 fails { Invalid } {
+    // Older waiters get first use of shared credit. A job waiting for its own
+    // credit cannot hold the queue back when another job can send.
+    for block in mut pool.pending {
+        let delay = if block.ready { 0 } else {
+            upload_delay(mut pool.queue, mut pool.jobs[block.job], now, rate, block.size)
+        }
+        if delay == 0 { block.ready = true }
+        if block.lane == lane { return delay }
+    }
+    fail Invalid {}
+}
+
+priv fn pace_standalone(budget: std.sync.Mutex<UploadBudget>, limit: u64, size: u64) needs { std.sys.Clock } {
+    if limit == 0 { return }
+    while true {
+        let delay = budget.with { mut pool =>
+            let wait = pace_delay(mut pool.queue, std.sys.Clock.now(), limit, size)
+            if wait == 0 { pay_block(mut pool.queue, size) }
+            wait
+        }
+        if delay == 0 { return }
+        wait_rate(delay)
+    }
+}
+
+priv fn pace_upload(budget: std.sync.Mutex<UploadBudget>, policy: SharePolicy, size: u64) needs { std.sys.Clock, std.sys.Fs, UploadAccess } fails { Invalid, std.sys.IoError } {
+    if size > MAX_PACED_BYTES { fail Invalid {} }
+    if policy.root.is_empty() { return pace_standalone(budget, policy.limit, size) }
+    let queued = budget.with { mut pool =>
+        let rate = queue_upload_rate(mut pool, policy, std.sys.Clock.now())?
+        if rate == 0 && pool.jobs[policy.rate_slot].limit == 0 && pool.pending.is_empty() {
+            pool.queue = Pacer {}
+            return false
+        }
+        pool.pending.push(PacedBlock { lane: policy.lane, job: policy.rate_slot, size })
+        true
+    }
+    if !queued { return }
+    defer { budget.with { mut pool => remove_paced_block(mut pool.pending, policy.lane) } }
+    while true {
+        if !UploadAccess.active() { fail Invalid {} }
+        let delay = budget.with { mut pool =>
+            let now = std.sys.Clock.now()
+            let rate = queue_upload_rate(mut pool, policy, now)?
+            queued_upload_delay(mut pool, now, rate, policy.lane)?
+        }
+        if delay == 0 { return }
+        if interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
+        wait_rate(delay)
+    }
+}

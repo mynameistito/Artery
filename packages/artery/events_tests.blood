@@ -1,0 +1,65 @@
+namespace artery
+
+test "queue event replay signals lost history and rejects untrusted event text" {
+    let page = EventPage {}
+    for i in 0..131u64 { record_event(mut page, QueueEvent { phase: "started", time_ms: i.to_i64() })? }
+    assert page.cursor == 131 && page.events.len() == 128 && page.events[0].sequence == 4
+    let gap = events_after(move page, 2)
+    assert gap.reset && gap.events.len() == 128
+    gap.reset = false
+    let batch = events_after(move gap, 3)
+    assert !batch.reset && batch.events.len() == 128
+    let last = events_after(move batch, 130)
+    assert last.events.len() == 1 && last.events[0].sequence == 131 && last.events[0].time_ms == 130
+    let idle = events_after(move last, 131)
+    assert !idle.reset && idle.events.is_empty()
+    assert events_after(move idle, 132).reset
+    let empty = EventPage {}
+    assert (try record_event(mut empty, QueueEvent { phase: "started\nid: 6" })).is_err()
+    assert (try record_event(mut empty, QueueEvent { phase: "complete", id: "../a" })).is_err()
+    assert (try record_event(mut empty, QueueEvent { phase: "started", bytes: 1 })).is_err()
+    assert empty.cursor == 0
+}
+
+test "queue events survive restart, expose only phase data and tolerate a damaged journal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("journal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        assert queue_events(root, 0)?.events.is_empty()
+        let source = dir.join("private-name")?
+        let meta = dir.join("torrent")?
+        std.sys.write_text(source, "test data")?
+        create(source, meta)?
+        let id = enqueue(root, load(meta)?, "59141")?
+        control(root, id, "pause")?
+        queue_tick(root)?
+        let first = queue_events(root, 0)?
+        assert first.events.len() == 1 && first.events[0].phase == "paused"
+        let file = std.path.join(folder(root, id)?, "payload")
+        std.sys.write_text(file, "test data")?
+        control(root, id, "recheck")?
+        queue_tick(root)?
+        let delta = queue_events(root, first.cursor)?
+        assert !delta.reset && delta.events.len() == 2 && delta.cursor == first.cursor + 2
+        assert delta.events[0].phase == "checking" && delta.events[1].phase == "complete"
+        assert delta.events[1].id == id && delta.events[1].bytes == 9 && delta.events[1].total == 9
+        let path = std.path.join(root, "events.json")
+        let text = std.sys.Fs.read_text(path)?
+        assert !text.contains("private-name") && !text.contains("test data") && !text.contains("\"59141\"")
+        std.sys.write_text(path, text.replace("complete", "unexpected"))?
+        let bad: Option<EventPage> = try queue_events(root, 0)
+        assert bad.is_none()
+        control(root, id, "remove")?
+        assert !public_queue_job(root, id) && public_queue_list(root)?.is_empty()
+        queue_tick(root)?
+        let recovery = queue_events(root, delta.cursor)?
+        assert recovery.reset && recovery.events.len() == 1 && recovery.events[0].phase == "removed"
+        assert std.sys.Fs.read_text(file)? == "test data"
+        std.sys.write_text(std.path.join(root, "stop"), "")?
+        run_queue(root)?
+        let cycle = queue_events(root, recovery.cursor)?
+        assert cycle.events.len() == 2 && cycle.events[0].phase == "started" && cycle.events[1].phase == "stopped"
+    }
+}

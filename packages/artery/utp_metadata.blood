@@ -1,0 +1,94 @@
+namespace artery
+
+priv struct UtpMagnetLink {
+    peer: std.sys.SocketAddr
+    poll: std.sys.Poller
+    state: UtpState
+}
+
+priv struct MagnetStream {
+    udp: Option<UtpMagnetLink> = .None
+    availability: Vec<std.bytes.Bytes> = []
+    bitfield: bool = false
+}
+
+priv fn magnet_send(fd: std.os.Fd, mut stream: MagnetStream, data: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    let .Some(link) = std.mem.take(mut stream.udp) else { return send_peer(fd, data)? }
+    defer { stream.udp = .Some(move link) }
+    utp_write(fd, link.peer, mut link.poll, mut link.state, data, false)?
+}
+
+priv fn magnet_read(fd: std.os.Fd, mut stream: MagnetStream, start: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    let .Some(link) = std.mem.take(mut stream.udp) else { return read_frame_by(fd, 50001, start)? }
+    defer { stream.udp = .Some(move link) }
+    let .Some(frame) = utp_read_frame(fd, link.peer, mut link.poll, mut link.state, 50001, start + UTP_DEADLINE)? else { fail Invalid {} }
+    if !frame.is_empty() {
+        let id = frame.view_of()[0]
+        if id == 7 || id == 16 { fail Invalid {} }
+        if id == 0 || id == 1 || id == 4 || id == 5 {
+            if stream.availability.len() == 64 { fail Invalid {} }
+            if id == 5 {
+                if stream.bitfield { fail Invalid {} }
+                stream.bitfield = true
+            } else if frame.len() != (if id == 4 { 5 } else { 1 }) { fail Invalid {} }
+            stream.availability.push(frame.clone())
+        }
+    }
+    frame
+}
+
+priv fn utp_magnet_link(fd: std.os.Fd, peer: std.sys.SocketAddr) -> UtpMagnetLink needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let state = utp_connect(fd, peer, mut poll, utp_nonce()?)?
+    UtpMagnetLink { peer, poll: move poll, state: move state }
+}
+
+priv fn close_magnet_link(mut stream: MagnetStream) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if std.mem.take(mut stream.udp) is .Some(link) {
+        std.sys.Poll.close(mut link.poll)?
+    }
+}
+
+priv fn abort_magnet_link(fd: std.os.Fd, stream: MagnetStream) needs { std.sys.Clock, std.sys.Net } {
+    if stream.udp is .Some(link) { utp_abort(fd, link.peer, link.state) }
+}
+
+priv fn utp_magnet_session(fd: std.os.Fd, mut stream: MagnetStream, v1: str, v2: str, path: Option<str>) -> Torrent needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    let upgrade = if v1.is_empty() || v2.is_empty() { "" } else { v2[0..40].clone() }
+    let hello = offer_handshake(magnet_wire_hash(v1, v2)?, upgrade, peer_id()?, true)?
+    let negotiated = {
+        let .Some(link) = std.mem.take(mut stream.udp) else { fail Invalid {} }
+        defer { stream.udp = .Some(move link) }
+        utp_write(fd, link.peer, mut link.poll, mut link.state, hello, false)?
+        let other = utp_read_hello(fd, link.peer, mut link.poll, mut link.state)?
+        check_handshake(hello, other, upgrade)?
+    }
+    let .Some(t) = resolve_metadata(fd, mut stream, v1, v2, negotiated)? else { fail Invalid {} }
+    let inventory = Availability {}
+    for frame in stream.availability { update_peer(mut inventory, t.count, frame)? }
+    let .Some(link) = std.mem.take(mut stream.udp) else { fail Invalid {} }
+    defer { stream.udp = .Some(move link) }
+    if path is .Some(output) {
+        let dest = std.sys.Fs.open(output, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move dest)
+        utp_download(fd, link.peer, mut link.poll, mut link.state, t, dest, mut inventory, v1.is_empty() || negotiated.v2)?
+    } else {
+        utp_finish(fd, link.peer, mut link.poll, mut link.state)?
+    }
+    t
+}
+
+pub fn utp_magnet(peer: std.sys.SocketAddr, uri: str, path: Option<str>, filter: IpFilter) -> Torrent needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    check_utp_peer(filter, peer)?
+    let (v1, v2) = topics(uri)?
+    let fd = utp_bind(peer)?
+    defer std.sys.Net.close_quiet(move fd)
+    provide { StandaloneUtpWait } {
+        let stream = MagnetStream { udp: .Some(utp_magnet_link(fd, peer)?) }
+        defer close_magnet_link(mut stream)?
+        errdefer abort_magnet_link(fd, stream)
+        utp_magnet_session(fd, mut stream, v1, v2, path)?
+    }
+}

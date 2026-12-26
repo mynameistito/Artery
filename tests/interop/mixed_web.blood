@@ -1,0 +1,126 @@
+namespace interop
+
+priv fn make_mixed_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let piece: u64 = 32768
+    let size = piece * 3 + 123
+    let payload = std.bytes.Bytes.with_capacity(size)
+    for i in 0..size { payload.push_byte((1 + (i + i / piece) % 251).to_u8()) }
+    let info = std.bytes.Bytes.new()
+    info.push_str("d6:lengthi${size}e4:name11:payload.bin12:piece lengthi${piece}e6:pieces80:")
+    for i in 0..4u64 {
+        let start = i * piece
+        info.push_bytes(std.crypto.sha1(payload.view_range(start, std.num.min(start + piece, size))))
+    }
+    info.push_byte(101)
+    std.sys.Fs.write_atomic(std.path.join(root, "sample.torrent"), artery.envelope(info))?
+    std.sys.Fs.write_atomic(std.path.join(root, "payload"), payload)?
+    let partial = std.bytes.Bytes.zeroed(piece * 3)
+    partial.copy_from_slice(0, payload, 0, piece)
+    partial.copy_from_slice(piece * 2, payload, piece * 2, piece)
+    std.sys.Fs.write_atomic(std.path.join(root, "partial"), partial)?
+}
+
+priv fn mixed_accept(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(20000000000))? == 0 { fail artery.Invalid {} }
+    std.sys.Net.accept(listener)?
+}
+
+priv fn mixed_http(listener: std.os.Fd, t: artery.Torrent, payload: std.bytes.Bytes, root: str, mode: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let requests: u64 = if mode == "mixed" { 3 } else if mode == "bad-tcp" || mode == "unavailable-tcp" { 4 } else { 1 }
+    let served: Vec<u64> = []
+    for n in 0..requests {
+        let fd = mixed_accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let text = std.text.ascii_lower_str(read_request(fd)?)
+        if !text.starts_with("get /data http/1.1\r\n") { fail artery.Invalid {} }
+        let index = for i in 0..t.count {
+            let start = i * t.piece
+            let last = start + artery.piece_size(t, i)? - 1
+            if text.contains("\r\nrange: bytes=$start-$last\r\n") { break i }
+        } else { fail artery.Invalid {} }
+        if served.contains(index) || (mode == "mixed" && index == 1) || (mode == "resume" && index != 1) { fail artery.Invalid {} }
+        served.push(index)
+        if n == 0 && mode != "unavailable-tcp" {
+            std.sys.Fs.write_atomic(std.path.join(root, "web-request"), "$index")?
+            endgame_signal(std.path.join(root, "tcp-request"))?
+        }
+        if mode == "unavailable-web" {
+            std.sys.Net.send(fd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+            std.sys.Stdio.write_out("Web rejected range for piece $index with 503\n")?
+            return
+        }
+        let start = index * t.piece
+        let size = artery.piece_size(t, index)?
+        let last = start + size - 1
+        std.sys.Net.send(fd, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes $start-$last/${t.length}\r\nContent-Length: $size\r\nConnection: close\r\n\r\n")?
+        if mode == "bad-web" { std.sys.Net.send(fd, std.bytes.Bytes.zeroed(size))? }
+        else { std.sys.Net.send(fd, payload.view_range(start, last + 1))? }
+        std.sys.Stdio.write_out("Web served range $start-$last for piece $index ($mode)\n")?
+    }
+}
+
+priv fn mixed_tcp(listener: std.os.Fd, t: artery.Torrent, payload: std.bytes.Bytes, root: str, mode: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = mixed_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    if mode == "unavailable-tcp" {
+        std.sys.Stdio.write_out("TCP accepted and closed before the handshake\n")?
+        return
+    }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let hello = endgame_read(fd, 68, std.sys.Clock.now())?
+    if !hello.view_range(1, 20).eq(b"BitTorrent protocol") || !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(hello.view_range(0, 20))
+    reply.push_u64_be(0)
+    reply.push_bytes(t.hash)
+    reply.push_str("-MW0001-FIXTURE00000")
+    std.sys.Net.send(fd, reply)?
+    if !endgame_frame(fd)?.view_of().eq([2]) { fail artery.Invalid {} }
+    endgame_signal(std.path.join(root, "web-request"))?
+    let mask: u8 = if mode == "resume" { 16 } else if mode == "mixed" || mode == "bad-tcp" { 64 } else { 240 }
+    std.sys.Net.send(fd, [0, 0, 0, 2, 5, mask, 0, 0, 0, 1, 1])?
+    let count: u64 = if mode == "resume" { 1 } else if mask == 64 { 2 } else { 7 }
+    let seen: Vec<u64> = []
+    for i in 0..count {
+        let req = endgame_frame(fd)?
+        if req.len() != 13 || req.view_of()[0] != 6 { fail artery.Invalid {} }
+        let index = std.bytes.load_u32_be(req, 1).to_u64()
+        let begin = std.bytes.load_u32_be(req, 5).to_u64()
+        let size = std.bytes.load_u32_be(req, 9).to_u64()
+        if index >= t.count || mask & (128u8 >> index.to_u8()) == 0 || begin >= artery.piece_size(t, index)? || begin % 16384 != 0 { fail artery.Invalid {} }
+        if size != std.num.min(16384, artery.piece_size(t, index)? - begin) { fail artery.Invalid {} }
+        let offset = index * t.piece + begin
+        if seen.contains(offset) { fail artery.Invalid {} }
+        seen.push(offset)
+        if i == 0 { std.sys.Fs.write_atomic(std.path.join(root, "tcp-request"), "$offset")? }
+        if mode == "bad-tcp" { endgame_piece(fd, req, std.bytes.Bytes.zeroed(size))? }
+        else { endgame_piece(fd, req, payload.view_range(offset, offset + size))? }
+        std.sys.Stdio.write_out("TCP served block $begin with $size bytes for piece $index ($mode)\n")?
+    }
+    if mode != "bad-tcp" && !endgame_frame(fd)?.view_of().eq([3]) { fail artery.Invalid {} }
+}
+
+priv fn fixture_mixed(args: Vec<str>) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if args.len() == 3 && args[1] == "make" { return make_mixed_fixture(args[2])? }
+    if args.len() != 4 || (args[1] != "web" && args[1] != "tcp") { fail artery.Invalid {} }
+    let mode = args[2]
+    let modes: Vec<str> = ["mixed", "resume", "bad-web", "unavailable-web", "bad-tcp", "unavailable-tcp"]
+    if !modes.contains(mode) { fail artery.Invalid {} }
+    let root = args[3]
+    let t = artery.load(std.path.join(root, "sample.torrent"))?
+    if t.restricted || t.count != 4 || t.piece != 32768 || t.length != 98427 { fail artery.Invalid {} }
+    let file = std.sys.Fs.open(std.path.join(root, "payload"), .Read)?
+    defer std.sys.close_quiet(move file)
+    artery.recheck(t, file)?
+    let payload = artery.read_range(file, 0, t.length)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Fs.write_atomic(std.path.join(root, "${args[1]}.port"), "$port")?
+    if args[1] == "web" { mixed_http(listener, t, payload, root, mode)? }
+    else { mixed_tcp(listener, t, payload, root, mode)? }
+}

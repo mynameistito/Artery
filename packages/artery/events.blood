@@ -1,0 +1,107 @@
+namespace artery
+
+priv const EVENT_LIMIT: u64 = 128
+priv const MAX_CURSOR: u64 = 9007199254740991
+
+@derive(std.Json)
+pub struct QueueEvent {
+    pub sequence: u64 = 0
+    pub time_ms: i64 = 0
+    pub phase: str
+    pub id: str = ""
+    pub revision: u64 = 0
+    pub bytes: u64 = 0
+    pub total: u64 = 0
+}
+
+@derive(std.Json)
+pub struct EventPage {
+    pub cursor: u64 = 0
+    pub reset: bool = false
+    pub events: Vec<QueueEvent> = []
+}
+
+pub fn valid_event(e: QueueEvent) -> bool {
+    if e.phase == "started" || e.phase == "stopped" {
+        return e.id == "" && e.revision == 0 && e.bytes == 0 && e.total == 0
+    }
+    if !valid_id(e.id) || e.bytes > e.total || e.total > MAX_IMAGE_BYTES { return false }
+    match e.phase {
+        "checking" | "discovering" | "downloading" | "paused" | "removed" | "retrying" | "complete" | "incomplete" | "selected" | "error" => true
+        "storage-full" | "storage-limit" | "storage-unsupported" | "storage-budget" | "export-status-error" => true
+        _ => false
+    }
+}
+
+priv fn read_events(root: str) -> EventPage needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, "events.json")
+    if !std.sys.Fs.exists(path)? { return EventPage {} }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > 40960 { fail Invalid {} }
+    let data = read_range(fd, 0, stat.len)?
+    let text = data.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+    let page = std.json.decode<EventPage>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if page.reset || page.events.len() > EVENT_LIMIT || page.cursor > MAX_CURSOR || page.cursor < page.events.len() { fail Invalid {} }
+    if page.events.is_empty() || std.json.encode(page) != text { fail Invalid {} }
+    let first = page.cursor - page.events.len() + 1
+    for i in 0..page.events.len() {
+        let e = page.events[i]
+        if e.sequence != first + i || !valid_event(e) { fail Invalid {} }
+    }
+    page
+}
+
+priv fn events_after(move page: EventPage, after: u64) -> EventPage {
+    if after == 0 { return move page }
+    if after > page.cursor || after < page.cursor - page.events.len() {
+        page.reset = true
+        return move page
+    }
+    let result = EventPage { cursor: page.cursor }
+    let EventPage { events, .. } = move page
+    for event in move events {
+        if event.sequence > after { result.events.push(move event) }
+    }
+    result
+}
+
+pub fn queue_events(root: str, after: u64) -> EventPage needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    if after > MAX_CURSOR { fail Invalid {} }
+    events_after(read_events(root)?, after)
+}
+
+priv fn record_event(mut page: EventPage, move e: QueueEvent) fails { Invalid } {
+    if !valid_event(e) || page.cursor >= MAX_CURSOR { fail Invalid {} }
+    if page.events.len() == EVENT_LIMIT {
+        let _ = page.events.remove(0) catch { std.NotFound { .. } => fail Invalid {} }
+    }
+    page.cursor += 1
+    e.sequence = page.cursor
+    page.events.push(move e)
+}
+
+priv fn flush_events(root: str, mut s: Scheduler) needs { std.sys.Fs } {
+    let result = try std.sys.Fs.write_atomic(std.path.join(root, "events.json"), std.json.encode(s.journal))
+    s.journal_pending = result.is_err()
+}
+
+// One queue lease owns the journal. Its loss must never change verified data.
+priv fn note_event(root: str, schedule: std.sync.Mutex<Scheduler>, move event: QueueEvent) needs { std.sys.Fs, std.sys.Clock } {
+    event.time_ms = std.time.wall_ns() / 1000000
+    schedule.with { mut s =>
+        let recorded: Option<()> = try record_event(mut s.journal, move event)
+        if recorded.is_some() { flush_events(root, mut s) }
+    }
+}
+
+priv fn publish_phase(root: str, path: str, record: Status, schedule: std.sync.Mutex<Scheduler>, visible: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    publish(path, record)?
+    if !visible { return }
+    note_event(root, schedule, QueueEvent {
+        phase: record.phase.clone(), id: record.id.clone(), revision: record.revision,
+        bytes: record.bytes, total: record.total
+    })
+}

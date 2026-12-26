@@ -1,0 +1,116 @@
+namespace bt
+
+priv fn feed_fixture_reply(listener: std.os.Fd, path: str, status: str, extra: str, body: [u8]) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let available = std.sys.Interest.of(.Readable)
+    let token = std.sys.Token { raw: 1 }
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), token, available)?
+    if std.sys.Poll.wait(mut poller, mut events, .Some(5000000000))? == 0 { fail artery.Invalid {} }
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Poll.deregister_fd(mut poller, listener.borrow())?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 2 }, available)?
+    let request = std.bytes.Bytes.new()
+    for _ in 0..8u64 {
+        if std.sys.Poll.wait(mut poller, mut events, .Some(1000000000))? == 0 { break }
+        if std.sys.Net.recv_upto(fd, mut request, 4096 - request.len())? == 0 { break }
+        let text = request.to_str() catch { std.Malformed { .. } => fail artery.Invalid {} }
+        if text.contains("\r\n\r\n") {
+            if !text.starts_with("GET $path HTTP/1.1\r\n") { fail artery.Invalid {} }
+            std.sys.Net.send(fd, "HTTP/1.1 $status\r\n${extra}Content-Length: ${body.len}\r\nConnection: close\r\n\r\n")?
+            if body.len != 0 { std.sys.Net.send(fd, body)? }
+            return
+        }
+        if request.len() == 4096 { break }
+    }
+    fail artery.Invalid {}
+}
+
+priv fn serve_feed_fixture(listener: std.os.Fd, port: u16, meta: [u8]) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let pub_url = "http://127.0.0.1:$port/payload.torrent"
+    let excluded = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><id>urn:release:preview</id><title>Local Release PREVIEW</title><link rel=\"enclosure\" href=\"$pub_url\"/></entry></feed>"
+    let xml = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><id>urn:release:1</id><title>Local Release</title><link rel=\"enclosure\" href=\"file:///untrusted\"/><link rel=\"enclosure\" href=\"$pub_url\"/></entry></feed>"
+    feed_fixture_reply(listener, "/feed.atom", "200 OK", "", xml)?
+    feed_fixture_reply(listener, "/feed.atom", "200 OK", "", excluded)?
+    feed_fixture_reply(listener, "/feed.atom", "200 OK", "", xml)?
+    feed_fixture_reply(listener, "/payload.torrent", "302 Found", "Location: http://127.0.0.1:$port/unapproved\r\n", "")?
+    feed_fixture_reply(listener, "/feed.atom", "200 OK", "", xml)?
+    feed_fixture_reply(listener, "/payload.torrent", "200 OK", "", meta)?
+    feed_fixture_reply(listener, "/feed.atom", "200 OK", "", xml)?
+    feed_fixture_reply(listener, "/feed.atom", "200 OK", "", xml.replace("urn:release:1", "urn:release:2"))?
+    feed_fixture_reply(listener, "/payload.torrent", "200 OK", "", meta)?
+}
+
+test "feed polling retries without redirects and publishes one labeled queue job" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("feed-poll")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let path = temp.join("source")?
+        let torrent = temp.join("sample.torrent")?
+        std.sys.write_text(path, "feed poll fixture")?
+        artery.create(path, torrent)?
+        let metadata = artery.metainfo(artery.load(torrent)?)
+        artery.queue_init(root)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let legacy = temp.join("legacy")?
+        artery.queue_init(legacy)?
+        let legacy_record = "{\"version\":1,\"entries\":[{\"subscription\":{\"name\":\"local\",\"source\":\"http://127.0.0.1:$port/feed.atom\",\"peers\":\"51780\",\"title_contains\":\"release\",\"labels\":{\"category\":\"\",\"tags\":[]},\"enclosures\":[\"http://127.0.0.1:$port/payload.torrent\"]},\"receipts\":[\"\"]}]}"
+        let legacy_lock = std.path.join(legacy, "feeds.lock")
+        std.sys.write_text(std.path.join(legacy, "feeds.json"), legacy_record)?
+        assert !std.sys.Fs.exists(legacy_lock)?
+        feed_command([
+            "feeds", root.clone(), "add", "local", "http://127.0.0.1:$port/feed.atom",
+            "51780", "release", "Verified", "local,atom", "http://127.0.0.1:$port/payload.torrent",
+            "--exclude-title", "preview",
+        ])?
+        artery.set_feed_paused(root, "local", true)?
+        assert poll_feeds(root)?.feeds == 0
+        let paused = preview_feed(root, "local")?
+        assert paused.paused && paused.enclosures.is_empty()
+        artery.set_feed_paused(root, "local", false)?
+        let missing: Option<FeedPreview> = try preview_feed(root, "missing")
+        assert missing.is_none()
+        {
+            let poll = artery.begin_feed_poll(root)?
+            defer artery.FeedPoll.close(move poll)
+            let blocked: Option<FeedPreview> = try preview_feed(root, "local")
+            assert blocked.is_none()
+        }
+        scope {
+            let fixture = fork {
+                let served: Option<()> = try serve_feed_fixture(listener, port, metadata)
+                served.is_some()
+            }
+            let preview: Option<FeedPreview> = try preview_feed(legacy, "local")
+            let after_preview: Option<Vec<artery.FeedState>> = try artery.list_feeds(legacy)
+            let jobs_before_poll: Option<Vec<artery.Status>> = try artery.queue_list(root)
+            let skipped: Option<FeedReport> = try poll_feeds(root)
+            let receipts: Option<Vec<artery.FeedState>> = try artery.list_feeds(root)
+            let first: Option<FeedReport> = try poll_feeds(root)
+            let next: Option<FeedReport> = try poll_feeds(root)
+            let same: Option<FeedReport> = try poll_feeds(root)
+            let updated: Option<FeedReport> = try poll_feeds(root)
+            assert std.tasks.Task.join_ok(move fixture)
+            assert preview is .Some(p) && !p.paused && p.enclosures == [0u64]
+            assert after_preview is .Some(state) && state[0].receipts == [""]
+            assert jobs_before_poll is .Some(jobs) && jobs.is_empty()
+            assert skipped is .Some(s) && s.added == 0 && s.retry == 0 && s.refused == 0
+            assert receipts is .Some(entries) && entries[0].receipts == [""]
+            assert first is .Some(a) && a.added == 0 && a.retry == 1
+            assert next is .Some(b) && b.added == 1 && b.retry == 0
+            assert same is .Some(c) && c.added == 0 && c.existing == 0 && c.retry == 0
+            assert updated is .Some(d) && d.added == 0 && d.existing == 1 && d.retry == 0
+        }
+        assert !std.sys.Fs.exists(legacy_lock)?
+        let jobs = artery.queue_list(root)?
+        assert jobs.len() == 1 && jobs[0].phase == "queued"
+        assert artery.configured_peers(root, jobs[0].id)? == "51780"
+        let labels = artery.labels(root, jobs[0].id)?
+        assert labels.category == "Verified" && labels.tags == ["local", "atom"]
+    }
+}

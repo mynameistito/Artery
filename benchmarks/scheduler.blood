@@ -1,0 +1,68 @@
+namespace performance
+
+priv fn wait_revision(root: str, id: str, revision: u64) needs { std.sys.Fs, std.sys.Clock } fails { Failure, artery.Invalid, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < DEADLINE_NS {
+        let record = artery.status(root, id)?
+        if record.revision == revision && record.phase == "paused" { return }
+        tick()
+    }
+    fail rejection("Daemon did not acknowledge the requested pause")
+}
+
+priv fn measure_scheduler(daemon: str, root: str, slots: u64, count: u64, id: str) needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed, artery.Invalid } {
+    let command_line = command(daemon, ["queue", root.clone(), "$slots"])
+    command_line.stderr = .Inherit
+    let child = launch(command_line)?
+    defer std.sys.IoChild.abort(move child)
+    let pid = child.pid()
+    let startup = std.perf.now_ns()
+    while !artery.running(root)? {
+        if std.perf.now_ns() - startup >= DEADLINE_NS { fail rejection("Missing daemon lease") }
+        tick()
+    }
+    // The pause acknowledgement is a barrier for active command processing.
+    let initial = artery.status(root, id)?.revision
+    artery.control(root, id, "pause")?
+    wait_revision(root, id, initial + 1)?
+    let first = std.perf.now_ns() - startup
+    std.time.sleep(std.time.millis(1500))
+    let stat = "/proc/$pid/stat"
+    let before = cpu_ticks(std.sys.Fs.read_text(stat)?)?
+    let start = std.perf.now_ns()
+    std.time.sleep(std.time.millis(3000))
+    let elapsed = std.perf.now_ns() - start
+    let ticks = cpu_ticks(std.sys.Fs.read_text(stat)?)? - before
+    let rss = rss_kib(std.sys.Fs.read_text("/proc/$pid/status")?)?
+    let wake = std.perf.now_ns()
+    artery.control(root, id, "pause")?
+    wait_revision(root, id, initial + 2)?
+    let latency = std.perf.now_ns() - wake
+    let stop = std.perf.now_ns()
+    std.sys.write_text(std.path.join(root, "stop"), "")?
+    if !(child.wait_within(DEADLINE_NS)? is .Some(.Code { code: 0 })) { fail rejection("Daemon shutdown failed") }
+    let shutdown = std.perf.now_ns() - stop
+    output("scheduler,$slots,$count,$first,$elapsed,$ticks,$rss,$latency,$shutdown")?
+}
+
+priv fn scheduler_run(daemon: str, slots: u64) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Failure, std.sys.IoError, std.Malformed, artery.Invalid } {
+    verify_loopback()?
+    if slots == 0 || slots > 4 || !daemon.starts_with("/") { fail rejection("Supply an absolute executable path and 1 to 4 slots") }
+    let temp = std.r#test.TempDir.with_prefix("artery-bench-scheduler")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = temp.join("jobs")?
+    artery.queue_init(root)?
+    let previous = 0u64
+    for count in [1u64, 10, 100, 1000, 10000] {
+        for i in previous..count {
+            let id = artery.enqueue(root, queue_fixture(i)?, "127.0.0.1:49370")?
+            artery.control(root, id, "pause")?
+        }
+        artery.queue_tick(root)?
+        let jobs = artery.queue_list(root)?
+        if jobs.len() != count { fail rejection("Missing queue entries") }
+        for job in jobs { if job.phase != "paused" { fail rejection("Expected an entirely paused queue") } }
+        measure_scheduler(daemon, root, slots, count, jobs[count - 1].id)?
+        previous = count
+    }
+}

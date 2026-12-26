@@ -1,0 +1,210 @@
+namespace interop
+
+priv fn private_daemon_copy(bt: str, tracker: std.os.Fd, t: artery.Torrent, seed: FixtureIdentity, meta: str, approval: str, copy: str, data: [u8], ratio_stop: bool = false) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let client = storage_child(bt, ["tracked-private-file", meta.clone(), copy.clone(), approval.clone()], "$copy.log")?
+    defer std.sys.IoChild.abort(move client)
+    let user = daemon_announce(tracker, t.hash, 2, 0, 0, data.len(), 300, seed.port)?
+    if user.peer.view_of().eq(seed.peer) { fail artery.Invalid {} }
+    let completed = false
+    let receiver_stopped = false
+    let seed_stopped = false
+    let terminal_events: u64 = if ratio_stop { 3 } else { 2 }
+    for _ in 0..terminal_events {
+        ready_socket(tracker)?
+        let fd = std.sys.Net.accept(tracker)?
+        defer std.sys.Net.close_quiet(move fd)
+        let event = read_http_announce(fd, t.hash)?
+        let identity = announce_identity(event)
+        if event.left != 0 || event.want != 0 { fail artery.Invalid {} }
+        // At the ratio limit, the two processes can announce in either order.
+        if identity.peer.view_of().eq(seed.peer) {
+            same_private_identity(seed, identity)?
+            if !ratio_stop || seed_stopped || event.event != 3 || event.downloaded != 0 || event.uploaded != data.len() { fail artery.Invalid {} }
+            seed_stopped = true
+        } else {
+            same_private_identity(user, identity)?
+            if event.downloaded != data.len() || event.uploaded != 0 { fail artery.Invalid {} }
+            if event.event == 1 && !completed { completed = true }
+            else if event.event == 3 && completed && !receiver_stopped { receiver_stopped = true }
+            else { fail artery.Invalid {} }
+        }
+        seed_http_reply(fd, 300, 0)?
+    }
+    if !receiver_stopped || seed_stopped != ratio_stop { fail artery.Invalid {} }
+    if !(client.wait_within(5000000000)? is .Some(.Code { code: 0 })) || !data.eq(std.sys.Fs.read(copy)?) { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["recheck", meta.clone(), copy.clone()])?
+}
+
+priv fn private_daemon_revoke(daemon: str, tracker: std.os.Fd, t: artery.Torrent, meta: str, root: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let port = storage_port()?
+    let child = storage_child(daemon, ["queue", root.clone(), "1", "$port", "2000", "32768", "--private-seed", meta.clone()], "$root.revoke")?
+    defer std.sys.IoChild.abort(move child)
+    // Hold the start reply. A recovered image alone cannot authorize an upload.
+    ready_socket(tracker)?
+    private_deny_share(port, t.hash)?
+    let first = daemon_announce(tracker, t.hash, 2, 0, 0, 0, 1)?
+    if first.port != port { fail artery.Invalid {} }
+    ready_socket(tracker)?
+    let established = open_registered_peer(port, t.hash, first)?
+    defer std.sys.Net.close_quiet(move established)
+    {
+        let fd = std.sys.Net.accept(tracker)?
+        defer std.sys.Net.close_quiet(move fd)
+        require_private_refresh(fd, t.hash, first)?
+        let job = std.path.join(root, artery.identifier(t))
+        let charged = std.path.join(job, "upload-charge")
+        let before = artery.uploaded(root, artery.identifier(t))?
+        std.sys.Net.send(established, b"\x00\x00\x00\x01\x02")?
+        if !fixture_recv(established, 5)?.view_of().eq(b"\x00\x00\x00\x01\x01") { fail artery.Invalid {} }
+        std.sys.Net.send(established, b"\x00\x00\x00\x0d\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00")?
+        let reserved = false
+        for _ in 0..100u64 {
+            if private_read_text(charged)? == "${before + 16384}" {
+                reserved = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        if !reserved { fail artery.Invalid {} }
+        require_quiet(established)?
+        std.sys.Net.send(fd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        require_disconnected(established)?
+        if artery.uploaded(root, artery.identifier(t))? != before { fail artery.Invalid {} }
+    }
+    same_private_identity(first, daemon_announce(tracker, t.hash, 3, 0, 0, 0, 300)?)?
+    private_deny_share(port, t.hash)?
+    private_stop(mut child, root)?
+    let .Some(closed) = artery.queue_tracker_status(root, artery.identifier(t))?.last else { fail artery.Invalid {} }
+    if closed.phase != "closed" || closed.started != 1 || closed.completed != 0 || closed.failures != 1 || closed.stopped != 1 { fail artery.Invalid {} }
+    require_quiet(tracker)?
+}
+
+priv fn require_private_refresh(fd: std.os.Fd, hash: [u8], seed: FixtureIdentity) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let regular = read_http_announce(fd, hash)?
+    if regular.event != 0 || regular.downloaded != 0 || regular.uploaded != 0 || regular.left != 0 { fail artery.Invalid {} }
+    same_private_identity(seed, announce_identity(regular))?
+}
+
+priv fn private_daemon_replace(daemon: str, tracker: std.os.Fd, t: artery.Torrent, meta: str, root: str, path: str, replacement: [u8], log: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let original = std.sys.Fs.read(path)?
+    let port = storage_port()?
+    let child = storage_child(daemon, ["queue", root.clone(), "1", "$port", "--private-seed", meta.clone()], log)?
+    defer std.sys.IoChild.abort(move child)
+    let seed = daemon_announce(tracker, t.hash, 2, 0, 0, 0, 1)?
+    if seed.port != port { fail artery.Invalid {} }
+    ready_socket(tracker)?
+    let peer = open_registered_peer(port, t.hash, seed)?
+    defer std.sys.Net.close_quiet(move peer)
+    {
+        let fd = std.sys.Net.accept(tracker)?
+        defer std.sys.Net.close_quiet(move fd)
+        require_private_refresh(fd, t.hash, seed)?
+        let changed = std.sys.Clock.now()
+        std.sys.Fs.write_atomic(path, replacement)?
+        // Revocation must close the existing peer while the tracker reply is pending.
+        require_disconnected(peer)?
+        private_deny_share(port, t.hash)?
+        if std.sys.Clock.now() - changed >= 2000000000 { fail artery.Invalid {} }
+        seed_http_reply(fd, 300, 0)?
+    }
+    same_private_identity(seed, daemon_announce(tracker, t.hash, 3, 0, 0, 0, 300)?)?
+    private_stop(mut child, root)?
+    require_quiet(tracker)?
+    std.sys.Fs.write_atomic(path, original)?
+}
+
+priv fn private_daemon_fixture(bt: str, daemon: str, dir: str, source: str, data: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let tracker = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move tracker)
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(tracker)?}/announce"
+    let root = std.path.join(dir, "private-daemon")
+    let meta = "$root.torrent"
+    let approval = "$root.list"
+    let stop = "$root.stop"
+    let size = data.len()
+    std.sys.write_text(approval, "$url\n")?
+    let _ = storage_command(bt, ["create-hybrid", source.clone(), meta.clone(), "--trackers-file", approval.clone(), "--private"])?
+    let t = artery.load(meta)?
+    let id = artery.identifier(t)
+    let .Some(tree) = t.merkle else { fail artery.Invalid {} }
+    let alias = std.enc.hex_decode_vec(tree.digest[0..40]) catch { std.Malformed { .. } => fail artery.Invalid {} }
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let port = storage_port()?
+    private_rejected(daemon, ["queue", root.clone(), "1", "$port", "--private-seed", meta.clone()], url, id)?
+    let _ = storage_command(bt, ["queue", root.clone(), "add-private-file", meta.clone(), approval.clone()])?
+    private_rejected(daemon, ["queue", root.clone(), "1", "--private-seed", meta.clone()], url, id)?
+    let wrong = "$root.wrong"
+    let trap = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move trap)
+    let other = "http://127.0.0.1:${std.sys.Net.local_port(trap)?}/announce"
+    let _ = storage_command(bt, ["create-hybrid", source.clone(), wrong.clone(), "--tracker", other.clone(), "--private"])?
+    if artery.identifier(artery.load(wrong)?) != id { fail artery.Invalid {} }
+    private_rejected(daemon, ["queue", root.clone(), "1", "$port", "--private-seed", wrong.clone()], url, id)?
+    for flag in ["--announce-seeds", "--utp-seeds"] {
+        private_rejected(daemon, ["queue", root.clone(), "1", "$port", flag.clone(), "--private-seed", meta.clone()], url, id)?
+    }
+    require_quiet(tracker)?
+    require_quiet(trap)?
+    let bootstrap = storage_port()?
+    let origin = storage_child(bt, ["tracked-seed-private", meta.clone(), source.clone(), "$bootstrap", approval.clone(), "--until", stop.clone()], "$root.origin")?
+    defer std.sys.IoChild.abort(move origin)
+    let initial = daemon_announce(tracker, t.hash, 2, 0, 0, 0, 300)?
+    if initial.port != bootstrap || port == bootstrap { fail artery.Invalid {} }
+    let child = storage_child(daemon, ["queue", root.clone(), "1", "$port", "2000", "--private-seed", meta.clone()], "$root.log")?
+    defer std.sys.IoChild.abort(move child)
+    let registration = daemon_announce(tracker, t.hash, 2, 0, 0, size, 300, bootstrap)?
+    if registration.port != port || registration.peer.view_of().eq(initial.peer) { fail artery.Invalid {} }
+    same_private_identity(registration, daemon_announce(tracker, t.hash, 1, size, 0, 0, 1)?)?
+    storage_phase(root, id, "complete")?
+    same_private_identity(registration, daemon_announce(tracker, t.hash, 0, size, 0, 0, 300)?)?
+    std.sys.write_text(stop, "stop")?
+    same_private_identity(initial, daemon_announce(tracker, t.hash, 3, 0, size, 0, 300)?)?
+    if !(origin.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    if !data.eq(std.sys.Fs.read(payload)?) || !artery.public_queue_list(root)?.is_empty() { fail artery.Invalid {} }
+    private_deny_share(port, alias)?
+    registered_probe(port, t.hash, registration)?
+    private_daemon_copy(bt, tracker, t, registration, meta, approval, "$root.copy", data)?
+    let idle = open_registered_peer(port, t.hash, registration)?
+    defer std.sys.Net.close_quiet(move idle)
+    std.sys.Clock.sleep(std.time.millis(650))
+    let snapshot = private_read_text(std.path.join(root, "uploads.json"))?
+    if snapshot.contains(id) || snapshot.contains(url) || snapshot.contains("127.0.0.1") { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+    require_disconnected(idle)?
+    same_private_identity(registration, daemon_announce(tracker, t.hash, 3, size, size, 0, 300)?)?
+    storage_phase(root, id, "paused")?
+    private_deny_share(port, t.hash)?
+    if artery.uploaded(root, id)? != size { fail artery.Invalid {} }
+    private_stop(mut child, root)?
+    std.sys.Stdio.write_out("Private daemon handed off its registered identity and uploaded $size verified bytes without exposing the alias or peers.\n")?
+    let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
+    private_daemon_revoke(daemon, tracker, t, meta, root)?
+    let saved_meta = std.path.join(std.path.join(root, id), "meta.torrent")
+    private_daemon_replace(daemon, tracker, t, meta, root, saved_meta, std.sys.Fs.read(wrong)?, "$root.wrong-live")?
+    require_quiet(trap)?
+    private_daemon_replace(daemon, tracker, t, meta, root, saved_meta, std.sys.Fs.read(saved_meta)?, "$root.same-approval")?
+    let zeros = Vec.zeroed_u8(size)
+    private_daemon_replace(daemon, tracker, t, meta, root, payload, zeros, "$root.changed-image")?
+    let fresh = storage_port()?
+    let limited = storage_child(daemon, ["queue", root.clone(), "1", "$fresh", "2000", "--private-seed", meta.clone()], "$root.quota")?
+    defer std.sys.IoChild.abort(move limited)
+    let second = daemon_announce(tracker, t.hash, 2, 0, 0, 0, 1)?
+    if second.port != fresh || second.peer.view_of().eq(registration.peer) { fail artery.Invalid {} }
+    same_private_identity(second, daemon_announce(tracker, t.hash, 0, 0, 0, 0, 300)?)?
+    private_daemon_copy(bt, tracker, t, second, meta, approval, "$root.after", data, true)?
+    if artery.uploaded(root, id)? != size * 2 { fail artery.Invalid {} }
+    private_deny_share(fresh, t.hash)?
+    private_stop(mut limited, root)?
+    std.sys.Fs.write(payload, zeros)?
+    let cold = storage_port()?
+    let damaged = storage_child(daemon, ["queue", root.clone(), "1", "$cold", "--private-seed", meta.clone()], "$root.damaged")?
+    defer std.sys.IoChild.abort(move damaged)
+    private_wait_listener(cold)?
+    std.sys.Clock.sleep(std.time.millis(500))
+    private_deny_share(cold, t.hash)?
+    require_quiet(tracker)?
+    private_stop(mut damaged, root)?
+    require_quiet(tracker)?
+    std.sys.Stdio.write_out("Private recovery refused early peers, revoked uploads on refresh failure and file replacement, stopped at ratio 2 and refused a damaged image.\n")?
+}

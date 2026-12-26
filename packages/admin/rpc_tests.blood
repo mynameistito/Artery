@@ -1,0 +1,129 @@
+namespace admin
+
+test "MCP requires initialization and ignores mutating notifications" {
+    provide { std.sys.Host } {
+        let server = Server { root: "unused" }
+        let list = "{\"jsonrpc\":\"2.0\",\"id\":\"tools\",\"method\":\"tools/list\"}"
+        assert handle(mut server, list).contains("-32002")
+        assert handle(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}").contains("2025-06-18")
+        assert handle(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_empty()
+        let reply = handle(mut server, list)
+        assert reply.contains("status") && reply.contains("uploaded") && reply.contains("uploads") && !reply.contains("pause")
+        assert handle(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"pause\"}}").is_empty()
+        assert handle(mut server, "broken").contains("-32700")
+    }
+}
+
+test "read-only management exposes queue history and validates cursors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("admin-events")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let api = Server { root: root.clone(), api: true }
+        let request = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"v1.events\",\"params\":{\"after\":0}}"
+        assert handle(mut api, request).contains("\"events\":[]")
+        assert handle(mut api, request.replace(":0}", ":3}")).contains("\"reset\":true")
+        assert handle(mut api, request.replace(":0}", ":-1}")).contains("-32602")
+        assert handle(mut api, request.replace(":0}", ":9007199254740992}")).contains("-32602")
+        let server = Server { root: root.clone(), initialized: true, ready: true }
+        assert catalogue(server).contains("\"name\":\"events\"")
+        let tool = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"events\"}}"
+        assert handle(mut server, tool).contains("cursor")
+    }
+}
+
+test "management upload counters are read-only and stats reject overflow" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("management-uploaded")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let ids: Vec<str> = []
+        for payload in ["abc", "def"] {
+            let src = dir.join(payload)?
+            let meta = dir.join("$payload.torrent")?
+            std.sys.write_text(src, payload)?
+            artery.create(src, meta)?
+            let t = artery.load(meta)?
+            let _ = artery.enqueue(root, t, "52000")?
+            ids.push(artery.identifier(t))
+        }
+        let id = ids[0]
+        let path = std.path.join(std.path.join(root, id), "uploaded")
+        let other = std.path.join(std.path.join(root, ids[1]), "uploaded")
+        let api = Server { root: root.clone(), api: true }
+        let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"v1.uploaded\",\"params\":{\"id\":\"$id\"}}"
+        let stats = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"v1.stats\",\"params\":{}}"
+        assert handle(mut api, request).contains("\"result\":0")
+        assert handle(mut api, request.replace(id, "../queue")).contains("-32602")
+        std.sys.write_text(path, "7")?
+        std.sys.write_text(other, "11")?
+        assert handle(mut api, request).contains("\"result\":7")
+        assert handle(mut api, stats).contains("{\"jobs\":2,\"verifiedBytes\":0,\"totalBytes\":6,\"uploadedBytes\":18}")
+        let mcp = Server { root: root.clone(), initialized: true, ready: true }
+        let tool = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"uploaded\",\"arguments\":{\"id\":\"$id\"}}}"
+        assert handle(mut mcp, tool).contains("\"text\":\"7\"")
+        std.sys.write_text(path, "${std.u64.MAX}")?
+        assert handle(mut api, stats).contains("-32602")
+        std.sys.write_text(path, "broken")?
+        assert handle(mut api, request).contains("-32602")
+    }
+}
+
+test "writes require process capability, exact approved hash and a writable audit directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("management")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let src = dir.join("src")?
+        let meta = dir.join("test.torrent")?
+        std.sys.write_text(src, "abc")?
+        artery.create(src, meta)?
+        let t = artery.load(meta)?
+        let id = std.enc.hex_str(t.hash)
+        let server = Server { root: root.clone(), api: true, peers: "52000" }
+        let request = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"v1.add\",\"params\":{\"id\":\"$id\"}}"
+        assert handle(mut server, request).contains("denied")
+        server.control = true
+        assert handle(mut server, request).contains("denied")
+        server.approved = .Some(move t)
+        let wrong = request.replace(id, "0000000000000000000000000000000000000000")
+        assert handle(mut server, wrong).contains("denied")
+        let audit_path = std.path.join(root, "audit")
+        std.sys.write_text(audit_path, "blocked")?
+        assert handle(mut server, request).contains("denied")
+        assert artery.queue_list(root)?.is_empty()
+        std.sys.Fs.remove(audit_path)?
+        assert handle(mut server, request).contains("queued")
+        let pause = request.replace("v1.add", "v1.pause")
+        server.control = false
+        assert handle(mut server, pause).contains("denied")
+        server.control = true
+        assert handle(mut server, pause).contains("accepted")
+        assert std.sys.Fs.list(audit_path)?.len() == 2
+        let limit = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"v1.set_limit\",\"params\":{\"bytesPerSecond\":262144}}"
+        server.control = false
+        assert handle(mut server, limit).contains("denied")
+        assert artery.download_limit(root)? == 0
+        server.control = true
+        assert handle(mut server, limit).contains("262144")
+        assert artery.download_limit(root)? == 262144
+        let select = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"v1.set_selection\",\"params\":{\"id\":\"$id\",\"mode\":\"sequential\"}}"
+        server.control = false
+        assert handle(mut server, select).contains("denied")
+        assert handle(mut server, request.replace("v1.add", "v1.selection")).contains("rarest")
+        server.control = true
+        assert handle(mut server, select).contains("sequential")
+        assert handle(mut server, select.replace("sequential", "bad")).contains("denied")
+        assert artery.selection(root, id)? == "sequential"
+        let label = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"v1.label\",\"params\":{\"id\":\"$id\",\"category\":\"Audio\",\"tags\":\"jazz,live\"}}"
+        assert handle(mut server, label).contains("jazz")
+        server.control = false
+        assert handle(mut server, label).contains("denied")
+        assert handle(mut server, request.replace("v1.add", "v1.labels")).contains("Audio")
+        server.control = true
+        assert handle(mut server, request.replace("v1.add", "v1.remove")).contains("denied")
+    }
+}

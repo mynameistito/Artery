@@ -1,0 +1,100 @@
+namespace artery
+
+// Only these slots retain an active tracker session. The waiting queue holds IDs.
+priv const SEED_REGISTRATIONS: u64 = 4
+
+priv struct SeedRun {
+    session: QueueTrackerSession
+    hash: [u8; 20]
+    stamp: std.sys.Stat
+    stats: TrackerStats
+    size: u64
+}
+
+priv struct SeedSlot {
+    id: str
+    revision: u64 = 0
+    peer: Vec<u8> = []
+    admitted: Option<PrivateAdmission> = .None
+    uploads: u64 = 0
+    delivered: u64 = 0
+    uploaded_before: u64 = 0
+    offer: Option<SeedRun> = .None
+}
+
+priv struct SeedBook {
+    enabled: bool = false
+    selection: Option<PrivateSeed> = .None
+    slots: Vec<SeedSlot> = []
+    waiting: std.BTreeSet<str> = std.BTreeSet.new()
+    ready: std.VecDeque<str> = std.VecDeque.new()
+}
+
+priv struct SeedRequest {
+    id: str
+    active: Option<SeedRun> = .None
+}
+
+priv fn request_seed(mut book: SeedBook, job: Job) {
+    if !book.enabled || !job.peers.is_empty() || book.waiting.len() >= 10000 { return }
+    if book.selection is .Some(approval) {
+        if !selected_job(approval, job) { return }
+    } else {
+        if job.private_tracker.is_some() { return }
+        let .Some(policy) = job.tracker_approvals else { return }
+        if policy.tiers.is_empty() { return }
+    }
+    for slot in book.slots { if slot.id == job.id && slot.revision == job.revision { return } }
+    if book.waiting.insert(job.id.clone()) { book.ready.push_back(job.id.clone()) }
+}
+
+priv fn continue_seed(mut s: Scheduler, job: str, session: QueueTrackerSession, torrent: Torrent, stamp: std.sys.Stat, stats: TrackerStats, size: u64) -> bool {
+    if s.stopping || !s.seeds.enabled || s.seeds.slots.len() >= SEED_REGISTRATIONS ||
+        session.identity.port != s.announce_port || session.report.started == 0 || stats.left != 0 { return false }
+    if s.seeds.selection is .Some(approval) {
+        if !torrent.restricted || !selected_session(approval, job, torrent.hash, session) || !session.tiers[0][0].started
+            || session.retry || session.report.completed != 1 { return false }
+    } else if torrent.restricted { return false }
+    for slot in s.seeds.slots { if slot.id == job { return false } }
+    let run = SeedRun { session: session.clone(), hash: torrent.hash, stamp, stats, size }
+    run.session.peers.clear()
+    s.seeds.slots.push(SeedSlot { id: job.clone(), revision: session.report.revision, peer: session.id.clone(), offer: .Some(move run) })
+    true
+}
+
+priv fn next_seed(mut s: Scheduler) -> Option<SeedRequest> {
+    // Drain accepted handoffs even at shutdown so every registration gets a stop.
+    for slot in mut s.seeds.slots {
+        if slot.offer.is_some() {
+            let active = std.mem.take(mut slot.offer)
+            return .Some(SeedRequest { id: slot.id.clone(), active: move active })
+        }
+    }
+    if s.stopping || s.seeds.slots.len() >= SEED_REGISTRATIONS { return .None }
+    let .Some(id) = s.seeds.ready.pop_front() else { return .None }
+    for slot in s.seeds.slots {
+        if slot.id == id {
+            s.seeds.ready.push_back(id.clone())
+            return .None
+        }
+    }
+    let _ = s.seeds.waiting.remove(id)
+    s.seeds.slots.push(SeedSlot { id: id.clone() })
+    .Some(SeedRequest { id: move id })
+}
+
+priv fn release_seed(mut s: Scheduler, id: str) {
+    for i in 0..s.seeds.slots.len() {
+        if s.seeds.slots[i].id == id {
+            let _ = s.seeds.slots.remove(i) catch { std.NotFound { .. } => return }
+            return
+        }
+    }
+}
+
+priv fn registered_peer(book: SeedBook, id: str, revision: u64) -> Option<Vec<u8>> {
+    for slot in book.slots {
+        if slot.id == id && slot.revision == revision && slot.peer.len() == 20 { return .Some(slot.peer.clone()) }
+    }
+    .None
+}

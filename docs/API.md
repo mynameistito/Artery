@@ -1,0 +1,171 @@
+# Artery management API
+
+The optional [HTTPS test listener](API-HTTPS.md) serves v1 RPC with an exact DNS authority. It requires server authentication by the client. The streaming and compatibility routes are specific to the loopback HTTP listener.
+
+## Loopback HTTP
+
+Generate a key in an access-controlled directory. On Windows restrict the directory ACL to the daemon and client account. On Unix the key must have no group or other permissions. Use a new file each time and keep it outside the queue. The daemon loads the key once.
+
+```text
+bt queue jobs init
+bt keygen local.artery-key
+arteryd queue jobs 2 --api 51922 local.artery-key
+```
+
+From another terminal run `bt rpc 51922 local.artery-key list`. Pass an optional JSON object as one final argument. For example, under PowerShell use `bt rpc 51922 local.artery-key set_limit '{"bytesPerSecond":1048576}'` after enabling control.
+
+Append `--control` to the **daemon** arguments for mutations. Append the torrent file and peer list after that flag to permit adding one approved torrent by ID. Without `--api` or `--api-https-test` the daemon starts no management listener. Ordinary queue commands continue to work. To shut down a read-only listener use `bt queue jobs stop`.
+
+The HTTP endpoint accepts one JSON-RPC request with an ID per POST to `http://127.0.0.1:51922/api/v1/rpc`. Supply `Authorization: Bearer <key file contents>` and `Content-Type: application/json`. The Host must match the numeric address and port. Content is limited to 64 KiB. No chunked requests, browser credentials, origins, query tokens or redirects. HTTP 401 indicates a missing or invalid key. HTTP 200 can carry a JSON-RPC error. Treat the listener as experimental on trusted machines only. A hostile process that binds the chosen port before the daemon can impersonate the listener and steal the key. Never forward this port or enable it on shared untrusted hosts.
+
+## Optional qBittorrent compatibility
+
+Add `--compat` immediately after the key path for a subset of the [WebUI v2 protocol](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29). For example, use `arteryd queue jobs 2 --api 51922 local.artery-key --compat --control`. Send one bearer key or `X-API-Key` as in the [pinned API key implementation](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/webapplication.cpp). Browser login, cookie sessions and wildcard hashes are disabled.
+
+Paths below start with `/api/v2/`. The wire family is 2.0, with `X-Artery-Compatibility: partial` on routed responses. Clients requiring all qBittorrent fields or exact version matching may fail.
+
+For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 value for v1 or the first 40 digits of the SHA-256 value for v2 and hybrid jobs. `infohash_v1` and `infohash_v2` carry the full hashes or an empty string when absent. `sync/maindata` uses the same short keys. Hash filters and single-job routes accept either verified full hash or the exact 20-byte v2 prefix. Private and removed jobs stay hidden. An ambiguous short key never selects a job. Native RPC and CLI IDs are unchanged.
+
+| Request | Parameters and behavior |
+| --- | --- |
+| GET app/version, app/webapiVersion | Product identifier and protocol family |
+| GET app/preferences | Saved queue limits in `dl_limit` and `up_limit`, in bytes per second |
+| GET transfer/downloadLimit, transfer/uploadLimit | Saved queue limits in bytes per second. The upload route returns decimal text |
+| GET transfer/info | Saved queue limits in `dl_rate_limit` and `up_rate_limit` and, when a sharing sample is available, session payload sent and current upload speed |
+| GET torrents/info | Optional `hashes` separated by pipes, `category`, `tag`, `filter`, `private`, `sort`, `reverse`, signed `offset`, `limit`, `includeFiles` and `includeTrackers` |
+| GET torrents/tags | No parameters. Returns a sorted JSON array of distinct saved tag names on visible torrents |
+| GET torrents/categories | No parameters. Returns an object keyed by the distinct categories assigned to visible torrents. Each entry has its saved `name` and an empty `savePath` |
+| GET torrents/trackers | One hash. Returns [redacted tracker origins](protocol/inspection.md) |
+| GET torrents/downloadLimit, torrents/uploadLimit | Up to 32 distinct public hashes separated by pipes in `hashes`. Returns a hash-to-bytes-per-second map. Unlimited is zero |
+| GET torrents/files | One hash and optional pipe-separated `indexes`. Skips padding files |
+| GET torrents/properties | One hash |
+| GET torrents/pieceHashes | One hash. Returns SHA-1 piece hashes in order for v1 and hybrid jobs. A v2-only job has no SHA-1 piece hashes |
+| GET torrents/pieceStates | One hash. Returns a status per physical piece. Values are 0 for missing, 1 for an active request, 2 for verified |
+| GET torrents/pieceAvailability | One hash. Returns the number of connected peers known to have each physical piece when all inventories and the full selection are available |
+| GET sync/maindata | Poll with rid=0, then the last rid. Returns a full queue and limit snapshot when changed, otherwise just the ID. The content-derived 30-bit ID can collide. Refresh with zero periodically |
+| GET sync/torrentPeers | hash and optional rid. Returns observed download peers, with progress only for known, full-selection inventories |
+| POST transfer/setDownloadLimit | limit in bytes per second |
+| POST transfer/setUploadLimit | One `limit` in bytes per second. Zero and −1 clear the saved ceiling. Returns an empty body on success |
+| POST torrents/setDownloadLimit, torrents/setUploadLimit | Exactly one `hashes` value and a `limit`. Zero and −1 clear that direction |
+| POST torrents/add | urls must be a magnet matching the single pre-approved identifier. Tracker and peer hints are ignored |
+| POST torrents/start, resume, stop, pause, recheck | hashes must name exactly one job |
+| POST torrents/delete | Requires one hashes value and explicit deleteFiles=false. Retains the entire job directory |
+| POST torrents/setCategory, addTags, removeTags | One hashes value, plus category or tags respectively |
+| POST torrents/filePrio | hash, pipe-separated id indices and priority. Values 0 and 1 are skip and normal. Both 6 and 7 map to high, reported as 6 |
+| POST torrents/toggleSequentialDownload | Exactly one visible `hashes` value. Flips saved piece order and returns an empty HTTP 200 |
+
+`info` filters public jobs first. `private=true` always returns an empty array. Filters include all, downloading, seeding, completed, stopped, paused, checking, errored, stalled_uploading and stalled_downloading. A blank tag or category selects jobs without one. A negative offset counts from the end of the ordered results, clamped to the start. Offset accepts signed 32-bit values. Limit zero returns all remaining matches within the response budget. Boolean values accept true, false, 1 or 0.
+
+Following the [pinned controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L676-L770), `sort` names a scalar field. Supported fields are `hash`, `infohash_v1`, `infohash_v2`, `name`, `state`, `size`, `total_size`, `amount_left`, `completed`, `progress`, `num_leechs`, `upspeed`, `dl_limit`, `up_limit`, `seq_dl`, `uploaded`, `ratio`, `category`, `tags` and `private`. Equal values retain native ID order. Missing live upload measurements sort as zero. Reverse applies only to the named column. File and tracker expansion uses the same padding exclusions, priorities and origin redaction as the individual routes.
+
+POST requires control permission and `application/x-www-form-urlencoded` with up to 16 fields and 16 KiB of body. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
+
+The [pinned qBittorrent controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1574-L1633) accepts bulk writes. Artery requires one ID per write. It rejects an entire limit query if any ID is unknown, private or pending removal. `info` and `sync/maindata` include the saved `seq_dl`, `dl_limit` and `up_limit` values. Unlimited caps are zero in those views and −1 in `properties`. A committed removal hides the row immediately. The worker still announces the final removal in the event stream.
+
+Tag names retain their saved spelling. A tag disappears when its last visible torrent loses it or is removed. The [pinned qBittorrent endpoint](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1992-L1998) reads a session-wide registry that can also contain unassigned tags.
+
+The [sequential toggle](adr/0055-webui-sequential-download.md) updates the preference shown by `seq_dl`. The worker uses it on the next start or resume. Two successful toggles restore the previous mode. Read `seq_dl` after an uncertain response before deciding whether to toggle again.
+
+### File observations
+
+For `torrents/files`, use the same physical indices as `filePrio`. Omit `indexes` to list every non-padding file, or request a subset such as `indexes=1%7C4%7C1`. The response preserves order and duplicates. Empty, invalid, out-of-range and padding indices return HTTP 409.
+
+The first file carries `is_seed`. It is true when every selected nonempty file is verified. The flag is false when verification is unknown and follows the current priorities even if the job is paused or the query selects a subset. It grants no upload permission. The nested files in `torrents/info?includeFiles=true` omit this flag.
+
+Both listings report [file progress](adr/0064-webui-file-observations.md) as verified bytes divided by file length, counting only the bytes inside each file on shared pieces. Empty files have progress 1 and an empty `piece_range` such as `[0,-1]`. Missing or stale maps omit `progress`. The `availability` field gives the fraction of covering pieces present at one or more reporting peers, or −1 when unknown.
+
+Complete and partially verified jobs use a display record tied to the payload's identity, size and timestamps. A changed image, a missing record or an older completed job without this record returns no verified locations. Rechecking the job refreshes both `progress` and `pieceStates`.
+
+When a saved completion lacks a matching display record, `torrents/info` and `sync/maindata` omit `progress`, `completed`, `amount_left` and `ratio`. The completed filter excludes the job and `torrents/properties` omits `pieces_have`. The saved worker counters remain available through native status queries.
+
+### Piece observations
+
+The [three piece queries](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1082-L1148) operate on public jobs and accept the same identities as the other compatibility routes. Data is in physical torrent order even when priorities change the order of requests. Each query is a separate observation. An empty array means there is no usable view. Check again after the first sampling interval. A SHA-1 list beyond the response budget is rejected before construction.
+
+Live samples update at most once per second. A sample more than 3.5 seconds old, a stopped daemon, a changed run or command revision, or a mismatched map invalidates the live observation. Missing inventories and selective downloads never imply zero availability for unseen pieces. A paused partial image can report its last verified locations while its file identity, length, timestamps and verified count still match. These are [display records](adr/0037-piece-views.md). Recheck the payload to verify the bytes.
+
+## Live events
+
+`bt rpc 51922 local.artery-key follow` prints each validated event on a new line until the stream ends. Supply the last sequence number as a final argument to resume. For an offline snapshot use `bt queue jobs events [CURSOR]`. The directory-based `bt queue jobs follow [CURSOR]` prints pages instead of single events and exits when the daemon releases the queue.
+
+The authenticated `GET /api/v1/events` endpoint streams Server-Sent Events over HTTP/1.1. Supply the same Host and bearer headers as RPC. Omit query parameters and the request body. The optional `Last-Event-ID` header is a decimal integer from 0 to 9007199254740991 without leading zeroes. Omit it or use zero to replay available history.
+
+The daemon retains up to 128 events. Each `queue` frame has an ID matching its JSON `sequence`, a wall-clock `time_ms`, a `phase`, and the transfer's `id`, `revision`, verified `bytes` and `total`. Daemon start and stop have an empty ID. The wall clock can move backward. Order by sequence. On a `reset` frame, refresh the queue and use its supplied cursor for subsequent events. Reconnect with the last processed ID after a disconnection. Up to four subscribers share the eight-connection listener. Each has a 64 KiB outbound queue, a five-second write deadline and a 15-second idle heartbeat. A fifth subscriber receives HTTP 503.
+
+The journal records phase transitions. A crash or filesystem failure can lose updates. The job records and verified payload remain authoritative. Protect the journal like other files under the queue root. It contains torrent identifiers, but omits names, URLs, addresses and credentials.
+
+## Stdio and methods
+
+Run `management api QUEUE` in a trusted local child process with a private pipe. Each line contains one UTF-8 JSON-RPC 2.0 request, at most 64 KiB. Both transports default to read-only and accept individual requests.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"v1.list","params":{}}
+```
+
+Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.artery-key set_job_limits '{"id":"<id>","download":1048576}'` saves a one MiB/s download cap while preserving the upload cap. The daemon applies the saved caps at transfer start or resume, subject to the queue schedule and shared limits.
+
+| Method after v1. | Parameters | Result |
+| --- | --- | --- |
+| server | none | Application name, API version and control and listener flags |
+| list | none | Saved rows |
+| stats | none | `jobs`, `verifiedBytes`, `totalBytes`, and `uploadedBytes` across listed jobs. Totals exceeding the unsigned 64-bit range return an error |
+| health | none | Whether the queue daemon lock is held |
+| status, files, peers | id | Saved row, file layout or configured endpoints |
+| live | id | Current participating download peers, advertised selected pieces, verified bytes per second and up to 16 bands in physical piece order, or null |
+| events | Optional after integer | Up to 128 newer phase changes, cursor and reset flag. Refresh the queue when reset is true |
+| uploaded | id | Persisted upload bytes as an integer. Defaults to zero for jobs without a saved counter |
+| uploads | id | Up to four sampled incoming connections with `transport` set to `tcp` or `utp`, or an empty array |
+| trackers | id | Redacted metadata tracker tiers and private flag |
+| tracker_status | id | For approved public tracker jobs, the revision, approval count and latest announce counters without addresses or URLs |
+| transport | id | Configured peer download transport |
+| set_transport | id, transport | Saves `tcp` or `utp` and wakes the worker. Tracker and SOCKS5 jobs require TCP |
+| job_limits | id | Saved `download` and `upload` caps in bytes per second |
+| set_job_limits | id, download and/or upload | Returns both saved caps. Omitted directions are preserved under the command lock. Use integer zero for unlimited or 32768 through 1099511627776 |
+| labels, priorities | id | Category and tags or rank string |
+| limit | none | Queue download payload limit in bytes per second |
+| set_limit | bytesPerSecond | Authorized update effective at next start or resume. Use integer 0 for unlimited or 32768 through 1099511627776 |
+| upload_limit | none | Saved queue upload ceiling in bytes per second. Zero means no extra ceiling |
+| set_upload_limit | bytesPerSecond | Saves and returns the queue upload ceiling. Use integer zero to clear it or 32768 through 1099511627776 |
+| pause, resume, recheck | id | Accepted command, applied asynchronously |
+| label | id, category, tags | Replaces both fields. Tags are comma-separated, at most 16. Each label is at most 64 UTF-8 bytes |
+| priority | id, ranks | Stores ranks for next resume, in files order |
+| file_priority | id, indices, rank | JSON-RPC only. Set nonempty distinct file indices to 0, 1 or 2 under the command lock |
+| set_category, add_tags, remove_tags | id, value | JSON-RPC only. Edit the category or comma-separated tags under the command lock |
+| selection | id | Current saved mode, `rarest` or `sequential` |
+| set_selection | id, mode | With control permission, saves the mode for the next start or resume |
+| add | id | Enqueues startup-approved metadata and peers |
+| remove | id | HTTP control only, removes the job while retaining its image |
+| shutdown | none | HTTP control only, requests a cooperative stop |
+
+Launch with `--control` to enable mutations. Adding a torrent always requires metadata and peers approved at startup, and only the exact approved ID can be added. Mutations record a request under QUEUE/audit before acting. A log entry does not establish success. The MCP catalogue excludes server, remove and shutdown. No transport offers payload deletion.
+
+The [saved upload ceiling](adr/0061-queue-upload-ceiling.md) survives daemon restarts. The daemon combines it with the current startup or scheduled upload rate and also applies each job's own cap. RPC, MCP and WebUI report the saved queue value even when one of those other caps is lower.
+
+When the saved upload record is unreadable or malformed, the dedicated upload-limit reads return an error. WebUI preferences, transfer info and sync omit the queue upload limit field until an authorized setter repairs the record.
+
+An exclusive `audit.lock` serializes request logging across processes. Each record contains the timestamp, operation and job ID or queue scope. The server synchronizes the file before applying the request. Lock contention, a failed write or 4,096 directory entries block mutations, including RPC shutdown. Reads and local queue commands remain available. Stop the daemon with `bt queue QUEUE stop`, close stdio clients and archive the records outside the queue before restarting. Artery never rotates or deletes them.
+
+## MCP tools over stdio
+
+Use [MCP stdio 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) on a private pipe. Send `initialize`, `notifications/initialized`, `tools/list` and `tools/call`. Tool names omit `v1.`. Results are JSON in text content. Never forward the pipe to a network socket.
+
+```text
+management mcp --connect 51922 local.artery-key
+management mcp --connect 51922 local.artery-key --allow pause,resume,set_job_limits
+management mcp jobs --allow label,priority
+management mcp jobs --allow add,pause sample.torrent 51413
+```
+
+The first two commands connect to the numeric loopback listener through [the shared RPC client](adr/0028-authenticated-mcp.md). Connected mode authenticates at startup and on every tool call. It has no queue path. The daemon needs `--control` for writes and its own startup approval for `add`. A missing grant, a rejected key or an unavailable daemon never triggers direct queue access. Restart the MCP process when changing the daemon policy or rotating keys.
+
+The last two commands open a trusted local queue. This mode inherits the launching account's filesystem access. Omit write options for read-only tools. Local `--control` retains broad access to supported writes. Prefer `--allow` followed by distinct comma-separated names from `pause`, `resume`, `recheck`, `add`, `label`, `priority`, `set_selection`, `set_limit`, `set_upload_limit`, `set_job_limits` and `set_transport`. Tool discovery and dispatch apply the same checks. The allowance restricts this process. Anyone with the full daemon key can still call the daemon directly.
+
+Connected MCP discovers upload ceiling support through `uploadCeiling: true` in the daemon's `v1.server` response. Older v1 daemons omit the capability. Other tools remain available under the usual scope rules, and startup rejects an explicit `set_upload_limit` grant when the daemon lacks that capability.
+
+## Activity samples
+
+Use `live` to inspect a sampled inventory. Each band reports its first zero-based piece number, total count, selected count and how many of the selected pieces are available, receiving or verified. A peer with no inventory has `known=false`. The advertised count includes only selected pieces. A current sample may have zero peers. Samples expire after 3.5 seconds, when the job revision or daemon identity changes, or when the job leaves downloading. Brief transfers can finish between samples. Use `uploads` for incoming seeding connections.
+
+The seeding sampler records a slot number, IPv4 address when available, connection age in milliseconds, negotiated Fast and v2 flags, payload bytes handed to the socket and a sampled rate in bytes per second. The slot is reused after disconnect. The pinned cross-platform peer address API omits the remote port. The compatibility `sync/torrentPeers` view therefore covers outgoing download connections only. `torrents/info` and `sync/maindata` expose observed seeding counts and upload rates. A connected job uses `uploading` or `stalledUP` depending on its sampled rate.
+
+The sampler writes one bounded queue snapshot every 500 ms during activity. Very short sessions may appear only in the session total. Active samples expire after 3.5 seconds. The queue runner and job revisions must still match. `uploaded` and `stats.uploadedBytes` update on settlement. Adding them to the session count would double-count finished connections.

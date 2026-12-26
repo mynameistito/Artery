@@ -1,0 +1,250 @@
+namespace artery
+
+priv struct ImportSource {
+    directory: str
+    peers: str
+    paused: bool
+}
+
+@derive(std.Json, Copy)
+pub struct ImportReport {
+    pub added: u64 = 0
+    pub existing: u64 = 0
+    pub rejected: u64 = 0
+}
+
+priv fn check_resume_identity(t: Torrent, data: [u8]) fails { Invalid } {
+    if !t.hashes.is_empty() {
+        let h = string_field(data, "info-hash")?
+        if !data[h.start..h.end].eq(t.hash) { fail Invalid {} }
+    }
+    if t.merkle is .Some(tree) {
+        let h = string_field(data, "info-hash2")?
+        if std.enc.hex_str(data[h.start..h.end]) != tree.digest { fail Invalid {} }
+    }
+}
+
+priv fn resume_labels(data: std.bytes.Bytes) -> Labels fails { Invalid } {
+    let labels = Labels {}
+    if field(data, "qBt-category")?.is_some() {
+        let value = string_field(data, "qBt-category")?
+        labels.category = data.to_str_range(value.start, value.end) catch { std.Malformed { .. } => fail Invalid {} }
+    }
+    let bytes = data.view_of()
+    if field(data, "qBt-tags")? is .Some(tags) {
+        if bytes[tags.start] != 108 { fail Invalid {} }
+        let pos = tags.start + 1
+        while pos < tags.end - 1 {
+            let tag = blob(bytes, mut pos)?
+            if labels.tags.len() >= 16 || tag.end - tag.start > 64 { fail Invalid {} }
+            let text = data.to_str_range(tag.start, tag.end) catch { std.Malformed { .. } => fail Invalid {} }
+            labels.tags.push(move text)
+        }
+    }
+    labels
+}
+
+priv fn resume_options(t: Torrent, bytes: [u8], move labels: Labels) -> ImportOptions fails { Invalid } {
+    check_resume_identity(t, bytes)?
+    validate_labels(labels)?
+    let options = ImportOptions { paused: true, labels: move labels }
+    if field(bytes, "sequential_download")?.is_some() {
+        let flag = natural(bytes, "sequential_download")?
+        if flag > 1 { fail Invalid {} }
+        options.sequential = flag == 1
+    }
+    if field(bytes, "file_priority")? is .Some(span) {
+        if bytes[span.start] != 108 { fail Invalid {} }
+        let pos = span.start + 1
+        // Single-file v1 stores one logical rank. The only file must be wanted.
+        if t.files.is_empty() && pos < span.end - 1 {
+            if bytes[pos] != 105 { fail Invalid {} }
+            pos += 1
+            let only = number(bytes, mut pos, 101)?
+            if only == 0 || only > 7 || pos != span.end - 1 { fail Invalid {} }
+            options.ranks = if only > 4 { "2" } else { "1" }
+            return options
+        }
+        let values: Vec<u64> = []
+        while pos < span.end - 1 {
+            if values.len() == 20000 || bytes[pos] != 105 { fail Invalid {} }
+            pos += 1
+            let rank = number(bytes, mut pos, 101)?
+            if rank > 7 { fail Invalid {} }
+            values.push(rank)
+        }
+        if values.is_empty() { return options }
+        if !t.hashes.is_empty() && values.len() != t.files.len() { fail Invalid {} }
+        let slots = resume_slots(t.files, t.piece, values.len())?
+        for n in 0..slots.len() {
+            let i = slots[n]
+            if i == t.files.len() { continue }
+            let rank = values[n]
+            if rank == 0 || t.files[i].padding { options.ranks.push("0") }
+            else if rank > 4 { options.ranks.push("2") }
+            else { options.ranks.push("1") }
+        }
+        let _ = pick_order(t, options.ranks)?
+    }
+    options
+}
+
+priv fn publish_import(root: str, t: Torrent, id: str, peers: str, options: ImportOptions) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, id)
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    if std.sys.Fs.exists(path)? { return false }
+    if std.sys.Fs.list(root)?.len() >= 10000 { fail Invalid {} }
+    insert_job(path, t, id, peers, options)?
+    wake_job(root, id)
+    true
+}
+
+pub struct QbittorrentRow {
+    pub id: str
+    pub category: str
+    pub tags: str
+}
+
+priv fn check_absent_hash(data: [u8], name: str, size: u64) fails { Invalid } {
+    if field(data, name)?.is_none() { return }
+    let h = string_field(data, name)?
+    if h.end - h.start != size { fail Invalid {} }
+    for byte in data[h.start..h.end] { if byte != 0 { fail Invalid {} } }
+}
+
+pub fn import_qbittorrent_row(root: str, peers: str, row: QbittorrentRow, metadata: [u8], resume: [u8]) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let _ = endpoints(peers)?
+    let t = restore_metainfo(metadata, resume)?
+    if t.restricted { fail Invalid {} }
+    let id = identifier(t)
+    let expected = if t.merkle is .Some(tree) { tree.digest[0..40].clone() } else { id.clone() }
+    if row.id != expected { fail Invalid {} }
+    let format = string_field(resume, "file-format")?
+    let version = natural(resume, "file-version")?
+    if !resume[format.start..format.end].eq(b"libtorrent resume file") || (version != 1 && version != 2) || field(resume, "info")?.is_some() { fail Invalid {} }
+    if t.hashes.is_empty() { check_absent_hash(resume, "info-hash", 20)? }
+    if t.merkle.is_none() { check_absent_hash(resume, "info-hash2", 32)? }
+    if row.category.len() > 64 || row.tags.len() > 1039 { fail Invalid {} }
+    let labels = Labels { category: row.category.clone() }
+    if !row.tags.is_empty() { labels.tags = row.tags.split(",") }
+    let options = resume_options(t, resume, move labels)?
+    publish_import(root, t, id, peers, options)?
+}
+
+priv fn import_entry(root: str, source: ImportSource, name: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let dir = source.directory
+    let paused = source.paused
+    if !safe_component(name) || !name.ends_with(".torrent") || name.len() <= 8 { fail Invalid {} }
+    let data = read_metadata(std.path.join(dir, name))?
+    let saved = std.bytes.Bytes.new()
+    if paused {
+        let stem = name[0..(name.len() - 8)]
+        if !safe_component(stem) { fail Invalid {} }
+        let resume = std.path.join(dir, "${stem}.fastresume")
+        if std.sys.Fs.exists(resume)? {
+            saved = read_metadata(resume)?
+            if saved.is_empty() { fail Invalid {} }
+        }
+    }
+    let t = if saved.is_empty() { parse(data)? } else { restore_metainfo(data, saved)? }
+    if t.restricted { fail Invalid {} }
+    let id = identifier(t)
+    let path = std.path.join(root, id)
+    if std.sys.Fs.exists(path)? { return false }
+    let options = ImportOptions { paused }
+    if !saved.is_empty() { options = resume_options(t, saved, resume_labels(saved)?)? }
+    publish_import(root, t, id, source.peers, options)?
+}
+
+pub fn import_directory(root: str, dir: str, peers: str, paused: bool, entries: Vec<str>) -> ImportReport needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let _ = endpoints(peers)?
+    if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail Invalid {} }
+    if entries.len() > 10000 { fail Invalid {} }
+    let source = ImportSource { directory: dir.clone(), peers: peers.clone(), paused }
+    let report = ImportReport {}
+    for name in entries {
+        let added: Option<bool> = try import_entry(root, source, name)
+        match added {
+            .Some(true) => report.added += 1
+            .Some(false) => report.existing += 1
+            .None => report.rejected += 1
+        }
+    }
+    report
+}
+
+// Copy verified pieces from an explicitly selected image while the queue is offline.
+pub fn adopt(root: str, id: str, source: str) -> Status needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    provide { CompletionPlatform.Unavailable } { adopt_with_platform(root, id, source)? }
+}
+
+pub fn adopt_with_platform(root: str, id: str, source: str) -> Status needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    let lease = acquire_queue(root)?
+    defer release_queue(move lease)
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let path = folder(root, id)?
+    let job = job_at(path)?
+    if job.id != id || job.action != "pause" { fail Invalid {} }
+    let t = load(std.path.join(path, "meta.torrent"))?
+    if t.restricted || identifier(t) != id { fail Invalid {} }
+    let input = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move input)
+    let stat = std.sys.Fs.stat_fd(input)?
+    if !(stat.kind is .File) || stat.len > t.length || stat.len == 0 { fail Invalid {} }
+    let payload = std.path.join(path, "payload")
+    let output = std.sys.Fs.lstat(payload)?
+    if !(output.kind is .File) || output.nlink != 1 || output.len > t.length { fail Invalid {} }
+    let policy = queue_storage(root)?
+    let marker = std.path.join(path, "adopting")
+    let state = if output.len == 0 {
+        if !storage_allowed(policy, t.length) { fail Invalid {} }
+        let promises = std.BTreeMap.new<str, u64>()
+        if !budget_fits(root, id, t.length, mut promises)? { fail Invalid {} }
+        let stage = unused_stage(payload)?
+        let dest = std.sys.Fs.open(stage, .ReadWriteCreateNew)?
+        errdefer { let _ = try std.sys.Fs.remove(stage) }
+        let copied = {
+            defer std.sys.close_quiet(move dest)
+            let allocation = allocate_image(policy, dest, stage, t.length)?
+            if allocation == "storage-full" { fail std.sys.io_of(std.os.ENOSPC, stage) }
+            if allocation != "" { fail Invalid {} }
+            let recovered = recover(t, input, dest)?
+            if policy.allocation == "reserve" && recovered.verified == 0 { fail Invalid {} }
+            move recovered
+        }
+        std.sys.Fs.write_atomic(marker, "${job.revision}")?
+        std.sys.Fs.rename(stage, payload)?
+        copied
+    } else {
+        // A previous rename may have succeeded immediately before a crash.
+        // Recheck the published file without overwriting any existing bytes.
+        if !std.sys.Fs.exists(marker)? || read_record(marker)? != "${job.revision}" { fail Invalid {} }
+        let file = std.sys.Fs.open(payload, .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move file)
+        let checked = empty_progress(t)
+        for i in 0..t.count {
+            let n = piece_size(t, i)?
+            if i * t.piece + n > output.len { break }
+            let data = read_range(file, i * t.piece, n)?
+            if (try verify(t, i, data)).is_err() { continue }
+            checked.pieces[i] = 2
+            checked.verified += 1
+            checked.bytes += n
+        }
+        checked
+    }
+    let record = new_status(t, id)?
+    record.phase = "paused"
+    record.revision = job.revision
+    record.verified = state.verified
+    record.bytes = state.bytes
+    let stamp: Option<std.sys.Stat> = try std.sys.Fs.lstat(payload)
+    if stamp is .Some(current) { save_verified_pieces(path, id, current, state) }
+    publish(path, record)?
+    std.sys.Fs.remove(marker)?
+    record
+}

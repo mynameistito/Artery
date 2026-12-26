@@ -1,0 +1,81 @@
+namespace performance
+
+priv fn require_handoff(t: PrivateTrial, stopped: u64) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    if private_record(t, "violations")? != 0 || private_record(t, "registered")? != 1
+        || private_record(t, "started")? != 1 || private_record(t, "handoff_completed")? != 1
+        || private_record(t, "source_stopped")? != 1 || private_record(t, "identity_verified")? != 1
+        || private_record(t, "completed")? != 1 || private_record(t, "seed_stopped")? != stopped {
+        fail rejection("Private handoff did not preserve one live registration through receiver completion")
+    }
+}
+
+priv fn private_handoff(p: SeedPrograms, format: artery.TorrentFormat) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let kind = match format { .V1 => "v1", .V2 => "v2", .Hybrid => "hybrid" }
+    output("testing,daemon-handoff,qbittorrent,$kind")?
+    let temp = std.r#test.TempDir.with_prefix("private-handoff")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let t = private_trial(temp.path(), format, false, false)?
+    let tracker = launch(quiet(command(p.interop, ["private-swarm", t.meta.clone(), t.tracker.clone(), "$ARTERY_PORT", "handoff:$PEER_PORT"]), t.dir))?
+    defer tracker.abort()
+    private_expect(t, "ready")?
+    let source = private_client(p, t)?
+    defer source.abort()
+    private_expect(t, "registered")?
+    let root = "${t.dir}/jobs"
+    artery.queue_init(root)?
+    let _ = run(command(p.bt, ["queue", root.clone(), "add-private-file", t.meta.clone(), t.approval.clone()]))?
+    let daemon = launch(quiet(command(p.daemon, ["queue", root.clone(), "1", "$ARTERY_PORT", "2000", "--private-seed", t.meta.clone()]), t.dir))?
+    defer daemon.abort()
+    private_expect(t, "handoff_completed")?
+    let start = std.perf.now_ns()
+    while artery.status(root, t.id)?.phase != "complete" {
+        if std.perf.now_ns() - start >= DEADLINE_NS { fail rejection("Private handoff queue did not publish completion") }
+        tick()
+    }
+    if !artery.public_queue_list(root)?.is_empty() || artery.uploaded(root, t.id)? != 0
+        || !std.sys.Fs.read(t.source)?.view_of().eq(std.sys.Fs.read(t.target)?) {
+        fail rejection("Private queue did not complete a hidden, verified image before handoff")
+    }
+    let _ = run(command(p.bt, ["recheck", t.meta.clone(), t.target.clone()]))?
+    private_client_stop(mut source, false)?
+    private_expect(t, "source_stopped")?
+    t.peer_dir = "${t.dir}/receiving"
+    t.target = "${t.peer_dir}/payload.bin"
+    if std.sys.Fs.exists(t.target)? { fail rejection("Private handoff recipient was not empty") }
+    let recipient = private_client(p, t)?
+    defer recipient.abort()
+    private_verify(p, t)?
+    require_handoff(t, 0)?
+    private_client_stop(mut recipient, false)?
+    private_expect(t, "client_stopped")?
+    require_handoff(t, 0)?
+    std.sys.write_text("$root/stop", "")?
+    if !(daemon.wait_within(15000000000)? is .Some(.Code { code: 0 })) { fail rejection("Private handoff daemon did not stop") }
+    private_expect(t, "seed_stopped")?
+    std.sys.write_text("${t.tracker}/stop", "")?
+    if !(tracker.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("Private handoff tracker did not stop") }
+    require_handoff(t, 1)?
+    let .Some(last) = artery.queue_tracker_status(root, t.id)?.last else { fail rejection("No private handoff announce counters") }
+    if last.started != 1 || last.completed != 1 || last.stopped != 1 || last.phase != "closed" {
+        fail rejection("Private handoff queue did not retain its completed announce lifecycle")
+    }
+    let sent = artery.uploaded(root, t.id)?
+    if sent < PROBE_SIZE || sent > 2 * PROBE_SIZE || sent != private_record(t, "seed_sent")? {
+        fail rejection("Private handoff upload counters disagree or exceed the configured budget")
+    }
+    let digest = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(t.target)?))
+    let secondary = private_record(t, "secondary_announces")?
+    if !(format is .Hybrid) && secondary != 0 { fail rejection("Unexpected second private swarm") }
+    let left = private_record(t, "receiver_left")?
+    output("handoff,receiver-left,$kind,$left")?
+    output("handoff,secondary-announces,$kind,$secondary")?
+    if format is .Hybrid && secondary == 0 { output("handoff,secondary-path-unobserved,$kind")? }
+    output("private,daemon-handoff,qbittorrent,$kind,$PROBE_SIZE,$sent,$digest")?
+}
+
+priv fn private_handoff_trials(p: SeedPrograms) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    verify_peer_isolation(p)?
+    for format in [artery.TorrentFormat.V1, artery.TorrentFormat.V2, artery.TorrentFormat.Hybrid] {
+        private_handoff(p, format)?
+    }
+}

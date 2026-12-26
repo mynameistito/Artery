@@ -1,0 +1,159 @@
+namespace desktop
+
+priv const FILE_ROW: f32 = 40.0
+
+@derive(Copy, Eq)
+priv enum DetailTab { Files, Network, Trackers, Options, Pieces }
+
+priv struct Details {
+    id: str = ""
+    peers: str = ""
+    tab: DetailTab = .Files
+    options: JobOptions = JobOptions {}
+    down: Option<str> = .None
+    up: Option<str> = .None
+    option_note: str = ""
+    trackers: Option<artery.TrackerInfo> = .None
+    live: Option<artery.DownloadActivity> = .None
+    piece_count: u64 = 0
+    piece_page: u64 = 0
+    piece_sample: PieceSample = PieceSample {}
+    files: Vec<artery.FileEntry> = []
+    ranks: Vec<u8> = []
+    offset: f32 = 0.0
+    note: str = "Changes apply on the next resume."
+}
+
+priv fn open_details(root: str, id: str) -> Details needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let record = artery.status(root, id)?
+    if record.phase == "removed" || !artery.public_queue_job(root, id) { fail artery.Invalid {} }
+    let t = artery.load(std.path.join(std.path.join(root, id), "meta.torrent"))?
+    if t.restricted || artery.identifier(t) != id { fail artery.Invalid {} }
+    let saved = artery.priorities(root, id)?
+    let piece_count = t.count
+    let files = artery.logical_files(move t)?
+    if !saved.is_empty() && saved.len() != files.len() { fail artery.Invalid {} }
+    let trackers: Option<artery.TrackerInfo> = try artery.queue_trackers(root, id)
+    let result = Details { options: job_options(root, id), live: live_sample(root, id), id: id.clone(), peers: artery.configured_peers(root, id)?, files: move files, trackers: move trackers, piece_count }
+    for i in 0..result.files.len() {
+        let rank: u8 = if saved.is_empty() { if result.files[i].padding { 48 } else { 49 } } else { saved.byte(i) }
+        if rank < 48 || rank > 50 { fail artery.Invalid {} }
+        result.ranks.push(rank)
+    }
+    result
+}
+
+priv fn rank_key(index: u64) -> ui.Id {
+    ui.key("app").child("details").child("file-panel").child("list-body").child("files").child("file-$index").child("rank")
+}
+
+priv fn move_file_focus(mut d: Details, direction: MoveRow, height: f32, from: u64, mut cmds: ui.Cmds<Msg>) {
+    let count = d.files.len()
+    if from >= count { return }
+    let page = std.num.max(1, (height / FILE_ROW).to_u64())
+    let index = move_row(.Some(from), count, direction, page)
+    let backwards = direction == .Up || direction == .PageUp || direction == .Last
+    if !backwards {
+        for i in index..count {
+            if d.files[i].padding { continue }
+            d.offset = reveal_row(d.offset, i, count, FILE_ROW, height)
+            cmds.focus(rank_key(i))
+            return
+        }
+    } else {
+        for distance in 0..(index + 1) {
+            let i = index - distance
+            if d.files[i].padding { continue }
+            d.offset = reveal_row(d.offset, i, count, FILE_ROW, height)
+            cmds.focus(rank_key(i))
+            return
+        }
+    }
+}
+
+priv fn draw_details(s: State, mut v: ui.View<Msg>, ink: Ink, height: f32) {
+    let d = s.queue.details
+    let name = if find_job(s.queue, d.id) is .Some(i) { s.queue.jobs[i].name.clone() } else { d.id.clone() }
+    let viewport = std.num.max(80.0, height - 242.0)
+    let at = visible_rows(d.offset, d.files.len(), FILE_ROW, viewport)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col("details", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseFiles)
+        v.row("heading", ui.Box { h: .Fixed(46.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.text("title", "Transfer details", ink.title)
+            v.space()
+            v.button_styled("back", "Back to transfers", ink.button, .CloseFiles)
+        }
+        v.text_box("file-title", name, .Fill, .Fixed(24.0), ink.body)
+        v.text_box("hash", d.id, .Fill, .Fixed(18.0), ink.mono)
+        v.row("tabs", ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+            preference_choice(mut v, "files", "Files", d.tab == .Files, ink, .DetailsTab(.Files))
+            preference_choice(mut v, "network", "Peers and pieces", d.tab == .Network, ink, .DetailsTab(.Network))
+            preference_choice(mut v, "trackers", "Trackers", d.tab == .Trackers, ink, .DetailsTab(.Trackers))
+            preference_choice(mut v, "options", "Options", d.tab == .Options, ink, .DetailsTab(.Options))
+            preference_choice(mut v, "pieces", "Pieces", d.tab == .Pieces, ink, .DetailsTab(.Pieces))
+        }
+        if d.tab == .Pieces {
+            draw_pieces(d, mut v, ink)
+            return
+        }
+        if d.tab == .Options {
+            draw_job_options(s, mut v, ink)
+            return
+        }
+        if d.tab == .Network {
+            let route = if d.peers.starts_with("dht=") {
+                "DHT on each attempt  ${d.peers[4..d.peers.len()]}"
+            } else if d.peers.starts_with("local=") {
+                "Local discovery  ${d.peers[6..d.peers.len()]}"
+            } else if d.peers.starts_with("pex=") {
+                "Peer exchange  ${d.peers[4..d.peers.len()]}"
+            } else if d.peers.is_empty() { "Peer source  Approved trackers" }
+            else { "Configured peers  ${d.peers}" }
+            v.text_box("endpoints", route, .Fill, .Fixed(18.0), ink.label)
+            v.scroll("network", ui.Box { h: .Fill, gap: 10.0 }) { mut v => draw_network(d, s.queue.sending, mut v, ink) }
+            return
+        }
+        if d.tab == .Trackers {
+            v.scroll("tracker-scroll", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                if d.options.announces is .Some(status) { draw_announces(status, mut v, ink) }
+                draw_trackers(d.trackers, mut v, ink)
+            }
+            return
+        }
+        if d.files.is_empty() { return }
+        v.row("priorities", ui.Box { h: .Fixed(38.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.text("file-count", if d.files.len() == 1 { "1 file" } else { "${d.files.len()} files" }, ink.label)
+            v.space()
+            v.text("priority-status", if busy(s) { "Working…" } else { d.note.clone() }, ink.label)
+            if !busy(s) { v.button_styled("apply", "Save priorities", ink.accent, .SaveFiles) }
+        }
+        v.row("file-panel", ui.Box { h: .Fill, style: ink.panel }) { mut v =>
+            v.col("list-body", ui.Box { h: .Fill }) { mut v =>
+                v.list("files", ui.Box { h: .Fill }, at) { mut v =>
+                    for i in at.first..at.end {
+                        let file = d.files[i]
+                        let rank = d.ranks[i]
+                        let priority = if rank == 48 { "Skipped" } else if rank == 49 { "Normal" } else { "High" }
+                        v.row("file-$i", ui.Box { h: .Fixed(FILE_ROW), align: .Center, gap: 10.0, style: clip, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                            v.text_box("path", std.text.join(file.path, "/"), .Fill, .Fixed(20.0), ink.body)
+                            v.text_box("size", size_text(file.length), .Fixed(110.0), .Fixed(20.0), ink.mono)
+                            if file.padding { v.text_box("padding", "Padding", .Fixed(94.0), .Fixed(20.0), ink.label) }
+                            else {
+                                v.button_box("rank", priority, .Fixed(94.0), .Fixed(30.0), if rank == 50 { ink.accent } else { ink.button }, .CycleRank(i))
+                                v.on_key(.Up, ui.Mods {}, .MoveFile(.Up, viewport, i))
+                                v.on_key(.Down, ui.Mods {}, .MoveFile(.Down, viewport, i))
+                                v.on_key(.PageDown, ui.Mods {}, .MoveFile(.PageDown, viewport, i))
+                                v.on_key(.PageUp, ui.Mods {}, .MoveFile(.PageUp, viewport, i))
+                                v.on_key(.Home, ui.Mods {}, .MoveFile(.First, viewport, i))
+                                v.on_key(.End, ui.Mods {}, .MoveFile(.Last, viewport, i))
+                            }
+                        }
+                    }
+                }
+            }
+            v.on_input { move e => wheel(move e, .Files) }
+            draw_scrollbar(mut v, d.offset, d.files.len(), FILE_ROW, viewport, .Files, ink)
+        }
+    }
+}

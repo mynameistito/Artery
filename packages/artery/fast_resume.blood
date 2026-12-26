@@ -1,0 +1,175 @@
+namespace artery
+
+priv struct ResumeKey {
+    secret: std.bytes.Bytes
+    boot: std.bytes.Bytes
+    root: std.sys.Stat
+}
+
+priv fn private_resume_dir(path: str) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if !std.os.linux() || !std.sys.allows_native_watch() { fail Invalid {} }
+    let stat = std.sys.Fs.lstat(path)?
+    if !(stat.kind is .Dir) || stat.file_id().is_none() || stat.mode & 63 != 0 { fail Invalid {} }
+    try {
+        let dir = std.os.DirFd.open_dir_nofollow(path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let opened = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+        if std.sys.stat_dev(opened) != stat.dev || std.sys.stat_ino(opened) != stat.inode || std.sys.stat_mode(opened) != stat.mode { fail Invalid {} }
+        if dir.linux_fs_magic()? != 0xef53 || std.os.current_euid() != .Some(std.sys.stat_uid(opened)) { fail Invalid {} }
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
+    if std.sys.Fs.lstat(path)?.file_id() != stat.file_id() { fail Invalid {} }
+    stat
+}
+
+priv fn resume_owner(file: std.os.Fd) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if std.sys.Fs.native_fd(file).is_none() { return false }
+    try { std.os.current_euid() == .Some(std.sys.stat_uid(file.fstat()?)) } catch { std.os.Errno { .. } => false }
+}
+
+pub fn enable_fast_resume(root: str) needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let lease = acquire_queue(root)?
+    defer release_queue(move lease)
+    let _ = private_resume_dir(root)?
+    let path = std.path.join(root, "fast-resume.key")
+    let existing = try { Option.Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?
+    }
+    if existing.is_some() { fail Invalid {} }
+    let secret = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail Invalid {} }
+    // The lease serializes publishers in the private queue root.
+    let stage = std.path.join(root, "fast-resume.key.pending")
+    let stale = try { Option.Some(std.sys.Fs.lstat(stage)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?
+    }
+    if stale is .Some(stat) {
+        if !(stat.kind is .File) || stat.nlink != 1 || stat.mode & 63 != 0 { fail Invalid {} }
+        std.sys.Fs.remove(stage)?
+    }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 384)?
+    errdefer { let _ = try std.sys.Fs.remove(stage) }
+    {
+        defer std.sys.Fs.close(move file)?
+        std.sys.Fs.write_all(file, secret)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    std.sys.Fs.rename(stage, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+}
+
+priv fn resume_key(root: str, job: str) -> ResumeKey needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if !std.os.linux() { fail Invalid {} }
+    let path = std.path.join(root, "fast-resume.key")
+    if !std.sys.Fs.exists(path)? { fail Invalid {} }
+    let dir = private_resume_dir(root)?
+    if private_resume_dir(job)?.dev != dir.dev { fail Invalid {} }
+    let key = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move key)
+    let stat = std.sys.Fs.stat_fd(key)?
+    if !(stat.kind is .File) || stat.len != 32 || stat.nlink != 1 || stat.dev != dir.dev || stat.mode & 63 != 0 || !resume_owner(key) { fail Invalid {} }
+    let secret = read_range(key, 0, 32)?
+    if std.sys.Fs.stat_fd(key)? != stat { fail Invalid {} }
+    let file = std.sys.Fs.open("/proc/sys/kernel/random/boot_id", .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move file)
+    let boot = std.bytes.Bytes.new()
+    if std.sys.Fs.read_some_max(file, mut boot, 38)? != 37 || boot.view_of()[36] != 10 { fail Invalid {} }
+    ResumeKey { secret: move secret, boot: move boot, root: dir }
+}
+
+priv fn resume_stamp(path: str, file: std.os.Fd, key: ResumeKey) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let stat = std.sys.Fs.stat_fd(file)?
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.dev != key.root.dev || stat.file_id().is_none() || stat.mode & 18 != 0 || !resume_owner(file) { fail Invalid {} }
+    if stat.changed.ns <= 0 || stat.changed.ns % 1000000000 == 0 || stat != std.sys.Fs.lstat(std.path.join(path, "payload"))? { fail Invalid {} }
+    stat
+}
+
+priv fn checkpoint_header(t: Torrent, key: ResumeKey, stat: std.sys.Stat) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_str("artery-checkpoint-v1\n")
+    data.push_bytes(key.boot)
+    data.push_u64_be(key.root.dev)
+    data.push_u64_be(key.root.inode)
+    data.push_bytes(std.crypto.sha256(t.info))
+    data.push_u64_be(stat.dev)
+    data.push_u64_be(stat.inode)
+    data.push_u64_be(stat.inode_hi)
+    data.push_u64_be(stat.len)
+    data.push_i64(stat.modified.ns)
+    data.push_byte(10)
+    data.push_i64(stat.changed.ns)
+    data.push_byte(10)
+    data
+}
+
+priv fn checkpoint_age(stat: std.sys.Stat) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    now > stat.changed.ns && now - stat.changed.ns >= 32000000
+}
+
+priv fn load_checkpoint(path: str, t: Torrent, file: std.os.Fd, key: ResumeKey) -> Progress needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let stamp = resume_stamp(path, file, key)?
+    if !checkpoint_age(stamp) { fail Invalid {} }
+    let header = checkpoint_header(t, key, stamp)
+    let end = header.len() + (t.count + 7) / 8
+    let fd = std.sys.Fs.open(std.path.join(path, "fast-resume"), .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let record = std.sys.Fs.stat_fd(fd)?
+    if !(record.kind is .File) || record.nlink != 1 || record.len != end + 32 || record.dev != stamp.dev || record.mode & 18 != 0 || !resume_owner(fd) { fail Invalid {} }
+    let data = read_range(fd, 0, record.len)?
+    let body = data.view_range(0, end)
+    if !data.view_range(0, header.len()).eq(header) || !std.crypto.hmac_sha256_verify(key.secret, body, data.view_range(end, end + 32)) { fail Invalid {} }
+    let bits = data.view_range(header.len(), end)
+    if t.count % 8 != 0 && (bits[bits.len() - 1] >> (t.count % 8).to_u8()) != 0 { fail Invalid {} }
+    let result = empty_progress(t)
+    for i in 0..t.count {
+        if bits[i / 8] & (1u8 << (i % 8).to_u8()) == 0 { continue }
+        let n = piece_size(t, i)?
+        if i * t.piece + n > stamp.len { fail Invalid {} }
+        result.pieces[i] = 2
+        result.verified += 1
+        result.bytes += n
+    }
+    if result.verified == 0 || resume_stamp(path, file, key)? != stamp { fail Invalid {} }
+    result
+}
+
+priv fn append_verified(mut data: std.bytes.Bytes, pieces: [u8]) {
+    for start in 0..((pieces.len() + 7) / 8) {
+        let byte: u8 = 0
+        for i in (start * 8)..std.num.min(start * 8 + 8, pieces.len()) {
+            if pieces[i] == 2 { byte |= 1u8 << (i % 8).to_u8() }
+        }
+        data.push_byte(byte)
+    }
+}
+
+priv fn save_checkpoint(path: str, t: Torrent, file: std.os.Fd, key: ResumeKey, stamp: std.sys.Stat, state: Progress) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if state.verified == 0 { return }
+    sync_queue_image(file, stamp)?
+    publish_checkpoint(path, t, file, key, stamp, state)?
+}
+
+// The supplied stamp predates verification. Sync the image before publication.
+priv fn publish_checkpoint(path: str, t: Torrent, file: std.os.Fd, key: ResumeKey, stamp: std.sys.Stat, state: Progress) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if !checkpoint_age(stamp) { std.sys.Clock.sleep(std.time.millis(32)) }
+    if !checkpoint_age(stamp) || resume_stamp(path, file, key)? != stamp { fail Invalid {} }
+    let data = checkpoint_header(t, key, stamp)
+    append_verified(mut data, state.pieces)
+    let tag = std.crypto.hmac_sha256(key.secret, data)
+    data.push_bytes(tag)
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let stage = std.path.join(path, "fast-resume.pending-$pid-$nonce")
+    let out = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 384)?
+    errdefer { let _ = try std.sys.Fs.remove(stage) }
+    {
+        defer std.sys.Fs.close(move out)?
+        // The filesystem clock must have advanced beyond the payload's stamp.
+        let created = std.sys.Fs.stat_fd(out)?
+        if created.dev != stamp.dev || created.changed.ns <= stamp.changed.ns { fail Invalid {} }
+        std.sys.Fs.write_all(out, data)?
+        std.sys.Fs.sync(out, .Stable)?
+    }
+    std.sys.Fs.rename(stage, std.path.join(path, "fast-resume"))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+}

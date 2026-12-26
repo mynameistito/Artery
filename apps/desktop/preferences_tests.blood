@@ -1,0 +1,259 @@
+namespace desktop
+
+test "desktop preferences recover stale queue limits and keep pending edits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-preferences-refresh")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let moved = dir.join("offline")?
+        artery.queue_init(root)?
+        artery.set_download_limit(root, "32768")?
+        artery.set_upload_limit(root, "65536")?
+        let s = State { screen: .Preferences, queue: QueueView { root: root.clone() } }
+        let cmds = ui.Cmds.new<Msg>()
+        queue_request(mut s, .Open)
+        finish_request(mut s, mut cmds)
+        assert s.queue.limit == "32768" && s.queue.upload_limit == .Some(65536u64)
+
+        artery.set_download_limit(root, "65536")?
+        update(mut s, .SaveLimit, mut cmds)
+        assert s.pending.is_none()
+        update(mut s, .Limit("131072"), mut cmds)
+        update(mut s, .Limit("32768"), mut cmds)
+        update(mut s, .SaveLimit, mut cmds)
+        assert s.pending.is_none() && artery.download_limit(root)? == 65536
+
+        update(mut s, .Limit("131072"), mut cmds)
+        update(mut s, .UploadLimit("262144"), mut cmds)
+        std.sys.Fs.rename(root, moved)?
+        update(mut s, .Tick(s.epoch), mut cmds)
+        let outbox = std.sync.Channel.new<Completion>(1)
+        defer std.sync.Channel.release(move outbox)
+        let refresh_epoch = s.epoch
+        let request = std.mem.take(mut s.pending).unwrap_or(Request { epoch: 0, kind: .Open })
+        let worker_epoch = std.sync.Atomic.new<u64>(refresh_epoch)
+        let queued = process(request, worker_epoch)
+        assert outbox.send(move queued).is_ok()
+        update(mut s, .SaveLimit, mut cmds)
+        update(mut s, .SaveUploadLimit, mut cmds)
+        assert s.epoch == refresh_epoch && s.pending.is_none()
+        complete(mut s, outbox.recv()?, mut cmds)
+        assert !s.queue.read_error.is_empty()
+        assert s.queue.limit_note == "Limit change was not saved. Your edit is still available."
+        assert s.queue.limit == "131072" && s.queue.upload_draft == .Some("262144")
+        update(mut s, .SaveLimit, mut cmds)
+        update(mut s, .SaveUploadLimit, mut cmds)
+        assert s.pending.is_none()
+
+        artery.set_upload_limit(moved, "32768")?
+        std.sys.Fs.rename(moved, root)?
+        update(mut s, .Tick(s.epoch), mut cmds)
+        finish_request(mut s, mut cmds)
+        assert s.queue.read_error.is_empty()
+        assert s.queue.saved_limit == .Some(65536u64) && s.queue.upload_limit == .Some(32768u64)
+        assert s.queue.limit_dirty && s.queue.limit == "131072" && s.queue.upload_draft == .Some("262144")
+        update(mut s, .SaveLimit, mut cmds)
+        finish_request(mut s, mut cmds)
+        assert artery.download_limit(root)? == 131072 && artery.upload_limit(root)? == 32768
+    }
+}
+
+test "desktop upload ceiling keeps independent queue settings and rejects invalid edits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-upload-preference")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        artery.set_upload_limit(root, "32768")?
+        let s = State { screen: .Preferences, queue: QueueView { root: root.clone() } }
+        let epoch = std.sync.Atomic.new<u64>(0)
+        let cmds = ui.Cmds.new<Msg>()
+        apply_snapshot(mut s.queue, read_queue(Request { epoch: 0, kind: .Open, root: root.clone() }, epoch)?)
+        assert s.queue.upload_limit == .Some(32768u64)
+
+        artery.set_upload_limit(root, "65536")?
+        artery.set_download_limit(root, "131072")?
+        update(mut s, .UploadLimit("32768"), mut cmds)
+        update(mut s, .SaveUploadLimit, mut cmds)
+        assert s.pending.is_none() && artery.upload_limit(root)? == 65536
+        update(mut s, .Limit("262144"), mut cmds)
+        update(mut s, .SaveLimit, mut cmds)
+        finish_request(mut s, mut cmds)
+        assert artery.upload_limit(root)? == 65536 && artery.download_limit(root)? == 262144
+
+        update(mut s, .UploadLimit("32767"), mut cmds)
+        update(mut s, .SaveUploadLimit, mut cmds)
+        finish_request(mut s, mut cmds)
+        assert s.queue.upload_limit_note.contains("32,768") && s.queue.upload_draft == .Some("32767")
+        assert artery.upload_limit(root)? == 65536
+
+        update(mut s, .UploadLimit("0"), mut cmds)
+        epoch.store(s.epoch, .Release)
+        apply_snapshot(mut s.queue, read_queue(Request { epoch: s.epoch, kind: .Refresh, root: root.clone() }, epoch)?)
+        assert s.queue.upload_limit == .Some(65536u64) && s.queue.upload_draft == .Some("0")
+        update(mut s, .SaveUploadLimit, mut cmds)
+        finish_request(mut s, mut cmds)
+        assert s.queue.upload_limit == .Some(0u64) && s.queue.upload_draft.is_none()
+        assert artery.upload_limit(root)? == 0 && artery.download_limit(root)? == 262144
+
+        let record = std.path.join(root, "upload-limit")
+        std.sys.write_text(record, "invalid")?
+        epoch.store(s.epoch, .Release)
+        apply_snapshot(mut s.queue, read_queue(Request { epoch: s.epoch, kind: .Refresh, root: root.clone() }, epoch)?)
+        assert s.queue.upload_limit.is_none()
+        update(mut s, .UploadLimit("65536"), mut cmds)
+        update(mut s, .SaveUploadLimit, mut cmds)
+        assert s.pending.is_none() && std.sys.Fs.read_text(record)? == "invalid"
+        update(mut s, .Limit("131072"), mut cmds)
+        update(mut s, .SaveLimit, mut cmds)
+        finish_request(mut s, mut cmds)
+        assert artery.download_limit(root)? == 131072
+
+        artery.set_upload_limit(root, "32768")?
+        let download = std.path.join(root, "download-limit")
+        std.sys.write_text(download, "invalid")?
+        epoch.store(s.epoch, .Release)
+        apply_snapshot(mut s.queue, read_queue(Request { epoch: s.epoch, kind: .Refresh, root: root.clone() }, epoch)?)
+        assert s.queue.saved_limit.is_none() && s.queue.upload_limit == .Some(32768u64)
+        update(mut s, .Limit("262144"), mut cmds)
+        update(mut s, .SaveLimit, mut cmds)
+        assert s.pending.is_none() && std.sys.Fs.read_text(download)? == "invalid"
+        update(mut s, .SaveUploadLimit, mut cmds)
+        finish_request(mut s, mut cmds)
+        assert artery.upload_limit(root)? == 65536
+
+        std.sys.Fs.remove(record)?
+        std.sys.Fs.make_dir_all(record)?
+        update(mut s, .UploadLimit("131072"), mut cmds)
+        update(mut s, .SaveUploadLimit, mut cmds)
+        finish_request(mut s, mut cmds)
+        assert s.queue.upload_limit_note.starts_with("Could not save the upload ceiling.")
+        assert s.queue.upload_limit == .Some(65536u64) && s.queue.upload_draft == .Some("131072")
+        assert std.sys.Fs.read_text(download)? == "invalid"
+    }
+}
+
+test "desktop preferences survive a new window and queue changes without storing queue data" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-preferences")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = dir.join("settings")?
+        assert load_preferences(config)?.is_none()
+
+        let s = State { queue: QueueView { root: "private-queue-name", search: "private-search" }, intake: IntakeForm { peers: "127.0.0.1:52001" } }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Theme(true), mut cmds)
+        update(mut s, .Density(true), mut cmds)
+        update(mut s, .ShowColumn(.Category, true), mut cmds)
+        update(mut s, .Graph(false), mut cmds)
+        update(mut s, .Sort(.Category), mut cmds)
+        update(mut s, .Sort(.Category), mut cmds)
+        save_preferences(config, s.prefs)?
+
+        let reopened = State {}
+        restore_preferences(mut reopened, config)
+        assert reopened.prefs == s.prefs
+        assert reopened.queue.sort == .Category && reopened.queue.descending && !reopened.queue.show_graph
+        assert reopened.queue.root.is_empty() && reopened.intake.peers.is_empty() && reopened.queue.search.is_empty()
+        let saved = std.sys.Fs.read_text(std.path.join(config, "desktop-preferences"))?
+        assert !saved.contains("private-") && !saved.contains("127.0.0.1")
+
+        update(mut reopened, .Root("another-queue"), mut cmds)
+        assert reopened.queue.sort == .Category && reopened.queue.descending && !reopened.queue.show_graph
+        update(mut reopened, .ShowColumn(.Category, false), mut cmds)
+        assert reopened.prefs.sort == .Name && !reopened.prefs.descending
+        update(mut reopened, .Root("third-queue"), mut cmds)
+        assert reopened.queue.sort == .Name && !reopened.queue.descending
+    }
+}
+
+test "desktop preferences bound malformed input and preserve the file until an explicit change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-preferences-invalid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = dir.path()
+        let path = dir.join("desktop-preferences")?
+        let future = "Artery desktop 2\n{}\n"
+        std.sys.write_text(path, future)?
+        let s = State {}
+        restore_preferences(mut s, config)
+        assert s.pref_write.status == .Unreadable && s.prefs == Preferences {}
+        assert std.sys.Fs.read_text(path)? == future
+        assert (try decode_preferences("${PREFERENCES_VERSION}{invalid}")).is_err()
+        let hidden = std.json.encode(Preferences { sort: .Category, descending: true })
+        assert decode_preferences("$PREFERENCES_VERSION$hidden")?.sort == .Name
+
+        let oversized = std.buf.filled<u8>(PREFERENCES_LIMIT + 1, 0u8)
+        std.sys.Fs.write_atomic(path, oversized.view_of())?
+        let rejected = load_preferences(config) catch {
+            artery.Invalid {} => .None
+            std.sys.IoError { .. } => .None
+        }
+        assert rejected.is_none()
+        save_preferences(config, Preferences { light: true })?
+        assert load_preferences(config)? == .Some(Preferences { light: true })
+    }
+}
+
+test "desktop preferences navigation keeps pending priorities and only reports new completions" {
+    let s = State { queue: QueueView { details: Details { id: "fixture", ranks: [50], tab: .Network } } }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Navigate(.Preferences), mut cmds)
+    update(mut s, .BackFromPreferences, mut cmds)
+    assert s.screen == .Transfers && s.queue.details.tab == .Network && s.queue.details.ranks == [50u8]
+
+    s.queue.jobs = [
+        artery.Status { id: "a", name: "A", phase: "complete", revision: 0, bytes: 0, total: 1, verified: 0, pieces: 1 },
+        artery.Status { id: "b", name: "B", phase: "downloading", revision: 0, bytes: 0, total: 1, verified: 0, pieces: 1 }
+    ]
+    s.queue.opened = true
+    s.queue.online = true
+    let now = Snapshot {
+        jobs: s.queue.jobs.clone(), labels: [artery.Labels {}, artery.Labels {}], uploads: [.None, .None], online: true, limit: .None, at: 0
+    }
+    now.jobs[1].phase = "complete"
+    now.jobs[1].bytes = 1
+    now.jobs[1].verified = 1
+    update(mut s, .Notify(true), mut cmds)
+    let repeated = now.clone()
+    let epoch = s.epoch
+    complete(mut s, Completion { epoch, kind: .Refresh, outcome: .Queue(move now, "") }, mut cmds)
+    assert s.queue.note == "A transfer finished." && s.announcement == s.queue.note
+    s.announcement = ""
+    complete(mut s, Completion { epoch, kind: .Refresh, outcome: .Queue(move repeated, "") }, mut cmds)
+    assert s.announcement.is_empty()
+}
+
+test "desktop saves preference snapshots across queue epochs and retries a failed write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-preferences-work")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = dir.join("settings")?
+        std.sys.write_text(config, "A regular file obstructs the settings directory.")?
+        let s = State { pref_dir: config.clone() }
+        let cmds = ui.Cmds.new<Msg>()
+        let inbox = std.sync.Channel.new<Request>(1)
+        defer std.sync.Channel.release(move inbox)
+        let epoch = std.sync.Atomic.new<u64>(18)
+
+        update(mut s, .Theme(true), mut cmds)
+        submit_preferences(mut s, inbox)
+        assert s.pref_write.status == .Saving
+        let first = inbox.recv()?
+        complete(mut s, process(first, epoch), mut cmds)
+        assert s.pref_write.status == .Failed && !preference_pending(s)
+        std.sys.Fs.remove(config)?
+
+        update(mut s, .RetryPreferences, mut cmds)
+        submit_preferences(mut s, inbox)
+        let retry = inbox.recv()?
+        update(mut s, .Root("another-queue"), mut cmds)
+        update(mut s, .Density(true), mut cmds)
+        complete(mut s, process(retry, epoch), mut cmds)
+        assert s.pref_write.status == .Saved && preference_pending(s)
+        assert load_preferences(config)? == .Some(Preferences { light: true })
+
+        assert finish_preference_changes(s)
+        assert load_preferences(config)? == .Some(Preferences { light: true, compact: true })
+    }
+}

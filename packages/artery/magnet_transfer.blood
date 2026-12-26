@@ -1,0 +1,61 @@
+namespace artery
+
+pub fn magnet_dht_peers(uri: str, bootstrap: std.sys.SocketAddr, filter: IpFilter) -> Vec<std.sys.SocketAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    if !udp_tracker_loopback(bootstrap) { fail Invalid {} }
+    let (v1, v2) = topics(uri)?
+    dht_lookup_hash(magnet_wire_hash(v1, v2)?, bootstrap, bootstrap, true, filter)?
+}
+
+pub fn resolve_magnet(uri: str, peers: Vec<std.sys.SocketAddr>) -> Torrent needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let (fd, t, _) = connect_magnet(uri, peers)?
+    defer std.sys.Net.close_quiet(move fd)
+    let _closed: Option<()> = try finish_peer(fd)
+    t
+}
+
+pub fn fetch_magnet(uri: str, peers: Vec<std.sys.SocketAddr>, path: str) -> Torrent needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { Invalid, std.sys.IoError } {
+    let (fd, t, address) = connect_magnet(uri, peers)?
+    defer std.sys.Net.close_quiet(move fd)
+    let dest = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    defer std.sys.close_quiet(move dest)
+    transfer_peer(fd, t, dest, true) catch {
+        Invalid {} => {
+            let fallback = peers.filter { other => other != address }
+            let _ = swarm(fallback, t, dest, recover(t, dest, dest)?)?
+        }
+        _ => ?
+    }
+    t
+}
+
+priv fn connect_magnet_peer(address: std.sys.SocketAddr, v1: str, v2: str, hash: [u8], mut plan: PendingLayers, more_peers: bool) -> (std.os.Fd, Option<Torrent>) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let timeout = std.num.min(5000000000, proof_timeout(plan.lookup_until, std.sys.Clock.now())?)
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: (timeout / 1000000000).to_i64(), nsec: (timeout % 1000000000).to_i64() }))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let resolved = resolve_tcp_metadata(fd, v1, v2, hash, mut plan, more_peers)?
+    (move fd, move resolved)
+}
+
+priv fn connect_magnet(uri: str, peers: Vec<std.sys.SocketAddr>, budget: u64 = HASH_LOOKUP_TIME) -> (std.os.Fd, Torrent, std.sys.SocketAddr) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let (v1, v2) = topics(uri)?
+    let hash = magnet_wire_hash(v1, v2)?
+    if peers.is_empty() || peers.len() > 8 { fail Invalid {} }
+    let plan = PendingLayers { lookup_until: .Some(std.sys.Clock.now() + budget) }
+    for i in 0..peers.len() {
+        if peers[i].port() < 1024 || peers.slice(0, i).contains(peers[i]) { fail Invalid {} }
+    }
+    for i in 0..peers.len() {
+        let address = peers[i]
+        let last = i + 1 == peers.len()
+        let (fd, resolved) = connect_magnet_peer(address, v1, v2, hash, mut plan, !last) catch {
+            Invalid {} | std.sys.IoError { .. } if !last && !plan.terminal => continue,
+            _ => ?
+        }
+        let .Some(t) = resolved else {
+            std.sys.Net.close_quiet(move fd)
+            fail Invalid {}
+        }
+        return (move fd, move t, address)
+    }
+    fail Invalid {}
+}
