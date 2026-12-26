@@ -148,44 +148,73 @@ Columns give the workload name, slots, jobs, startup to first pause acknowledgem
 
 ## Active TCP download queue
 
-Build `arteryd` and `performance` as above. Run each size in its own
-disposable Linux namespace. With the binaries already built, the three
-watchdogs allow at most 12 minutes and 15 seconds combined. Use a temporary
-filesystem with at least 100 MiB free for the largest run.
+From the repository root, build a fresh results bundle. Run each size in its
+own disposable Linux namespace and private temporary directory. The three
+watchdogs allow at most 12 minutes and 15 seconds combined, excluding builds.
+Use a temporary filesystem with at least 100 MiB free for the largest run.
 
 ```sh
-set -e -o pipefail
-getconf CLK_TCK
-for jobs in 1 10 100; do
-  timeout -k 5s 240s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
-    bash -euc 'umask 077; ip link set dev lo up; exec "$@"' bash \
-    "$out/performance" active-queue "$out/arteryd" "$jobs" \
-    | tee "$out/active-queue-$jobs.csv"
-done
+(
+  set -eu
+  umask 077
+  export BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_DAEMON=0
+  bundle=$(mktemp -d /tmp/artery-active-queue.XXXXXXXX)
+  trap 'rm -rf -- "$bundle"' EXIT
+  trap 'exit 1' HUP INT TERM
+  blood pkg fetch --offline
+  blood build daemon.main -o "$bundle/arteryd"
+  blood build performance.main -o "$bundle/performance"
+  getconf CLK_TCK > "$bundle/CLK_TCK"
+  (cd "$bundle" && sha256sum arteryd performance > SHA256SUMS)
+  mkdir "$bundle/pending"
+  for jobs in 1 10 100; do
+    trial=$(mktemp -d "$bundle/tmp-$jobs.XXXXXXXX")
+    TMPDIR="$trial" timeout -k 5s 240s \
+      unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
+      bash -euc 'ip link set dev lo up; exec "$@"' bash \
+      "$bundle/performance" active-queue "$bundle/arteryd" "$jobs" \
+      > "$bundle/pending/active-queue-$jobs.csv"
+    rm -rf -- "$trial"
+  done
+  mv -- "$bundle/pending" "$bundle/results"
+  trap - EXIT
+  printf '%s\n' "$bundle"
+)
 ```
 
 Each run prepares distinct 256 KiB trackerless v1 jobs. A separate Artery
 seed daemon serves the adopted images from a kernel-selected loopback port.
-The receiver uses four download slots and a 1 MiB/s queue download limit.
+The receiver uses four download slots and a 512 KiB/s queue download limit.
 Both daemons use fresh profiles and queue roots. Timing starts before
 receiver launch and ends at observed completion or the 180-second transfer
 deadline. Seed setup, payload comparison and shutdown fall outside that time.
 
 The `active_queue` row contains job count, configured slots, elapsed ns,
-byte-verified payload bytes, failed jobs, peak sampled `downloading` jobs,
-peak established receiver-to-seed TCP connections, peak established
-connections with queued jobs in the same polling pass, receiver CPU ticks
-since process launch, final receiver RSS in KiB, receiver clean exit and
-seed clean exit. Unavailable CPU or RSS values appear as `na`. Queue and TCP
-samples are sequential, roughly 25 ms apart plus scan time. Their peaks
-describe observed concurrency and can miss short-lived overlap. The rate cap
-helps expose contention, so these results characterize the paced workload.
+byte-verified payload bytes, failed jobs, peak stable `downloading` jobs,
+peak matched TCP count, peak matched TCP count with stable backlog, receiver
+CPU ticks, receiver RSS in KiB, receiver clean exit and seed clean exit.
+CPU is the receiver process's user plus system ticks since launch from
+`/proc/<pid>/stat`. Divide by the captured `CLK_TCK` to obtain CPU seconds.
+RSS is the receiver process's `VmRSS` from `/proc/<pid>/status`. Both readings
+are taken after observed completion and before requesting shutdown.
 
-Require zero failed jobs, `jobs × 262144` verified bytes and two `true`
-shutdown fields. A backlog concurrency value above one shows observed TCP
-overlap while work was queued. The runner exits nonzero on workload failure
-and prints a summary when it reaches verification. Setup and infrastructure
-errors can exit before a summary is available.
+Each polling pass reads two queue snapshots around a `/proc/net/tcp` scan
+and sleeps up to 10 ms before the next pass. A stable downloading job has
+the same ID, nonempty attempt and revision in both snapshots. A TCP count
+matches when the number of established receiver-to-seed sockets equals the
+number of distinct stable downloading jobs in that pass. Stable backlog
+requires the same queued job in both snapshots with the same revision
+and attempt. These sequential observations describe overlap at polling
+resolution. They do not pair sockets with job IDs, prove simultaneous
+payload movement or give an atomic view.
+
+Success requires a matched count of one for one job, or a matched count
+of four with stable backlog for ten and one hundred jobs. Every payload
+must compare byte for byte within a successful trial, both daemons must
+exit zero with their stop markers removed, and CPU and RSS must be numeric.
+These results characterize the paced workload. The runner writes a CSV
+row only on success. The shell publishes the three rows together after all
+trials succeed and removes the bundle on a failed run.
 
 ## Storage throughput
 
