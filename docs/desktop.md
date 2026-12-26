@@ -33,6 +33,8 @@ Click a column heading to sort and click again to reverse the order. The name co
 
 Open **Files** and select **Peers and pieces** for current download inventories and availability across up to 16 ranges. While seeding, this tab shows the incoming TCP and uTP connections, their IP addresses where available, protocol versions, connection ages, sent bytes and rates. **Seeding** in Transfers selects completed jobs with recent incoming connections. They remain visible under **Complete**. The graph uses the sharing daemon’s session counter when available so that closing a socket cannot add the same data twice. The tab keeps pending priority edits. Configured endpoints are shown separately. Changing views or closing the desktop leaves the daemon running.
 
+Open **Pieces** in transfer details to inspect individual pieces in torrent order. **Previous pieces** and **Next pieces** show six rows at a time. With either button focused, use Left, Right, Page Up or Page Down to change pages, and Home or End to jump to either end. Each row reports verification or download state and the number of participating peers that advertise that piece when their inventories are known. Zero peers is an observation. Missing or expired observations appear as unknown. Verified states outside an active download come from the engine’s current verification record.
+
 Select **Trackers** in the transfer details to see the torrent’s saved tracker tiers. The standalone **Inspector** also shows tiers from the selected torrent file, including the private flag. Tracker addresses show the scheme, host and explicit port. For jobs with approved trackers, this tab also shows the last recorded announce counts, failures, returned and allowed peers and interval. Older revisions are labelled. These are aggregate counters. The inspector only reads metadata. [Tracker inspection](protocol/inspection.md)
 
 Open **Options** for per-torrent download and upload caps. Enter bytes per second, using 0 for unlimited or 32768 through 1099511627776. **Save limits** writes edited directions only. External changes to untouched fields survive. **Discard edits** restores the latest saved values. A shared limit or speed schedule may impose a lower rate.
@@ -82,6 +84,8 @@ At 760 × 580 the checker also opens the removal prompt with Enter, checks that 
 ### Scaled transfer accessibility
 
 Run `frames --accessibility` to render a synthetic transfer at three effective scales. The fixture keeps the scene at 760 × 580 logical points and verifies the GPU readback dimensions. It also checks the upload ceiling field and save button names, edits the field by pointer and keyboard, saves it with Tab and Enter, and reopens a temporary queue to verify the saved value.
+
+The same run checks the Pieces tab with 400,000 in-memory pieces. It checks semantic text for verification and availability, the jump to the final page, keyboard focus, compact layout, and the rendered change when observations become unknown.
 
 | Effective scale | Headless backing | Window UI scale | Readback pixels |
 | --- | --- | --- | --- |
