@@ -75,3 +75,19 @@ emitted after qBittorrent exits successfully.
 At `c692a07`, a disposable Debian 13 guest launched qBittorrent 5.1.4
 with libtorrent 2.0.12 for each format. The profile settings alone did
 not pass the combined transport and port check. No metadata was requested.
+
+At `933d6c7`, the fixture set both preferences through the WebUI before
+import and verified them on all six fresh processes. The isolated
+Debian 13 x86-64 run used qBittorrent-nox 5.1.4, libtorrent 2.0.12.0
+and Blood 0.0.22 (`#22a8a91f`, store `#97d9c993`). Every comparison,
+payload recheck and client shutdown succeeded.
+
+| Exact topics | Matching info bytes | Matching payload bytes |
+| --- | ---: | ---: |
+| v1 BTIH | 734 | 8,388,621 |
+| v2 BTMH | 162 | 8,388,621 |
+| Hybrid BTMH and BTIH | 851 | 8,388,621 |
+
+This covers Artery as a magnet client with one explicit IPv4 loopback
+seed. It leaves incoming magnet requests from other clients, discovery
+and wide-area paths untested by this fixture.
