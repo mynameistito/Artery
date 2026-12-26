@@ -1,0 +1,128 @@
+namespace interop
+
+priv struct AdmissionJob {
+    id: str
+    hash: [u8; 20]
+}
+
+priv fn admission_count(value: str) -> u64 fails { artery.Invalid } {
+    match value {
+        "8" => 8,
+        "12" => 12,
+        _ => fail artery.Invalid {}
+    }
+}
+
+priv fn admission_greeting(hash: [u8]) -> std.bytes.Bytes {
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(19)
+    hello.push_str("BitTorrent protocol")
+    hello.push_u64_be(0)
+    hello.push_bytes(hash)
+    hello.push_str("-AA0001-000000000001")
+    hello
+}
+
+priv fn admission_reply(reply: [u8], hello: [u8]) -> bool {
+    reply.len() == 68 && hello.len() == 68 && reply[0..20].eq(hello[0..20]) &&
+        reply[20..28].eq([0, 0, 0, 0, 0, 0, 0, 4]) && reply[28..48].eq(hello[28..48])
+}
+
+priv fn admission_data(index: u64) -> Vec<u8> {
+    let data = Vec.zeroed_u8(16384)
+    for i in 0..data.len() { data[i] = ((i + index) % 251).to_u8() }
+    data
+}
+
+priv fn admission_jobs(bt: str, root: str, dir: str, count: u64) -> Vec<AdmissionJob> needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    artery.queue_init(root)?
+    let jobs: Vec<AdmissionJob> = []
+    for i in 0..count {
+        let source = std.path.join(dir, "source-$i")
+        let meta = "$source.torrent"
+        std.sys.Fs.write(source, admission_data(i))?
+        artery.create(source, meta)?
+        let torrent = artery.load(meta)?
+        let id = artery.enqueue(root, torrent, "51420")?
+        for job in jobs {
+            if job.id == id || job.hash == torrent.hash { fail artery.Invalid {} }
+        }
+        artery.control(root, id, "pause")?
+        let _ = storage_command(bt, ["queue", root.clone(), "adopt", id.clone(), source])?
+        artery.control(root, id, "resume")?
+        jobs.push(AdmissionJob { id, hash: torrent.hash })
+    }
+    jobs
+}
+
+priv fn admission_filled(root: str, jobs: Vec<AdmissionJob>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let sampled: Option<u64> = .None
+    for job in jobs {
+        let .Some(sample) = artery.adaptive_upload_sample(root, job.id)? else { return false }
+        if sample.counts.active != 1 || sample.counts.interested != 0 || sample.counts.granted != 0 ||
+            sample.counts.optimistic || (sampled ?? sample.sampled_ms) != sample.sampled_ms { return false }
+        sampled = .Some(sample.sampled_ms)
+    }
+    sampled.is_some()
+}
+
+priv fn admission_wait_filled(root: str, jobs: Vec<AdmissionJob>, start: u64) needs { std.sys.Clock, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    while std.sys.Clock.now() - start < 3500000000 {
+        if admission_filled(root, jobs)? { return }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    fail std.sys.io(.TimedOut, "fresh adaptive sample for all held candidates")
+}
+
+priv fn choking_admission(bt: str, daemon: str, dir: str, count: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "queue")
+    let jobs = admission_jobs(bt, root, dir, count)?
+    let port = storage_port()?
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "--adaptive-choking"], std.path.join(dir, "daemon.log"))?
+    defer std.sys.IoChild.abort(move service)
+    let pid = service.pid()
+    for job in jobs { storage_phase(root, job.id, "complete")? }
+    let peers = Vec.new_linear<std.os.Fd>()
+    defer (move peers).drain_with(|move fd| std.sys.Net.close_quiet(move fd))
+    let fill_started = std.sys.Clock.now()
+    let overflow = {
+        let held = stalled_peer_socket(port)?
+        defer std.sys.Net.close_quiet(move held)
+        fill_started = std.sys.Clock.now()
+        choking_hello(held, jobs[0].hash, 0, true)?
+        for i in 1..jobs.len() {
+            let peer = stalled_peer_socket(port)?
+            peers.push_linear(move peer)
+            // The existing greeting helper accepts a single-digit suffix on the baseline.
+            choking_hello(peers.view_linear()[i - 1], jobs[i].hash, i % 10, i % 2 == 0)?
+        }
+        admission_wait_filled(root, jobs, fill_started)?
+        let queued = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        errdefer std.sys.Net.close_quiet(move queued)
+        std.sys.Net.send(queued, admission_greeting(jobs[0].hash))?
+        std.sys.Stdio.write_out("adaptive-admission filled pid=$pid candidates=$count queued=1\n")?
+        choking_quiet(queued)?
+        admission_wait_filled(root, jobs, fill_started)?
+        // Closing this socket opens a slot while every other job still has a candidate.
+        move queued
+    }
+    defer std.sys.Net.close_quiet(move overflow)
+    let hello = admission_greeting(jobs[0].hash)
+    let reply = endgame_read(overflow, 68, std.sys.Clock.now())?
+    if !admission_reply(reply, hello) || !choking_frame(overflow)?.view_of().eq([5, 128]) { fail artery.Invalid {} }
+    std.sys.Net.send(overflow, [0, 0, 0, 1, 2])?
+    if !choking_frame(overflow)?.view_of().eq([1]) { fail artery.Invalid {} }
+    let verified = adaptive_verify_block(overflow, admission_data(0))?
+    let stop = std.sys.Clock.now()
+    if stop - fill_started >= 4500000000 { fail std.sys.io(.TimedOut, "stop with live adaptive candidates") }
+    private_stop(mut service, root)?
+    let stop_ms = (std.sys.Clock.now() - stop) / 1000000
+    choking_closed(overflow)?
+    for i in 0..peers.len() { choking_closed(peers.view_linear()[i])? }
+    for i in 0..jobs.len() {
+        let expected = if i == 0 { verified } else { 0 }
+        if artery.uploaded(root, jobs[i].id)? != expected || artery.adaptive_uploads(root, jobs[i].id)?.is_some() { fail artery.Invalid {} }
+    }
+    std.sys.Stdio.write_out("adaptive-admission clean-shutdown pid=$pid candidates=$count stop_ms=$stop_ms settled_bytes=$verified\n")?
+}
