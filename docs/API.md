@@ -37,6 +37,7 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | GET transfer/speedLimitsMode | [Saved UTC schedule](protocol/webui-speed-mode.md) at the time of the request. Plain text `1` for alternate limits, `0` for normal limits |
 | GET transfer/info | Selected queue limits in `dl_rate_limit` and `up_rate_limit` (including the saved upload ceiling) and fresh public session measurements in `dl_info_data`, `dl_info_speed`, `up_info_data` and `up_info_speed` when available |
 | GET torrents/info | Optional `hashes` separated by pipes, `category`, `tag`, `filter`, `private`, `sort`, `reverse`, signed `offset`, `limit`, `includeFiles` and `includeTrackers` |
+| GET torrents/count | No parameters or body. Returns the number of rows eligible for the unfiltered public torrent listing as decimal plain text. See [WebUI torrent count](adr/0123-webui-count.md) |
 | GET torrents/tags | No parameters. Returns a sorted JSON array of distinct saved tag names on visible torrents |
 | GET torrents/categories | No parameters. Returns an object keyed by the distinct categories assigned to visible torrents. Each entry has its saved `name` and an empty `savePath` |
 | GET torrents/trackers | One hash. Returns [redacted tracker origins](protocol/inspection.md) |
