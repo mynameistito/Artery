@@ -42,6 +42,7 @@ pub fn upload_limit(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.
 }
 
 priv const RATE_SECOND: u64 = 1000000000
+priv const RATE_REFRESH: u64 = 500000000
 // A hash proof reply can be slightly larger than a 16 KiB payload block.
 priv const MAX_PACED_BYTES: u64 = 32768
 
@@ -95,18 +96,44 @@ priv fn wait_rate(delay: u64) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.nanos(std.num.min(100000000, delay)))
 }
 
+priv enum ScheduleReading {
+    Rule(Option<SpeedSchedule>)
+    Malformed
+    Unreadable(std.sys.IoError)
+}
+
+priv struct ScheduleCache {
+    checked: Option<u64> = .None
+    reading: ScheduleReading = .Rule(.None)
+}
+
+priv fn rate_recent(checked: Option<u64>, now: u64) -> bool {
+    checked is .Some(at) && now >= at && now - at < RATE_REFRESH
+}
+
+priv fn refresh_schedule(mut cache: ScheduleCache, root: str, now: u64) -> Option<SpeedSchedule> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if !rate_recent(cache.checked, now) {
+        cache.reading = try { ScheduleReading.Rule(queue_schedule(root)?) } catch {
+            Invalid {} => ScheduleReading.Malformed,
+            std.sys.IoError { kind, path } => ScheduleReading.Unreadable(std.sys.io(kind, path))
+        }
+        cache.checked = .Some(now)
+    }
+    match cache.reading {
+        .Rule(rule) => rule,
+        .Malformed => fail Invalid {},
+        .Unreadable(error) => fail std.sys.io(error.kind, error.path)
+    }
+}
+
 priv struct DownloadRate {
+    root: str = ""
     schedule: Option<SpeedSchedule> = .None
+    cached_schedule: ScheduleCache = ScheduleCache {}
     slots: u64 = 1
     job: u64 = 0
     bucket: Pacer = Pacer {}
     pending: Vec<PacedBlock> = []
-}
-
-priv fn download_pacing(state: Progress) -> bool {
-    if state.limit != 0 || state.bandwidth.job != 0 { return true }
-    if state.bandwidth.schedule is .Some(rule) { return rule.rates.download != 0 }
-    false
 }
 
 priv fn download_rate_at(normal: u64, policy: DownloadRate, time: WeekMinute) -> u64 {
@@ -114,17 +141,35 @@ priv fn download_rate_at(normal: u64, policy: DownloadRate, time: WeekMinute) ->
     cap_rate(active / policy.slots, policy.job)
 }
 
-priv fn pace_download(progress: std.sync.Mutex<Progress>, lane: u64, size: u64) needs { std.sys.Clock } fails { Invalid } {
-    progress.with { mut state => state.bandwidth.pending.push(PacedBlock { lane, size }) }
+priv fn active_download_rate(mut state: Progress, now: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    if !state.bandwidth.root.is_empty() {
+        let rule = refresh_schedule(mut state.bandwidth.cached_schedule, state.bandwidth.root, now)?
+        state.bandwidth.schedule = rule
+    }
+    let time = if state.bandwidth.schedule.is_some() {
+        week_minute(std.time.wall_ns())
+    } else { WeekMinute { day: 0, minute: 0 } }
+    download_rate_at(state.limit, state.bandwidth, time)
+}
+
+priv fn pace_download(progress: std.sync.Mutex<Progress>, lane: u64, size: u64) needs { std.sys.Clock, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let queued = progress.with { mut state =>
+        if state.stopping { fail Invalid {} }
+        let rate = active_download_rate(mut state, std.sys.Clock.now())?
+        if rate == 0 && state.bandwidth.pending.is_empty() {
+            state.bandwidth.bucket = Pacer {}
+            return false
+        }
+        state.bandwidth.pending.push(PacedBlock { lane, size })
+        true
+    }
+    if !queued { return }
     defer { progress.with { mut state => remove_paced_block(mut state.bandwidth.pending, lane) } }
     while true {
         let delay = progress.with { mut state =>
             if state.stopping { fail Invalid {} }
-            let time = if state.bandwidth.schedule.is_some() {
-                week_minute(std.time.wall_ns())
-            } else { WeekMinute { day: 0, minute: 0 } }
-            let rate = download_rate_at(state.limit, state.bandwidth, time)
             let now = std.sys.Clock.now()
+            let rate = active_download_rate(mut state, now)?
             for block in mut state.bandwidth.pending {
                 if !block.ready {
                     let wait = pace_delay(mut state.bandwidth.bucket, now, rate, block.size)
