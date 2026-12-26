@@ -1,6 +1,6 @@
 namespace interop
 
-priv fn dual_routes(socket: std.os.Fd, mut poller: std.sys.Poller, entry: std.sys.SocketAddr, four: std.sys.SocketAddr, six: std.sys.SocketAddr, opposite_only: bool) -> bool needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+priv fn dual_routes(socket: std.os.Fd, mut poller: std.sys.Poller, entry: std.sys.SocketAddr, stores: [std.sys.SocketAddr], ids: [str], opposite_only: bool) -> bool needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
     let packet = std.bytes.Bytes.new()
     packet.push_str("d1:ad2:id20:ArteryFixtureNode0006:target20:ArteryFixtureHash0004:want")
     if !opposite_only {
@@ -31,7 +31,8 @@ priv fn dual_routes(socket: std.os.Fd, mut poller: std.sys.Poller, entry: std.sy
     if !out.view_range(echoed.start, echoed.end).eq(tx) { fail std.sys.io_of(std.os.EINVAL, "dual DHT response transaction") }
     let r = artery.required(out, "r")?
     let body = out.view_range(r.start, r.end)
-    for address in [four, six] {
+    for index in 0..stores.len() {
+        let address = stores[index]
         let key = if address.is_v6() { "nodes6" } else { "nodes" }
         if opposite_only && address.is_v6() == entry.is_v6() {
             if artery.field(body, key)?.is_some() { fail std.sys.io_of(std.os.EINVAL, "dual DHT returned an unrequested field") }
@@ -46,6 +47,7 @@ priv fn dual_routes(socket: std.os.Fd, mut poller: std.sys.Poller, entry: std.sy
         if compact.end - compact.start != width || std.bytes.load_u16_be(body, compact.end - 2) != address.port() {
             fail std.sys.io_of(std.os.EINVAL, "dual DHT compact width or port")
         }
+        if std.enc.hex_str(body[compact.start..compact.start + 20]) != ids[index] { fail artery.Invalid {} }
         let ip = body[compact.start + 20..compact.end - 2]
         let valid = if address.is_v6() {
             std.bytes.load_u64_be(ip, 0) == 0 && std.bytes.load_u64_be(ip, 8) == 1
@@ -55,7 +57,7 @@ priv fn dual_routes(socket: std.os.Fd, mut poller: std.sys.Poller, entry: std.sy
     true
 }
 
-priv fn await_dual_routes(entry: std.sys.SocketAddr, four: std.sys.SocketAddr, six: std.sys.SocketAddr) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv fn await_dual_routes(entry: std.sys.SocketAddr, stores: [std.sys.SocketAddr], ids: [str]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let socket = std.sys.bind_udp(entry.with_port(0))?
     defer std.sys.Net.close_quiet(move socket)
     let poller = std.sys.Poll.open()?
@@ -63,8 +65,8 @@ priv fn await_dual_routes(entry: std.sys.SocketAddr, four: std.sys.SocketAddr, s
     std.sys.Poll.register_fd(mut poller, socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     let start = std.sys.Clock.now()
     while std.sys.Clock.now() - start < 10000000000 {
-        if dual_routes(socket, mut poller, entry, four, six, false)? {
-            if !dual_routes(socket, mut poller, entry, four, six, true)? { fail artery.Invalid {} }
+        if dual_routes(socket, mut poller, entry, stores, ids, false)? {
+            if !dual_routes(socket, mut poller, entry, stores, ids, true)? { fail artery.Invalid {} }
             return
         }
         std.sys.Clock.sleep(std.time.millis(50))
@@ -72,6 +74,61 @@ priv fn await_dual_routes(entry: std.sys.SocketAddr, four: std.sys.SocketAddr, s
     fail std.sys.io(.TimedOut, "dual DHT routes")
 }
 
+priv fn dual_check_values(entry: std.sys.SocketAddr, hash: [u8], expected: Option<u16>) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let socket = std.sys.bind_udp(entry.with_port(0))?
+    defer std.sys.Net.close_quiet(move socket)
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let packet = std.bytes.Bytes.new()
+    packet.push_str("d1:ad2:id20:ArteryFixtureNode0009:info_hash20:")
+    packet.push_bytes(hash)
+    packet.push_str("4:wantl2:n42:n6ee1:p256:")
+    packet.push_bytes(Vec.zeroed_u8(256))
+    packet.push_str("1:q9:get_peers2:roi1e1:t2:gv1:y1:qe")
+    if std.sys.Net.send_to(socket, entry, packet)? != packet.len() { fail artery.Invalid {} }
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(2000000000))? == 0 { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    if std.sys.Net.recv_from(socket, mut reply, 1025)?.addr != entry || reply.len() > packet.len() { fail artery.Invalid {} }
+    artery.validate(reply)?
+    let tx = artery.string_field(reply, "t")?
+    if !reply.view_range(tx.start, tx.end).eq("gv") { fail artery.Invalid {} }
+    let r = artery.required(reply, "r")?
+    let body = reply.view_range(r.start, r.end)
+    let token = artery.string_field(body, "token")?
+    if token.end - token.start != 16 { fail artery.Invalid {} }
+    let found = false
+    if artery.field(body, "values")? is .Some(values) {
+        if body[values.start] != 108 { fail artery.Invalid {} }
+        let pos = values.start + 1
+        let width = if entry.is_v6() { 18u64 } else { 6u64 }
+        while pos < values.end - 1 {
+            let value = artery.blob(body, mut pos)?
+            if value.end - value.start != width { fail artery.Invalid {} }
+            if expected is .Some(port) {
+                if std.bytes.load_u16_be(body, value.end - 2) == port { found = true }
+            } else { fail artery.Invalid {} }
+        }
+    }
+    if found != expected.is_some() { fail artery.Invalid {} }
+}
+
+priv fn dual_refuses(bt: str, move args: Vec<str>, expected: u8) needs { std.sys.Process } fails { artery.Invalid, std.sys.IoError } {
+    let command = std.sys.command(bt)
+    command.args = move args
+    std.sys.timeout(mut command, 3000000000)
+    let result = std.sys.Process.run_status(command)?
+    if !(result.status is .Code { code } && code == expected) { fail artery.Invalid {} }
+}
+
+priv fn dual_backlog(busy: std.sys.SocketAddr, other: std.sys.SocketAddr, identity: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let socket = std.sys.bind_udp(busy.with_port(0))?
+    defer std.sys.Net.close_quiet(move socket)
+    let packet = Vec.zeroed_u8(1000)
+    for _ in 0..96u64 { let _ = std.sys.Net.send_to(socket, busy, packet)? }
+    if artery.probe_dht(other)? != identity { fail artery.Invalid {} }
+}
 priv fn dht_dual_fixture(bt: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     std.sys.Fs.create_dir_mode(dir, 448)?
     let store4 = route_endpoint(false)?
@@ -80,13 +137,16 @@ priv fn dht_dual_fixture(bt: str, dir: str) needs { std.sys.Host } fails { arter
     defer std.sys.IoChild.abort(move storage4)
     let storage6 = storage_child(bt, ["dht-node", std.path.join(dir, "store6.snapshot"), store6.text()], std.path.join(dir, "store6.log"))?
     defer std.sys.IoChild.abort(move storage6)
-    let _ = route_identity(store4)?
-    let _ = route_identity(store6)?
+    let store_ids = [route_identity(store4)?, route_identity(store6)?]
+    let stores = [store4, store6]
     let entry4 = route_endpoint(false)?
     let entry6 = route_endpoint(true)?
-    let state4 = std.path.join(dir, "entry4.snapshot")
-    let state6 = std.path.join(dir, "entry6.snapshot")
-    let args: Vec<str> = ["dht-node-dual", state4.clone(), entry4.text(), state6.clone(), entry6.text()]
+    let state4 = std.path.join(dir, "ipv4.snapshot")
+    let state6 = std.path.join(dir, "ipv6.snapshot")
+    let args: Vec<str> = ["dht-node-dual", dir.clone(), entry4.text(), entry6.text()]
+    dual_refuses(bt, ["dht-node-dual", dir.clone(), entry6.text(), entry4.text()], 3)?
+    dual_refuses(bt, ["dht-node-dual", dir.clone(), entry4.text(), entry6.text(), store6.text(), "-"], 3)?
+    dual_refuses(bt, ["--interface", "1", "127.0.0.1", "dht-node-dual", dir.clone(), entry4.text(), entry6.text()], 2)?
     let ids = {
         let initial = args.clone()
         initial.push(store4.text())
@@ -94,17 +154,30 @@ priv fn dht_dual_fixture(bt: str, dir: str) needs { std.sys.Host } fails { arter
         let child = storage_child(bt, move initial, std.path.join(dir, "entry.log"))?
         defer std.sys.IoChild.abort(move child)
         let identities = [route_identity(entry4)?, route_identity(entry6)?]
-        await_dual_routes(entry4, store4, store6)?
-        await_dual_routes(entry6, store4, store6)?
+        await_dual_routes(entry4, stores, store_ids)?
+        await_dual_routes(entry6, stores, store_ids)?
+        dual_check_values(entry4, Vec.zeroed_u8(20), .None)?
+        dual_check_values(entry6, Vec.zeroed_u8(20), .None)?
+        dual_backlog(entry4, entry6, identities[1])?
+        dual_backlog(entry6, entry4, identities[0])?
         await_contacts(state4, 31)?
         await_contacts(state6, 43)?
         identities
     }
+    // The old two-path form could name the IPv4 lock as the IPv6 snapshot.
+    let saved4 = std.sys.Fs.read(state4)?
+    let saved6 = std.sys.Fs.read(state6)?
+    let lock4 = "$state4.lock"
+    std.sys.Fs.write(lock4, saved6)?
+    let alias = std.path.join(dir, "IPV4.SNAPSHOT.LOCK")
+    dual_refuses(bt, ["dht-node-dual", state4.clone(), entry4.text(), alias, entry6.text()], 2)?
+    if !std.sys.Fs.read(state4)?.view_of().eq(saved4) || !std.sys.Fs.read(lock4)?.view_of().eq(saved6)
+        || !std.sys.Fs.read(state6)?.view_of().eq(saved6) { fail artery.Invalid {} }
     let child = storage_child(bt, move args, std.path.join(dir, "restart.log"))?
     defer std.sys.IoChild.abort(move child)
     if route_identity(entry4)? != ids[0] || route_identity(entry6)? != ids[1] { fail artery.Invalid {} }
-    await_dual_routes(entry4, store4, store6)?
-    await_dual_routes(entry6, store4, store6)?
+    await_dual_routes(entry4, stores, store_ids)?
+    await_dual_routes(entry6, stores, store_ids)?
     let source = std.path.join(dir, "source.bin")
     let meta = std.path.join(dir, "source.torrent")
     let original: Vec<u8> = []
@@ -112,6 +185,7 @@ priv fn dht_dual_fixture(bt: str, dir: str) needs { std.sys.Host } fails { arter
     std.sys.Fs.write(source, original)?
     let _ = storage_command(bt, ["create", source.clone(), meta.clone()])?
     let torrent = artery.load(meta)?
+    let published4: Option<u16> = .None
     for ipv6 in [false, true] {
         let store = if ipv6 { store6 } else { store4 }
         let entry = if ipv6 { entry6 } else { entry4 }
@@ -121,8 +195,11 @@ priv fn dht_dual_fixture(bt: str, dir: str) needs { std.sys.Host } fails { arter
         let seed = storage_child(bt, ["dht-seed", meta.clone(), source.clone(), peer.text(), store.text()], std.path.join(dir, "seed$suffix.log"))?
         defer std.sys.IoChild.abort(move seed)
         await_dht_seed(torrent, store, peer)?
-        if dht_seed_visible(torrent, opposite, peer) { fail artery.Invalid {} }
         fetch_published_seed(bt, meta, source, std.path.join(dir, "copy$suffix.bin"), entry)?
+        let _ = storage_command(bt, ["dht-announce", meta.clone(), peer.text(), entry.text()])?
+        dual_check_values(entry, torrent.hash, .Some(peer.port()))?
+        dual_check_values(opposite, torrent.hash, if ipv6 { published4 } else { .None })?
+        if !ipv6 { published4 = .Some(peer.port()) }
     }
     std.sys.Stdio.write_out("Dual DHT restored both routes and verified both loopback transfers\n")?
 }

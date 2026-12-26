@@ -247,8 +247,14 @@ pub fn serve_dht(fd: std.os.Fd, bind: std.sys.SocketAddr, path: str, bootstrap: 
 
 pub struct DhtEndpoint {
     pub bind: std.sys.SocketAddr
-    pub path: str
     pub bootstrap: Option<std.sys.SocketAddr> = .None
+}
+
+priv fn dht_readable(events: [std.sys.PollEvent], token: u64) -> bool {
+    for event in events {
+        if event.token.raw == token && event.readable { return true }
+    }
+    false
 }
 
 priv fn dht_dual_receive(fd: std.os.Fd, mut local: DhtService, other: DhtRouting, mut data: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
@@ -262,37 +268,38 @@ priv fn dht_dual_receive(fd: std.os.Fd, mut local: DhtService, other: DhtRouting
     dht_reply(fd, mut local.node, query, data.len(), now, opposite, true)
 }
 
-pub fn serve_dht_dual(v4: DhtEndpoint, v6: DhtEndpoint) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    if v4.bind.is_v6() || !v6.bind.is_v6() || v4.path == v6.path
-        || v4.path == "${v6.path}.lock" || v6.path == "${v4.path}.lock" { fail Invalid {} }
+pub fn serve_dht_dual(directory: str, v4: DhtEndpoint, v6: DhtEndpoint) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if v4.bind.is_v6() || !v6.bind.is_v6() { fail Invalid {} }
     dht_validate_bind(v4.bind, v4.bootstrap)?
     dht_validate_bind(v6.bind, v6.bootstrap)?
+    let path4 = std.path.join(directory, "ipv4.snapshot")
+    let path6 = std.path.join(directory, "ipv6.snapshot")
     let socket4 = std.sys.bind_udp(v4.bind)?
     defer std.sys.Net.close_quiet(move socket4)
     let socket6 = std.sys.bind_udp(v6.bind)?
     defer std.sys.Net.close_quiet(move socket6)
-    let lock4 = dht_lock(v4.path)?
+    std.sys.Net.set_nonblocking(socket4, true)?
+    std.sys.Net.set_nonblocking(socket6, true)?
+    let lock4 = dht_lock(path4)?
     defer std.sys.close_quiet(move lock4)
-    let lock6 = dht_lock(v6.path)?
+    let lock6 = dht_lock(path6)?
     defer std.sys.close_quiet(move lock6)
-    let four = dht_start(v4.bind, v4.path, v4.bootstrap)?
-    let six = dht_start(v6.bind, v6.path, v6.bootstrap)?
+    let four = dht_start(v4.bind, path4, v4.bootstrap)?
+    let six = dht_start(v6.bind, path6, v6.bootstrap)?
     let poller = dht_poll(socket4)?
     defer { let _ = try std.sys.Poll.close(mut poller) }
     std.sys.Poll.register_fd(mut poller, socket6.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
     let data = std.bytes.Bytes.new()
     while true {
-        dht_tick(socket4, mut four, v4.path, v4.bootstrap)?
-        dht_tick(socket6, mut six, v6.path, v6.bootstrap)?
+        dht_tick(socket4, mut four, path4, v4.bootstrap)?
+        dht_tick(socket6, mut six, path6, v6.bootstrap)?
         if std.sys.Poll.wait(mut poller, mut events, .Some(DHT_TICK))? == 0 { continue }
-        // A UDP receive can block on a socket without a readiness event.
-        for event in events {
-            if event.token.raw == 1 {
-                dht_dual_receive(socket4, mut four, six.node.routing, mut data)?
-            } else if event.token.raw == 2 {
-                dht_dual_receive(socket6, mut six, four.node.routing, mut data)?
-            }
-        }
+        let ready4 = dht_readable(events, 1)
+        let ready6 = dht_readable(events, 2)
+        if ready4 { let _ = try dht_dual_receive(socket4, mut four, six.node.routing, mut data) }
+        if ready6 { let _ = try dht_dual_receive(socket6, mut six, four.node.routing, mut data) }
+        // Back off if the poller reported only socket errors or hangups.
+        if !ready4 && !ready6 { std.sys.Clock.sleep(std.time.millis(10)) }
     }
 }

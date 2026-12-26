@@ -15,10 +15,10 @@ The atomically replaced snapshot holds the node identity, bind endpoint and up t
 ## Serve both loopback families
 
 ```text
-bt dht-node-dual ipv4.snapshot 51491 ipv6.snapshot [::1]:51491 51490 [::1]:51490
+bt dht-node-dual private-state 51491 [::1]:51491 51490 [::1]:51490
 ```
 
-Use a distinct snapshot path for each family. The command accepts one IPv4 loopback bind and one IPv6 loopback bind. The port numbers may be equal. Omit both bootstrap operands to use the snapshots alone, or use `-` for either unused bootstrap. A bootstrap must use its bind's family and a different endpoint.
+Create a private state directory first. The service uses fixed `ipv4.snapshot` and `ipv6.snapshot` leaves and a lock for each. The command accepts one IPv4 loopback bind and one IPv6 loopback bind. The port numbers may be equal. Omit both bootstrap operands to use the snapshots alone, or use `-` for either unused bootstrap. A bootstrap must use its bind's family and a different endpoint. Bootstrap sends same-family requests and does not learn the other family's routes. The command rejects the single-address `--interface` prefix.
 
 The dual listener maintains independent routing tables, node IDs, snapshot locks, token keys and peer announcements. Either socket can return verified contacts from both tables when requested. Under a tight byte budget it alternates between the closest contacts from each requested family, starting with the receiving family. With no `want`, a dual listener returns contacts for the receiving family, including when a `get_peers` reply has peer values. Bootstrap, probes and refresh remain in their own family. Stopping the process releases both binds and snapshot locks.
 
