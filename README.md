@@ -94,7 +94,7 @@ Run `bt queue jobs upload-limit 131072` to cap all queue uploads at 128 KiB/s, i
 
 Run `bt queue jobs speed-mode` to see which profile is active. With a [schedule](docs/protocol/bandwidth.md) saved, use `bt queue jobs speed-mode alternate` to switch now. Choose `normal` to switch back, or `toggle` to change modes in one operation. The next scheduled transition restores automatic selection.
 
-Configure [storage limits](docs/protocol/storage.md), [budget and completion export](docs/protocol/completion.md) before starting the daemon.
+Configure [storage limits](docs/protocol/storage.md), [budget and completion export](docs/protocol/completion.md) before starting the daemon. On Linux you can [move a completed public file](docs/protocol/storage.md#move-a-completed-payload-on-linux) on the same local filesystem while the queue is stopped and continue seeding after restart.
 
 ## File trees and priorities
 

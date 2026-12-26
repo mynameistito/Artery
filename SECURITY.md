@@ -31,6 +31,8 @@ This plain HTTP listener authenticates clients but cannot identify the server to
 
 ## Trust decisions
 
+- [Offline payload moves](docs/protocol/storage.md#move-a-completed-payload-on-linux) grant the queue continued read access to an operator-selected absolute path. Keep its parent private and the mount stable and local. Treat the job journal as sensitive because it records the destination. Back up the queue and moved files together. Removing a job leaves its file in place.
+
 - Watch only operator-controlled directories. Scans cap all directory entries at 1,024 for watch and 10,000 for migration. An arriving torrent authorizes a download from the configured peers. Two stable observations filter partial writes but cannot prevent a hostile directory owner from replacing files. Imports refuse private torrents, open metadata without following final symlinks and ignore backup paths, peer lists, credentials and completion bits. Use separate local directories for the input and queue. Keep backup files private because they include identifiers, tags and categories.
 
 - `add-local` authorizes repeated multicast reception for a public job. A matching unauthenticated announcement can induce a TCP connection to the sender’s advertised port and expose the hash. Only trust interfaces where that is acceptable. The IP filter and source-prefix checks apply. A pinned `--interface` refuses multicast. This mode does not announce the job.

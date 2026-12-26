@@ -24,6 +24,40 @@ To exercise the Linux regression tests, use a symlink-free absolute temporary di
 
 The queue reports `storage-limit`, `storage-full` or `storage-unsupported` when it stops for one of these conditions. After changing the policy or freeing space, issue `bt queue ROOT resume ID`. The storage policy and fast-resume key are local to the queue. Keep a separate copy of any configuration you need when rebuilding a queue.
 
+## Move a completed payload on Linux
+
+Stop the queue. Choose a completed public job whose one file occupies the
+entire image. Create a private destination directory on the same local
+filesystem, outside both the queue and its configured completion root.
+Use a new absolute filename and the full job ID.
+
+```text
+bt queue ROOT move-payload ID /srv/finished/example.bin
+```
+
+Artery verifies the entire file and moves it without replacing another
+entry. The job keeps its ID, revision and settings. Restart the queue to
+seed the new file. A later `recheck` reads the moved file without
+allocating, redownloading or writing to it. A changed file or parent
+directory blocks access. The queue continues to count the file's logical
+length against `storage-budget` after removal.
+
+If interrupted, stop the queue and repeat the exact command. It verifies
+the file identity and bytes on either side of the rename. While the
+original still occupies the queue, `bt queue ROOT cancel-move ID` can
+clear the preparation. After the rename only the original target can
+finish the move. Preserve both paths and the job's `payload-location.json`
+and `payload-moved` records if recovery fails. A different target,
+a second move, a missing file or two competing entries require operator
+attention. Never substitute a file or edit the records to force recovery.
+
+Use an operator-controlled local ext-family, XFS, Btrfs or tmpfs mount
+with no-replace rename and directory sync support. Keep a separate backup.
+A tmpfs file disappears with the mount. See
+[the relocation decision](../adr/0143-offline-payload-relocation.md)
+for the identity checks and platform limits. For multi-file torrents or
+another volume, use [completion export](completion.md).
+
 ## Adoption recovery
 
 Run `bt queue ROOT adopt ID SOURCE` with the queue stopped and the job paused. On Linux filesystems that support the required flushes, adoption flushes the staged image, durably publishes the revision marker, and flushes the job directory after renaming the payload. It publishes durable status before removing the marker.

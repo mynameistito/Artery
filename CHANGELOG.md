@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A completed public single-file job can [move to a new path](docs/protocol/storage.md#move-a-completed-payload-on-linux) on the same local Linux filesystem. Restarted daemons can recheck and seed the moved file. The queue retains its storage charge after removal.
+- UDP tracker clients now recheck the retry interval after an early wake and handle readiness notifications without a datagram.
+
 - Opt-in public peer exchange can try up to 32 endpoints across eight TCP connections. Exhausted peers can free a slot for a referral.
 - The desktop Pieces tab shows verification and observed availability with keyboard paging. Stale observations expire.
 - The private daemon kept its live tracker registration while downloading from one qBittorrent process and seeding a complete copy to another. The fixture verifies the receiver, shutdown announce and durable upload count.
