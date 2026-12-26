@@ -5,6 +5,7 @@ priv struct Retry {
     revision: u64
     attempt: u64
     due: u64
+    waiting_for_schedule: bool = false
 }
 
 priv struct Scheduler {
@@ -86,6 +87,16 @@ priv fn failed_attempt(mut schedule: Scheduler, job: Job, now: u64) -> str {
     "retrying"
 }
 
+priv fn hold_for_schedule(mut s: Scheduler, job: Job, now: u64) {
+    let attempt: u64 = 0
+    if s.retries.get_cloned(job.id) is .Some(previous) && previous.revision == job.revision {
+        attempt = previous.attempt
+    }
+    let due = if now > std.u64.MAX - RATE_REFRESH { std.u64.MAX } else { now + RATE_REFRESH }
+    s.retries.insert(job.id.clone(), Retry { revision: job.revision, attempt, due, waiting_for_schedule: true })
+    s.dispatch.next_retry = std.num.min(s.dispatch.next_retry, due)
+}
+
 priv fn process_job(root: str, id: str, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, received: std.sync.Atomic<u64> = std.sync.Atomic.new(std.u64.MAX)) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
     let path = folder(root, id)?
     // Another worker may have finished since the directory snapshot.
@@ -108,13 +119,26 @@ priv fn process_job(root: str, id: str, schedule: std.sync.Mutex<Scheduler>, fil
         if completion_pending(root, record, job, completion) { finish_completion(root, path, job, completion, schedule) }
         return
     }
-    let slots = schedule.with { mut s => s.slots }
+    let (slots, waiting) = schedule.with { mut s =>
+        let waiting = s.retries.get_cloned(id) is .Some(retry) && retry.revision == job.revision && retry.waiting_for_schedule
+        (s.slots, waiting)
+    }
+    // A repeated policy failure must not trigger another image scan or peer attempt.
+    if waiting && schedule_blocked(read_schedule(root, now)) {
+        schedule.with { mut s => hold_for_schedule(mut s, job, now) }
+        return
+    }
+    let blocked = false
     run_job(root, path, job, mut record, slots, schedule, filter, received) catch {
+        ScheduleBlocked {} => { blocked = true; record.phase = "retrying" }
         Invalid {} => record.phase = "error"
         std.sys.IoError { .. } => record.phase = "error"
     }
     if record.phase != "discovering" { schedule.with { mut s => forget_local(mut s.local_peers, id) } }
-    if record.phase == "unavailable" {
+    if blocked {
+        let finished = std.sys.Clock.now()
+        schedule.with { mut s => hold_for_schedule(mut s, job, finished) }
+    } else if record.phase == "unavailable" {
         let finished = std.sys.Clock.now()
         record.phase = schedule.with { mut s => failed_attempt(mut s, job, finished) }
     } else {
