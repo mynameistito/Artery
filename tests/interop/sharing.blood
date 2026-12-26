@@ -17,6 +17,21 @@ priv fn share_get(bt: str, meta: str, dir: str, port: u16, name: str) -> std.sys
     storage_child(bt, ["get", meta.clone(), std.path.join(dir, name), "$port"], std.path.join(dir, "$name.log"))?
 }
 
+priv fn sharing_failure(reason: str) -> artery.Invalid needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("queue-sharing: $reason")
+    artery.Invalid {}
+}
+
+priv fn active_tcp_senders(peers: Vec<artery.UploadPeer>, size: u64) -> u64 fails { artery.Invalid } {
+    if peers.len() > 3 { fail artery.Invalid {} }
+    let active: u64 = 0
+    for peer in peers {
+        if peer.ip != .Some("127.0.0.1") || peer.transport != "tcp" || peer.sent > size { fail artery.Invalid {} }
+        if peer.sent > 0 && peer.bytes_per_second > 0 { active += 1 }
+    }
+    active
+}
+
 priv fn share_group_fixture(bt: str, meta: str, dir: str, port: u16, expected: [u8]) needs { std.sys.Host } fails { std.sys.IoError, artery.Invalid } {
     let stalled = stalled_peer_socket(port)?
     defer std.sys.Net.close_quiet(move stalled)
@@ -32,24 +47,20 @@ priv fn share_group_fixture(bt: str, meta: str, dir: str, port: u16, expected: [
     defer std.sys.IoChild.abort(move three)
     let root = std.path.join(dir, "queue")
     let observed: u64 = 0
-    for _ in 0..40u64 {
+    for _ in 0..100u64 {
         let peers = artery.upload_peers(root, artery.identifier(t))?
-        if peers.len() > 3 { fail artery.Invalid {} }
-        for peer in peers {
-            if peer.ip != .Some("127.0.0.1") || peer.sent > expected.len() { fail artery.Invalid {} }
-            if peer.sent > 0 && peer.bytes_per_second > 0 { observed = std.num.max(observed, peers.len()) }
-        }
+        observed = std.num.max(observed, active_tcp_senders(peers, expected.len())?)
         if observed == 3 { break }
         std.sys.Clock.sleep(std.time.millis(40))
     }
-    if observed == 0 { fail artery.Invalid {} }
+    if observed != 3 { fail sharing_failure("At most $observed active TCP senders in a single sample, expected 3") }
     std.sys.Stdio.write_out("Observed payload and rate for $observed simultaneous upload connections.\n")?
     if !(one.wait_within(9000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     if !(two.wait_within(9000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     if !(three.wait_within(9000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     let elapsed = (std.sys.Clock.now() - start) / 1000000
     // The silent connection has a ten-second handshake deadline.
-    if elapsed < 1900 || elapsed >= 9500 { fail artery.Invalid {} }
+    if elapsed < 1900 || elapsed >= 9500 { fail sharing_failure("TCP transfers outside the expected timing window at ${elapsed}ms") }
     for name in ["one", "two", "three"] {
         let image = std.sys.Fs.read(std.path.join(dir, name))?
         if !image.view_of().eq(expected) { fail artery.Invalid {} }
@@ -83,13 +94,14 @@ priv fn share_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fai
             std.sys.Net.close_quiet(move socket)
             let blocked = share_get(bt, meta, dir, port, "blocked")?
             defer std.sys.IoChild.abort(move blocked)
-            if !(blocked.wait_within(5000000000)? is .Some(.Code { code: 3 })) { fail artery.Invalid {} }
-            if std.sys.Fs.lstat(std.path.join(dir, "blocked"))?.len != 0 { fail artery.Invalid {} }
+            if !(blocked.wait_within(5000000000)? is .Some(.Code { code: 3 })) { fail sharing_failure("Expected a ratio refusal after restart") }
+            if std.sys.Fs.lstat(std.path.join(dir, "blocked"))?.len != 0 { fail sharing_failure("Ratio refusal wrote payload") }
         }
         std.sys.write_text(std.path.join(root, "stop"), "")?
-        if !(service.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
-        if artery.uploaded(root, id)? != data.len() * 3 { fail artery.Invalid {} }
-        if artery.queue_uploads(root)?.is_some() || !artery.upload_peers(root, id)?.is_empty() { fail artery.Invalid {} }
+        if !(service.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail sharing_failure("Daemon shutdown failed on pass $pass") }
+        let sent = artery.uploaded(root, id)?
+        if sent != data.len() * 3 { fail sharing_failure("Saved $sent bytes on pass $pass, expected ${data.len() * 3}") }
+        if artery.queue_uploads(root)?.is_some() || !artery.upload_peers(root, id)?.is_empty() { fail sharing_failure("Upload samples survived shutdown on pass $pass") }
     }
     let port = {
         let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), std.sys.ListenOptions { backlog: 1 })?
@@ -106,12 +118,12 @@ priv fn share_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fai
         }
         std.sys.Clock.sleep(std.time.millis(10))
     } else { false }
-    if !connected { fail artery.Invalid {} }
+    if !connected { fail sharing_failure("IPv6 listener unavailable") }
     let copy = std.path.join(dir, "ipv6.bin")
     let _ = storage_command(bt, ["get", meta.clone(), copy.clone(), bind.clone()])?
-    if !data.view_of().eq(std.sys.Fs.read(copy)?) { fail artery.Invalid {} }
+    if !data.view_of().eq(std.sys.Fs.read(copy)?) { fail sharing_failure("IPv6 payload mismatch") }
     private_stop(mut service, root)?
-    if artery.uploaded(root, id)? != data.len() * 4 { fail artery.Invalid {} }
+    if artery.uploaded(root, id)? != data.len() * 4 { fail sharing_failure("IPv6 transfer did not settle at the expected ratio") }
     std.sys.Stdio.write_out("Verified ratio after restart and a full IPv6 transfer on an explicit daemon listener.\n")?
     utp_sharing_fixture(bt, daemon, dir, source, meta, data)?
 }
