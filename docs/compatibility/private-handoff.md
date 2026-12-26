@@ -17,8 +17,8 @@ both a clean exit and the appropriate stopped announce. A zero-left update
 can precede the explicit receiver completed event. The test requires that event
 along with both byte comparisons and both metainfo rechecks. A passing run
 emits a `private,daemon-handoff,transmission,v1` row with the same fields.
-See [ADR 0075](../adr/0075-private-transmission-handoff.md). The live
-Transmission trial awaits independent Linux verification.
+See [ADR 0075](../adr/0075-private-transmission-handoff.md).
+On 26 December 2026 the [isolated Debian 13 guest](ssh-gift.md) ran this case at `de41d96`. Both Transmission 4.1.1 processes exited successfully after SIGINT, in 15,243 and 15,345 ms. Both copies matched the 1,680,021-byte source and passed recheck. The tracker and the daemon's durable counter each recorded 1,680,021 bytes uploaded. The receiver SHA-256 was `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`. The separate download, cold upload and standalone upload cases also passed.
 
 On 26 December 2026 the [isolated Debian 13 guest](ssh-gift.md) ran all three trials with qBittorrent-nox 5.1.4 and libtorrent 2.0.12. Each trial compared and rechecked two 1,680,021-byte files. The SHA-256 of every receiver copy was `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`.
 
@@ -28,8 +28,8 @@ On 26 December 2026 the [isolated Debian 13 guest](ssh-gift.md) ran all three tr
 | v2 | 1,835,008 | 1,687,552 | 0 |
 | Hybrid | 1,680,021 | 1,680,021 | 5 |
 
-The original v2 run rejected the receiver's first announce. The pinned libtorrent [aligns v2 files to piece boundaries](https://github.com/arvidn/libtorrent/blob/f842b09db3a9720120d9bb7f3c053cdc3bf31939/src/file_storage.cpp#L945-L972) and [computes bytes left from the total span](https://github.com/arvidn/libtorrent/blob/f842b09db3a9720120d9bb7f3c053cdc3bf31939/src/torrent.cpp#L4639-L4661). The tracker now permits only the original length or, for metainfo with a v2 tree, the exact piece-aligned length on that first receiver announce. Wire upload totals can include padding. File comparisons always use the original size.
+The original v2 run rejected the receiver's first announce. The pinned libtorrent [aligns v2 files to piece boundaries](https://github.com/arvidn/libtorrent/blob/f842b09db3a9720120d9bb7f3c053cdc3bf31939/src/file_storage.cpp#L945-L972) and [computes bytes left from the total span](https://github.com/arvidn/libtorrent/blob/f842b09db3a9720120d9bb7f3c053cdc3bf31939/src/torrent.cpp#L4639-L4661). The tracker now permits only the original length or, for metainfo with a v2 tree, the exact piece-aligned length on that first receiver announce. On a subsequent run at `de41d96`, the v2 receiver announced 1,687,552 downloaded bytes at completion. This is the exact end of its final 16 KiB block. The tracker previously rejected that value. The test now accepts this specific alignment for the designated external receiver of a single-file v2-only torrent and checks the settled upload covers the completion count. File comparisons always use the original size.
 
 On Ubuntu 26.04.1 x86-64 under WSL2, Blood 0.0.22 and qBittorrent-nox 5.1.4 verified both 1,680,021-byte copies. The tracker and queue each recorded 1,680,021 uploaded bytes. The recipient SHA-256 was `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`.
 
-For v2-only torrents the daemon uses the first 20 bytes of the SHA-256 info hash. The hybrid trial requires the original v1 registration throughout. The tracker counts hybrid secondary announces from qBittorrent but returns neither peers nor primary swarm counts on that key. A daemon announce using the other key fails the trial. See [ADR 0062](../adr/0062-private-handoff-interop.md) and [ADR 0071](../adr/0071-private-handoff-formats.md).
+For v2-only torrents the daemon uses the first 20 bytes of the SHA-256 info hash. The hybrid trial requires the original v1 registration throughout. The pinned trial now requires a secondary announce from the active qBittorrent receiver. Publisher announcements alone cannot satisfy this check. The tracker returns neither peers nor primary swarm counts on that key. A daemon announce using the other key fails the trial. See [ADR 0062](../adr/0062-private-handoff-interop.md) and [ADR 0071](../adr/0071-private-handoff-formats.md).
