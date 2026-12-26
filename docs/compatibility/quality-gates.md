@@ -19,6 +19,8 @@ When approving a change, review the diff first. Confirm that package sources, co
 
 The Artery manifest permits `SetFileInformationByHandle` for the [Windows queue reservation boundary](../adr/0056-windows-queue-reservation.md). It uses allocation and EOF information classes on an existing writable payload handle.
 
+The [package matrix](../../.github/workflows/package.yml) pins the full Blood version line on each platform. Keep each banner quoted. YAML treats a space followed by `#` as a comment and would drop the standard store revision from an unquoted line. The package job checks the archive checksum, `sysroot.k2` and the exact compiler and store banner before building.
+
 ```sh
 git show :packages/artery/package.blood | sha256sum
 ```
