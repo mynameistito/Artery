@@ -2,6 +2,8 @@
 
 The admin operation `adaptive_uploads` takes a public job `id` and returns one aggregate object or JSON `null`. The counts are sampled every 500 ms while candidates exist.
 
+Run `bt adaptive-uploads ID --queue ABSOLUTE_PATH` for a terminal summary. Add `--json` for the aggregate object or `null`. The legacy form `bt queue ROOT adaptive-uploads ID` always prints JSON.
+
 | Field | Meaning |
 | --- | --- |
 | `active` | Candidates with a completed seed handshake and initial availability write |
