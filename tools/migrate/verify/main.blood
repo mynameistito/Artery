@@ -46,21 +46,47 @@ priv fn launch(cmd: std.sys.Command, capture: bool = false) -> std.sys.IoChild n
         stderr: .Null, own_group: true, reset_sigpipe: true })?
 }
 
-priv fn webui(move request: http.ClientRequest) -> str needs { std.sys.Host } fails { Failed } {
+priv fn webui_error(context: str, error: http.ClientError) -> Failed {
+    let reason = match error {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } => "connect failure",
+            .Timeout { phase } => "timeout ($phase)",
+            .Transport { .. } => "transport failure",
+            .BodyRead { .. } => "body read failure",
+            .Dns { .. } => "DNS failure",
+            .Tls { .. } => "TLS failure",
+            .Cancelled => "cancelled",
+            _ => "request rejected"
+        },
+        .Response { status, kind, .. } => {
+            let category = match kind {
+                .Status => "unexpected status",
+                .BodyTooLarge { .. } => "response too large",
+                .Decode { .. } => "response decode failure",
+                .Malformed { .. } => "malformed response"
+            }
+            "$category (HTTP $status)"
+        }
+    }
+    Failed { message: "$context: $reason" }
+}
+
+priv fn webui(context: str, move request: http.ClientRequest) -> str needs { std.sys.Host } fails { Failed } {
     let bounded = request.with_timeout(http.ClientTimeout { total_ms: 2000 }).with_max_response_bytes(262144)
-    let referer = bounded.with_header("Referer", "$WEB/") catch { _ => fail Failed { message: "Invalid fixture origin" } }
-    let identity = referer.with_header("Accept-Encoding", "identity") catch { _ => fail Failed { message: "Invalid encoding" } }
+    let referer = bounded.with_header("Referer", "$WEB/") catch { _ => fail Failed { message: "$context: invalid fixture origin" } }
+    let identity = referer.with_header("Accept-Encoding", "identity") catch { _ => fail Failed { message: "$context: invalid encoding" } }
     provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        let response = http.Client.execute(identity) catch { _ => fail Failed { message: "WebUI connection failed" } }
-        require(response.status == 200, "Unexpected WebUI status ${response.status}")?
-        response.text() catch { _ => fail Failed { message: "Malformed WebUI response" } }
+        let response = http.Client.execute(identity) catch { error => fail webui_error(context, error) }
+        require(response.status == 200, "$context: unexpected HTTP status ${response.status}")?
+        response.text() catch { _ => fail Failed { message: "$context: malformed response text" } }
     }
 }
 
-priv fn post(action: str, content_type: str, move body: std.bytes.Bytes) -> str needs { std.sys.Host } fails { Failed } {
+priv fn post(scope: str, action: str, content_type: str, move body: std.bytes.Bytes) -> str needs { std.sys.Host } fails { Failed } {
+    let context = "$scope WebUI POST $action"
     let request = http.ClientRequest.post("$WEB/api/v2/$action").with_bytes_body(std.bytes.Bytes.into_vec(move body))
-    let typed = request.with_header("Content-Type", content_type) catch { _ => fail Failed { message: "Invalid content type" } }
-    webui(move typed)?
+    let typed = request.with_header("Content-Type", content_type) catch { _ => fail Failed { message: "$context: invalid content type" } }
+    webui(context, move typed)?
 }
 
 priv fn form_body(fields: Vec<(str, str)>) -> str {
@@ -74,14 +100,14 @@ priv fn form_body(fields: Vec<(str, str)>) -> str {
     body
 }
 
-priv fn submit(action: str, fields: Vec<(str, str)>) needs { std.sys.Host } fails { Failed } {
+priv fn submit(scope: str, action: str, fields: Vec<(str, str)>) needs { std.sys.Host } fails { Failed } {
     let body = std.bytes.Bytes.new()
     body.push_str(form_body(fields))
-    let _ = post(action, "application/x-www-form-urlencoded", move body)?
+    let _ = post(scope, action, "application/x-www-form-urlencoded", move body)?
 }
 
-priv fn fetch(action: str) -> str needs { std.sys.Host } fails { Failed } {
-    webui(http.ClientRequest.get("$WEB/api/v2/$action"))?
+priv fn fetch(scope: str, action: str, query: str = "") -> str needs { std.sys.Host } fails { Failed } {
+    webui("$scope WebUI GET $action", http.ClientRequest.get("$WEB/api/v2/$action$query"))?
 }
 
 test "WebUI request fields are encoded exactly once" {
@@ -89,14 +115,16 @@ test "WebUI request fields are encoded exactly once" {
     assert form_body([("tags", "x&y=+%"), ("category", "a b/α")]) == "tags=x%26y%3D%2B%25&category=a%20b%2F%CE%B1"
 }
 
-priv fn wait_api() -> str needs { std.sys.Host } fails { Failed } {
+priv fn wait_api(storage: str) -> str needs { std.sys.Host } fails { Failed } {
     let start = std.perf.now_ns()
+    let last = "$storage startup WebUI GET app/version"
     while std.perf.now_ns() - start < 15_000_000_000 {
-        let result: Option<str> = try fetch("app/version")
-        if result is .Some(version) { return version }
+        try { return fetch("$storage startup", "app/version")? } catch {
+            Failed { message } => { last = message }
+        }
         std.time.sleep(std.time.millis(100))
     }
-    fail Failed { message: "qBittorrent WebUI did not start" }
+    fail Failed { message: "$last (startup deadline expired)" }
 }
 
 priv struct Fixture {
@@ -144,7 +172,7 @@ priv fn fixture(bt: str, root: str, name: str, kind: FixtureKind) -> Fixture nee
     Fixture { id: move id, qbit_id: move qbit_id, torrent: move torrent, image: move image, dir: move dir }
 }
 
-priv fn add(f: Fixture, dir: str, stopped: bool) needs { std.sys.Host } fails { Failed, std.sys.IoError } {
+priv fn add(storage: str, f: Fixture, dir: str, stopped: bool) needs { std.sys.Host } fails { Failed, std.sys.IoError } {
     let boundary = "ArterySyntheticFixture8d6dfde72cd9571e"
     let data = std.sys.Fs.read(f.torrent)?
     let body = std.bytes.Bytes.new()
@@ -154,23 +182,32 @@ priv fn add(f: Fixture, dir: str, stopped: bool) needs { std.sys.Host } fails { 
         body.push_str("\r\n--$boundary\r\nContent-Disposition: form-data; name=\"$field\"\r\n\r\n$value")
     }
     body.push_str("\r\n--$boundary--\r\n")
-    let result = post("torrents/add", "multipart/form-data; boundary=$boundary", move body)?
-    require(result.trim() == "Ok.", "qBittorrent refused synthetic torrent")?
+    let result = post("$storage fixture", "torrents/add", "multipart/form-data; boundary=$boundary", move body)?
+    require(result.trim() == "Ok.", "$storage fixture WebUI POST torrents/add: qBittorrent refused synthetic torrent")?
 }
 
-priv fn wait_torrent(hash: str, states: Vec<str>) -> str needs { std.sys.Host } fails { Failed } {
+priv fn matching_torrent(listing: str, hash: str) -> Option<std.json.Cursor> {
+    let row: Option<std.json.Cursor> = try std.json.Cursor.new(listing).index(0)
+    let .Some(job) = row else { return .None }
+    let id: Option<str> = try { job.field("hash")?.as_str()? }
+    if id is .Some(actual) && actual == hash { .Some(move job) } else { .None }
+}
+
+priv fn expected_torrent_state(listing: str, hash: str, states: Vec<str>) -> Option<str> {
+    let job = matching_torrent(listing, hash)?
+    let state: Option<str> = try { job.field("state")?.as_str()? }
+    let .Some(actual) = state else { return .None }
+    if states.contains(actual) { .Some(move actual) } else { .None }
+}
+
+priv fn wait_torrent(scope: str, hash: str, states: Vec<str>) -> str needs { std.sys.Host } fails { Failed } {
     let start = std.perf.now_ns()
-    let state = ""
     while std.perf.now_ns() - start < 15_000_000_000 {
-        let result = fetch("torrents/info?hashes=$hash")?
-        let row: Option<std.json.Cursor> = try std.json.Cursor.new(result).index(0)
-        if row is .Some(job) {
-            state = job.str_or("state", "") ?? ""
-            if states.contains(state) { return state }
-        }
+        let result = fetch(scope, "torrents/info", "?hashes=$hash")?
+        if expected_torrent_state(result, hash, states) is .Some(state) { return state }
         std.time.sleep(std.time.millis(100))
     }
-    fail Failed { message: "Unexpected qBittorrent state '$state' for $hash" }
+    fail Failed { message: "$scope WebUI GET torrents/info: torrent did not reach an expected state" }
 }
 
 priv fn profile(qbit: str, root: str, fixtures: Vec<Fixture>, storage: str, magnet_only: bool) needs { std.sys.Host } fails { Failed, std.sys.IoError } {
@@ -192,33 +229,33 @@ priv fn profile(qbit: str, root: str, fixtures: Vec<Fixture>, storage: str, magn
     let child = launch(cmd)?
     {
         errdefer child.abort()
-        let version = wait_api()?
-        let build = fetch("app/buildInfo")?
-        submit("app/setPreferences", [("json", "{\"dl_limit\":65536,\"up_limit\":98304,\"alt_dl_limit\":131072}")])?
-        submit("torrents/createCategory", [("category", "Local/Fixture")])?
+        let version = wait_api(storage)?
+        let build = fetch(storage, "app/buildInfo")?
+        submit(storage, "app/setPreferences", [("json", "{\"dl_limit\":65536,\"up_limit\":98304,\"alt_dl_limit\":131072}")])?
+        submit(storage, "torrents/createCategory", [("category", "Local/Fixture")])?
         for i in 0..fixtures.len() {
             let save = if i == 1 || i == 2 { "$dir/empty" } else { fixtures[i].dir.clone() }
-            add(fixtures[i], save, i == 1)?
+            add(storage, fixtures[i], save, i == 1)?
         }
-        let complete = wait_torrent(fixtures[0].qbit_id, ["stalledUP", "uploading"])?
-        let stopped = wait_torrent(fixtures[1].qbit_id, ["stoppedDL", "pausedDL"])?
-        let incomplete = wait_torrent(fixtures[2].qbit_id, ["stalledDL", "downloading"])?
-        let hybrid = wait_torrent(fixtures[3].qbit_id, ["stalledUP", "uploading"])?
-        let v2 = wait_torrent(fixtures[4].qbit_id, ["stalledUP", "uploading"])?
+        let complete = wait_torrent("$storage complete fixture", fixtures[0].qbit_id, ["stalledUP", "uploading"])?
+        let stopped = wait_torrent("$storage stopped fixture", fixtures[1].qbit_id, ["stoppedDL", "pausedDL"])?
+        let incomplete = wait_torrent("$storage incomplete fixture", fixtures[2].qbit_id, ["stalledDL", "downloading"])?
+        let hybrid = wait_torrent("$storage hybrid fixture", fixtures[3].qbit_id, ["stalledUP", "uploading"])?
+        let v2 = wait_torrent("$storage v2 fixture", fixtures[4].qbit_id, ["stalledUP", "uploading"])?
         let hash = fixtures[1].id
-        submit("torrents/setCategory", [("hashes", hash.clone()), ("category", "Local/Fixture")])?
-        submit("torrents/addTags", [("hashes", hash.clone()), ("tags", "one,two")])?
-        submit("torrents/toggleSequentialDownload", [("hashes", hash.clone())])?
+        submit(storage, "torrents/setCategory", [("hashes", hash.clone()), ("category", "Local/Fixture")])?
+        submit(storage, "torrents/addTags", [("hashes", hash.clone()), ("tags", "one,two")])?
+        submit(storage, "torrents/toggleSequentialDownload", [("hashes", hash.clone())])?
         for i in 0..2u64 {
             let priority: u64 = if i == 0 { 7 } else { 0 }
-            submit("torrents/filePrio", [("hash", hash.clone()), ("id", "$i"), ("priority", "$priority")])?
+            submit(storage, "torrents/filePrio", [("hash", hash.clone()), ("id", "$i"), ("priority", "$priority")])?
         }
-        submit("torrents/toggleFirstLastPiecePrio", [("hashes", hash.clone())])?
-        wait_priority(hash, true)?
-        wait_priority(fixtures[0].id, false)?
+        submit(storage, "torrents/toggleFirstLastPiecePrio", [("hashes", hash.clone())])?
+        wait_priority(storage, hash, true)?
+        wait_priority(storage, fixtures[0].id, false)?
         output("$storage $version ${build.trim()} states=$complete,$stopped,$incomplete,$hybrid,$v2")?
         if magnet_only { add_magnet(root, storage)? }
-        submit("app/shutdown", [])?
+        submit(storage, "app/shutdown", [])?
     }
     let exit = child.wait()?
     require(exit == .Code { code: 0 }, "qBittorrent did not stop cleanly")?
