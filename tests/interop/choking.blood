@@ -1,5 +1,7 @@
 namespace interop
 
+priv const CHOKING_OBSERVATION_NS: u64 = 8000000000
+
 @derive(Copy)
 priv struct ChokeFixtureReport {
     bytes: u64 = 0
@@ -47,17 +49,31 @@ priv fn choking_request(fd: std.os.Fd, offset: u64, size: u32 = 4096) needs { st
 priv fn choking_receiver(port: u16, hash: [u8], expected: [u8], start: u64, peer: u64) -> ChokeFixtureReport needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
     let fd = stalled_peer_socket(port)?
     defer std.sys.Net.close_quiet(move fd)
-    choking_hello(fd, hash, peer)?
+    choking_hello(fd, hash, peer) catch {
+        artery.Invalid {} => {
+            std.sys.Stdio.eprintln("Peer $peer failed the handshake or availability check after ${(std.sys.Clock.now() - start) / 1000000} ms")
+            fail artery.Invalid {}
+        }
+        _ => ?
+    }
     std.sys.Net.send(fd, [0, 0, 0, 1, 2])?
     let report = ChokeFixtureReport {}
     let ready = false
     let pending = false
-    while std.sys.Clock.now() - start < 8000000000 || report.bytes == 0 {
+    while std.sys.Clock.now() - start < CHOKING_OBSERVATION_NS || report.bytes == 0 {
+        // A served, choked peer has no pending response. A later turn is optional.
+        if !ready && report.bytes != 0 && !choking_observe(fd, start, CHOKING_OBSERVATION_NS)? { break }
         if ready && !pending {
             choking_request(fd, report.bytes % 16384)?
             pending = true
         }
-        let frame = choking_frame(fd)?
+        let frame = choking_frame(fd) catch {
+            artery.Invalid {} => {
+                std.sys.Stdio.eprintln("Peer $peer failed reading a frame after ${(std.sys.Clock.now() - start) / 1000000} ms, ready=$ready pending=$pending verified=${report.bytes} chokes=${report.chokes}")
+                fail artery.Invalid {}
+            }
+            _ => ?
+        }
         let m = frame.view_of()
         if m[0] == 1 && m.len() == 1 && !ready {
             ready = true
@@ -80,7 +96,10 @@ priv fn choking_receiver(port: u16, hash: [u8], expected: [u8], start: u64, peer
             std.sys.Stdio.eprintln("Peer $peer received opcode ${m[0]} while ready=$ready and pending=$pending")
             fail artery.Invalid {}
         }
-        if std.sys.Clock.now() - start >= 15000000000 { fail artery.Invalid {} }
+        if std.sys.Clock.now() - start >= 15000000000 {
+            std.sys.Stdio.eprintln("Peer $peer exceeded 15 seconds with ${report.bytes} bytes and ${report.chokes} chokes")
+            fail artery.Invalid {}
+        }
     }
     report
 }
@@ -111,12 +130,20 @@ priv fn choking_closed(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails 
     if std.sys.Net.recv_upto(fd, mut bytes, 1)? != 0 { fail artery.Invalid {} }
 }
 
-priv fn choking_quiet(fd: std.os.Fd) needs { std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+priv fn choking_observe(fd: std.os.Fd, start: u64, window: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poller) }
     std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
-    if std.sys.Poll.wait(mut poller, mut events, .Some(500000000))? != 0 { fail artery.Invalid {} }
+    loop {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= window { return false }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(window - elapsed))? != 0 { return true }
+    }
+}
+
+priv fn choking_quiet(fd: std.os.Fd) needs { std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    if choking_observe(fd, std.sys.Clock.now(), 500000000)? { fail artery.Invalid {} }
 }
 
 priv fn choking_probe(port: u16, hash: [u8], expected: [u8]) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {

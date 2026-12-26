@@ -28,6 +28,8 @@ $fixture = Join-Path ([System.IO.Path]::GetTempPath()) ("artery-choking-" + [gui
 
 Six interested peers check received payload against the source and record choke and unchoke messages. The fixture also connects a silent socket and a peer that pipelines a complete request and a partial request immediately after Interested. Another peer verifies a block while the partial request waits. The fixture checks that both stalled sockets close, samples the four-slot ceiling and compares observed payload against the daemon's accounting after graceful shutdown.
 
+Once a peer has received verified bytes and is choked again, it waits for further activity only through the eight-second observation window. A quiet socket at that point has no response outstanding. Each peer must still receive a first block before the 15-second deadline. An incomplete frame, an unexpected opcode or a wrong offset fails the fixture. A failed read reports the peer, elapsed time, state and verified bytes.
+
 The fixture starts a separate daemon for the Fast and active shutdown checks. The synthetic Fast peer checks the reserved bits, initial Have All, the echoed choked request tuple and the absence of duplicate responses to Cancel. It then stops the daemon while the peer holds an upload permit after receiving one verified block, verifies connection closure and accounts for the 4,096-byte block separately from the contention run.
 
 Use the opt-in full-capacity run with a fresh fixture directory to fill all eight candidate positions with four Fast and four base peers.
