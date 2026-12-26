@@ -47,7 +47,7 @@ published jobs persist if a later row or queue write fails. Use `bt queue jobs
 adopt ID SOURCE_IMAGE` with an explicitly selected local image to verify and
 adopt existing bytes separately.
 
-## Import a download limit
+## Import a static rate limit
 
 Copy the qBittorrent INI file into the private input directory and explicitly
 apply its primary download limit to the queue.
@@ -63,6 +63,22 @@ as the queue's static download limit. The tool converts a supported positive
 KiB/s value to bytes per second and prints that value. A missing, duplicate,
 zero or unsupported value leaves the queue limit untouched. The INI must be
 UTF-8 and at most 1 MiB.
+
+To apply an upload limit, select `ini-upload`.
+
+```sh
+./artery-migrate ini-upload jobs offline/qBittorrent.conf
+./bt queue jobs upload-limit
+```
+
+This imports `Session\GlobalUPSpeedLimit` from `[BitTorrent]`. Pass
+`--alternate` after the input file to select
+`Session\AlternativeGlobalUPSpeedLimit`. Both keys store KiB/s in
+[the pinned qBittorrent source](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/base/bittorrent/sessionimpl.cpp#L3698-L3752).
+The importer accepts 32 through 2,097,151 KiB/s and prints the resulting
+bytes per second. Zero, missing, duplicate and invalid values are refused.
+Each command updates only its selected queue ceiling and leaves the source
+file untouched.
 
 For legacy backups, see the [`bt queue migrate` command](../../README.md#migrate-a-local-qbittorrent-backup).
 The [WSL2 compatibility run](../../docs/compatibility/qbittorrent-migration.md)
