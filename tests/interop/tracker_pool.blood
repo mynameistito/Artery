@@ -8,7 +8,7 @@ priv fn tracker_pool_unused(mut ports: Vec<u16>, count: u64) needs { std.sys.Net
     tracker_pool_unused(mut ports, count - 1)?
 }
 
-priv fn tracker_pool_piece(listener: std.os.Fd, hash: [u8], index: u32, payload: str) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+priv fn tracker_pool_piece(listener: std.os.Fd, hash: [u8], index: u32, payload: str, released: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
     ready_socket(listener)?
     let peer = std.sys.Net.accept(listener)?
     defer std.sys.Net.close_quiet(move peer)
@@ -27,7 +27,14 @@ priv fn tracker_pool_piece(listener: std.os.Fd, hash: [u8], index: u32, payload:
     if request.view_of()[4] != 6 || std.bytes.load_u32_be(request, 5) != index
         || std.bytes.load_u32_be(request, 9) != 0 || std.bytes.load_u32_be(request, 13) != 3 { fail artery.Invalid {} }
     endgame_piece(peer, request.view_range(4, 17), payload)?
-    if index != 0 && !fixture_recv(peer, 5)?.view_of().eq([0, 0, 0, 1, 3]) { fail artery.Invalid {} }
+    if index == 0 {
+        for _ in 0..800u64 {
+            if released.load(.Acquire) { return }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        fail artery.Invalid {}
+    }
+    if !fixture_recv(peer, 5)?.view_of().eq([0, 0, 0, 1, 3]) { fail artery.Invalid {} }
 }
 
 priv fn tracker_pool_announce(listener: std.os.Fd, hash: [u8], ports: [u16], step: u32) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
@@ -53,20 +60,64 @@ priv fn tracker_pool_announce(listener: std.os.Fd, hash: [u8], ports: [u16], ste
         if actual.event != step || actual.left != 0 || actual.downloaded != 6 || actual.want != 0 { fail artery.Invalid {} }
         body.push_str("d8:intervali60e5:peers0:e")
     }
+    tracker_pool_reply(conn, body)?
+}
+
+priv fn tracker_pool_reply(conn: std.os.Fd, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
     let response = std.bytes.Bytes.new()
     response.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")
     response.push_bytes(body)
     std.sys.Net.send(conn, response)?
 }
 
-priv fn tracker_pool_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
+priv fn tracker_pool_refresh(listener: std.os.Fd, hash: [u8], ports: [u16], newcomer: u16, released: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let first: Option<FixtureIdentity> = .None
+    for _ in 0..25u64 {
+        ready_socket(listener)?
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let actual = read_http_announce(conn, hash)?
+        if actual.want != 32 { fail artery.Invalid {} }
+        if first is .Some(identity) {
+            same_private_identity(identity, announce_identity(actual))?
+            if actual.event != 0 { fail artery.Invalid {} }
+        } else {
+            if actual.event != 2 || actual.left != 6 { fail artery.Invalid {} }
+            first = .Some(announce_identity(actual))
+        }
+        let overlap = actual.left == 3 && actual.downloaded == 3
+        if !overlap && (actual.left != 6 || actual.downloaded > 3) { fail artery.Invalid {} }
+        let body = std.bytes.Bytes.new()
+        // Repeat the full ordered sweep before appending the only useful newcomer.
+        let count = if overlap { ports.len() + 1 } else { ports.len() }
+        let interval: u64 = if overlap { 86401 } else { 1 }
+        body.push_str("d8:intervali${interval}e5:peers${count * 6}:")
+        for port in ports {
+            body.push_u32_be(0x7f000001)
+            body.push_u16_be(port)
+        }
+        if overlap {
+            body.push_u32_be(0x7f000001)
+            body.push_u16_be(newcomer)
+        }
+        body.push_str("e")
+        tracker_pool_reply(conn, body)?
+        if overlap {
+            released.store(true, .Release)
+            return
+        }
+    }
+    fail artery.Invalid {}
+}
+
+priv fn tracker_pool_fixture(bt: str, daemon: str, dir: str, refresh: bool) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
     std.sys.Fs.create_dir_mode(dir, 448)?
     let tracker = dispatch_listener()?
     defer std.sys.Net.close_quiet(move tracker)
     let partial = dispatch_listener()?
     defer std.sys.Net.close_quiet(move partial)
-    let ninth = dispatch_listener()?
-    defer std.sys.Net.close_quiet(move ninth)
+    let last_peer = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move last_peer)
     let url = "http://127.0.0.1:${std.sys.Net.local_port(tracker)?}/announce"
     let meta = std.path.join(dir, "source.torrent")
     let root = std.path.join(dir, "queue")
@@ -75,22 +126,29 @@ priv fn tracker_pool_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Hos
     artery.queue_init(root)?
     let added = storage_command(bt, ["queue", root.clone(), "add-tracked", meta, url])?
     if added.trim() != id { fail artery.Invalid {} }
-    let ports: Vec<u16> = [std.sys.Net.local_port(partial)?]
-    tracker_pool_unused(mut ports, 7)?
-    ports.push(std.sys.Net.local_port(ninth)?)
+    let partial_port = std.sys.Net.local_port(partial)?
+    let last_port = std.sys.Net.local_port(last_peer)?
+    let ports: Vec<u16> = []
+    if !refresh { ports.push(partial_port) }
+    tracker_pool_unused(mut ports, if refresh { 31 } else { 7 })?
+    ports.push(if refresh { partial_port } else { last_port })
     let child = storage_child(daemon, ["queue", root.clone(), "1"], std.path.join(dir, "daemon.log"))?
     defer std.sys.IoChild.abort(move child)
+    let released = std.sync.Atomic.new(!refresh)
+    defer { let _ = std.sync.Atomic.into_inner(move released) }
     scope {
         let first = fork {
-            let served: Option<()> = try tracker_pool_piece(partial, torrent.hash, 0, "abc")
+            let served: Option<()> = try tracker_pool_piece(partial, torrent.hash, 0, "abc", released)
             served.is_some()
         }
         let last = fork {
-            let served: Option<()> = try tracker_pool_piece(ninth, torrent.hash, 1, "def")
+            let served: Option<()> = try tracker_pool_piece(last_peer, torrent.hash, 1, "def", released)
             served.is_some()
         }
         let announced: Option<()> = try {
-            for step in [0u32, 1, 3] { tracker_pool_announce(tracker, torrent.hash, ports, step)? }
+            if refresh { tracker_pool_refresh(tracker, torrent.hash, ports, last_port, released)? }
+            else { tracker_pool_announce(tracker, torrent.hash, ports, 0)? }
+            for step in [1u32, 3] { tracker_pool_announce(tracker, torrent.hash, ports, step)? }
         }
         let early = std.tasks.Task.join_ok(move first)
         let late = std.tasks.Task.join_ok(move last)
@@ -100,17 +158,20 @@ priv fn tracker_pool_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Hos
     let payload = std.path.join(std.path.join(root, id), "payload")
     if !std.sys.Fs.read(payload)?.view_of().eq("abcdef") { fail artery.Invalid {} }
     private_stop(mut child, root)?
-    std.sys.Stdio.write_out("Matched six bytes after TCP rotation to the ninth tracker peer.\n")?
+    let message = if refresh { "Matched six bytes using the newcomer returned during the final batch.\n" }
+        else { "Matched six bytes after TCP rotation to the ninth tracker peer.\n" }
+    std.sys.Stdio.write_out(message)?
 }
 
 pub fn tracker_pool_entry() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let args = std.os.args()
-    if args.len() != 3 {
-        std.sys.Stdio.eprintln("tracker-pool BT DAEMON NEW_DIRECTORY")
+    let refresh = args.len() == 4 && args[3] == "refresh"
+    if args.len() != 3 && !refresh {
+        std.sys.Stdio.eprintln("tracker-pool BT DAEMON NEW_DIRECTORY [refresh]")
         return 2
     }
     try {
-        tracker_pool_fixture(args[0], args[1], args[2])?
+        tracker_pool_fixture(args[0], args[1], args[2], refresh)?
         0
     } catch {
         artery.Invalid {} => { std.sys.Stdio.eprintln("Tracker pool fixture failed"); 3 },
