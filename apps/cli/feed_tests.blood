@@ -1,5 +1,38 @@
 namespace bt
 
+test "feed size command validates bounds and preserves approvals when clearing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-size")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        feed_command(["feeds", root.clone(), "add", "local", "https://publisher.example/feed", "51780",
+            "release", "", "", "https://publisher.example/payload.torrent", "--max-bytes=8",
+            "--exclude-title", "preview", "--min-bytes=2"])?
+        let path = std.path.join(root, "feeds.json")
+        let before = std.sys.Fs.read_text(path)?
+        let invalid: Vec<Vec<str>> = [
+            ["--min-bytes="], ["--min-bytes=-1"], ["--min-bytes= 3"],
+            ["--max-bytes=18446744073709551616"], ["--max-bytes=2", "--max-bytes=3"],
+            ["--min-bytes=3", "--max-bytes=2"],
+        ]
+        for tail in invalid {
+            let args: Vec<str> = ["feeds", root.clone(), "size", "local"]
+            for word in tail { args.push(word.clone()) }
+            let result: Option<()> = try feed_command(args)
+            assert result.is_none()
+            assert std.sys.Fs.read_text(path)? == before
+        }
+        let sub = artery.list_feeds(root)?[0].subscription.clone()
+        assert sub.size_bounds.min_bytes == .Some(2u64) && sub.size_bounds.max_bytes == .Some(8u64)
+        feed_command(["feeds", root.clone(), "size", "local"])?
+        let cleared = artery.list_feeds(root)?[0].subscription.clone()
+        assert cleared.size_bounds.min_bytes.is_none() && cleared.size_bounds.max_bytes.is_none()
+        assert cleared.source == sub.source && cleared.enclosures == sub.enclosures
+        assert cleared.title_contains == sub.title_contains && cleared.title_excludes == sub.title_excludes
+    }
+}
+
 test "feed filter command rejects malformed arguments and clears exclusions" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("feed-filter")?
@@ -66,11 +99,13 @@ priv fn feed_fixture_reply(listener: std.os.Fd, path: str, status: str, extra: s
 priv fn serve_feed_fixture(listener: std.os.Fd, port: u16, meta: [u8]) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
     let pub_url = "http://127.0.0.1:$port/payload.torrent"
     let excluded = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><id>urn:release:preview</id><title>Local Release PREVIEW</title><link rel=\"enclosure\" href=\"$pub_url\"/></entry></feed>"
-    let xml = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><id>urn:release:1</id><title>Local Release</title><link rel=\"enclosure\" href=\"file:///untrusted\"/><link rel=\"enclosure\" href=\"$pub_url\"/></entry></feed>"
+    let xml = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><id>urn:release:1</id><title>Local Release</title><link rel=\"enclosure\" href=\"file:///untrusted\"/><link rel=\"enclosure\" length=\"1\" href=\"$pub_url\"/></entry></feed>"
     feed_fixture_reply(listener, "/feed.atom", "200 OK", "", xml)?
     feed_fixture_reply(listener, "/feed.atom", "200 OK", "", excluded)?
     feed_fixture_reply(listener, "/feed.atom", "200 OK", "", xml)?
     feed_fixture_reply(listener, "/payload.torrent", "302 Found", "Location: http://127.0.0.1:$port/unapproved\r\n", "")?
+    feed_fixture_reply(listener, "/feed.atom", "200 OK", "", xml)?
+    feed_fixture_reply(listener, "/payload.torrent", "200 OK", "", meta)?
     feed_fixture_reply(listener, "/feed.atom", "200 OK", "", xml)?
     feed_fixture_reply(listener, "/payload.torrent", "200 OK", "", meta)?
     feed_fixture_reply(listener, "/feed.atom", "200 OK", "", xml)?
@@ -102,6 +137,7 @@ test "feed polling retries without redirects and publishes one labeled queue job
             "feeds", root.clone(), "add", "local", "http://127.0.0.1:$port/feed.atom",
             "51780", "release", "Verified", "local,atom", "http://127.0.0.1:$port/payload.torrent",
             "--exclude-title", "preview",
+            "--max-bytes=1",
         ])?
         artery.set_feed_paused(root, "local", true)?
         assert poll_feeds(root)?.feeds == 0
@@ -127,6 +163,10 @@ test "feed polling retries without redirects and publishes one labeled queue job
             let skipped: Option<FeedReport> = try poll_feeds(root)
             let receipts: Option<Vec<artery.FeedState>> = try artery.list_feeds(root)
             let first: Option<FeedReport> = try poll_feeds(root)
+            let rejected: Option<FeedReport> = try poll_feeds(root)
+            let rejected_entries: Option<Vec<artery.FeedState>> = try artery.list_feeds(root)
+            let rejected_jobs: Option<Vec<artery.Status>> = try artery.queue_list(root)
+            let edited: Option<()> = try artery.set_feed_size(root, "local", artery.FeedSizeBounds { min_bytes: .Some(17), max_bytes: .Some(17) })
             let next: Option<FeedReport> = try poll_feeds(root)
             let same: Option<FeedReport> = try poll_feeds(root)
             let updated: Option<FeedReport> = try poll_feeds(root)
@@ -137,12 +177,19 @@ test "feed polling retries without redirects and publishes one labeled queue job
             assert skipped is .Some(s) && s.added == 0 && s.retry == 0 && s.refused == 0
             assert receipts is .Some(entries) && entries[0].receipts == [""]
             assert first is .Some(a) && a.added == 0 && a.retry == 1
+            assert rejected is .Some(r) && r.refused == 1 && r.added == 0 && r.retry == 0
+            assert rejected_entries is .Some(e) && e[0].receipts == [""]
+            assert rejected_jobs is .Some(j) && j.is_empty()
+            assert edited.is_some()
             assert next is .Some(b) && b.added == 1 && b.retry == 0
             assert same is .Some(c) && c.added == 0 && c.existing == 0 && c.retry == 0
             assert updated is .Some(d) && d.added == 0 && d.existing == 1 && d.retry == 0
         }
         assert !std.sys.Fs.exists(legacy_lock)?
         let jobs = artery.queue_list(root)?
+        let recorded = artery.list_feeds(root)?[0].receipts.clone()
+        feed_command(["feeds", root.clone(), "size", "local"])?
+        assert artery.list_feeds(root)?[0].receipts == recorded
         assert jobs.len() == 1 && jobs[0].phase == "queued"
         assert artery.configured_peers(root, jobs[0].id)? == "51780"
         let labels = artery.labels(root, jobs[0].id)?

@@ -32,6 +32,14 @@ subscription to skip titles containing that text. Omit the option or pass an
 empty value to disable exclusion. Existing subscriptions without an exclusion
 continue to use their positive filter and saved receipts.
 
+Append `--min-bytes=N` or `--max-bytes=N` after the enclosure URLs to set
+inclusive bounds on total content bytes. Each bound takes unsigned decimal
+bytes. When both are set the minimum must be at most the maximum.
+`bt feeds ROOT size NAME [--min-bytes=N] [--max-bytes=N]` replaces both bounds
+offline. Omit a bound to clear it, or omit both to clear the size rule.
+The edit preserves the approved URLs, peers, labels, title filters, pause
+state, receipts and jobs. Saved subscriptions without bounds continue to run.
+
 `poll` runs one pass and can enqueue jobs while the daemon is offline. Run
 `arteryd queue ./queue` to transfer the queued files. With the daemon running,
 `bt feeds ./queue watch` polls immediately, then waits 60 seconds between
@@ -81,11 +89,20 @@ that changes the torrent behind a stable URL should put the latest matching
 item first and use a new RSS GUID or Atom ID for each release. If the ID is
 missing, the item title identifies the release.
 
+Poll checks size after safely parsing the approved enclosure's metainfo. A
+single-file torrent uses its file length. Multi-file torrents sum non-padding
+file lengths, excluding alignment gaps. Feed size attributes and HTTP headers
+play no role in this decision. The separate 1 GiB image ceiling includes
+padding and alignment. Preview continues to report title and receipt
+candidates and does not request metainfo even with size bounds configured.
+
 The queue persists one receipt per authorized enclosure URL. It records the
 item after publication, when its torrent identifier is already in the queue,
 or when the torrent is private or above the automatic size limit. Failed
 network requests, malformed responses and failed job publication are eligible
-for retry on the next pass. The poll summary counts attempted feeds, added
+for retry on the next pass. A subscription size mismatch counts as refused
+and leaves the receipt untouched so a later poll can apply changed bounds or
+metainfo. The poll summary counts attempted feeds, added
 jobs, existing jobs, refused torrents and operations eligible for retry.
 Successfully published jobs use the queue's regular transfer retry policy.
 Existing jobs keep their peers, labels and operator-selected state.
@@ -150,6 +167,8 @@ local NTFS volume. The runner expects IPv4 loopback on interface index 1.
 
 For each format the runner checks the paused and active sequences below. It
 replaces and clears filters while the quiet listener watches for connections.
+The runner also edits and clears size rules offline and checks exact
+540,013-byte bounds while the fixture advertises a one-byte enclosure.
 After a poll adds a job, it edits the filters again and verifies that the
 receipt and job files survive. It compares the daemon
 download byte for byte with the 540,013-byte synthetic seed. The optional
@@ -157,7 +176,8 @@ download byte for byte with the 540,013-byte synthetic seed. The optional
 the listener to reject an extra connection. The run directory retains logs and
 test queues.
 
-The automated run passed on Windows 11 x64 (build 26300) with Blood 0.0.22
+Before size rules were added, the automated run passed on Windows 11 x64
+(build 26300) with Blood 0.0.22
 and all three executables built from the same checkout. RSS and Atom each
 completed the transfer with matching bytes and unchanged preview snapshots.
 The trailing RSS connection produced the fixture's usage diagnostic and exit
