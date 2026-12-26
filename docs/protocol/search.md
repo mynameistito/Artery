@@ -77,6 +77,26 @@ in the group supplies the metadata used for filtering, even when a later
 duplicate would match. The filters leave the query, provider categories and
 request count unchanged.
 
+## Order and limit output
+
+```powershell
+bt search ./providers.json releases 'public release' --sort=seeders --limit=10
+bt search ./providers.json --providers=releases,archives 'public release' --json --sort=title --limit=20
+```
+
+Both output formats accept `--sort=seeders`, `--sort=size`, or `--sort=title`
+after the query. Seeder counts and sizes sort from largest to smallest, with
+missing values last. Titles sort in ascending, case-sensitive UTF-8 byte
+order. Equal keys retain their order from the deduplicated results. Without a
+sort flag, results retain provider selection and document order.
+
+`--limit=N` accepts ASCII decimal digits for an integer from 1 through 512.
+Artery applies the limit to the combined results after deduplication, filtering,
+and any requested sort. Omit the limit to emit every remaining result. Provider
+statuses, candidate counts, request targets, and exit statuses are independent
+of sorting and limiting. Duplicate or invalid options and either option on
+`--list` cause a usage error before any requests.
+
 ## Search multiple providers
 
 After adding each approved provider to the configuration, select two to four
@@ -128,6 +148,8 @@ successful empty responses, partial results after HTTP or RSS failures, and
 the exit statuses for selections where all providers succeed or all fail.
 Filter cases cover inclusive bounds, missing metadata, duplicate precedence,
 unchanged request targets and usage errors before any connection.
+Ordering and limit cases cover selection after deduplication and filtering,
+including preserved provider attribution and statuses in partial JSON output.
 
 The fixture passed on Windows 11 x64 with both executables built in development
 mode using Blood 0.0.22.
