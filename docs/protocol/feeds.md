@@ -39,6 +39,22 @@ passes. Supply a poll interval from 5 to 3,600 seconds after `watch`. Stop the
 watcher with Ctrl+C or stop the queue with `bt queue ./queue stop`. The watcher
 checks for daemon shutdown between passes and during its sleep.
 
+`bt feeds ./queue pause releases` skips the subscription in both `poll` and
+`watch`, including source requests. `resume releases` makes it eligible for
+the next pass. Both commands preserve receipts and existing jobs. New and
+older subscriptions default to active. `list` includes the `paused` flag.
+
+`bt feeds ./queue preview releases` checks one named subscription under the
+feed lock. A successful preview returns JSON with `paused` and `enclosures`.
+For example, `{"paused":false,"enclosures":[0]}` selects the first approved
+enclosure from the original `add` command. Positions are zero-based and use
+the same title rules and receipt deduplication as a poll. A paused subscription
+returns an empty array without contacting the source. An active preview
+requests only its configured feed source and emits no URLs, titles, IDs or
+receipt digests. It leaves feed state and queue jobs untouched. Unknown names,
+busy locks and invalid feed responses fail the command. `--interface` refuses
+`poll`, `watch` and `preview` before any feed network access.
+
 `bt feeds ./queue remove releases` removes the subscription and its receipts.
 Jobs already published to the queue retain their current state.
 
@@ -111,3 +127,18 @@ poll should add one job and the second should make no enclosure request.
 `bt feeds ROOT list` should show a receipt for RSS GUID `1` or Atom ID
 `urn:local:1`, computed as the lowercase SHA-256 hex digest of the ID prefixed
 with `id:`.
+
+For the subscription controls, start the fixture with `rss-controls` or
+`atom-controls`. Configure the same filters, then run an active preview, two
+polls and a final active preview. The fixture expects four feed requests and
+exactly one metainfo request, from the first poll. Run a paused preview and a
+paused poll before the first active preview to check that they consume none
+of those requests. Compare `feeds.json` and the queue contents before and
+after each preview. The first active preview selects `[0]`, and the final
+preview returns `[]` because the receipt already exists.
+
+Both controls fixtures passed on Windows 11 x64 using Blood 0.0.22 and
+independent Artery CLI, fixture, seeder and daemon processes from the same
+build. Every preview preserved queue file hashes and modification times.
+The fixture accepted one metainfo request per format. The pause/resume cycle
+preserved the receipt, and each 540,013-byte download matched the seed.
