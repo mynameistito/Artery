@@ -1,0 +1,91 @@
+namespace desktop
+
+// Used only by the frames entry point. Opposite name and ID order exercise
+// the same sorted index that maps the visible rows to a queue snapshot.
+priv fn timing_queue(count: u64) -> State fails { FrameFailure } {
+    if count == 0 || count > 10000 { fail FrameFailure { stage: "transfer timing row count" } }
+    let s = State { queue: QueueView { opened: true, show_graph: false } }
+    for i in 0..count {
+        s.queue.jobs.push(artery.Status {
+            id: "job-${10000 + i}", name: "Payload ${20000 - i}.bin", phase: "queued",
+            revision: 1, bytes: 0, total: 1048576, verified: 0, pieces: 4
+        })
+        s.queue.labels.push(artery.Labels {})
+        s.queue.uploads.push(.None)
+    }
+    filter_jobs(mut s.queue)
+    if s.queue.visible.len() != count || s.queue.visible[0] != count - 1 || s.queue.visible[count - 1] != 0 {
+        fail FrameFailure { stage: "transfer timing sort order" }
+    }
+    s
+}
+
+priv fn check_timing_rows(scene: ui.Scene<Msg>, s: State) fails { FrameFailure } {
+    let frame = ui.key("app").child("queue").child("table").child("list-frame")
+    let .Some(list) = scene.rect_of(frame) else { fail FrameFailure { stage: "missing transfer viewport" } }
+    if list.h != 340.0 { fail FrameFailure { stage: "unexpected transfer viewport height" } }
+    let q = s.queue
+    let at = visible_rows(q.offset, q.visible.len(), row_height(s.prefs), list.h)
+    for i in 0..q.visible.len() {
+        let present = scene.rect_of(transfer_row_key(q.jobs[q.visible[i]].id)).is_some()
+        if present != (i >= at.first && i < at.end) {
+            fail FrameFailure { stage: "transfer row $i outside expected viewport" }
+        }
+    }
+}
+
+priv fn timing_edge(mut q: QueueView, last: bool, bottom: f32) {
+    q.offset = if last { bottom } else { 0.0 }
+    // Make even the single-row pages distinct so stale readbacks cannot pass.
+    q.jobs[0].phase = if last { "paused" } else { "queued" }
+}
+
+priv fn measure_transfer_frames() needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } fails { FrameFailure, artery.Invalid, std.sys.IoError } {
+    let sh = ui.Window.open(1120.0, 780.0, "Transfer frame timings", .Dark, .Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { fail FrameFailure { stage: "open transfer timing surface" } }
+    defer sh.close()
+    let bytes = 1120u64 * 780 * 4
+    let pixels = std.buf.filled<u8>(bytes, 0u8)
+    std.sys.Stdio.write_out("rows,sample,edge,submit_ns,readback_ns\n")?
+    for count in [1u64, 10, 100, 1000, 10000] {
+        let s = timing_queue(count)?
+        let scene = ui.Scene.new<Msg>(1120.0, 780.0)
+        // Force both clamped positions through a verified render before measuring.
+        let bottom = count.to_f32() * row_height(s.prefs)
+        let first = native_frame(mut sh, mut scene, s, "", 1120, 780)?
+        check_timing_rows(scene, s)?
+        timing_edge(mut s.queue, true, bottom)
+        scene.invalidate()
+        let final = native_frame(mut sh, mut scene, s, "", 1120, 780)?
+        check_timing_rows(scene, s)?
+        if first == final { fail FrameFailure { stage: "unchanged transfer timing pages" } }
+        for sample in 1..21u64 {
+            let last = sample % 2 == 0
+            timing_edge(mut s.queue, last, bottom)
+            let raw: [u8] = std.buf.slice_u8_mut(mut pixels, 0, bytes)
+            scene.invalidate()
+            let start = std.perf.now_ns()
+            let frame = scene.step_host_text_with(s, mut sh, sh.host_text(), draw)
+            let _ = sh.present_offscreen(mut scene, frame, false)
+            let submitted = std.perf.now_ns()
+            let read = sh.read_pixels(mut raw)
+            let end = std.perf.now_ns()
+            if frame is .Idle || read != bytes || submitted < start || end < submitted {
+                fail FrameFailure { stage: "transfer timing readback" }
+            }
+            let edge = if last { "end" } else { "start" }
+            let digest = std.enc.hex_str(std.crypto.sha256(raw))
+            if digest != (if last { final } else { first }) {
+                fail FrameFailure { stage: "unexpected $edge page pixels" }
+            }
+            let expected = if last { 0u64 } else { count - 1 }
+            if scene.rect_of(row_key(s.queue.jobs[expected].id)).is_none() {
+                fail FrameFailure { stage: "missing $edge transfer row" }
+            }
+            if count >= 10 && scene.rect_of(row_key(s.queue.jobs[count - 1 - expected].id)).is_some() {
+                fail FrameFailure { stage: "offscreen transfer row still present" }
+            }
+            std.sys.Stdio.write_out("$count,$sample,$edge,${submitted - start},${end - submitted}\n")?
+        }
+    }
+}

@@ -85,6 +85,10 @@ The isolated run also opens the add-transfer and creation forms at 760 × 580. I
 
 At 760 × 580 the checker also opens the removal prompt with Enter, checks that Tab reaches the fully visible confirmation button, and verifies that Escape restores focus without submitting a command.
 
+### Transfer list timings
+
+Run `frames --measure-transfers` without a queue path. The fixture renders the native transfer list at 1120 × 780 with 1, 10, 100, 1,000 and 10,000 synthetic rows. Each size produces 20 CSV samples after two warmup draws. `submit_ns` covers the scene step and submission. `readback_ns` includes any outstanding GPU wait. Both exclude the pixel digest and row checks. The command fails if either warmup page contains an unexpected set of rows or if a measured draw produces different pixels from its reference.
+
 ### Scaled transfer accessibility
 
 Run `frames --accessibility` to render a synthetic transfer at three effective scales. The fixture keeps the scene at 760 × 580 logical points and verifies the GPU readback dimensions. It also checks the upload ceiling field and save button names, edits the field by pointer and keyboard, saves it with Tab and Enter, and reopens a temporary queue to verify the saved value.
