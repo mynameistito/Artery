@@ -39,13 +39,22 @@ priv fn choke_worker(root: str, listener: std.os.Fd, settings: Sharing, schedule
     }
 }
 
-priv fn choke_send(fd: std.os.Fd, frame: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
-    send_peer_by(fd, frame, std.sys.Clock.now(), CHOKE_IO)?
+priv fn choke_send(fd: std.os.Fd, frame: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UploadAccess } fails { Invalid, std.sys.IoError } {
+    let offset: u64 = 0
+    send_observed_by(fd, frame, std.sys.Clock.now(), CHOKE_IO, 100000000, mut offset)?
 }
 
 priv fn choke_current(schedule: std.sync.Mutex<Scheduler>, partial: Option<PartialShare>) -> bool {
     if partial is .Some(snapshot) { return partial_current(schedule, snapshot) }
     !schedule.with({ mut s => s.stopping })
+}
+
+priv layer ChokeAuthority(schedule: view std.sync.Mutex<Scheduler>, target: view ShareTarget, root: str): UploadAccess needs { std.sys.Fs } {
+    fn active() -> bool {
+        let stopped: Option<bool> = try interrupted(root, target.path, target.revision)
+        !(stopped ?? true) && choke_current(schedule, target.partial)
+    }
+    fn delivered(_size: u64) {}
 }
 
 priv fn choke_availability(count: u64, fast: bool, partial: Option<PartialShare>) -> std.bytes.Bytes fails { Invalid } {
@@ -69,15 +78,19 @@ priv fn choke_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
     std.sys.Net.set_nonblocking(fd, true)?
     let other = receive_by(fd, 68, std.sys.Clock.now(), CHOKE_IO)?
     let target = share_target(root, other, settings, schedule, true)?
+    provide { ChokeAuthority(schedule, target, root.clone()) } {
+        choke_session(root, fd, settings, schedule, budget, candidates, candidate, other, target)?
+    }
+}
+
+priv fn choke_session(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, candidates: std.sync.Mutex<Vec<ChokeCandidate>>, candidate: u64, other: std.bytes.Bytes, target: ShareTarget) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, SeedAddress, UploadAccess } fails { Invalid, std.sys.IoError } {
     let t = target.torrent
     if t.restricted || t.hashes.is_empty() || !other.view_range(28, 48).eq(t.hash) { fail Invalid {} }
     let file = share_file(target.path, t, target.partial.is_some())?
     defer std.sys.close_quiet(move file)
-    if interrupted(root, target.path, target.revision)? { fail Invalid {} }
     let hello = greeting(t.hash, target.local, false, true)?
     let negotiated = negotiate(hello, other)
     let availability = choke_availability(t.count, negotiated.fast, target.partial)?
-    if !choke_current(schedule, target.partial) { fail Invalid {} }
     choke_send(fd, hello)?
     choke_send(fd, availability)?
     let started = std.sys.Clock.now()
@@ -176,7 +189,7 @@ priv layer ChokePacing(start: u64, schedule: view std.sync.Mutex<Scheduler>, par
     fn delivered(_size: u64) {}
 }
 
-priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, candidates: std.sync.Mutex<Vec<ChokeCandidate>>, candidate: u64, schedule: std.sync.Mutex<Scheduler>, capacity: u64, negotiated: Negotiated, mut reader: PeerReader, mut received: Availability) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, candidates: std.sync.Mutex<Vec<ChokeCandidate>>, candidate: u64, schedule: std.sync.Mutex<Scheduler>, capacity: u64, negotiated: Negotiated, mut reader: PeerReader, mut received: Availability) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, UploadAccess } fails { Invalid, std.sys.IoError } {
     let t = target.torrent
     let ticket = UploadTicket {}
     defer finish_upload(budget, target.path, ticket)
@@ -215,15 +228,11 @@ priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: 
             fail Invalid {}
         }
         provide { ChokePacing(state.active_since, schedule, target.partial) } { pace_upload(budget, policy, request.length)? }
-        if interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
         let reply = packet(7, 9 + request.length)
         reply.push_u32_be(request.index.to_u32())
         reply.push_u32_be(request.start.to_u32())
         reply.push_bytes(piece.view_range(request.start, request.start + request.length))
-        if !choke_current(schedule, target.partial) { fail Invalid {} }
-        ticket.attempted = ticket.sent + request.length
-        choke_send(fd, reply)?
-        ticket.sent = ticket.attempted
+        send_upload_by(fd, reply, request.length, CHOKE_IO, mut ticket)?
         budget.with { mut pool =>
             sent_block(mut pool, policy.lane, request.length)
             if state.first_block { record_adaptive_progress(mut pool, target.id, state.rotated, negotiated.fast) }
