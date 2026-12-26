@@ -96,6 +96,64 @@ priv fn bandwidth_images(dir: str, image: [u8]) needs { std.sys.Fs } fails { art
     }
 }
 
+priv fn bandwidth_wall_ms(wall: i64, boundary: i64) -> i64 {
+    (wall - boundary) / 1000000
+}
+
+priv fn bandwidth_sample_window(start: i64, end: i64, boundary: i64) -> str {
+    if end < start { return "wall-clock-reversed" }
+    if end < boundary { return "before-boundary" }
+    if start >= boundary { return "at-or-after-boundary" }
+    "crossed-boundary"
+}
+
+priv fn bandwidth_range(value: u64, minimum: u64, maximum: u64) -> str {
+    if value < minimum { return "below-minimum" }
+    if value > maximum { return "above-maximum" }
+    "pass"
+}
+
+priv fn bandwidth_phase(phase: str) -> str {
+    match phase {
+        "queued" => "queued",
+        "downloading" => "downloading",
+        "complete" => "complete",
+        "paused" => "paused",
+        "retrying" => "retrying",
+        "error" => "error",
+        "removed" => "removed",
+        _ => "other",
+    }
+}
+
+priv fn bandwidth_sample(root: str, id: str, dir: str, image: [u8], boundary: i64, target: i64,
+    download_min: u64, download_max: u64, upload_min: u64, upload_max: u64
+) -> (u64, u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    wait_wall(target)
+    let monotonic_start = std.sys.Clock.now()
+    let status_start = std.time.wall_ns()
+    let status = artery.status(root, id)?
+    // This timestamp closes the status read and opens the independent upload scan.
+    let status_end = std.time.wall_ns()
+    let sent = verified_upload_bytes(dir, image)?
+    let upload_end = std.time.wall_ns()
+    let read_ms = (std.sys.Clock.now() - monotonic_start) / 1000000
+    let phase = bandwidth_phase(status.phase)
+    let phase_gate = if status.phase == "downloading" { "pass" } else { "expected-downloading" }
+    let download_gate = bandwidth_range(status.bytes, download_min, download_max)
+    let upload_gate = bandwidth_range(sent, upload_min, upload_max)
+    let target_ms = bandwidth_wall_ms(target, boundary)
+    let start_ms = bandwidth_wall_ms(status_start, boundary)
+    let status_ms = bandwidth_wall_ms(status_end, boundary)
+    let upload_ms = bandwidth_wall_ms(upload_end, boundary)
+    let delay_ms = bandwidth_wall_ms(status_start, target)
+    let window = bandwidth_sample_window(status_start, upload_end, boundary)
+    std.sys.Stdio.write_out("Queue bandwidth sample UTC boundary offsets (ms): target=$target_ms status=[$start_ms,$status_ms] upload=[$status_ms,$upload_ms] start-delay=$delay_ms monotonic-reads=$read_ms window=$window.\n")?
+    std.sys.Stdio.write_out("Queue bandwidth sample: phase=$phase ($phase_gate) verified-download=${status.bytes} [$download_min,$download_max] ($download_gate) verified-upload=$sent [$upload_min,$upload_max] ($upload_gate).\n")?
+    if phase_gate != "pass" || download_gate != "pass" || upload_gate != "pass" { fail artery.Invalid {} }
+    (status.bytes, sent)
+}
+
 priv fn bandwidth_clients(bt: str, meta: str, dir: str, port: u16, root: str, id: str, boundary: i64, image: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let one = share_get(bt, meta, dir, port, "one")?
     defer std.sys.IoChild.abort(move one)
@@ -105,22 +163,16 @@ priv fn bandwidth_clients(bt: str, meta: str, dir: str, port: u16, root: str, id
     defer std.sys.IoChild.abort(move three)
     let four = share_get(bt, meta, dir, port, "four")?
     defer std.sys.IoChild.abort(move four)
-    wait_wall(boundary - 1000000000)
-    let before = artery.status(root, id)?
-    let sent_before = verified_upload_bytes(dir, image)?
-    std.sys.Stdio.write_out("Before UTC boundary: ${before.bytes} verified download bytes and $sent_before verified upload bytes.\n")?
-    if before.phase != "downloading" || before.bytes < 262144 || before.bytes > 655360 || sent_before > 655360 { fail artery.Invalid {} }
-    wait_wall(boundary + 5000000000)
-    let after = artery.status(root, id)?
-    let sent_after = verified_upload_bytes(dir, image)?
-    std.sys.Stdio.write_out("After UTC boundary: ${after.bytes} verified download bytes and $sent_after verified upload bytes.\n")?
-    if after.phase != "downloading" || after.bytes < before.bytes + 786432 || after.bytes > before.bytes + 1572864 { fail artery.Invalid {} }
-    if sent_after < sent_before + 1048576 || sent_after > 3407872 { fail artery.Invalid {} }
+    let (before, sent_before) = bandwidth_sample(root, id, dir, image, boundary, boundary - 1000000000,
+        262144, 655360, 0, 655360)?
+    let _ = bandwidth_sample(root, id, dir, image, boundary, boundary + 5000000000,
+        before + 786432, before + 1572864, sent_before + 1048576, 3407872)?
     if !(one.wait_within(24000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     if !(two.wait_within(24000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     if !(three.wait_within(24000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     if !(four.wait_within(24000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
-    let elapsed = (std.time.wall_ns() - boundary) / 1000000
+    let elapsed = bandwidth_wall_ms(std.time.wall_ns(), boundary)
+    std.sys.Stdio.write_out("Queue bandwidth upload completion: UTC boundary offset=${elapsed}ms, required [14000,24000]ms.\n")?
     if elapsed < 14000 || elapsed > 24000 { fail artery.Invalid {} }
     std.sys.Stdio.write_out("All four uploads completed ${elapsed}ms after the boundary.\n")?
     bandwidth_images(dir, image)?
