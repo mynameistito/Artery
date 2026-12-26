@@ -21,10 +21,20 @@ priv layer AdoptionFault(payload: str, point: str): std.sys.Fs needs { std.sys.F
         std.sys.Fs.sync(fd, mode)?
     }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
-        if point == "marker-directory" || point == "payload-directory" {
+        if point == "marker-directory" || point == "payload-directory" || point == "status-directory" {
             let size = std.sys.Fs.lstat(payload)?.len
-            if (point == "marker-directory" && size == 0) || (point == "payload-directory" && size != 0) {
+            let marker = std.path.join(dir.display_safe(), "adopting")
+            if (point == "marker-directory" && size == 0 && std.sys.Fs.exists(marker)?) ||
+                (point == "payload-directory" && size != 0) {
                 fail std.sys.io(.Other { code: std.os.ENOSPC }, point)
+            }
+            if point == "status-directory" && size != 0 {
+                let status_path = std.path.join(dir.display_safe(), "status.json")
+                let status_text = std.sys.Fs.read_text(status_path) catch {
+                    std.Malformed { .. } => fail std.sys.io(.Invalid, status_path),
+                    _ => ?
+                }
+                if status_text.contains("\"bytes\":3") { fail std.sys.io(.Other { code: std.os.ENOSPC }, point) }
             }
         }
         std.sys.Fs.sync_dir_os(dir)?
@@ -40,7 +50,7 @@ priv fn assert_adoption_fault(root: str, id: str, source: str, payload: str, poi
         } catch { std.sys.IoError { kind: .Other { code }, .. } => code == std.os.ENOSPC, _ => ? }
         assert failed
     }
-    assert status(root, id)?.bytes == 0
+    assert status(root, id)?.bytes == if point == "status-directory" { 3 } else { 0 }
 }
 
 priv fn adoption_fixture(root: str, source: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -69,6 +79,9 @@ test "adoption retries a marker left before the payload rename" {
         let path = folder(root, id)?
         let payload = std.path.join(path, "payload")
         let marker = std.path.join(path, "adopting")
+        let journal = std.path.join(path, "adopting-stage")
+        let stage = "$payload.pending-0"
+        std.sys.write_text(std.path.join(root, "payload-budget"), "3")?
         assert_adoption_fault(root, id, source, payload, "marker")?
         assert !std.sys.Fs.exists(marker)?
         if std.os.linux() {
@@ -79,6 +92,14 @@ test "adoption retries a marker left before the payload rename" {
         assert_adoption_fault(root, id, source, payload, "rename")?
         assert read_record(marker)? == "1"
         assert std.sys.Fs.lstat(payload)?.len == 0
+        assert std.sys.Fs.read_text(stage)? == "abc"
+        let saved = dir.join("saved-stage")?
+        std.sys.Fs.rename(stage, saved)?
+        std.sys.write_text(stage, "foreign")?
+        assert refused_adoption(root, id, source)?
+        assert std.sys.Fs.read_text(stage)? == "foreign"
+        std.sys.Fs.remove(stage)?
+        std.sys.Fs.rename(saved, stage)?
         std.sys.write_text(marker, "2")?
         assert refused_adoption(root, id, source)?
         assert read_record(marker)? == "2"
@@ -93,6 +114,28 @@ test "adoption retries a marker left before the payload rename" {
             std.sys.Fs.remove(marker)?
         }
         std.sys.write_text(marker, "1")?
+        control(root, id, "pause")?
+        assert job_at(path)?.revision == 2
+        assert adopt(root, id, source)?.bytes == 3
+        assert !std.sys.Fs.exists(marker)?
+        assert !std.sys.Fs.exists(stage)? && !std.sys.Fs.exists(journal)?
+    }
+}
+
+test "Linux adoption retries after status rename and a failed directory sync" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("adoption-final-sync")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let id = adoption_fixture(root, source)?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        let marker = std.path.join(path, "adopting")
+        assert_adoption_fault(root, id, source, payload, "status-directory")?
+        assert read_record(marker)? == "1"
+        std.sys.Fs.remove(source)?
         assert adopt(root, id, source)?.bytes == 3
         assert !std.sys.Fs.exists(marker)?
     }
@@ -117,10 +160,11 @@ test "adoption rehashes and flushes a payload left after rename" {
         assert read_record(marker)? == "1"
         assert_adoption_fault(root, id, source, payload, "payload-sync")?
         assert read_record(marker)? == "1"
-        std.sys.write_text(marker, "2")?
+        control(root, id, "pause")?
+        assert job_at(path)?.revision == 2
         assert refused_adoption(root, id, source)?
         assert std.sys.Fs.read_text(payload)? == "abc"
-        std.sys.write_text(marker, "1")?
+        std.sys.write_text(marker, "2")?
         std.sys.write_text(payload, "xyz")?
         std.sys.Fs.remove(source)?
         assert adopt(root, id, source)?.bytes == 0
