@@ -33,6 +33,7 @@ only interface and empty IPv4 and IPv6 main route tables before launch.
 
 ```sh
 blood pkg fetch --offline
+blood build performance.main -o "$out/performance"
 blood build interop.main -o "$out/interop"
 set -o pipefail
 timeout 40s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
@@ -58,12 +59,9 @@ two middle values) in the sorted timings for the median and the value at
 one-based rank `ceil(0.95 * samples)` for nearest-rank p95.
 
 For an executable smoke check, repeat the isolated invocation with `2` in
-place of `50` and verify the output after a successful exit.
-
-```sh
-awk -F, 'NF != 3 || $1 != "dht_lookup" || $2 != NR || $3 !~ /^[0-9]+$/ { bad = 1 }
-  END { exit (bad || NR != 2) }' "$out/dht-lookup.csv"
-```
+place of `50`. Require a successful exit and exactly two rows, starting with
+`dht_lookup,1,` and `dht_lookup,2,`. Each row ends with an integer duration
+in nanoseconds.
 
 ## Independent queue seeding
 
