@@ -1,5 +1,30 @@
 # Windows x64 package verification
 
+## Windows 11 repeat builds on 26 December 2026 UTC
+
+Two fresh build directories at `95011cbdab40a4c9cb48f2fcca319362be821edd`
+produced identical unsigned archives. Each was 24,317,952 bytes with SHA-256
+`c102d9b8f9451f0df2b590c931b87ac91ecfe5695699449851b525e655a4e793`.
+SHA-256 and binary comparisons agreed on all 42 paths, covering six
+executable and runtime files, 19 package paths and 17 installed files.
+
+Both runs used the same Windows host, Blood 0.0.22 (`bf91a928`, store
+`97d9c993`), generic CPU targeting, one job and one thread, MSVC
+14.44.35207 and SDK 10.0.26100.0. Local Clang and LLD were 23.1.7.
+The pinned CI configuration below uses 20.1.8. The runtime DLL passed
+the digest and Authenticode checks. Both portable installer trials verified
+the stage and refused a missing acknowledgement, bad checksum and occupied
+destination.
+
+With the search path limited to the Windows system directories, the first
+installation's CLI, daemon and management bridge passed v1 and hybrid
+completion and authenticated management tests. The separate interop driver
+came from `c692a07`. The run exercised the WebUI, CLI, MCP and 17 authorized
+operations. This does not establish reproducibility across Windows hosts
+or redistribution rights.
+
+## Earlier comparison using the workflow toolchain
+
 On 2026-12-25, a local Windows x64 build verified Artery commit
 `b3cda9557433b44a84b08b15f85b8774d781e2d7` using the
 [release procedure](../release.md) and the Windows toolchain versions pinned

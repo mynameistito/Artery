@@ -1,5 +1,29 @@
 # Linux x64 controlled package verification
 
+## Separate disposable builds on Debian 13
+
+On 26 December 2026 UTC two [disposable guests](ssh-gift.md) built
+`95011cbdab40a4c9cb48f2fcca319362be821edd` from separate checkouts with
+empty object caches. The guests reported six CPUs with 9,950 MiB RAM
+and four CPUs with 7,946 MiB RAM. Both ran Debian 13 x86-64 with
+Clang 19.1.7, GNU ld.bfd 2.44, glibc 2.41 and Blood 0.0.22
+(`22a8a91f`, store `97d9c993`). Both used generic CPU targeting, four
+jobs and three threads. The sessions completed in 182 and 267 seconds
+including provisioning and verification.
+
+The unsigned archive was 20,340,224 bytes in both runs. Its SHA-256 was
+`084ed2f8b422fe00e23b1c10e701bd60f66ae18445d26150e6afa3a568be439a`.
+All 48 corresponding file hashes matched across guests, covering the four
+release binaries, 16 package and stage paths, 14 files installed by the
+portable installer and 14 independently extracted files. Both guests checked
+the sidecar, compared the trees and verified the stage. The installer refused
+missing acknowledgement, a corrupted checksum and an occupied destination.
+
+The guests may have shared a physical host. This result covers two fresh
+virtual environments using the same distribution and toolchain.
+
+## Earlier Ubuntu run
+
 The source under test was Artery `2931279b3c2942393d55c1bf8eae7038e8d82a31`.
 The package is for controlled testing with synthetic data. The test followed
 the [release procedure](../release.md) on Ubuntu 26.04.1 LTS under WSL2
