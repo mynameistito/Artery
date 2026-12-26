@@ -43,6 +43,8 @@ On WSL2 Linux 6.18.58.1 using ext4 and the Artery peer built from this checkout,
 
 A separate Linux test used a 1 MiB private tmpfs and requested reservation for the fixture's 32 MiB image. The queue reported `storage-full` before writing payload bytes. Fast resume refused the tmpfs queue.
 
+Run `interop queue-storage-rehash BT DAEMON NEW_DIRECTORY` on a tmpfs or another filesystem excluded from fast resume. It requires explicit refusal without a key or pending key. The fixture interrupts a real transfer, compares the recovered bytes, replaces the status with malformed data and checks that recovery rehashes the image without producing a checkpoint. The original Linux `queue-storage` and `queue-storage-reserve` trials still require a supported filesystem and check authenticated restart and rejection of a modified checkpoint.
+
 ### Windows crash recovery
 
 Use `interop queue-storage-reserve BT DAEMON NEW_DIRECTORY` on local NTFS to run the independent-process recovery fixture with reservation enabled. It checks that the interrupted image reaches its full logical length, that the second seed supplies only missing pieces, and that the recovered bytes match. Run `blood test --timeout 30 -k "Windows NTFS reservation"` with a local NTFS temporary directory to check allocation size after close and reopen, preservation of a written prefix and zero reads through the unwritten range.
