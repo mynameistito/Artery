@@ -1,0 +1,128 @@
+namespace interop
+
+// Choose a daily window far from both edges, even when it crosses midnight.
+priv fn prepare_speed_mode(root: str) needs { std.sys.Clock, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let now = std.time.wall_ns() / 60000000000
+    let start = minute_text(((now + 120) % 1440).to_u64())
+    let end = minute_text(((now + 240) % 1440).to_u64())
+    let rule = artery.speed_schedule("daily", start, end, artery.JobRates { download: 32768, upload: 32768 })?
+    artery.set_queue_schedule(root, .Some(rule))?
+}
+
+priv fn verify_speed_mode(api: u16, key: str, alternate: bool) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let mode = compat_exchange(api, key, "speedLimitsMode", "", 200, "transfer")?
+    if mode != (if alternate { "1" } else { "0" }) { fail artery.Invalid {} }
+    let rate: u64 = if alternate { 32768 } else { 0 }
+    let info = compat_exchange(api, key, "info", "", 200, "transfer")?
+    let sync = compat_exchange(api, key, "maindata?rid=0", "", 200, "sync")?
+    try {
+        let transfer = std.json.Cursor.new(info)
+        let state = std.json.Cursor.new(sync).field("server_state")?
+        if transfer.field("dl_rate_limit")?.as_u64()? != rate || transfer.field("up_rate_limit")?.as_u64()? != rate ||
+            state.field("use_alt_speed_limits")?.as_bool()? != alternate ||
+            state.field("dl_rate_limit")?.as_u64()? != rate || state.field("up_rate_limit")?.as_u64()? != rate { fail artery.Invalid {} }
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn live_upload_mode(fd: std.os.Fd, api: u16, key: str, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "enter alternate mode"
+    errdefer { std.sys.Stdio.eprintln("Live upload mode failed during $stage") }
+    verify_speed_mode(api, key, false)?
+    let _ = compat_exchange(api, key, "setSpeedLimitsMode", "mode=1&mode=0", 400, "transfer")?
+    let _ = compat_exchange(api, key, "setSpeedLimitsMode", "mode=1", 200, "transfer")?
+    verify_speed_mode(api, key, true)?
+    std.sys.Clock.sleep(std.time.millis(550))
+    stage = "time the alternate upload limit"
+    let start = std.sys.Clock.now()
+    for i in 0..16u64 { ceiling_block(fd, data, i * 4096)? }
+    let elapsed = (std.sys.Clock.now() - start) / 1000000
+    if elapsed < 1950 { fail artery.Invalid {} }
+    stage = "toggle back to normal on the same connection"
+    let _ = compat_exchange(api, key, "toggleSpeedLimitsMode", "", 200, "transfer", true)?
+    verify_speed_mode(api, key, false)?
+    std.sys.Clock.sleep(std.time.millis(550))
+    let resumed = std.sys.Clock.now()
+    for i in 16..48u64 { ceiling_block(fd, data, i * 4096)? }
+    let uncapped = (std.sys.Clock.now() - resumed) / 1000000
+    if uncapped >= 2750 { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("Live manual mode paced 65536 bytes in ${elapsed}ms. After toggle the same peer got 131072 bytes in ${uncapped}ms.\n")?
+}
+
+priv fn mode_requests(fd: std.os.Fd, first: u64, count: u64) -> Vec<std.bytes.Bytes> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let frames: Vec<std.bytes.Bytes> = []
+    for i in 0..count {
+        let frame = endgame_frame(fd)?
+        let request = partial_upload_request(6, 0, ((first + i) * PAYLOAD_BLOCK).to_u32(), PAYLOAD_BLOCK.to_u32())
+        if !frame.view_of().eq(request.view_range(4, 17)) { fail artery.Invalid {} }
+        frames.push(move frame)
+    }
+    move frames
+}
+
+priv fn mode_reply(fd: std.os.Fd, request: [u8], data: [u8]) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.bytes.load_u32_be(request, 5).to_u64()
+    endgame_piece(fd, request, data[start..start + PAYLOAD_BLOCK])?
+}
+
+priv fn live_download_mode(daemon: str, dir: str, key: str, key_path: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare a single sixteen-block piece"
+    errdefer { std.sys.Stdio.eprintln("Live download mode failed during $stage") }
+    let root = std.path.join(dir, "tcp-mode")
+    let source = std.path.join(dir, "tcp-mode.bin")
+    let meta = std.path.join(dir, "tcp-mode.torrent")
+    let data = Vec.zeroed_u8(16 * PAYLOAD_BLOCK)
+    for i in 0..data.len() { data[i] = ((i * 41 + i / PAYLOAD_BLOCK) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    if t.count != 1 || t.length != data.len() || t.restricted { fail artery.Invalid {} }
+    artery.queue_init(root)?
+    prepare_speed_mode(root)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let id = artery.enqueue(root, t, "$port")?
+    let api = storage_port()?
+    let worker = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$api", key_path.clone(), "--compat", "--control"], "$root.log")?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(api)?
+    let elapsed: u64 = 0
+    {
+        stage = "accept eight outstanding requests from an unlimited lane"
+        let fd = mixed_accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        payload_handshake(fd, t)?
+        let initial = mode_requests(fd, 0, 8)?
+        stage = "enable alternate limits and drain the original window"
+        let _ = compat_exchange(api, key, "setSpeedLimitsMode", "mode=1", 200, "transfer")?
+        verify_speed_mode(api, key, true)?
+        std.sys.Clock.sleep(std.time.millis(550))
+        for i in 0..7u64 { mode_reply(fd, initial[i], data)? }
+        if choking_observe(fd, std.sys.Clock.now(), 75000000)? { fail artery.Invalid {} }
+
+        stage = "verify paced block requests"
+        let start = std.sys.Clock.now()
+        mode_reply(fd, initial[7], data)?
+        for i in 8..12u64 {
+            let next = mode_requests(fd, i, 1)?
+            if i == 11 {
+                elapsed = (std.sys.Clock.now() - start) / 1000000
+                if elapsed < 1950 { fail artery.Invalid {} }
+                stage = "restore normal speed before replying"
+                let _ = compat_exchange(api, key, "setSpeedLimitsMode", "mode=0", 200, "transfer")?
+                verify_speed_mode(api, key, false)?
+                std.sys.Clock.sleep(std.time.millis(550))
+            }
+            mode_reply(fd, next[0], data)?
+        }
+        stage = "receive the last four requests before answering any"
+        let last = mode_requests(fd, 12, 4)?
+        for frame in last { mode_reply(fd, frame, data)? }
+        if !endgame_frame(fd)?.view_of().eq([3]) { fail artery.Invalid {} }
+    }
+    stage = "compare the reassembled piece"
+    storage_phase(root, id, "complete")?
+    source_matches(std.path.join(std.path.join(root, id), "payload"), source)?
+    private_stop(mut worker, root)?
+    std.sys.Stdio.write_out("TCP download drained eight requests, paced four in ${elapsed}ms and pipelined the final four after mode=0. All ${data.len()} bytes matched.\n")?
+}
