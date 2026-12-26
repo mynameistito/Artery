@@ -44,7 +44,8 @@ The native runner times `artery.find_dht_peers` with a monotonic clock. It
 includes client socket and poller setup, a read-only `get_peers` exchange
 with an ephemeral IPv4 bootstrap socket, and a second exchange with the
 referred node. The responder uses the existing interop fixture's wire format
-and checks the synthetic torrent's info hash on both hops. The runner checks
+and checks the synthetic torrent's info hash on both hops. It publishes a
+two-byte readiness record after binding both sockets. The runner checks
 for exactly the expected IPv4 peer without connecting to it. Fixture startup,
 torrent parsing, peer verification and output are outside the timed interval.
 
@@ -55,6 +56,14 @@ cleanly, the runner emits `dht_lookup,sample,elapsed_ns` rows in execution
 order, with a one-based sample index. Use the middle value (or average the
 two middle values) in the sorted timings for the median and the value at
 one-based rank `ceil(0.95 * samples)` for nearest-rank p95.
+
+For an executable smoke check, repeat the isolated invocation with `2` in
+place of `50` and verify the output after a successful exit.
+
+```sh
+awk -F, 'NF != 3 || $1 != "dht_lookup" || $2 != NR || $3 !~ /^[0-9]+$/ { bad = 1 }
+  END { exit (bad || NR != 2) }' "$out/dht-lookup.csv"
+```
 
 ## Independent queue seeding
 
