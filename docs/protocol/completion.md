@@ -25,6 +25,8 @@ With Blood 0.0.22 and Artery peers built from the same source on WSL2 Linux 6.18
 
 Run `interop queue-completion BT DAEMON NEW_DIRECTORY` with absolute paths to repeat the independent-process fixture. On Windows 11 x64 and Ubuntu x86-64 under WSL2 with Blood 0.0.22 the daemon published a 530,009-byte v1 file and a hybrid tree with 530,012 content bytes, a Unicode filename and an empty leaf. The fixture rewrites the journal to the pre-publication state after stopping the daemon. After restart it checks the unchanged receipt, compares each file with the original and confirms that the packed image remains intact.
 
+The extended Windows 11 x64 run with Blood 0.0.22 also launched `bt queue ROOT completion-verify ID` in a separate process. For both the v1 and hybrid cases it refused a running queue, returned the saved revision after shutdown and journal recovery, and detected a same-length change in the exported file. With the original export restored, it still passed while the packed image held incorrect bytes. Neither rejection repaired the fixture. The receipt retained its identity and contents throughout.
+
 The filesystem layer uses [explicit target guards](../compatibility/target-guards.md) to keep Windows-only calls out of Linux binaries.
 
 ## Offline verification
