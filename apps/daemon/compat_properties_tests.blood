@@ -38,20 +38,27 @@ test "compatibility properties reuse the initial public metainfo parse" {
     }
 }
 
-priv layer PauseDuringVisibility(root: str, id: str, seen: std.sync.Atomic<bool>): std.sys.Fs needs { std.sys.Fs } {
+@derive(Copy)
+priv enum VisibilityChange { Pause, Expire, Restart }
+
+priv layer ChangeDuringVisibility(root: str, id: str, seen: std.sync.Atomic<bool>, change: VisibilityChange): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         if path.ends_with("uploads.json") { seen.store(true, .Release) }
         if path.ends_with("meta.torrent") && seen.load(.Acquire) {
             seen.store(false, .Release)
-            artery.control(root, id, "pause") catch { artery.Invalid {} => fail std.sys.io(.Invalid, "pause"), _ => ? }
+            match change {
+                .Pause => artery.control(root, id, "pause") catch { artery.Invalid {} => fail std.sys.io(.Invalid, "pause"), _ => ? },
+                .Expire => std.sys.Clock.sleep(std.time.millis(3501)),
+                .Restart => std.sys.Fs.write_atomic(std.path.join(root, "run-id"), "bbbbbbbbbbbbbbbbbbbbbbbb")?,
+            }
         }
         std.sys.Fs.open(path, how)?
     }
     ..
 }
 
-priv fn properties_during_pause(root: str, id: str, seen: view std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError, std.json.Bad } {
-    provide { PauseDuringVisibility(root.clone(), id.clone(), seen) } {
+priv fn properties_during_change(root: str, id: str, seen: view std.sync.Atomic<bool>, change: VisibilityChange) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError, std.json.Bad } {
+    provide { ChangeDuringVisibility(root.clone(), id.clone(), seen, change) } {
         let current = std.json.Cursor.new(torrent_properties(root, id)?)
         assert current.get_field("up_speed")?.is_none()
     }
@@ -153,7 +160,15 @@ test "compatibility properties report verified pieces and current payload upload
             assert std.json.Cursor.new(resumed.body.as_bytes()).field("up_speed")?.as_u64()? == 12
             let seen = std.sync.Atomic.new(false)
             defer { let _ = std.sync.Atomic.into_inner(move seen) }
-            properties_during_pause(root, id, seen)?
+            properties_during_change(root, id, seen, .Restart)?
+            let run_file = std.path.join(root, "run-id")
+            assert std.sys.Fs.read_text(run_file)? != run
+            std.sys.Fs.write_atomic(run_file, run)?
+            properties_during_change(root, id, seen, .Expire)?
+            assert std.sys.Clock.now() / 1000000 == sample.sampled_ms + 3501
+            sample.sampled_ms += 3501
+            std.sys.Fs.write_atomic(uploads, std.json.encode(sample))?
+            properties_during_change(root, id, seen, .Pause)?
             let pausing = http.call(.Get, "$url$id", auth)
             let paused_view = std.json.Cursor.new(pausing.body.as_bytes())
             assert paused_view.get_field("pieces_have")?.is_none() && paused_view.get_field("up_speed")?.is_none()
