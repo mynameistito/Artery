@@ -1,0 +1,148 @@
+namespace interop
+
+priv fn peer_pool_advertise(peer: std.os.Fd, port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    fixture_pex_send(peer, 0, "d1:md6:ut_pexi9eee")?
+    let added = std.bytes.Bytes.new()
+    added.push_str("d5:added6:")
+    added.push_u32_be(0x7f000001)
+    added.push_u16_be(port)
+    added.push_byte(101)
+    fixture_pex_send(peer, 2, added)?
+}
+
+priv fn peer_pool_message(peer: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    for _ in 0..8u64 {
+        let header = endgame_read(peer, 4, start)?
+        let size = std.bytes.load_u32_be(header, 0).to_u64()
+        if size > 8194 { fail artery.Invalid {} }
+        let frame = endgame_read(peer, size, start)?
+        if size != 0 && frame.view_of()[0] != 20 { return frame }
+    }
+    fail artery.Invalid {}
+}
+
+priv fn peer_pool_client(bt: str, dir: str, t: artery.Torrent, ports: Vec<u16>) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let listener = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let meta = std.path.join(dir, "source.torrent")
+    let target = std.path.join(dir, "download")
+    let stalled = ports[0]
+    let child = storage_child(bt, ["pex-get", meta, target.clone(), "$port,$stalled"], std.path.join(dir, "download.log"))?
+    defer std.sys.IoChild.abort(move child)
+    ready_socket(listener)?
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(peer, true)?
+    peer_pool_hello(peer, t)?
+    peer_pool_advertise(peer, ports[1])?
+    if !(child.wait_within(9000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    source_matches(target, std.path.join(dir, "source"))?
+}
+
+priv fn peer_pool_hello(peer: std.os.Fd, t: artery.Torrent) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let hello = endgame_read(peer, 68, std.sys.Clock.now())?
+    if hello.view_of()[25] & 16 == 0 || !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(hello.view_range(0, 20))
+    reply.push_u64_be(0x100000)
+    reply.push_bytes(t.hash)
+    reply.push_str("-ARPOOL-000000000001")
+    std.sys.Net.send(peer, reply)?
+    if !peer_pool_message(peer)?.view_of().eq([2]) { fail artery.Invalid {} }
+}
+
+priv fn peer_pool_offer(peer: std.os.Fd, t: artery.Torrent, data: [u8], candidate: u64, ports: std.sync.Mutex<Vec<u16>>, ready: std.sync.Atomic<u64>) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(peer, true)?
+    if candidate == 0 {
+        let hello = endgame_read(peer, 68, std.sys.Clock.now())?
+        if !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+        // Keep the handshake stalled until the verified download closes it.
+        let _ = ready.fetch_add(1, .AcqRel)
+        ready_socket(peer)?
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(peer, mut bytes, 1)? != 0 { fail artery.Invalid {} }
+        return
+    }
+    peer_pool_hello(peer, t)?
+    if candidate == 9 {
+        let start = std.sys.Clock.now()
+        while ready.load(.Acquire) != 9 {
+            if std.sys.Clock.now() - start >= 5000000000 { fail artery.Invalid {} }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    } else {
+        let _ = ready.fetch_add(1, .AcqRel)
+        let next = ports.with { mut values => values[candidate + 1] }
+        peer_pool_advertise(peer, next)?
+    }
+    if candidate == 1 {
+        // A frame length above the decoder's bound must release this lane.
+        std.sys.Net.send(peer, [255, 255, 255, 255])?
+        for _ in 0..8u64 {
+            ready_socket(peer)?
+            let bytes = std.bytes.Bytes.new()
+            if std.sys.Net.recv_upto(peer, mut bytes, 8194)? == 0 { return }
+        }
+        fail artery.Invalid {}
+    }
+    let bits: u8 = if candidate == 2 { 128 } else if candidate == 9 { 64 } else { 0 }
+    std.sys.Net.send(peer, [0, 0, 0, 2, 5, bits, 0, 0, 0, 1, 1])?
+    if bits != 0 {
+        let index: u64 = if candidate == 2 { 0 } else { 1 }
+        let size = artery.piece_size(t, index)?
+        let offset: u64 = 0
+        while offset < size {
+            let request = peer_pool_message(peer)?
+            let block = std.num.min(16384, size - offset)
+            if request.len() != 13 || request.view_of()[0] != 6 ||
+                std.bytes.load_u32_be(request, 1).to_u64() != index ||
+                std.bytes.load_u32_be(request, 5).to_u64() != offset ||
+                std.bytes.load_u32_be(request, 9).to_u64() != block { fail artery.Invalid {} }
+            let start = index * t.piece + offset
+            endgame_piece(peer, request, data[start..start + block])?
+            offset += block
+        }
+    }
+    if !peer_pool_message(peer)?.view_of().eq([3]) { fail artery.Invalid {} }
+}
+
+priv fn peer_pool_listen(bt: str, dir: str, t: artery.Torrent, data: [u8], ports: std.sync.Mutex<Vec<u16>>, candidate: u64, ready: std.sync.Atomic<u64>) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
+    if candidate == 10 { return peer_pool_client(bt, dir, t, ports.with({ mut values => values.clone() }))? }
+    let listener = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    ports.with { mut values => values.push(port) }
+    scope {
+        let server = fork {
+            let served: Option<()> = try {
+                ready_socket(listener)?
+                let peer = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                peer_pool_offer(peer, t, data, candidate, ports, ready)?
+            }
+            served.is_some()
+        }
+        let downloaded: Option<()> = try peer_pool_listen(bt, dir, t, data, ports, candidate + 1, ready)
+        if !std.tasks.Task.join_ok(move server) || downloaded.is_none() { fail artery.Invalid {} }
+    }
+}
+
+priv fn peer_pool_fixture(bt: str, dir: str) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source")
+    let meta = std.path.join(dir, "source.torrent")
+    let data = Vec.zeroed_u8(262145)
+    data[262144] = 43
+    std.sys.Fs.write(source, data.clone())?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    if t.count != 2 { fail artery.Invalid {} }
+    let ready = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move ready) }
+    let ports = std.sync.Mutex.new(Vec.new<u16>())
+    defer { let _ = std.sync.Mutex.into_inner(move ports) }
+    peer_pool_listen(bt, dir, t, data, ports, 0, ready)?
+    std.sys.Stdio.write_out("Matched ${data.len()} bytes across the public PEX pool with synthetic peers -ARPOOL-.\n")?
+}
