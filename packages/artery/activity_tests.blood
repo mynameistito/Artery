@@ -1,5 +1,34 @@
 namespace artery
 
+test "activity startup waits briefly for a reader probe" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ready-probe")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let probe = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move probe)
+        std.sys.Fs.lock(probe, .SharedNonBlocking)?
+        scope {
+            let worker = fork {
+                let acquired: Option<std.os.Fd> = try activity_lock(root)
+                match move acquired {
+                    .Some(fd) => { std.sys.close_quiet(move fd); true }
+                    .None => false
+                }
+            }
+            for _ in 0..100u64 {
+                let exists: Option<bool> = try std.sys.Fs.exists(std.path.join(root, "run-id"))
+                if exists == .Some(true) { break }
+                let _ = try std.tasks.sleep(std.time.millis(1))
+            }
+            let _ = try std.tasks.sleep(std.time.millis(10))
+            let unlocked: Option<()> = try std.sys.Fs.lock(probe, .Unlock)
+            assert std.tasks.Task.join_ok(move worker)
+            assert unlocked.is_some()
+        }
+    }
+}
+
 test "live activity attempt changes across runner retries with an unwritable sample path" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("retry-activity")?
@@ -25,6 +54,25 @@ test "live activity attempt changes across runner retries with an unwritable sam
         let second = status(root, id)?
         assert second.phase == first.phase
         assert second.revision == first.revision && second.attempt.len() == 24 && second.attempt != first.attempt
+        let ready = activity_lock(root)?
+        defer std.sys.close_quiet(move ready)
+        let run = read_record(std.path.join(root, "run-id"))?
+        first.phase = "downloading"
+        second.phase = "downloading"
+        let path = folder(root, id)?
+        publish(path, first)?
+        let loaded = DownloadActivity {
+            run: run.clone(), attempt: first.attempt.clone(), revision: first.revision,
+            sampled_ms: std.sys.Clock.now() / 1000000,
+            verified_per_second: 1,
+            bands: [PieceBand { first: 0, count: first.pieces, selected: first.pieces }]
+        }
+        assert current_download_activity(root, first, run, loaded)?
+        publish(path, second)?
+        assert !current_download_activity(root, first, run, loaded)?
+        publish(path, first)?
+        start_activity(root)?
+        assert !current_download_activity(root, first, run, loaded)?
     }
 }
 
@@ -57,7 +105,7 @@ test "live peer inventory maps selected order to physical pieces and expires" {
 }
 
 test "live inventory reports the filtered lane address" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("filtered-live")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.join("queue")?

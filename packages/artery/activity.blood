@@ -100,13 +100,23 @@ priv fn start_activity(root: str) needs { std.sys.Fs, std.sys.Random } fails { I
     std.sys.Fs.write_atomic(std.path.join(root, "run-id"), std.enc.hex_str(random))?
 }
 
-priv fn activity_lock(root: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
+priv fn activity_lock(root: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Invalid, std.sys.IoError } {
     let fd = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteCreateNoFollow)?
     errdefer std.sys.close_quiet(move fd)
     // The queue lease serializes workers. Publish the identity before readiness.
     start_activity(root)?
-    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
-    move fd
+    // A reader can briefly hold a shared probe between daemon runs.
+    for attempt in 0..5u64 {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } if attempt < 4 => {
+                std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled {} => fail Invalid {} }
+                continue
+            },
+            _ => ?
+        }
+        return move fd
+    }
+    fail Invalid {}
 }
 
 priv fn ready_run(root: str) -> Option<str> needs { std.sys.Fs } {
@@ -180,6 +190,15 @@ pub fn download_activity(root: str, id: str) -> Option<DownloadActivity> needs {
     if !std.sys.Fs.exists(file)? { return .None }
     let text = read_record(file)?
     let data = std.json.decode<DownloadActivity>(text) catch { std.json.Bad { .. } => fail Invalid {} }
-    if !valid_activity(data, row, run, std.sys.Clock.now() / 1000000) { return .None }
+    if !current_download_activity(root, row, run, data)? { return .None }
     .Some(move data)
+}
+
+priv fn current_download_activity(root: str, prior: Status, run: str, data: DownloadActivity) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    if !valid_activity(data, prior, run, std.sys.Clock.now() / 1000000) { return false }
+    let row = status(root, prior.id)?
+    if row.phase != "downloading" || row.revision != prior.revision || row.attempt != prior.attempt { return false }
+    let job = job_at(folder(root, prior.id)?)?
+    if job.revision != row.revision || job.private_tracker.is_some() { return false }
+    ready_run(root) == .Some(run.clone())
 }
