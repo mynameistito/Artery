@@ -34,7 +34,8 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | GET app/preferences | Saved queue limits in `dl_limit` and `up_limit`, in bytes per second |
 | POST app/setPreferences | A single `json` field containing one [saved rate preference](adr/0086-webui-rate-preferences.md). For example, `json=%7B%22dl_limit%22%3A65536%7D` sets the queue download limit to 65,536 bytes per second |
 | GET transfer/downloadLimit, transfer/uploadLimit | No parameters. Returns the saved queue limit as decimal text in bytes per second |
-| GET transfer/info | Saved queue limits in `dl_rate_limit` and `up_rate_limit` and fresh public session measurements in `dl_info_data`, `dl_info_speed`, `up_info_data` and `up_info_speed` when available |
+| GET transfer/speedLimitsMode | [Saved UTC schedule](protocol/webui-speed-mode.md) at the time of the request. Plain text `1` for alternate limits, `0` for normal limits |
+| GET transfer/info | Selected queue limits in `dl_rate_limit` and `up_rate_limit` (including the saved upload ceiling) and fresh public session measurements in `dl_info_data`, `dl_info_speed`, `up_info_data` and `up_info_speed` when available |
 | GET torrents/info | Optional `hashes` separated by pipes, `category`, `tag`, `filter`, `private`, `sort`, `reverse`, signed `offset`, `limit`, `includeFiles` and `includeTrackers` |
 | GET torrents/tags | No parameters. Returns a sorted JSON array of distinct saved tag names on visible torrents |
 | GET torrents/categories | No parameters. Returns an object keyed by the distinct categories assigned to visible torrents. Each entry has its saved `name` and an empty `savePath` |
@@ -45,7 +46,7 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | GET torrents/pieceHashes | One hash. Returns SHA-1 piece hashes in order for v1 and hybrid jobs. A v2-only job has no SHA-1 piece hashes |
 | GET torrents/pieceStates | One hash. Returns a status per physical piece. Values are 0 for missing, 1 for an active request, 2 for verified |
 | GET torrents/pieceAvailability | One hash. Returns the number of connected peers known to have each physical piece when all inventories and the full selection are available |
-| GET sync/maindata | Poll with rid=0, then the last rid. Returns a full queue and limit snapshot when changed, otherwise just the ID. The content-derived 30-bit ID can collide. Refresh with zero periodically |
+| GET sync/maindata | Poll with rid=0, then the last rid. Returns a full queue and limit snapshot including `server_state.use_alt_speed_limits` when changed, otherwise just the ID. The content-derived 30-bit ID can collide. Refresh with zero periodically |
 | GET sync/torrentPeers | hash and optional rid. Returns observed download peers, with progress only for known, full-selection inventories |
 | POST transfer/setDownloadLimit, transfer/setUploadLimit | One `limit` in bytes per second. Zero and −1 [clear the saved ceiling](adr/0091-webui-queue-rate-commands.md). Returns an empty body on success |
 | POST torrents/setDownloadLimit, torrents/setUploadLimit | Exactly one `hashes` value and a `limit`. Zero and −1 clear that direction |
