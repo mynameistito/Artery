@@ -65,6 +65,8 @@ Open **Options** for per-torrent download and upload caps. Enter bytes per secon
 
 Choose **Rarest first** or **Sequential** to change the order for the next start or resume. Switching download transport wakes the worker. **uTP** works with direct peers and queued DHT discovery. Tracker, proxy, local discovery and peer exchange jobs display **TCP only**. Leaving details discards pending limit edits. The details view closes if a refresh confirms that the job has left the public queue.
 
+In **Options**, use **Toggle first and last piece priority** to prioritize the edges of selected files. Tab to the button and press Enter or Space. The saved setting applies on the next start or resume and works with either piece order.
+
 Open **Activity** after opening a queue. The newest events appear first, and up to 128 events are kept in the view. Select an event for its timestamp, transfer ID, revision and verified bytes. Use the wheel or scrollbar, or focus an event and use the arrow keys, Page Up, Page Down, Home and End. Activity refreshes while open. Use **Refresh history** to retry a failed read. The view keeps its last readable entries during an error and reports when the queue replaces or drops history.
 
 **Preferences** saves the theme, row density, visible columns, sort order and bandwidth graph setting for the current user. Changes apply immediately across queues. **Restore defaults** returns to dark mode, comfortable rows, name order and the default columns. Short windows give the transfer list priority over the graph. **Show transfer completion notices** reports new completions in the Transfers status line and sends an accessibility announcement where supported.
