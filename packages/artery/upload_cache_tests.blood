@@ -1,0 +1,104 @@
+namespace artery
+
+priv shareable service UploadReads {
+    fn record()
+    fn count() -> u64
+}
+
+priv layer UploadReads.Live(): UploadReads {
+    let reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn record() { let _ = reads.fetch_add(1, .Relaxed) }
+    fn count() -> u64 { reads.load(.Relaxed) }
+}
+
+priv layer CountUploadReads: std.sys.Fs needs { std.sys.Fs, UploadReads } {
+    fn read_at(fd: std.os.Fd, at: u64, count: u64, mut result: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        UploadReads.record()
+        std.sys.Fs.read_at(fd, at, count, mut result)?
+    }
+    ..
+}
+
+priv fn upload_cache_fixture() -> Torrent fails { Invalid } {
+    let info = std.bytes.Bytes.new()
+    info.push_str("d6:lengthi5e4:name1:x12:piece lengthi3e6:pieces40:")
+    info.push_bytes(std.crypto.sha1(b"abc"))
+    info.push_bytes(std.crypto.sha1(b"de"))
+    info.push_byte(101)
+    parse(envelope(info))?
+}
+
+test "verified upload cache avoids the third read and expires with its turn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("upload-cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.sys.Fs.open(dir.join("payload")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move file)
+        assert std.sys.Fs.write_at(file, 0, b"abcde")? == 5
+        let t = upload_cache_fixture()?
+        for limit in [0u64, 2u64, 3u64] {
+            provide { UploadReads.Live(), CountUploadReads } {
+                {
+                    let cache = UploadCache { limit }
+                    upload_piece(mut cache, file, t, 0)?
+                    upload_piece(mut cache, file, t, 1)?
+                    assert cache.current.bytes.view_of().eq(b"de")
+                    upload_piece(mut cache, file, t, 0)?
+                    assert cache.current.bytes.view_of().eq(b"abc")
+                    assert UploadReads.count() == (if limit == 3 { 2u64 } else { 3u64 })
+                }
+                let before = UploadReads.count()
+                let next_turn = UploadCache { limit }
+                upload_piece(mut next_turn, file, t, 0)?
+                assert UploadReads.count() == before + 1
+            }
+        }
+    }
+}
+
+test "verified upload cache retries short and corrupt reads without admitting them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("upload-cache-fault")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.sys.Fs.open(dir.join("payload")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move file)
+        assert std.sys.Fs.write_at(file, 0, b"abcd")? == 4
+        let t = upload_cache_fixture()?
+        let cache = UploadCache { limit: 3 }
+        upload_piece(mut cache, file, t, 0)?
+        let short: Option<()> = try upload_piece(mut cache, file, t, 1)
+        assert short.is_none()
+        assert std.sys.Fs.write_at(file, 4, b"x")? == 1
+        let corrupt: Option<()> = try upload_piece(mut cache, file, t, 1)
+        assert corrupt.is_none()
+        assert std.sys.Fs.write_at(file, 4, b"e")? == 1
+        upload_piece(mut cache, file, t, 1)?
+        assert cache.current.bytes.view_of().eq(b"de")
+    }
+}
+
+test "verified upload cache retains the v2 tail without wire padding" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("upload-cache-v2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("payload")?
+        let metadata = dir.join("payload.torrent")?
+        let bytes = Vec.zeroed_u8(262145)
+        bytes[262144] = 255
+        std.sys.Fs.write(source, bytes)?
+        create_v2(source, metadata, false)?
+        let t = load(metadata)?
+        let file = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move file)
+        provide { UploadReads.Live(), CountUploadReads } {
+            let cache = UploadCache { limit: 1 }
+            upload_piece(mut cache, file, t, 1)?
+            upload_piece(mut cache, file, t, 0)?
+            upload_piece(mut cache, file, t, 1)?
+            assert cache.current.bytes.view_of().eq([255])
+            assert UploadReads.count() == 2
+            upload_piece(mut cache, file, t, 0)?
+            assert UploadReads.count() == 3
+        }
+    }
+}
