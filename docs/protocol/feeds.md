@@ -184,14 +184,17 @@ on the same port. After readiness, run these commands.
 
 ```text
 bt feeds ROOT preview local
+bt feeds ROOT filter local --stable --exclude-title preview
+bt feeds ROOT preview local
+bt feeds ROOT filter local release --exclude-title preview
 bt feeds ROOT poll
 bt feeds ROOT poll
 bt feeds ROOT preview local
 ```
 
-Assert exact preview JSON `{"paused":false,"enclosures":[0]}` and then
-`{"paused":false,"enclosures":[]}`. Compare queue file hashes and modification
-times before and after each preview. The fixture expects four feed requests
+Assert exact preview JSON `{"paused":false,"enclosures":[0]}` before the edit and
+`{"paused":false,"enclosures":[]}` after the edit and after the two polls. Compare queue file hashes and modification
+times before and after each preview. The fixture expects five feed requests
 and one metainfo request, followed by a three-second window in which any late
 connection fails it. Repeat with `atom-quiet`, `atom-controls` and `feed.atom`.
 To verify the fixture detects an extra request, repeat the active sequence
