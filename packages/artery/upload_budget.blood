@@ -150,16 +150,32 @@ priv fn queue_upload_rate(mut pool: UploadBudget, policy: SharePolicy, now: u64)
 }
 
 priv fn queued_upload_delay(mut pool: UploadBudget, now: u64, rate: u64, lane: u64) -> u64 fails { Invalid } {
-    // Older waiters get first use of shared credit. A job waiting for its own
-    // credit cannot hold the queue back when another job can send.
-    for block in mut pool.pending {
-        let delay = if block.ready { 0 } else {
-            upload_delay(mut pool.queue, mut pool.jobs[block.job], now, rate, block.size)
+    let waiting: Option<PacedBlock> = .None
+    for block in pool.pending {
+        if block.lane == lane {
+            waiting = .Some(block)
+            break
         }
-        if delay == 0 { block.ready = true }
-        if block.lane == lane { return delay }
     }
-    fail Invalid {}
+    let .Some(request) = waiting else { fail Invalid {} }
+    // Give shared credit to the oldest eligible job head. A newer small
+    // block cannot overtake a larger head in the same job.
+    let blocked_jobs: Vec<u64> = []
+    for block in pool.pending {
+        if block.lane == lane { break }
+        if blocked_jobs.contains(block.job) { continue }
+        let limit = pool.jobs[block.job].limit
+        let job_wait = pace_delay(mut pool.jobs[block.job].bucket, now, limit, block.size)
+        if job_wait != 0 && block.job != request.job {
+            blocked_jobs.push(block.job)
+            continue
+        }
+        let queue_wait = pace_delay(mut pool.queue, now, rate, block.size)
+        return wait_for_rate_turn(std.num.max(queue_wait, job_wait))
+    }
+    let delay = upload_delay(mut pool.queue, mut pool.jobs[request.job], now, rate, request.size)
+    if delay == 0 { remove_paced_block(mut pool.pending, lane) }
+    delay
 }
 
 priv fn pace_standalone(budget: std.sync.Mutex<UploadBudget>, limit: u64, size: u64) needs { std.sys.Clock } {
@@ -179,11 +195,19 @@ priv fn pace_upload(budget: std.sync.Mutex<UploadBudget>, policy: SharePolicy, s
     if size > MAX_PACED_BYTES { fail Invalid {} }
     if policy.root.is_empty() { return pace_standalone(budget, policy.limit, size) }
     let queued = budget.with { mut pool =>
-        let rate = queue_upload_rate(mut pool, policy, std.sys.Clock.now())?
-        if rate == 0 && pool.jobs[policy.rate_slot].limit == 0 && pool.pending.is_empty() {
-            pool.queue = Pacer {}
-            return false
+        let now = std.sys.Clock.now()
+        let rate = queue_upload_rate(mut pool, policy, now)?
+        if pool.pending.is_empty() {
+            if rate == 0 && pool.jobs[policy.rate_slot].limit == 0 {
+                pool.queue = Pacer {}
+                return false
+            }
+            pool.queue.updated = now
         }
+        let job_waiting = for block in pool.pending {
+            if block.job == policy.rate_slot { break true }
+        } else { false }
+        if !job_waiting { pool.jobs[policy.rate_slot].bucket.updated = now }
         pool.pending.push(PacedBlock { lane: policy.lane, job: policy.rate_slot, size })
         true
     }
@@ -197,7 +221,7 @@ priv fn pace_upload(budget: std.sync.Mutex<UploadBudget>, policy: SharePolicy, s
             queued_upload_delay(mut pool, now, rate, policy.lane)?
         }
         if delay == 0 { return }
-        if interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
         wait_rate(delay)
+        if interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
     }
 }

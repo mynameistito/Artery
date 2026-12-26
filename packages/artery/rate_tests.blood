@@ -116,15 +116,13 @@ test "bandwidth upload waiters receive shared credit in arrival order" {
         pending: [PacedBlock { lane: 0, size: 16384 }, PacedBlock { lane: 1, size: 16384 },
             PacedBlock { lane: 2, size: 16384 }, PacedBlock { lane: 3, size: 16384 }]
     }
-    assert queued_upload_delay(mut pool, 0, 65536, 3)? == 250000000
+    assert queued_upload_delay(mut pool, 0, 65536, 3)? > 0
     for i in 0..4u64 {
-        let delay = queued_upload_delay(mut pool, (i + 1) * 250000000, 65536, 3)?
-        assert pool.pending[i].ready
-        if i < 3 { assert delay != 0 && !pool.pending[i + 1].ready }
-        else { assert delay == 0 }
+        let now = (i + 1) * 250000000
+        if i < 3 { assert queued_upload_delay(mut pool, now, 65536, 3)? > 0 }
+        assert queued_upload_delay(mut pool, now, 65536, i)? == 0
+        assert pool.pending.len() == 3 - i
     }
-    remove_paced_block(mut pool.pending, 1)
-    assert pool.pending.len() == 3 && pool.pending[1].lane == 2
 }
 
 test "bandwidth upload waiters can use free queue credit while another job is limited" {
@@ -134,5 +132,69 @@ test "bandwidth upload waiters can use free queue credit while another job is li
     }
     assert queued_upload_delay(mut pool, 0, 65536, 1)? == 250000000
     assert queued_upload_delay(mut pool, 250000000, 65536, 1)? == 0
-    assert !pool.pending[0].ready && pool.pending[1].ready
+    assert pool.pending.len() == 1 && pool.pending[0].lane == 0
+}
+
+test "bandwidth download owner uses current rate and a canceled head leaves credit" {
+    let policy = DownloadRate { pending: [PacedBlock { lane: 1, size: 16384 }, PacedBlock { lane: 2, size: 16384 }] }
+    assert queued_download_delay(mut policy, 0, 0, 2)? > 0
+    assert queued_download_delay(mut policy, 1, 32768, 1)? == 500000000
+    assert queued_download_delay(mut policy, 250000001, 32768, 2)? == 250000000
+    assert queued_download_delay(mut policy, 500000001, 32768, 2)? > 0
+    remove_paced_block(mut policy.pending, 1)
+    assert queued_download_delay(mut policy, 500000001, 32768, 2)? == 0
+    assert policy.pending.is_empty() && policy.bucket.credit == 0
+}
+
+test "bandwidth idle download and upload queues do not build a burst" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, OrdinaryUpload } {
+        let root = "/queue"
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+        let path = folder(root, id)?
+        let policy = SharePolicy { root: root.clone(), path: path.clone(), revision: job_at(path)?.revision, limit: 32768 }
+        let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate { limit: 32768 }] })
+        defer { let _ = std.sync.Mutex.into_inner(move budget) }
+        let progress = std.sync.Mutex.new(Progress { pieces: [], limit: 32768 })
+        defer { let _ = std.sync.Mutex.into_inner(move progress) }
+        pace_download(progress, 0, 16384)?
+        pace_upload(budget, policy, 16384)?
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let start = std.sys.Clock.now()
+        pace_download(progress, 0, 16384)?
+        assert std.sys.Clock.now() - start == RATE_REFRESH
+        pace_upload(budget, policy, 16384)?
+        assert std.sys.Clock.now() - start == 2 * RATE_REFRESH
+    }
+}
+
+test "bandwidth upload owner uses current rate and a canceled head leaves both credits" {
+    let pool = UploadBudget {
+        jobs: [UploadRate {}],
+        pending: [PacedBlock { lane: 1, size: 16384 }, PacedBlock { lane: 2, size: 16384 }]
+    }
+    assert queued_upload_delay(mut pool, 0, 0, 2)? > 0
+    pool.jobs[0].limit = 32768
+    assert queued_upload_delay(mut pool, 1, 32768, 1)? == 500000000
+    assert queued_upload_delay(mut pool, 500000001, 32768, 2)? > 0
+    remove_paced_block(mut pool.pending, 1)
+    assert queued_upload_delay(mut pool, 500000001, 32768, 2)? == 0
+    assert pool.pending.is_empty() && pool.queue.credit == 0 && pool.jobs[0].bucket.credit == 0
+}
+
+test "bandwidth large upload head accumulates credit ahead of small waiters" {
+    let pool = UploadBudget {
+        jobs: [UploadRate { limit: 32768 }, UploadRate {}],
+        pending: [PacedBlock { lane: 1, size: 32768 }, PacedBlock { lane: 2, size: 1 },
+            PacedBlock { lane: 3, job: 1, size: 8192 }]
+    }
+    assert queued_upload_delay(mut pool, 0, 32768, 2)? > 0
+    assert queued_upload_delay(mut pool, 250000000, 32768, 3)? == 0
+    assert queued_upload_delay(mut pool, 500000000, 32768, 2)? > 0
+    pool.pending.push(PacedBlock { lane: 3, job: 1, size: 8192 })
+    assert queued_upload_delay(mut pool, 750000000, 32768, 3)? == 0
+    pool.pending.push(PacedBlock { lane: 3, job: 1, size: 1 })
+    assert queued_upload_delay(mut pool, 1000000000, 32768, 3)? > 0
+    assert queued_upload_delay(mut pool, 1250000000, 32768, 2)? > 0
+    assert queued_upload_delay(mut pool, 1500000000, 32768, 1)? == 0
 }

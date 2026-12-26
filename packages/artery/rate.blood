@@ -43,6 +43,8 @@ pub fn upload_limit(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.
 
 priv const RATE_SECOND: u64 = 1000000000
 priv const RATE_REFRESH: u64 = 500000000
+priv const RATE_RETRY: u64 = 100000000
+priv const RATE_TURN_RETRY: u64 = 1000000
 // A hash proof reply can be slightly larger than a 16 KiB payload block.
 priv const MAX_PACED_BYTES: u64 = 32768
 
@@ -58,6 +60,8 @@ priv struct PacedBlock {
     lane: u64
     size: u64
     job: u64 = 0
+    // Retain the upload-activity diagnostic fixture's representation.
+    // Live grants remove their blocks instead of setting this flag.
     ready: bool = false
 }
 
@@ -93,7 +97,11 @@ priv fn pay_block(mut bucket: Pacer, size: u64) {
 }
 
 priv fn wait_rate(delay: u64) needs { std.sys.Clock } {
-    std.sys.Clock.sleep(std.time.nanos(std.num.min(100000000, delay)))
+    std.sys.Clock.sleep(std.time.nanos(std.num.min(RATE_RETRY, delay)))
+}
+
+priv fn wait_for_rate_turn(delay: u64) -> u64 {
+    if delay == 0 { RATE_TURN_RETRY } else { delay }
 }
 
 priv enum ScheduleReading {
@@ -154,13 +162,31 @@ priv fn active_download_rate(mut state: Progress, now: u64) -> u64 needs { std.s
     download_rate(state.limit, state.bandwidth, rates)
 }
 
+priv fn queued_download_delay(mut policy: DownloadRate, now: u64, rate: u64, lane: u64) -> u64 fails { Invalid } {
+    if policy.pending.is_empty() { fail Invalid {} }
+    let block = policy.pending[0]
+    let delay = pace_delay(mut policy.bucket, now, rate, block.size)
+    if block.lane != lane { return wait_for_rate_turn(delay) }
+    if delay == 0 {
+        pay_block(mut policy.bucket, block.size)
+        remove_paced_block(mut policy.pending, lane)
+    }
+    delay
+}
+
 priv fn pace_download(progress: std.sync.Mutex<Progress>, lane: u64, size: u64) needs { std.sys.Clock, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if size > MAX_PACED_BYTES { fail Invalid {} }
     let queued = progress.with { mut state =>
         if state.stopping { fail Invalid {} }
-        let rate = active_download_rate(mut state, std.sys.Clock.now())?
-        if rate == 0 && state.bandwidth.pending.is_empty() {
-            state.bandwidth.bucket = Pacer {}
-            return false
+        let now = std.sys.Clock.now()
+        let rate = active_download_rate(mut state, now)?
+        if state.bandwidth.pending.is_empty() {
+            if rate == 0 {
+                state.bandwidth.bucket = Pacer {}
+                return false
+            }
+            // Count elapsed time only while there is pending demand.
+            state.bandwidth.bucket.updated = now
         }
         state.bandwidth.pending.push(PacedBlock { lane, size })
         true
@@ -172,16 +198,7 @@ priv fn pace_download(progress: std.sync.Mutex<Progress>, lane: u64, size: u64) 
             if state.stopping { fail Invalid {} }
             let now = std.sys.Clock.now()
             let rate = active_download_rate(mut state, now)?
-            for block in mut state.bandwidth.pending {
-                if !block.ready {
-                    let wait = pace_delay(mut state.bandwidth.bucket, now, rate, block.size)
-                    if wait != 0 { return wait }
-                    pay_block(mut state.bandwidth.bucket, block.size)
-                    block.ready = true
-                }
-                if block.lane == lane { return 0u64 }
-            }
-            fail Invalid {}
+            queued_download_delay(mut state.bandwidth, now, rate, lane)?
         }
         if delay == 0 { return }
         wait_rate(delay)
