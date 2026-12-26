@@ -1,31 +1,34 @@
 namespace artery
 
-test "activity startup waits briefly for a reader probe" {
+priv layer ActivityReaderProbe(): std.sys.Fs needs { std.sys.Fs } {
+    let contended: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .ExclusiveNonBlocking && !contended.load(.Relaxed) {
+            contended.store(true, .Relaxed)
+            fail std.sys.io(.WouldBlock, "transient activity reader")
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "activity startup retries a reader probe but yields to a held lock" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("ready-probe")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
-        let probe = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteCreateNoFollow)?
+        {
+            let worker = provide { ActivityReaderProbe() } { activity_lock(root)? }
+            defer std.sys.close_quiet(move worker)
+            assert ready_run(root).is_some()
+        }
+        let probe = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteNoFollow)?
         defer std.sys.close_quiet(move probe)
         std.sys.Fs.lock(probe, .SharedNonBlocking)?
-        scope {
-            let worker = fork {
-                let acquired: Option<std.os.Fd> = try activity_lock(root)
-                match move acquired {
-                    .Some(fd) => { std.sys.close_quiet(move fd); true }
-                    .None => false
-                }
-            }
-            for _ in 0..100u64 {
-                let exists: Option<bool> = try std.sys.Fs.exists(std.path.join(root, "run-id"))
-                if exists == .Some(true) { break }
-                let _ = try std.tasks.sleep(std.time.millis(1))
-            }
-            let _ = try std.tasks.sleep(std.time.millis(10))
-            let unlocked: Option<()> = try std.sys.Fs.lock(probe, .Unlock)
-            assert std.tasks.Task.join_ok(move worker)
-            assert unlocked.is_some()
-        }
+        let acquired: Option<std.os.Fd> = try activity_lock(root)
+        let unavailable = acquired.is_none()
+        close_queue_lock(move acquired)
+        assert unavailable && ready_run(root).is_none()
     }
 }
 
@@ -102,6 +105,26 @@ test "live peer inventory maps selected order to physical pieces and expires" {
     row.attempt = root.clone()
     view.bands[0].verified = 1
     assert !valid_activity(view, row, root, 3200)
+}
+
+test "activity starts at resumed bytes and counts progress before the first monitor tick" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("activity-first")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let ready = activity_lock(root)?
+        defer std.sys.close_quiet(move ready)
+        let progress = std.sync.Mutex.new(Progress { bytes: 4096, pieces: [2, 0, 0] })
+        defer { let _ = std.sync.Mutex.into_inner(move progress) }
+        let cursor = sample_cursor(root, endpoints("51901")?, progress)?
+        progress.with { mut p =>
+            p.pieces[1] = 2
+            p.bytes += 4096
+        }
+        let sample = progress.with { mut p => capture_inventory(p) }
+        let first = summarize_inventory(sample, cursor, 1, cursor.last + 1000)?
+        assert first.verified_per_second == 4096
+    }
 }
 
 test "live inventory reports the filtered lane address" {
