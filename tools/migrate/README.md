@@ -34,8 +34,10 @@ qBittorrent 5.1.4 and schema v10 at the qBittorrent revision in
 Each valid row becomes a paused job with an empty payload and zero verified
 bytes. The importer uses the metainfo identity, validates the database ID and
 full resume hashes, and imports valid categories, tags, sequential selection
-and file ranks. Rank 0 skips a file, 1–4 become normal, and 5–7 become high.
-Private torrents, incomplete magnet entries, invalid labels or ranks, and v2
+and file ranks. It also imports first and last piece priority independently of
+sequential selection. SQLite must store the priority as integer 0 or 1.
+Rank 0 skips a file, 1–4 become normal, and 5–7 become high.
+Private torrents, incomplete magnet entries, malformed priority, invalid labels or ranks, and v2
 torrents without sufficient data to verify their piece layers are rejected.
 Source paths, renamed files, peer addresses, tracker settings, credentials,
 queue order, running state and completion state grant no authority.
@@ -83,6 +85,8 @@ Each command updates only its selected queue ceiling and leaves the source
 file untouched.
 
 For legacy backups, see the [`bt queue migrate` command](../../README.md#migrate-a-local-qbittorrent-backup).
+Legacy fastresume files use `qBt-firstLastPiecePriority`. An absent key
+leaves priority disabled, and a present value must be integer 0 or 1.
 The [WSL2 compatibility run](../../docs/compatibility/qbittorrent-migration.md)
 covers both formats.
 
