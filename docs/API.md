@@ -68,6 +68,10 @@ Tag names retain their saved spelling. A tag disappears when its last visible to
 
 The [sequential toggle](adr/0055-webui-sequential-download.md) updates the preference shown by `seq_dl`. The worker uses it on the next start or resume. Two successful toggles restore the previous mode. Read `seq_dl` after an uncertain response before deciding whether to toggle again.
 
+### WebUI sync labels
+
+A full `sync/maindata` response includes a `categories` object keyed by category name and a `tags` array of tag names. Each category contains `name` and an empty `savePath`. Both collections use the saved spellings from the public torrent rows in the same response. Names are sorted and identical spellings appear once. Empty collections are omitted. A matching `rid` still returns only `rid`. The complete JSON body is limited to 16,777,000 bytes. See [WebUI sync labels](adr/0082-webui-sync-labels.md).
+
 ### File observations
 
 For `torrents/files`, use the same physical indices as `filePrio`. Omit `indexes` to list every non-padding file, or request a subset such as `indexes=1%7C4%7C1`. The response preserves order and duplicates. Empty, invalid, out-of-range and padding indices return HTTP 409.
