@@ -70,6 +70,12 @@ priv fn can_save_queue_limit(s: State, saved: Option<u64>) -> bool {
     !busy(s) && s.queue.opened && s.queue.read_error.is_empty() && saved.is_some()
 }
 
+priv fn queue_limit_save_pending(s: State) -> bool {
+    s.deferred_limit_save.is_some() || s.active_work == .Some(.Limit) || s.active_work == .Some(.UploadLimit)
+}
+
+priv const LIMIT_SAVE_PENDING: str = "Saving a queue limit. Wait before making another change or leaving Preferences."
+
 priv fn submit(mut s: State, move request: Request) {
     s.deferred_limit_save = .None
     s.epoch += 1
@@ -89,6 +95,7 @@ priv fn save_queue_limit(mut s: State, kind: WorkKind) {
     if s.active_work == .Some(.Refresh) {
         // Let the current refresh update the read status before validating the write.
         s.deferred_limit_save = .Some(kind)
+        s.announcement = LIMIT_SAVE_PENDING
         return
     }
     let rate: Option<u64> = try artery.rate_limit(value)
@@ -99,7 +106,27 @@ priv fn save_queue_limit(mut s: State, kind: WorkKind) {
         } else { s.queue.upload_draft = .None }
     } else {
         submit(mut s, Request { epoch: 0, kind, root: s.queue.root.clone(), value: move value })
+        s.announcement = LIMIT_SAVE_PENDING
     }
+}
+
+priv fn finish_deferred_limit_save(mut s: State, refreshed: bool) {
+    let .Some(kind) = std.mem.take(mut s.deferred_limit_save) else { return }
+    let saved = if kind == .Limit { s.queue.saved_limit } else { s.queue.upload_limit }
+    if refreshed && can_save_queue_limit(s, saved) {
+        save_queue_limit(mut s, kind)
+        if s.active_work.is_none() {
+            let note = "The queue already has this limit."
+            s.announcement = note.clone()
+            if kind == .Limit { s.queue.limit_note = note }
+            else { s.queue.upload_limit_note = note }
+        }
+        return
+    }
+    let note = "Limit change was not saved. Your edit is still available."
+    s.announcement = note.clone()
+    if kind == .Limit { s.queue.limit_note = note }
+    else { s.queue.upload_limit_note = note }
 }
 
 priv fn queue_request(mut s: State, kind: WorkKind) {
@@ -158,9 +185,7 @@ priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) 
             if !note.is_empty() { s.queue.note = move note }
             if result.kind == .Labels { s.queue.editing = "" }
             if result.kind == .Control { s.queue.confirm = "" }
-            if result.kind == .Refresh {
-                if std.mem.take(mut s.deferred_limit_save) is .Some(kind) { save_queue_limit(mut s, kind) }
-            }
+            if result.kind == .Refresh { finish_deferred_limit_save(mut s, true) }
         }
         .Inspect(report) => s.inspection = move report
         .Files(details) => s.queue.details = move details
@@ -178,6 +203,7 @@ priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) 
                 s.queue.limit_dirty = false
                 s.queue.saved_limit = try artery.rate_limit(s.queue.limit)
                 if s.queue.saved_limit is .Some(rate) { s.queue.limit = "$rate" }
+                s.announcement = note.clone()
                 s.queue.limit_note = move note
             } else { s.queue.details.note = move note }
         }
@@ -202,7 +228,10 @@ priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) 
             else if result.kind == .Priorities { s.queue.details.note = move note }
             else if result.kind == .JobRates || result.kind == .Selection || result.kind == .Transport { s.queue.details.option_note = move note }
             else if result.kind == .History { s.history.error = move note }
-            else if result.kind == .Limit { s.queue.limit_note = move note }
+            else if result.kind == .Limit {
+                s.announcement = note.clone()
+                s.queue.limit_note = move note
+            }
             else if result.kind == .UploadLimit {
                 s.announcement = note.clone()
                 s.queue.upload_limit_note = move note
@@ -234,7 +263,7 @@ priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) 
             return
         }
     }
-    if result.kind == .Refresh { s.deferred_limit_save = .None }
+    if result.kind == .Refresh { finish_deferred_limit_save(mut s, false) }
     schedule_refresh(s, mut cmds)
 }
 
@@ -343,6 +372,10 @@ priv fn keyboard_move(mut q: QueueView, direction: MoveRow, height: f32, row: f3
 }
 
 priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if queue_limit_save_pending(s) && !(msg is .Pump) {
+        s.announcement = LIMIT_SAVE_PENDING
+        return
+    }
     match move msg {
         .Start => {
             if s.screen == .Inspector { request_inspection(mut s) }
@@ -442,7 +475,6 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Filter(value) => { s.queue.filter = move value; filter_changed(mut s.queue) }
         .Limit(value) => {
             if !busy(s) {
-                if s.deferred_limit_save == .Some(.Limit) { s.deferred_limit_save = .None }
                 let rate: Option<u64> = try artery.rate_limit(value)
                 s.queue.limit_dirty = rate.is_none() || rate != s.queue.saved_limit
                 s.queue.limit = if !s.queue.limit_dirty && rate is .Some(saved) { "$saved" } else { move value }
@@ -520,7 +552,6 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SaveLimit => save_queue_limit(mut s, .Limit)
         .UploadLimit(value) => {
             if !busy(s) && s.queue.opened && value.len() <= 32 {
-                if s.deferred_limit_save == .Some(.UploadLimit) { s.deferred_limit_save = .None }
                 let rate: Option<u64> = try artery.rate_limit(value)
                 s.queue.upload_draft = if rate.is_some() && rate == s.queue.upload_limit { .None } else { .Some(move value) }
                 s.queue.upload_limit_note = ""
