@@ -41,7 +41,9 @@ Choose **Rarest first** or **Sequential** to change the order for the next start
 
 Open **Activity** after opening a queue. The newest events appear first, and up to 128 events are kept in the view. Select an event for its timestamp, transfer ID, revision and verified bytes. Use the wheel or scrollbar, or focus an event and use the arrow keys, Page Up, Page Down, Home and End. Activity refreshes while open. Use **Refresh history** to retry a failed read. The view keeps its last readable entries during an error and reports when the queue replaces or drops history.
 
-**Preferences** saves the theme, row density, visible columns, sort order and bandwidth graph setting for the current user. Changes apply immediately across queues. **Restore defaults** returns to dark mode, comfortable rows, name order and the default columns. Short windows give the transfer list priority over the graph. The queue bandwidth limit stays with the queue and applies on the next start or resume. **Show transfer completion notices** reports new completions in the Transfers status line and sends an accessibility announcement where supported.
+**Preferences** saves the theme, row density, visible columns, sort order and bandwidth graph setting for the current user. Changes apply immediately across queues. **Restore defaults** returns to dark mode, comfortable rows, name order and the default columns. Short windows give the transfer list priority over the graph. **Show transfer completion notices** reports new completions in the Transfers status line and sends an accessibility announcement where supported.
+
+**Queue bandwidth** has separate save actions for the download limit and the upload ceiling. Both use whole bytes per second. Enter 0 or a value from 32,768 through 1,099,511,627,776 without separators. The download limit applies on the next start or resume. The upload ceiling can take effect while the queue daemon is sharing. The daemon rechecks it on upload demand, with checks spaced at least 500 ms apart. A write already authorized may finish. Zero clears the extra ceiling. Stricter daemon, scheduled and per-transfer limits still apply. The field shows the saved ceiling, and Preferences reports read or save failures. Both settings stay with the queue.
 
 Preferences live in `Artery/desktop-preferences` under `%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS, and `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file contains display choices and notice preferences. On Windows x64, an [optional tray icon and silent completion notices](compatibility/tray.md) use separate settings, both disabled by default. Queue paths, torrent paths, peer addresses, transfer labels, search text and credentials are never saved in it. A missing file uses defaults. An unreadable file also uses defaults and reports the issue in Preferences. Saving replaces the file atomically, with the last save taking precedence when multiple windows use the same profile.
 
@@ -77,7 +79,7 @@ At 760 × 580 the checker also opens the removal prompt with Enter, checks that 
 
 ### Scaled transfer accessibility
 
-Run `frames --accessibility` to render a synthetic transfer at three effective scales. The fixture keeps the scene at 760 × 580 logical points and verifies the GPU readback dimensions.
+Run `frames --accessibility` to render a synthetic transfer at three effective scales. The fixture keeps the scene at 760 × 580 logical points and verifies the GPU readback dimensions. It also checks the upload ceiling field and save button names, edits the field by pointer and keyboard, saves it with Tab and Enter, and reopens a temporary queue to verify the saved value.
 
 | Effective scale | Headless backing | Window UI scale | Readback pixels |
 | --- | --- | --- | --- |
