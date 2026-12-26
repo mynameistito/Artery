@@ -1,7 +1,7 @@
 namespace trackerclient
 
-priv fn tracker_peer(mut peers: Vec<std.sys.SocketAddr>, peer: std.sys.SocketAddr, local: bool) {
-    if peers.len() == 8 || peer.port() < 1024 || peers.contains(peer) { return }
+priv fn tracker_peer(mut peers: Vec<std.sys.SocketAddr>, peer: std.sys.SocketAddr, local: bool, limit: u64) {
+    if peers.len() == limit || peer.port() < 1024 || peers.contains(peer) { return }
     let allowed = match peer {
         .V4 { ip, .. } => if local { ip == std.sys.Ipv4Addr.LOCALHOST } else { !http.is_private(ip.text()) },
         .V6 { ip, .. } => if local { ip == std.sys.Ipv6Addr.LOCALHOST } else {
@@ -12,27 +12,27 @@ priv fn tracker_peer(mut peers: Vec<std.sys.SocketAddr>, peer: std.sys.SocketAdd
     if allowed { peers.push(peer) }
 }
 
-priv fn compact_peers(bytes: [u8], local: bool) -> Vec<std.sys.SocketAddr> fails { artery.Invalid } {
+priv fn compact_peers(bytes: [u8], local: bool, limit: u64 = 8) -> Vec<std.sys.SocketAddr> fails { artery.Invalid } {
     if bytes.len() > 4092 || bytes.len() % 6 != 0 { fail artery.Invalid {} }
     let peers: Vec<std.sys.SocketAddr> = []
     for i in 0..(bytes.len() / 6) {
         let n = 6 * i
         let ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(bytes, n))
-        tracker_peer(mut peers, std.sys.SocketAddr.v4(ip, std.bytes.load_u16_be(bytes, n + 4)), local)
+        tracker_peer(mut peers, std.sys.SocketAddr.v4(ip, std.bytes.load_u16_be(bytes, n + 4)), local, limit)
     }
     peers
 }
 
-priv fn append_v6(mut peers: Vec<std.sys.SocketAddr>, bytes: [u8], local: bool) fails { artery.Invalid } {
+priv fn append_v6(mut peers: Vec<std.sys.SocketAddr>, bytes: [u8], local: bool, limit: u64) fails { artery.Invalid } {
     if bytes.len() > 12276 || bytes.len() % 18 != 0 { fail artery.Invalid {} }
     for i in 0..(bytes.len() / 18) {
         let n = 18 * i
         let ip = std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(bytes, n), lo: std.bytes.load_u64_be(bytes, n + 8) }
-        tracker_peer(mut peers, std.sys.SocketAddr.v6(ip, std.bytes.load_u16_be(bytes, n + 16)), local)
+        tracker_peer(mut peers, std.sys.SocketAddr.v6(ip, std.bytes.load_u16_be(bytes, n + 16)), local, limit)
     }
 }
 
-priv fn tracker_body(body: [u8], local: bool) -> artery.TrackerReply fails { artery.Invalid } {
+priv fn tracker_body(body: [u8], local: bool, queue_pool: bool = false) -> artery.TrackerReply fails { artery.Invalid } {
     if body.len() > 65536 { fail artery.Invalid {} }
     artery.validate(body)?
     if artery.field(body, "failure reason")?.is_some() { fail artery.Invalid {} }
@@ -40,20 +40,21 @@ priv fn tracker_body(body: [u8], local: bool) -> artery.TrackerReply fails { art
     if seconds == 0 { fail artery.Invalid {} }
     let minimum = if artery.field(body, "min interval")?.is_some() { artery.natural(body, "min interval")? } else { 0 }
     let peers: Vec<std.sys.SocketAddr> = []
+    let limit: u64 = if queue_pool { 1364 } else { 8 }
     let v4 = artery.field(body, "peers")?
     let v6 = artery.field(body, "peers6")?
     if v4.is_none() && v6.is_none() { fail artery.Invalid {} }
     if v4 is .Some(span) {
         if body[span.start] == 108 {
-            for peer in artery.tracker_dictionary_peers(body[span.start..span.end])? { tracker_peer(mut peers, peer, local) }
+            for peer in artery.tracker_dictionary_peers(body[span.start..span.end])? { tracker_peer(mut peers, peer, local, limit) }
         } else {
             let packed = artery.string_field(body, "peers")?
-            peers = compact_peers(body[packed.start..packed.end], local)?
+            peers = compact_peers(body[packed.start..packed.end], local, limit)?
         }
     }
     if v6.is_some() {
         let packed = artery.string_field(body, "peers6")?
-        append_v6(mut peers, body[packed.start..packed.end], local)?
+        append_v6(mut peers, body[packed.start..packed.end], local, limit)?
     }
     artery.TrackerReply { interval: std.num.max(seconds, minimum), peers: move peers }
 }
@@ -69,7 +70,8 @@ priv fn announce_url(base: str, hash: [u8], id: [u8], port: u16, key: u32, event
     std.enc.push_percent_bytes(mut url, hash, .Component)
     url.push("&peer_id=")
     std.enc.push_percent_bytes(mut url, id, .Component)
-    let want: u64 = if event == .Started || event == .Regular { 8 } else { 0 }
+    let discovering = event == .Started || event == .Regular
+    let want: u64 = if !discovering { 0 } else if stats.queue_pool && stats.left != 0 { 32 } else { 8 }
     url.push("&port=$port&uploaded=${stats.uploaded}&downloaded=${stats.downloaded}&left=${stats.left}&compact=1&numwant=$want&key=$key")
     match event {
         .Regular => {}
@@ -101,7 +103,7 @@ pub layer Client(announce_timeout: u64): artery.TrackerHttp needs { std.sys.Net,
             let response: Option<http.ClientResponse> = try http.Client.execute(req)
             let .Some(reply) = response else { fail artery.Invalid {} }
             if reply.status != 200 { fail artery.Invalid {} }
-            tracker_body(reply.body, local)?
+            tracker_body(reply.body, local, stats.queue_pool && stats.left != 0 && (event == .Started || event == .Regular))?
         }
     }
 }
