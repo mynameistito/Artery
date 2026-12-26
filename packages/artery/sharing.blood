@@ -98,11 +98,13 @@ priv fn restore_shares(root: str, mut schedule: Scheduler) needs { std.sys.Fs } 
     }
 }
 
-// The index selects a candidate. The current job, metainfo, image and each
-// requested piece are checked again before sending payload.
+priv fn complete_share(record: Status) -> bool {
+    record.phase == "complete" && record.bytes == record.total && record.verified == record.pieces
+}
+
 priv fn find_share(root: str, id: str) -> Status needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let record = status_at(folder(root, id)?, id)?
-    if record.phase != "complete" || record.bytes != record.total || record.verified != record.pieces { fail Invalid {} }
+    if !complete_share(record) { fail Invalid {} }
     record
 }
 
@@ -114,9 +116,11 @@ priv struct ShareTarget {
     local: Vec<u8>
     maximum: u64
     metadata: Option<std.sys.Stat> = .None
+    partial: Option<PartialShare> = .None
 }
 
-priv fn share_target(root: str, other: std.bytes.Bytes, settings: Sharing, schedule: std.sync.Mutex<Scheduler>) -> ShareTarget needs { std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
+// Only the adaptive TCP sender can enforce a connection's partial Bitfield.
+priv fn share_target(root: str, other: std.bytes.Bytes, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, allow_partial: bool = false) -> ShareTarget needs { std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
     if other.len() != 68 || other.view_of()[0] != 19 || !other.view_range(1, 20).eq("BitTorrent protocol") { fail Invalid {} }
     let requested = other.view_range(28, 48)
     let id = if settings.private_seed is .Some(approval) {
@@ -128,8 +132,17 @@ priv fn share_target(root: str, other: std.bytes.Bytes, settings: Sharing, sched
         move found
     }
     if id.is_empty() { fail Invalid {} }
-    let record = find_share(root, id)?
-    let path = folder(root, record.id)?
+    let path = folder(root, id)?
+    let record = status_at(path, id)?
+    let partial: Option<PartialShare> = .None
+    if complete_share(record) {
+        // A status file cannot turn a live download into a completed seed.
+        if schedule.with({ s => s.active.contains(id) }) { fail Invalid {} }
+    } else {
+        if !allow_partial || !settings.adaptive || !settings.share_verified || settings.private_seed.is_some() || settings.utp { fail Invalid {} }
+        partial = partial_inventory(schedule, record)
+        if partial.is_none() { fail Invalid {} }
+    }
     let job = job_at(path)?
     if job.id != record.id || job.revision != record.revision || job.peers.starts_with(PROXY_PREFIX) || (job.action != "resume" && job.action != "recheck") { fail Invalid {} }
     if settings.private_seed is .Some(approval) {
@@ -140,6 +153,11 @@ priv fn share_target(root: str, other: std.bytes.Bytes, settings: Sharing, sched
     let t = load_queue_torrent(path, job)?
     if metadata is .Some(stamp) && stamp != std.sys.Fs.lstat(meta_path)? { fail Invalid {} }
     if t.restricted != settings.private_seed.is_some() { fail Invalid {} }
+    if record.pieces != t.count || record.total != payload_size(t) { fail Invalid {} }
+    if partial.is_some() {
+        if !partial_worker(job, t, false) || !requested.eq(t.hash) { fail Invalid {} }
+        let _ = endpoints(job.peers)?
+    }
     let maximum = allowance(payload_size(t), settings.ratio_milli, 0)
     let (_, charged) = upload_counters(path)?
     if charged >= maximum { fail Invalid {} }
@@ -148,14 +166,15 @@ priv fn share_target(root: str, other: std.bytes.Bytes, settings: Sharing, sched
         if t.restricted { fail Invalid {} }
         peer_id()?
     }
-    ShareTarget { id: move id, revision: job.revision, path: move path, torrent: move t, local: move local, maximum, metadata }
+    ShareTarget { id: move id, revision: job.revision, path: move path, torrent: move t, local: move local, maximum, metadata, partial: move partial }
 }
 
-priv fn share_file(path: str, t: Torrent) -> std.os.Fd needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn share_file(path: str, t: Torrent, partial: bool = false) -> std.os.Fd needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let file = std.sys.Fs.open(std.path.join(path, "payload"), .ReadNonBlockNoFollow)?
     errdefer std.sys.close_quiet(move file)
     let stat = std.sys.Fs.stat_fd(file)?
-    if !(stat.kind is .File) || stat.len != t.length || stat.nlink != 1 { fail Invalid {} }
+    if !(stat.kind is .File) || stat.nlink != 1 { fail Invalid {} }
+    if stat.len != t.length && (!partial || stat.len == 0 || stat.len > t.length) { fail Invalid {} }
     move file
 }
 

@@ -43,26 +43,43 @@ priv fn choke_send(fd: std.os.Fd, frame: std.bytes.Bytes) needs { std.sys.Net, s
     send_peer_by(fd, frame, std.sys.Clock.now(), CHOKE_IO)?
 }
 
+priv fn choke_current(schedule: std.sync.Mutex<Scheduler>, partial: Option<PartialShare>) -> bool {
+    if partial is .Some(snapshot) { return partial_current(schedule, snapshot) }
+    !schedule.with({ mut s => s.stopping })
+}
+
+priv fn choke_availability(count: u64, fast: bool, partial: Option<PartialShare>) -> std.bytes.Bytes fails { Invalid } {
+    if partial is .Some(snapshot) {
+        if count == 0 || count > 400000 || snapshot.count != count || snapshot.bits.len() != (count + 7) / 8 { fail Invalid {} }
+        if count % 8 != 0 && snapshot.bits[count / 8] << (count % 8).to_u8() != 0 { fail Invalid {} }
+        let nonempty = for value in snapshot.bits { if value != 0 { break true } } else { false }
+        if !nonempty { fail Invalid {} }
+        let frame = packet(5, 1 + snapshot.bits.len())
+        frame.push_bytes(snapshot.bits)
+        return frame
+    }
+    if fast { return packet(14, 1) }
+    let bits = packet(5, 1 + (count + 7) / 8)
+    for _ in 0..(count / 8) { bits.push_byte(255) }
+    if count % 8 != 0 { bits.push_byte(255u8 << (8 - count % 8).to_u8()) }
+    bits
+}
+
 priv fn choke_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, candidates: std.sync.Mutex<Vec<ChokeCandidate>>, candidate: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, SeedAddress } fails { Invalid, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let other = receive_by(fd, 68, std.sys.Clock.now(), CHOKE_IO)?
-    let target = share_target(root, other, settings, schedule)?
+    let target = share_target(root, other, settings, schedule, true)?
     let t = target.torrent
     if t.restricted || t.hashes.is_empty() || !other.view_range(28, 48).eq(t.hash) { fail Invalid {} }
-    let file = share_file(target.path, t)?
+    let file = share_file(target.path, t, target.partial.is_some())?
     defer std.sys.close_quiet(move file)
     if interrupted(root, target.path, target.revision)? { fail Invalid {} }
     let hello = greeting(t.hash, target.local, false, true)?
     let negotiated = negotiate(hello, other)
+    let availability = choke_availability(t.count, negotiated.fast, target.partial)?
+    if !choke_current(schedule, target.partial) { fail Invalid {} }
     choke_send(fd, hello)?
-    if negotiated.fast {
-        choke_send(fd, packet(14, 1))?
-    } else {
-        let bits = packet(5, 1 + (t.count + 7) / 8)
-        for _ in 0..(t.count / 8) { bits.push_byte(255) }
-        if t.count % 8 != 0 { bits.push_byte(255u8 << (8 - t.count % 8).to_u8()) }
-        choke_send(fd, bits)?
-    }
+    choke_send(fd, availability)?
     let started = std.sys.Clock.now()
     candidates.with { mut peers =>
         peers[candidate] = ChokeCandidate {
@@ -72,7 +89,7 @@ priv fn choke_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
     let reader = PeerReader { allow_end: true }
     let received = Availability { fast: negotiated.fast }
     let total: u64 = 0
-    while !reader.ended && !schedule.with({ mut s => s.stopping }) {
+    while !reader.ended && choke_current(schedule, target.partial) {
         if interrupted(root, target.path, target.revision)? || total >= 2 * t.length { return }
         let expired = candidates.with { mut peers => choke_expired(peers[candidate], std.sys.Clock.now()) }
         if expired { return }
@@ -152,9 +169,9 @@ priv fn choke_frame(t: Torrent, mut received: Availability, m: [u8]) -> Option<C
     .None
 }
 
-priv layer ChokePacing(start: u64, schedule: view std.sync.Mutex<Scheduler>): UploadAccess needs { std.sys.Clock } {
+priv layer ChokePacing(start: u64, schedule: view std.sync.Mutex<Scheduler>, partial: view Option<PartialShare>): UploadAccess needs { std.sys.Clock } {
     fn active() -> bool {
-        std.sys.Clock.now() - start < CHOKE_IDLE && !schedule.with({ mut s => s.stopping })
+        std.sys.Clock.now() - start < CHOKE_IDLE && choke_current(schedule, partial)
     }
     fn delivered(_size: u64) {}
 }
@@ -170,7 +187,7 @@ priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: 
     let piece = std.bytes.Bytes.new()
     let yielded = false
     while !reader.ended {
-        if schedule.with({ mut s => s.stopping }) || interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
+        if !choke_current(schedule, target.partial) || interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
         let state = candidates.with { mut peers => choke_decision(peers, candidate, policy.lane, std.sys.Clock.now()) }
         if state.expired { fail Invalid {} }
         if state.relinquish {
@@ -179,6 +196,11 @@ priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: 
             break
         }
         let .Some(request) = choke_request(fd, t, candidates, candidate, mut reader, mut received)? else { continue }
+        if target.partial is .Some(snapshot) && !partial_has(snapshot, request.index) {
+            if !negotiated.fast { fail Invalid {} }
+            choke_send(fd, choke_reject(request))?
+            continue
+        }
         if request.length > capacity - ticket.sent {
             if negotiated.fast { choke_send(fd, choke_reject(request))? }
             fail Invalid {}
@@ -192,13 +214,13 @@ priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: 
             if negotiated.fast { choke_send(fd, choke_reject(request))? }
             fail Invalid {}
         }
-        provide { ChokePacing(state.active_since, schedule) } { pace_upload(budget, policy, request.length)? }
+        provide { ChokePacing(state.active_since, schedule, target.partial) } { pace_upload(budget, policy, request.length)? }
         if interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
         let reply = packet(7, 9 + request.length)
         reply.push_u32_be(request.index.to_u32())
         reply.push_u32_be(request.start.to_u32())
         reply.push_bytes(piece.view_range(request.start, request.start + request.length))
-        if schedule.with({ mut s => s.stopping }) { fail Invalid {} }
+        if !choke_current(schedule, target.partial) { fail Invalid {} }
         ticket.attempted = ticket.sent + request.length
         choke_send(fd, reply)?
         ticket.sent = ticket.attempted
