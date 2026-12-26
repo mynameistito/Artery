@@ -15,11 +15,19 @@ pub struct UploadPeer {
 }
 
 @derive(std.Json)
+pub struct AdaptiveUploadProgress {
+    pub id: str
+    pub first_at: u64
+    pub handoff_at: u64 = 0
+}
+
+@derive(std.Json)
 pub struct UploadActivity {
     pub run: str
     pub sampled_ms: u64
     pub sent: u64
     pub peers: Vec<UploadPeer> = []
+    pub adaptive_progress: Vec<AdaptiveUploadProgress> = []
 }
 
 priv struct Sending {
@@ -58,6 +66,22 @@ priv fn sent_block(mut pool: UploadBudget, lane: u64, size: u64) {
     if pool.sent <= std.u64.MAX - size { pool.sent += size }
 }
 
+priv fn record_adaptive_progress(mut pool: UploadBudget, id: str, rotated: bool) {
+    for i in 0..pool.adaptive_progress.len() {
+        if pool.adaptive_progress[i].id != id { continue }
+        if rotated && pool.adaptive_progress[i].handoff_at == 0 {
+            pool.adaptive_progress[i].handoff_at = pool.sent
+        }
+        return
+    }
+    // Keep run-local evidence bounded even when the queue serves many jobs.
+    if pool.adaptive_progress.len() < CHOKE_CANDIDATES {
+        pool.adaptive_progress.push(AdaptiveUploadProgress {
+            id: id.clone(), first_at: pool.sent, handoff_at: if rotated { pool.sent } else { 0 }
+        })
+    }
+}
+
 priv fn measure_sender(mut peer: Sending, slot: u64, now: u64) -> UploadPeer {
     let elapsed = if now > peer.measured { now - peer.measured } else { 0 }
     let rate = if elapsed == 0 { 0 } else { (peer.sent - peer.baseline) * 1000 / elapsed }
@@ -72,7 +96,9 @@ priv fn measure_sender(mut peer: Sending, slot: u64, now: u64) -> UploadPeer {
 }
 
 priv fn measure_senders(mut pool: UploadBudget, run: str, now: u64) -> UploadActivity {
-    let sample = UploadActivity { run: run.clone(), sampled_ms: now, sent: pool.sent }
+    let sample = UploadActivity {
+        run: run.clone(), sampled_ms: now, sent: pool.sent, adaptive_progress: pool.adaptive_progress.clone()
+    }
     for lane in 0..pool.sending.len() {
         if !pool.sending[lane].id.is_empty() {
             sample.peers.push(measure_sender(mut pool.sending[lane], lane + 1, now))
@@ -107,6 +133,11 @@ priv fn valid_uploads(sample: UploadActivity, run: str, now: u64) -> bool {
     if sample.run != run || run.len() != 24 || !std.enc.is_lower_hex(run) || sample.sampled_ms > now { return false }
     if !sample.peers.is_empty() && now - sample.sampled_ms > 3500 { return false }
     if sample.peers.len() > UPLOAD_SLOTS { return false }
+    if sample.adaptive_progress.len() > CHOKE_CANDIDATES { return false }
+    for progress in sample.adaptive_progress {
+        if !valid_id(progress.id) || progress.first_at == 0 || progress.first_at > sample.sent { return false }
+        if progress.handoff_at != 0 && (progress.handoff_at < progress.first_at || progress.handoff_at > sample.sent) { return false }
+    }
     let last: u64 = 0
     let remaining = sample.sent
     for peer in sample.peers {
