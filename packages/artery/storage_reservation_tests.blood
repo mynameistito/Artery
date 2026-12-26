@@ -21,3 +21,91 @@ test "native reservation preserves existing bytes and never truncates" {
         assert read_range(file, 4000, 8)?.view_of().eq("verified")
     }
 }
+
+test "queue reservation claims isolate competing jobs and independent volumes" {
+    let state = scheduler(4)
+    assert claim_payload_volume(mut state, "volume-a")
+    assert !claim_payload_volume(mut state, "volume-a")
+    assert claim_payload_volume(mut state, "volume-b")
+    assert !claim_payload_volume(mut state, "")
+    let _ = state.payload_volumes.remove("volume-a")
+    assert claim_payload_volume(mut state, "volume-a")
+    let _ = state.payload_volumes.remove("volume-a")
+    let _ = state.payload_volumes.remove("volume-b")
+    assert claim_payload_volume(mut state, "")
+    assert !claim_payload_volume(mut state, "volume-a")
+}
+
+test "queue reservation checks only additional backing and defers unknown evidence" {
+    assert !payload_volume_full(PayloadVolume { demand: .Some(allocation_growth(4096, 8192)), available: .Some(0) })
+    let growth = allocation_growth(8193, 8192)
+    assert !payload_volume_full(PayloadVolume { demand: .Some(growth), available: .Some(1) })
+    assert payload_volume_full(PayloadVolume { demand: .Some(growth), available: .Some(0) })
+    assert !payload_volume_full(PayloadVolume { demand: .Some(growth) })
+    assert !payload_volume_full(PayloadVolume { available: .Some(0) })
+}
+
+test "Linux reservation uses the opened file and defers ambiguous backing" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("linux-volume-admission")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("payload")?
+        let file = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move file)
+        let empty = CompletionPlatform.payload_volume(file, 32768)
+        assert empty.key != "" && empty.demand == .Some(32768) && empty.available.is_some()
+        assert reserve_image(file, path, 32768)? == ""
+        let backed = CompletionPlatform.payload_volume(file, 65536)
+        assert backed.key == empty.key && backed.demand.is_none()
+        assert !payload_volume_full(backed)
+    }
+}
+
+priv layer ReservationFixture(demand: Option<u64>, code: i32): CompletionPlatform needs { CompletionPlatform } {
+    fn payload_volume(_file: std.os.Fd, _length: u64) -> PayloadVolume {
+        PayloadVolume { key: "fixture", demand, available: .Some(0) }
+    }
+    fn reserve(_file: std.os.Fd, _length: u64) fails { std.os.Errno } {
+        if code != 0 { fail std.os.Errno { code } }
+    }
+    ..
+}
+
+priv layer ReservationSyncFull: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_file: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "fixture reservation sync")
+    }
+    ..
+}
+
+test "scheduled reservation releases its volume after rejection and allocator errors" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, CompletionPlatform.Unavailable } {
+        let dir = std.r#test.TempDir.with_prefix("volume-admission")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("payload")?
+        let file = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move file)
+        let schedule = std.sync.Mutex.new(scheduler(2))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let reserve = StoragePolicy { allocation: "reserve", max_image_bytes: 0 }
+        provide { ReservationFixture(.Some(1), std.os.EIO) } {
+            assert allocate_scheduled_image(reserve, file, path, 1, schedule)? == "storage-full"
+            let sparse = StoragePolicy { allocation: "sparse", max_image_bytes: 0 }
+            assert allocate_scheduled_image(sparse, file, path, 1, schedule)? == ""
+        }
+        provide { ReservationFixture(.None, std.os.ENOSPC) } {
+            assert allocate_scheduled_image(reserve, file, path, 1, schedule)? == "storage-full"
+        }
+        provide { ReservationFixture(.Some(0), std.os.EIO) } {
+            let outcome: Option<str> = try allocate_scheduled_image(reserve, file, path, 1, schedule)
+            assert outcome.is_none()
+        }
+        provide { ReservationFixture(.Some(0), 0), ReservationSyncFull } {
+            assert allocate_scheduled_image(reserve, file, path, 1, schedule)? == "storage-full"
+        }
+        assert schedule.with({ state => state.payload_volumes.is_empty() })
+        assert std.sys.Fs.size(file)? == 0
+    }
+}
