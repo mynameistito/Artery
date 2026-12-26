@@ -20,6 +20,7 @@ priv struct PexPool {
     replacements: Vec<Option<std.sys.SocketAddr>> = [.None, .None, .None, .None, .None, .None, .None, .None]
     running: u64 = 0
     stopping: bool = false
+    last_rotation: Option<u64> = .None
 }
 
 priv fn pex_host(address: std.sys.SocketAddr) -> std.sys.SocketAddr {
@@ -85,6 +86,42 @@ priv fn pex_reserve_replacement(mut state: PexPool, lane: u64) -> bool {
     let .Some(address) = pex_take(mut state) else { return false }
     state.replacements[lane] = .Some(address)
     true
+}
+
+priv fn pex_choke_wait(since: Option<u64>, link: PexLink, peer: Availability, assigned: bool, ledger: Vec<BlockRequest>, now: u64) -> Option<u64> {
+    if !link.enabled || link.remote == 0 || link.address.is_none() || !peer.known || peer.ready ||
+        assigned || !peer.allowed.is_empty() { return .None }
+    // Keep matching late legacy blocks during the wait. Only Fast peers owe
+    // a terminal reply after a cancellation.
+    for request in ledger {
+        if request.size != 0 && (peer.fast || !request.cancelled) { return .None }
+    }
+    if since is .Some(start) && start <= now { return since }
+    .Some(now)
+}
+
+priv fn pex_spare_inventory(state: Progress, lane: u64) -> bool {
+    // Claims disappear from the rarity index. Only trust the single-copy
+    // bucket once all eight inventories are known and no claim is hidden.
+    !state.stopping && state.storage_error.is_none() && state.rarity.remaining != 0 &&
+        state.rarity.in_flight == 0 && state.rarity.active == 255 && state.rarity.unknown == 0 &&
+        first_rarity(state.rarity, lane, 0).is_none()
+}
+
+priv fn pex_rotate_choked(mut state: PexPool, lane: u64, now: u64, progress: std.sync.Mutex<Progress>, peer: Availability) -> bool {
+    if state.stopping || state.running != PEX_PEERS || state.live.len() != PEX_PEERS ||
+        state.hints.is_empty() || !pex_due(state.last_rotation, now) { return false }
+    for reserved in state.replacements { if reserved.is_some() { return false } }
+    // The pool is locked first. Recheck after competing lanes could have
+    // disconnected, then retire the inventory at the point of reservation.
+    progress.with { mut image =>
+        if !pex_spare_inventory(image, lane) || !pex_reserve_replacement(mut state, lane) { false }
+        else {
+            record_inventory(mut image, lane, peer, false)
+            state.last_rotation = .Some(now)
+            true
+        }
+    }
 }
 
 priv fn pex_start(mut state: PexPool, lane: u64) -> Option<std.sys.SocketAddr> {
