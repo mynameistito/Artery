@@ -186,7 +186,7 @@ priv fn choking_check_ratio(daemon: str, root: str, dir: str, hash: [u8], id: st
     if artery.uploaded(root, id)? != settled { fail artery.Invalid {} }
 }
 
-priv fn choking_active_stop(bt: str, daemon: str, root: str, dir: str, hash: [u8], id: str, expected: [u8], settled: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv fn choking_active_stop(bt: str, daemon: str, root: str, dir: str, hash: [u8], id: str, expected: [u8], settled: u64) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
     let port = storage_port()?
     let api = storage_port()?
     let key_path = std.path.join(dir, "adaptive.key")
@@ -195,6 +195,7 @@ priv fn choking_active_stop(bt: str, daemon: str, root: str, dir: str, hash: [u8
     defer std.sys.IoChild.abort(move service)
     private_wait_listener(api)?
     if storage_command(bt, ["adaptive-uploads", id.clone(), "--queue", root.clone(), "--json"])?.trim() != "null" { fail artery.Invalid {} }
+    if storage_command(bt, ["adaptive-uploads", id.clone(), "--queue", root.clone()])?.trim() != "No recent adaptive TCP upload sample." { fail artery.Invalid {} }
     let fd = stalled_peer_socket(port)?
     defer std.sys.Net.close_quiet(move fd)
     choking_hello(fd, hash, 8, true)?
@@ -211,19 +212,24 @@ priv fn choking_active_stop(bt: str, daemon: str, root: str, dir: str, hash: [u8
     if reply.len() != 4105 || reply.view_of()[0] != 7 || !reply.view_range(9, 4105).eq(expected[0..4096]) { fail artery.Invalid {} }
     std.sys.Net.send(fd, [0, 0, 0, 13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0])?
     choking_quiet(fd)?
-    let counts = artery.AdaptiveUploadCounts { active: 1, interested: 1, granted: 1, optimistic: true }
-    adaptive_wait_counts(root, id, counts)?
-    let encoded = std.json.encode(counts)
-    let json = storage_command(bt, ["adaptive-uploads", id.clone(), "--queue", root.clone(), "--json"])?
-    let human = storage_command(bt, ["adaptive-uploads", id.clone(), "--queue", root.clone()])?
-    let rpc = storage_command(bt, ["rpc", "$api", key_path, "adaptive_uploads", "{\"id\":\"$id\"}"])?
-    if json.trim() != encoded || !human.contains("1 active, 1 interested, 1 granted, optimistic permit: yes") ||
-        !rpc.contains("\"result\":$encoded") { fail artery.Invalid {} }
+    let done = std.sync.Atomic.new<bool>(false)
+    let progress = scope {
+        let peer = fork {
+            let progress: Option<u64> = try adaptive_keep_progress(fd, expected, done)
+            progress
+        }
+        let diagnostics: Option<()> = try adaptive_check_outputs(bt, api, key_path, root, id)
+        done.store(true, .Release)
+        let progress = std.tasks.Task.join_ok(move peer)
+        let .Some(verified) = progress else { fail artery.Invalid {} }
+        if diagnostics.is_none() { fail artery.Invalid {} }
+        verified
+    }
     private_stop(mut service, root)?
     choking_closed(fd)?
-    if artery.uploaded(root, id)? != settled + 4096 || artery.adaptive_uploads(root, id)?.is_some() { fail artery.Invalid {} }
+    if artery.uploaded(root, id)? != settled + 4096 + progress || artery.adaptive_uploads(root, id)?.is_some() { fail artery.Invalid {} }
     if storage_command(bt, ["queue", root.clone(), "adaptive-uploads", id.clone()])?.trim() != "null" { fail artery.Invalid {} }
-    std.sys.Stdio.write_out("Active stop verified one candidate before interest, one optimistic permit through CLI and read-only RPC, and an unavailable sample after shutdown. The run settled a separate 4096-byte block.\n")?
+    std.sys.Stdio.write_out("Active stop verified one candidate before interest, one optimistic permit through CLI and read-only RPC, and an unavailable sample after shutdown. The run settled ${4096 + progress} verified bytes.\n")?
 }
 
 priv fn choking_expect_reject(fd: std.os.Fd, size: u32) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
