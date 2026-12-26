@@ -28,6 +28,7 @@ pub struct FeedSubscription {
     pub enclosures: Vec<str>
     pub title_excludes: str = ""
     pub size_bounds: FeedSizeBounds = FeedSizeBounds {}
+    pub start_paused: bool = false
 }
 
 @derive(std.Json)
@@ -139,9 +140,10 @@ pub fn list_feeds(root: str) -> Vec<FeedState> needs { std.sys.Fs } fails { Inva
     let bytes = read_range(fd, 0, stat.len)?
     let json = bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
     let store = std.json.decode<FeedStore>(json) catch { std.json.Bad { .. } => fail Invalid {} }
-    if store.version != 1 || store.entries.len() > FEED_LIMIT { fail Invalid {} }
+    if (store.version != 1 && store.version != 2) || store.entries.len() > FEED_LIMIT { fail Invalid {} }
     let names: Vec<str> = []
     for entry in store.entries {
+        if store.version == 1 && entry.subscription.start_paused { fail Invalid {} }
         validate_subscription(entry.subscription)?
         if names.contains(entry.subscription.name) || entry.receipts.len() != entry.subscription.enclosures.len() { fail Invalid {} }
         names.push(entry.subscription.name.clone())
@@ -153,7 +155,14 @@ pub fn list_feeds(root: str) -> Vec<FeedState> needs { std.sys.Fs } fails { Inva
 }
 
 priv fn write_feeds(root: str, entries: Vec<FeedState>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    let text = std.json.encode(FeedStore { entries: entries.clone() })
+    let version = 1u64
+    for entry in entries {
+        if entry.subscription.start_paused {
+            version = 2
+            break
+        }
+    }
+    let text = std.json.encode(FeedStore { version, entries: entries.clone() })
     if text.len() > FEED_STORE_BYTES { fail Invalid {} }
     std.sys.Fs.write_atomic(std.path.join(root, "feeds.json"), text)?
 }
@@ -193,6 +202,19 @@ pub fn set_feed_paused(root: str, name: str, paused: bool) needs { std.sys.Fs } 
         if entries[i].subscription.name != name { continue }
         if entries[i].paused == paused { return }
         entries[i].paused = paused
+        return write_feeds(root, entries)?
+    }
+    fail Invalid {}
+}
+
+pub fn set_feed_start_mode(root: str, name: str, paused: bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let entries = list_feeds(root)?
+    for i in 0..entries.len() {
+        if entries[i].subscription.name != name { continue }
+        if entries[i].subscription.start_paused == paused { return }
+        entries[i].subscription.start_paused = paused
         return write_feeds(root, entries)?
     }
     fail Invalid {}
@@ -330,14 +352,15 @@ pub fn enqueue_feed(root: str, t: Torrent, sub: FeedSubscription) -> bool needs 
         return false
     }
     if std.sys.Fs.list(root)?.len() >= 10000 { fail Invalid {} }
-    // Reuse the labeled import path, then activate the job before publishing it.
     let stage = unused_stage("$target.feed")?
     insert_job(stage, t, id, sub.peers, ImportOptions { paused: true, labels: sub.labels.clone() })?
     errdefer discard_staged_job(stage)
-    let job = Job { id: id.clone(), peers: sub.peers.clone(), action: "resume", revision: 1 }
-    publish(stage, new_status(t, id)?)?
-    std.sys.Fs.write_atomic(std.path.join(stage, "job.json"), std.json.encode(job))?
+    if !sub.start_paused {
+        let job = Job { id: id.clone(), peers: sub.peers.clone(), action: "resume", revision: 1 }
+        publish(stage, new_status(t, id)?)?
+        std.sys.Fs.write_atomic(std.path.join(stage, "job.json"), std.json.encode(job))?
+    }
     std.sys.Fs.rename(stage, target)?
-    wake_job(root, id)
+    if !sub.start_paused { wake_job(root, id) }
     true
 }

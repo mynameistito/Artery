@@ -12,7 +12,7 @@ test "feed add never consumes a size option as an omitted exclusion" {
         let before = std.sys.Fs.read_text(path)?
         let add: Vec<str> = ["feeds", root.clone(), "add", "other", "https://other.example/feed", "51781",
             "release", "", "", "https://other.example/two.torrent", "--exclude-title"]
-        for option in ["--max-bytes=1", "--min-bytes=0", "--max-bytes=", "--min-bytes", "--max-bytes", "--exclude-title"] {
+        for option in ["--max-bytes=1", "--min-bytes=0", "--max-bytes=", "--min-bytes", "--max-bytes", "--exclude-title", "--start-paused"] {
             let args = add.clone()
             args.push(option.clone())
             let refused = try {
@@ -27,6 +27,39 @@ test "feed add never consumes a size option as an omitted exclusion" {
         feed_command(add)?
         let other = artery.list_feeds(root)?[1].subscription.clone()
         assert other.title_excludes == "--preview" && other.size_bounds.max_bytes == .Some(1u64)
+    }
+}
+
+test "feed start mode rejects malformed commands and unsafe queues" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-start-mode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let add: Vec<str> = ["feeds", root.clone(), "add", "local", "https://publisher.example/feed", "51780",
+            "release", "", "", "https://publisher.example/payload.torrent", "--start-paused"]
+        for flag in ["--start-paused", "--start-running", "--start-paused=false", "running"] {
+            let args = add.clone()
+            args.push(flag.clone())
+            let usage = try { feed_command(args)?; false } catch { Usage {} => true, _ => ? }
+            assert usage
+        }
+        assert artery.list_feeds(root)?.is_empty()
+        feed_command(add)?
+        let path = std.path.join(root, "feeds.json")
+        let before = std.sys.Fs.read_text(path)?
+        let invalid: Vec<Vec<str>> = [[], ["local"], ["local", "active"], ["local", "paused", "running"]]
+        for tail in invalid {
+            let args: Vec<str> = ["feeds", root.clone(), "start-mode"]
+            for word in tail { args.push(word.clone()) }
+            let usage = try { feed_command(args)?; false } catch { Usage {} => true, _ => ? }
+            assert usage
+        }
+        let unsafe = dir.join("file")?
+        std.sys.write_text(unsafe, "not a directory")?
+        let refused: Option<()> = try feed_command(["feeds", unsafe, "start-mode", "local", "running"])
+        assert refused.is_none()
+        assert std.sys.Fs.read_text(path)? == before
     }
 }
 
@@ -143,7 +176,7 @@ priv fn serve_feed_fixture(listener: std.os.Fd, port: u16, meta: [u8]) needs { s
     feed_fixture_reply(listener, "/payload.torrent", "200 OK", "", meta)?
 }
 
-test "feed polling retries without redirects and publishes one labeled queue job" {
+test "feed polling retries without redirects and publishes one paused labeled queue job" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("feed-poll")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -168,6 +201,7 @@ test "feed polling retries without redirects and publishes one labeled queue job
             "51780", "release", "Initial", "", "http://127.0.0.1:$port/payload.torrent",
             "--exclude-title", "preview",
             "--max-bytes=1",
+            "--start-paused",
         ])?
         let malformed: Option<()> = try feed_command(["feeds", root.clone(), "labels", "local", "Verified"])
         let invalid: Option<()> = try feed_command(["feeds", root.clone(), "labels", "local", "Verified", "local,,atom"])
@@ -178,6 +212,7 @@ test "feed polling retries without redirects and publishes one labeled queue job
         let paused = preview_feed(root, "local")?
         assert paused.paused && paused.enclosures.is_empty()
         artery.set_feed_paused(root, "local", false)?
+        assert artery.list_feeds(root)?[0].subscription.start_paused
         let missing: Option<FeedPreview> = try preview_feed(root, "missing")
         assert missing.is_none()
         {
@@ -202,6 +237,9 @@ test "feed polling retries without redirects and publishes one labeled queue job
             let rejected_jobs: Option<Vec<artery.Status>> = try artery.queue_list(root)
             let edited: Option<()> = try artery.set_feed_size(root, "local", artery.FeedSizeBounds { min_bytes: .Some(17), max_bytes: .Some(17) })
             let next: Option<FeedReport> = try poll_feeds(root)
+            let before_mode: Option<Vec<artery.FeedState>> = try artery.list_feeds(root)
+            let mode_edit: Option<()> = try feed_command(["feeds", root.clone(), "start-mode", "local", "running"])
+            let after_mode: Option<Vec<artery.FeedState>> = try artery.list_feeds(root)
             let same: Option<FeedReport> = try poll_feeds(root)
             let updated: Option<FeedReport> = try poll_feeds(root)
             assert std.tasks.Task.join_ok(move fixture)
@@ -216,6 +254,10 @@ test "feed polling retries without redirects and publishes one labeled queue job
             assert rejected_jobs is .Some(j) && j.is_empty()
             assert edited.is_some()
             assert next is .Some(b) && b.added == 1 && b.retry == 0
+            assert mode_edit.is_some()
+            assert before_mode is .Some(before) && before[0].subscription.start_paused && before[0].receipts[0] != ""
+            assert after_mode is .Some(after) && !after[0].subscription.start_paused
+            assert before_mode is .Some(saved) && after_mode is .Some(edited_mode) && saved[0].receipts == edited_mode[0].receipts
             assert same is .Some(c) && c.added == 0 && c.existing == 0 && c.retry == 0
             assert updated is .Some(d) && d.added == 0 && d.existing == 1 && d.retry == 0
         }
@@ -227,7 +269,7 @@ test "feed polling retries without redirects and publishes one labeled queue job
         assert artery.list_feeds(root)?[0].receipts == recorded
         let cleared = artery.list_feeds(root)?[0].subscription.labels.clone()
         assert cleared.category == "" && cleared.tags.is_empty()
-        assert jobs.len() == 1 && jobs[0].phase == "queued"
+        assert jobs.len() == 1 && jobs[0].phase == "paused"
         assert artery.configured_peers(root, jobs[0].id)? == "51780"
         let labels = artery.labels(root, jobs[0].id)?
         assert labels.category == "Verified" && labels.tags == ["local", "atom"]

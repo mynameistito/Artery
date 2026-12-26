@@ -32,8 +32,9 @@ subscription to skip titles containing that text. Omit the option or pass an
 empty value to disable exclusion. Existing subscriptions without an exclusion
 continue to use their positive filter and saved receipts.
 When adding a subscription, give `--exclude-title` its own value. Another
-`--exclude-title` or a size option in that position fails before saving.
-To set a literal exclusion that looks like a size option, use `feeds filter`.
+`--exclude-title`, a size option or `--start-paused` in that position fails
+before saving. Use `feeds filter` to set a literal exclusion with one of those
+values.
 
 Append `--min-bytes=N` or `--max-bytes=N` after the enclosure URLs to set
 inclusive bounds on total content bytes. Each bound takes unsigned decimal
@@ -54,6 +55,22 @@ checks for daemon shutdown between passes and during its sleep.
 `watch`, including source requests. `resume releases` makes it eligible for
 the next pass. Both commands preserve receipts and existing jobs. New and
 older subscriptions default to active. `list` includes the `paused` flag.
+
+Append `--start-paused` after the enclosure URLs to publish matched jobs in
+the paused state. The subscription still polls and records receipts as usual.
+Use `bt feeds ROOT start-mode NAME paused` or
+`bt feeds ROOT start-mode NAME running` to change the mode for future jobs.
+The edit needs no daemon connection and can run while the daemon is active.
+It fails if a poll or another edit holds the feed lock. It preserves polling
+state, approvals, receipts and existing jobs. `list` shows the subscription's
+`start_paused` flag. It defaults to false for new subscriptions and older
+stores. Resume a paused job with `bt queue ROOT resume ID`.
+
+The store uses version two while any subscription requests paused admission.
+Older clients reject version two before polling. A version-one store can omit
+the mode or specify running, and the current client rejects version one with
+paused admission. Writes return the store to version one once every saved
+subscription uses running admission.
 
 `bt feeds ./queue filter releases 'stable' --exclude-title 'preview'`
 replaces both title filters on the named subscription. Omit
