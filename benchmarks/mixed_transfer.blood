@@ -2,30 +2,37 @@ namespace performance
 
 priv const MIXED_RATE: u64 = 2097152
 
-priv fn mixed_queue(bt: str, root: str, source: Fixture, download: Fixture, peer: u64) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
+// The daemon and its peer live through setup, timed transfer and verification.
+// Blood measures each child's timeout from spawn, including time before wait_within.
+priv fn mixed_child(cmd: std.sys.Command) -> std.sys.Command {
+    let child = cmd.clone()
+    child.timeout_ns = DEADLINE_NS * 3
+    child
+}
+
+priv fn mixed_queue(bt: str, root: str, source: Fixture, download: Fixture, peer: u64, deadline: u64) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
     artery.queue_init(root)?
     let id = artery.enqueue(root, artery.load(source.torrent)?, "$peer")?
     artery.control(root, id, "pause")?
     let adopt = peer_profile(command(bt, ["queue", root.clone(), "adopt", id.clone(), source.source.clone()]), root)
     adopt.stderr = .Capture
-    let _ = run(adopt)?
+    let _ = run(adopt, deadline)?
     artery.control(root, id, "resume")?
     let pending = artery.enqueue(root, artery.load(download.torrent)?, "$peer")?
     artery.control(root, pending, "pause")?
 }
 
-priv fn mixed_ready(root: str, hash: str, port: u64) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
-    wait_listening(port, "mixed daemon")?
-    let start = std.perf.now_ns()
-    while std.perf.now_ns() - start < DEADLINE_NS {
+priv fn mixed_ready(root: str, hash: str, port: u64, deadline: u64) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    wait_listening(port, "mixed daemon", "0100007F", deadline)?
+    while std.perf.now_ns() < deadline {
         if artery.status(root, hash)?.phase == "complete" { return }
-        tick()
+        tick_before(deadline)
     }
     fail rejection("Mixed daemon did not recheck its seed")
 }
 
-priv fn mixed_qbit_bytes(hash: str) -> u64 needs { std.sys.Process } fails { Failure, std.sys.IoError } {
-    let response = run(qapi("torrents/info?hashes=$hash", []))?
+priv fn mixed_qbit_bytes(hash: str, deadline: u64) -> u64 needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let response = run(qapi("torrents/info?hashes=$hash", []), deadline)?
     try {
         let row = std.json.Cursor.new(response).index(0)?
         if (row.str_or("hash", "") ?? "") != hash { fail rejection("Mixed qBittorrent job identity changed") }
@@ -46,9 +53,9 @@ priv fn mixed_advanced(before: u64, after: u64) -> bool {
     before > 0 && before < after && mixed_partial(after)
 }
 
-priv fn mixed_stop(root: str, mut child: std.sys.IoChild) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+priv fn mixed_stop(root: str, mut child: std.sys.IoChild, deadline: u64) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
     std.sys.write_text("$root/stop", "")?
-    if !(child.wait_within(5_000_000_000)? is .Some(.Code { code: 0 })) { fail rejection("Mixed daemon shutdown failed") }
+    if !(child.wait_within(time_remaining(deadline, 5_000_000_000)?)? is .Some(.Code { code: 0 })) { fail rejection("Mixed daemon shutdown failed") }
 }
 
 priv fn mixed_case(bt: str, daemon: str, qbit: str, up: Fixture, down: Fixture, trial: u64, peer: Peer) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
@@ -62,38 +69,43 @@ priv fn mixed_case(bt: str, daemon: str, qbit: str, up: Fixture, down: Fixture, 
     let ref_root = "$ref_dir/queue"
     let root = "$target/queue"
     let reference_port = 49375u64
-    mixed_queue(bt, ref_root, down, up, PEER_PORT)?
+    let setup = std.perf.now_ns() + DEADLINE_NS
+    mixed_queue(bt, ref_root, down, up, PEER_PORT, setup)?
     artery.set_download_limit(ref_root, "$MIXED_RATE")?
-    let reference = launch(peer_profile(command(daemon, ["queue", ref_root.clone(), "1", "$reference_port", "1000", "$MIXED_RATE"]), ref_dir))?
+    let server = peer_profile(command(daemon, ["queue", ref_root.clone(), "1", "$reference_port", "1000", "$MIXED_RATE"]), ref_dir)
+    let reference = launch(mixed_child(server))?
     defer reference.abort()
-    mixed_ready(ref_root, down.digest, reference_port)?
+    mixed_ready(ref_root, down.digest, reference_port, setup)?
 
-    let client = if peer is .Artery {
-        mixed_queue(bt, root, up, down, reference_port)?
-        launch(peer_profile(command(daemon, ["queue", root.clone(), "1", "$PEER_PORT"]), target))?
+    let program = if peer is .Artery {
+        mixed_queue(bt, root, up, down, reference_port, setup)?
+        peer_profile(command(daemon, ["queue", root.clone(), "1", "$PEER_PORT"]), target)
     } else {
         std.sys.Fs.write("$target/upload.bin", std.sys.Fs.read(up.source)?)?
-        launch(qbit_command(qbit, target)?)?
+        qbit_command(qbit, target)?
     }
+    let client = launch(mixed_child(program))?
     defer client.abort()
-    if peer is .Artery { mixed_ready(root, up.digest, PEER_PORT)? }
+    if peer is .Artery { mixed_ready(root, up.digest, PEER_PORT, setup)? }
     else {
-        qbit_add(up, target)?
-        qbit_wait(up, "seeding")?
-        qbit_add(down, target)?
-        qbit_wait(down, "downloading")?
-        wait_listening(PEER_PORT, label(peer))?
-        std.time.sleep(std.time.millis(2000))
+        qbit_add(up, target, WEB_PORT, setup)?
+        qbit_wait(up, "seeding", WEB_PORT, setup)?
+        qbit_add(down, target, WEB_PORT, setup)?
+        qbit_wait(down, "downloading", WEB_PORT, setup)?
+        wait_listening(PEER_PORT, label(peer), "0100007F", setup)?
+        tick_before(setup, IDLE_NS)
     }
 
     let pid = client.pid()
     let stat = "/proc/$pid/stat"
     let before = cpu_ticks(std.sys.Fs.read_text(stat)?)?
     let start = std.perf.now_ns()
+    if start >= setup { fail rejection("Mixed setup exceeded its deadline") }
+    let transfer = start + DEADLINE_NS
     artery.control(ref_root, up.digest, "resume")?
     if peer is .Artery { artery.control(root, down.digest, "resume")? }
     else {
-        let response = run(qapi("torrents/addPeers", ["--data", "hashes=${down.digest}", "--data", "peers=127.0.0.1:$reference_port"]))?
+        let response = run(qapi("torrents/addPeers", ["--data", "hashes=${down.digest}", "--data", "peers=127.0.0.1:$reference_port"]), transfer)?
         let added = try { std.json.Cursor.new(response).field(down.digest)?.field("added")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
         if added != 1 { fail rejection("Mixed qBittorrent rejected its explicit peer") }
     }
@@ -103,13 +115,13 @@ priv fn mixed_case(bt: str, daemon: str, qbit: str, up: Fixture, down: Fixture, 
     let overlap = false
     let upload_ns = 0u64
     let download_ns = 0u64
-    while std.perf.now_ns() - start < DEADLINE_NS {
+    while std.perf.now_ns() < transfer {
         let outbound = artery.status(ref_root, up.digest)?
         let (inbound, done) = if peer is .Artery {
             let status = artery.status(root, down.digest)?
             (status.bytes, status.phase == "complete")
         } else {
-            let bytes = mixed_qbit_bytes(down.digest)?
+            let bytes = mixed_qbit_bytes(down.digest, transfer)?
             (bytes, bytes == PAYLOAD_BYTES)
         }
         let elapsed = std.perf.now_ns() - start
@@ -122,21 +134,22 @@ priv fn mixed_case(bt: str, daemon: str, qbit: str, up: Fixture, down: Fixture, 
         if upload_ns == 0 && outbound.phase == "complete" { upload_ns = elapsed }
         if download_ns == 0 && done { download_ns = elapsed }
         if upload_ns > 0 && download_ns > 0 { break }
-        std.time.sleep(std.time.millis(50))
+        tick_before(transfer, 50_000_000)
     }
     if upload_ns == 0 || download_ns == 0 { fail rejection("Mixed transfer did not finish before its deadline") }
     if !overlap { fail rejection("Mixed transfer did not show both receivers advancing while both jobs remained incomplete") }
+    let verify = std.perf.now_ns() + DEADLINE_NS
     let ticks = cpu_ticks(std.sys.Fs.read_text(stat)?)? - before
     let rss = rss_kib(std.sys.Fs.read_text("/proc/$pid/status")?)?
     let received = if peer is .Artery { "$root/${down.digest}/payload" } else { "$target/download.bin" }
     check_copy(up, "$ref_root/${up.digest}/payload")?
     check_copy(down, received)?
-    mixed_stop(ref_root, mut reference)?
-    if peer is .Artery { mixed_stop(root, mut client)? }
+    mixed_stop(ref_root, mut reference, verify)?
+    if peer is .Artery { mixed_stop(root, mut client, verify)? }
     else {
-        qbit_wait(down, "seeding")?
-        let _ = run(qapi("app/shutdown", ["--request", "POST"]))?
-        if !(client.wait_within(5_000_000_000)? is .Some(.Code { code: 0 })) {
+        qbit_wait(down, "seeding", WEB_PORT, verify)?
+        let _ = run(qapi("app/shutdown", ["--request", "POST"]), verify)?
+        if !(client.wait_within(time_remaining(verify, 5_000_000_000)?)? is .Some(.Code { code: 0 })) {
             fail rejection("Mixed qBittorrent shutdown failed")
         }
     }
