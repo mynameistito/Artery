@@ -32,19 +32,29 @@ path and export the library and Qt plugin paths if using extracted packages.
 Build from the repository root before entering the isolated namespace.
 
 ```sh
-export BLOOD_JOBS=1 BLOOD_THREADS=1
-out=$(mktemp -d)
-blood pkg fetch --offline
-blood build bt.main --dev -o "$out/bt"
-blood build performance.main --dev -o "$out/performance"
+(
+  set -eu
+  umask 077
+  out=$(mktemp -d /tmp/artery-utp-metadata.XXXXXXXX)
+  trap 'status=$?; rm -rf -- "$out" || echo "Cleanup failed for $out" >&2; exit "$status"' EXIT
+  mkdir "$out/tmp"
+  export TMPDIR="$out/tmp" BLOOD_JOBS=1 BLOOD_THREADS=1
+  blood pkg fetch --offline
+  blood build bt.main --dev -o "$out/bt"
+  blood build performance.main --dev -o "$out/performance"
+  unset BLOOD_THREADS
 
-kind=v1
-timeout 180s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
-  bash -ec 'ip link set lo up; exec "$@"' bash \
-  "$out/performance" utp-metadata "$out/bt" "$qbit" "$kind"
+  for kind in v1 v2 hybrid; do
+    timeout -k 8s 180s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
+      bash -ec 'ip link set lo up; exec "$@"' bash \
+      "$out/performance" utp-metadata "$out/bt" "$qbit" "$kind"
+  done
+)
 ```
 
-Repeat with `kind=v2` and `kind=hybrid` in separate namespaces. Each run
+The outer shell removes its own private build and profile directory even if
+the watchdog has to kill a namespace. Save stdout and stderr outside it.
+Each format starts in a separate namespace. Each run
 requires PID 1, a single active loopback interface and empty IPv4 and IPv6
 main route tables. Each command gets a new qBittorrent process and private
 profile, and qBittorrent must report uTP-only traffic at the fixed peer port.
