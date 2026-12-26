@@ -54,6 +54,9 @@ requests only its configured feed source and emits no URLs, titles, IDs or
 receipt digests. It leaves feed state and queue jobs untouched. Unknown names,
 busy locks and invalid feed responses fail the command. `--interface` refuses
 `poll`, `watch` and `preview` before any feed network access.
+A copied version-one store without `feeds.lock` uses a validated snapshot.
+If a writer creates the lock during the snapshot read, retry the preview.
+The snapshot can become stale if a writer starts after it was read.
 
 `bt feeds ./queue remove releases` removes the subscription and its receipts.
 Jobs already published to the queue retain their current state.
@@ -128,16 +131,41 @@ poll should add one job and the second should make no enclosure request.
 `urn:local:1`, computed as the lowercase SHA-256 hex digest of the ID prefixed
 with `id:`.
 
-For the subscription controls, start the fixture with `rss-controls` or
-`atom-controls`. Configure the same filters, then run an active preview, two
-polls and a final active preview. The fixture expects four feed requests and
-exactly one metainfo request, from the first poll. Run a paused preview and a
-paused poll before the first active preview to check that they consume none
-of those requests. Compare `feeds.json` and the queue contents before and
-after each preview. The first active preview selects `[0]`, and the final
-preview returns `[]` because the receipt already exists.
+For the subscription controls, configure the same filters on a fresh queue.
+Pause `local`, then start `interop feed SAMPLE.torrent PORT rss-quiet` in
+another process. When it prints `Listening`, run these commands within the
+fixture's ten-second observation window. Substitute the actual IPv4 loopback
+interface index for `INDEX`.
 
-Both controls fixtures passed on Windows 11 x64 using Blood 0.0.22 and
+```text
+bt feeds ROOT preview local
+bt feeds ROOT poll
+bt --interface INDEX 127.0.0.1 feeds ROOT preview local
+```
+
+Check for `{"paused":true,"enclosures":[]}`, a poll report with zero counts,
+and exit code 2 with `Feed networking cannot use --interface`, respectively.
+The fixture must exit successfully after observing no connections. Then
+resume the subscription and start `interop feed SAMPLE.torrent PORT rss-controls`
+on the same port. After readiness, run these commands.
+
+```text
+bt feeds ROOT preview local
+bt feeds ROOT poll
+bt feeds ROOT poll
+bt feeds ROOT preview local
+```
+
+Assert exact preview JSON `{"paused":false,"enclosures":[0]}` and then
+`{"paused":false,"enclosures":[]}`. Compare queue file hashes and modification
+times before and after each preview. The fixture expects four feed requests
+and one metainfo request, followed by a three-second window in which any late
+connection fails it. Repeat with `atom-quiet`, `atom-controls` and `feed.atom`.
+To verify the fixture detects an extra request, repeat the active sequence
+against a fresh fixture and immediately issue another `bt feeds ROOT preview
+local` after the final preview. The fixture must exit unsuccessfully.
+
+The original controls fixtures passed on Windows 11 x64 using Blood 0.0.22 and
 independent Artery CLI, fixture, seeder and daemon processes from the same
 build. Every preview preserved queue file hashes and modification times.
 The fixture accepted one metainfo request per format. The pause/resume cycle

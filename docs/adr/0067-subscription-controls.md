@@ -10,8 +10,11 @@ For an active subscription it requests the exact stored source using the poll
 transport and applies the same title rules, enclosure approvals and receipts.
 It reports zero-based approved enclosure positions. The result contains no
 feed text, URLs or receipt digests. A paused subscription yields an empty
-selection without a request. Preview opens the lock without creating it and
-does not write queue state, fetch metainfo or publish jobs.
+selection without a request. Preview opens the lock without creating it. A
+copied version-one store without a lock can be previewed from its validated
+atomic snapshot. If a writer creates the lock during the snapshot read, the
+command fails. A writer that starts later can change the state after that
+snapshot. Preview leaves queue state, metainfo and jobs untouched.
 
 Feed networking is disabled under an explicitly pinned interface. The existing
 HTTP and TLS path has no feed-specific interface verification. Local
