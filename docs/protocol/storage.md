@@ -14,6 +14,12 @@ bt queue ROOT fast-resume-enable
 
 The queue reports `storage-limit`, `storage-full` or `storage-unsupported` when it stops for one of these conditions. After changing the policy or freeing space, issue `bt queue ROOT resume ID`. The storage policy and fast-resume key are local to the queue. Keep a separate copy of any configuration you need when rebuilding a queue.
 
+## Adoption recovery
+
+Run `bt queue ROOT adopt ID SOURCE` with the queue stopped and the job paused. On Linux filesystems that support the required flushes, adoption flushes the staged image, durably publishes the revision marker, and flushes the job directory after renaming the payload. It publishes durable status before removing the marker.
+
+Retry the same command after an interruption. If the payload is still empty, adoption verifies the source again and writes a fresh stage. If the payload was already published, adoption requires a marker for the current revision, rehashes and flushes the existing payload, and on Linux retries the directory barrier. This retry can finish even if the source is no longer available. Only pieces that pass verification count toward progress. Windows supports process recovery with atomic record replacement and payload flushes. Physical power-loss recovery has not been exercised.
+
 ## Fast resume
 
 Fast resume is disabled by default. Enable it while the queue is stopped, on a private Linux ext-family filesystem with subsecond change timestamps. The queue writes an exclusive `0600` staging file, flushes and closes it, then publishes `fast-resume.key` and flushes the queue directory. If the process exits before publication, rerun `fast-resume-enable` to replace the abandoned private staging file. If the final key already exists, enabling again refuses to replace it. Keep the root and its job directories private, and keep the queue key private even if the bitmap is exposed. Removing the key while the queue is stopped disables fast resume. Windows, macOS, network filesystems, overlays, tmpfs, and filesystems that lack suitable metadata use ordinary piece verification.
