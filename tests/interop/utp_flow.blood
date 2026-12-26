@@ -3,6 +3,12 @@ namespace interop
 @derive(Copy)
 priv enum UtpPathCase { Confirm, Drop, Shrink, PersistShrink, Reduced, Disabled }
 
+priv fn utp_flow_ipv6(flag: Option<str>, native: bool, reduced: bool) -> bool fails { artery.Invalid } {
+    if flag.is_none() || flag == .Some("0") { return false }
+    if flag != .Some("1") || !native || reduced { fail artery.Invalid {} }
+    true
+}
+
 // Hold the seed's send window closed until it retransmits a dropped persist probe.
 priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr, path: UtpPathCase) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
     let poll = std.sys.Poll.open()?
@@ -40,6 +46,7 @@ priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr, path: UtpPat
         if std.sys.Poll.wait(mut poll, mut events, .Some(wake - now))? == 0 { fail artery.Invalid {} }
         packet.clear()
         let from = std.sys.Net.recv_from(socket, mut packet, 1500)?.addr
+        if seed is .V6 { .. } && from != std.sys.SocketAddr.localhost_v6(from.port()) { continue }
         if packet.len() < 20 || packet.view_of()[0] & 15 != 1 { continue }
         let kind = packet.view_of()[0] >> 4
         let seq = std.bytes.load_u16_be(packet, 16)
@@ -148,16 +155,27 @@ priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr, path: UtpPat
     }
 }
 
-priv fn utp_flow_transfer(bt: str, root: str, meta: str, source: str, kind: str, size: u64, path: UtpPathCase) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
-    let (seed, seed_port) = utp_metadata_seed(bt, meta, source, std.path.join(root, "seed.log"))?
+priv fn utp_flow_transfer(bt: str, root: str, meta: str, source: str, kind: str, size: u64, path: UtpPathCase, ipv6: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let log = std.path.join(root, "seed.log")
+    let (seed, seed_addr) = if ipv6 {
+        let addr = route_endpoint(true)?
+        let seed = storage_child(bt, ["utp-seed", meta.clone(), source.clone(), "[::1]:${addr.port()}"], log)?
+        errdefer std.sys.IoChild.abort(move seed)
+        let _ = source_ready(log, "Listening for uTP")?
+        (move seed, addr)
+    } else {
+        let (seed, port) = utp_metadata_seed(bt, meta, source, log)?
+        (move seed, std.sys.SocketAddr.localhost(port))
+    }
     defer std.sys.IoChild.abort(move seed)
-    let relay = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    let relay = std.sys.bind_udp(seed_addr.with_port(0))?
     defer std.sys.Net.close_quiet(move relay)
     let port = std.sys.Net.local_port(relay)?
     let image = std.path.join(root, "copy")
-    let client = storage_child(bt, ["utp-get", meta.clone(), image.clone(), "$port"], std.path.join(root, "client.log"))?
+    let peer = if ipv6 { "[::1]:$port" } else { "$port" }
+    let client = storage_child(bt, ["utp-get", meta.clone(), image.clone(), move peer], std.path.join(root, "client.log"))?
     defer std.sys.IoChild.abort(move client)
-    utp_flow_relay(relay, std.sys.SocketAddr.localhost(seed_port), path)?
+    utp_flow_relay(relay, seed_addr, path)?
     if !(client.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     source_matches(image, source)?
@@ -174,6 +192,9 @@ priv fn utp_flow_transfer(bt: str, root: str, meta: str, source: str, kind: str,
 }
 
 priv fn utp_flow_fixture(bt: str, directory: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let native = std.os.target() is .Linux || std.os.target() is .Windows
+    let reduced = std.sys.Env.var("ARTERY_UTP_REDUCED_MTU") == .Some("1")
+    let ipv6 = utp_flow_ipv6(std.sys.Env.var("ARTERY_UTP_IPV6"), native, reduced)?
     std.sys.Fs.create_dir_mode(directory, 448)?
     let source = std.path.join(directory, "source")
     let data = Vec.zeroed_u8(700013)
@@ -187,13 +208,12 @@ priv fn utp_flow_fixture(bt: str, directory: str) needs { std.sys.Host } fails {
         std.sys.Fs.create_dir_mode(root, 448)?
         let meta = std.path.join(root, "source.torrent")
         if kind == "v1" { artery.create(source, meta)? } else { artery.create_v2(source, meta, kind == "hybrid")? }
-        let native = std.os.target() is .Linux || std.os.target() is .Windows
         let path: UtpPathCase = if !native { .Disabled }
-            else if std.sys.Env.var("ARTERY_UTP_REDUCED_MTU") == .Some("1") { .Reduced }
+            else if reduced { .Reduced }
             else if kind == "v2" { .Drop }
             else if shrink == .Some("persist") { .PersistShrink }
             else if kind == "v1" && (shrink == .Some("1") || shrink == .Some("only")) { .Shrink }
             else { .Confirm }
-        utp_flow_transfer(bt, root, meta, source, kind, size, path)?
+        utp_flow_transfer(bt, root, meta, source, kind, size, path, ipv6)?
     }
 }
