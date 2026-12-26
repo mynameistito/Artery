@@ -53,6 +53,13 @@ Open **Pieces** in transfer details to inspect individual pieces in torrent orde
 
 Select **Trackers** in the transfer details to see the torrent’s saved tracker tiers. The standalone **Inspector** also shows tiers from the selected torrent file, including the private flag. Tracker addresses show the scheme, host and explicit port. For jobs with approved trackers, this tab also shows the last recorded announce counts, failures, returned and allowed peers and interval. Older revisions are labelled. These are aggregate counters. The inspector only reads metadata. [Tracker inspection](protocol/inspection.md)
 
+To rename a public transfer, open **Transfer Details → Options**, edit
+**Display name**, press Tab to reach **Save display name** and press
+Enter. A successful save refreshes the row. If the transfer has changed,
+refresh the details and check the current name before saving again.
+The [display name](adr/0105-public-display-names.md) leaves the original
+files and their locations intact.
+
 Open **Options** for per-torrent download and upload caps. Enter bytes per second, using 0 for unlimited or 32768 through 1099511627776. **Save limits** writes edited directions only. External changes to untouched fields survive. **Discard edits** restores the latest saved values. A shared limit or speed schedule may impose a lower rate.
 
 Choose **Rarest first** or **Sequential** to change the order for the next start or resume. Switching download transport wakes the worker. **uTP** works with direct peers and queued DHT discovery. Tracker, proxy, local discovery and peer exchange jobs display **TCP only**. Leaving details discards pending limit edits. The details view closes if a refresh confirms that the job has left the public queue.

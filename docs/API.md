@@ -53,6 +53,7 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | POST torrents/start, resume, stop, pause, recheck | hashes must name exactly one job |
 | POST torrents/delete | Requires one hashes value and explicit deleteFiles=false. Retains the entire job directory |
 | POST torrents/setCategory, addTags, removeTags | One hashes value, plus category or tags respectively |
+| POST torrents/rename | One public `hash` and a UTF-8 display `name`. Requires `--control` and returns an empty 200 response on success |
 | POST torrents/filePrio | hash, pipe-separated id indices and priority. Values 0 and 1 are skip and normal. Both 6 and 7 map to high, reported as 6 |
 | POST torrents/toggleSequentialDownload | Exactly one visible `hashes` value. Flips saved piece order and returns an empty HTTP 200 |
 
@@ -71,6 +72,20 @@ The [pinned qBittorrent controller](https://github.com/qbittorrent/qBittorrent/b
 Tag names retain their saved spelling. A tag disappears when its last visible torrent loses it or is removed. The [pinned qBittorrent endpoint](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1992-L1998) reads a session-wide registry that can also contain unassigned tags.
 
 The [sequential toggle](adr/0055-webui-sequential-download.md) updates the preference shown by `seq_dl`. The worker uses it on the next start or resume. Two successful toggles restore the previous mode. Read `seq_dl` after an uncertain response before deciding whether to toggle again.
+
+### Public display names
+
+The [local name](adr/0105-public-display-names.md) appears in
+`torrents/info`, name sorting and `sync/maindata`. It survives daemon
+restart and stays separate from metainfo, payload paths, file names
+and transfer identifiers. The audit records the operation and queue ID.
+It omits the submitted text.
+
+Send one to 255 UTF-8 bytes without leading or trailing whitespace,
+line breaks, control characters or invisible format controls. Artery
+rejects invalid names with HTTP 400 instead of silently normalizing
+them. Unknown, private, removed and ambiguous targets also fail.
+The native CLI and desktop share the same validation.
 
 ### Saved bandwidth preferences
 
