@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a [saved upload ceiling](docs/protocol/bandwidth.md) that applies to active queue peers. Use `bt config upload-limit` to inspect or change it without restarting the daemon.
+
 - Adaptive TCP seeds now skip pure v2 jobs before reserving DHT publication slots. Hybrid jobs remain discoverable through their v1 identity.
 
 - Added bounded crash recovery for the generated Linux systemd user service. Verified that a replacement daemon reacquires the queue and that a cooperative stop leaves it offline.

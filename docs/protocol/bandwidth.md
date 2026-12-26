@@ -2,6 +2,10 @@
 
 `bt queue ROOT limit [DOWN]` reads or sets the normal aggregate download rate. The optional final rate argument to `arteryd queue ROOT SLOTS PORT RATIO UP` sets the normal aggregate upload rate.
 
+Use `bt queue ROOT upload-limit 131072` to cap uploads across active peers at 128 KiB/s. With a queue selected, `bt config upload-limit 131072` does the same thing. Omit the number to read the saved ceiling. Setting it to `0` clears only this ceiling. The daemon still applies its normal or scheduled rate and each job's own limit. For example, a 64 KiB/s night schedule stays in effect under a 128 KiB/s ceiling.
+
+The listener loads the ceiling at startup and checks for changes on demand every 500 ms across all upload workers. A previously authorized block can finish. If the saved record becomes malformed or unreadable, the next check blocks new grants until a later check succeeds. Set a valid value to repair it. Standalone seed commands use their own limits.
+
 `bt queue ROOT schedule` shows the alternative schedule, and `bt queue ROOT schedule off` disables it. To opt in, use `bt queue ROOT schedule DAYS START END DOWN UP`. Use `daily` or a comma-separated list of `mon,tue,wed,thu,fri,sat,sun`, and give times as `HH:MM` in UTC. For example, `bt queue jobs schedule sat,sun 22:00 06:00 262144 131072` selects the alternative rates on weekend nights. The start is inclusive and the end is exclusive. An overnight window belongs to the day on which it starts. Equal start and end times are invalid.
 
 The schedule command returns `null` when disabled. An enabled schedule reports minutes since midnight and a day mask with Monday in bit 0 through Sunday in bit 6.

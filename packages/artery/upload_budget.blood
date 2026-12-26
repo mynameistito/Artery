@@ -2,6 +2,7 @@ namespace artery
 
 priv const UPLOAD_SLOTS: u64 = 4
 priv const UPLOAD_WINDOW: u64 = 262144
+priv const UPLOAD_LIMIT_REFRESH: u64 = 500000000
 
 // One durable reservation per connection. A failed send can include a partial block.
 @derive(Copy)
@@ -18,10 +19,18 @@ priv struct UploadRate {
     bucket: Pacer = Pacer {}
 }
 
+priv enum CeilingReading {
+    Rate(u64)
+    Malformed
+    Unreadable(std.sys.IoError)
+}
+
 priv struct UploadBudget {
     sending: Vec<Sending> = []
     sent: u64 = 0
     queue: Pacer = Pacer {}
+    ceiling: CeilingReading = .Rate(0)
+    ceiling_checked: Option<u64> = .None
     schedule: Option<SpeedSchedule> = .None
     jobs: Vec<UploadRate> = []
     pending: Vec<PacedBlock> = []
@@ -125,6 +134,25 @@ priv fn upload_rate(normal: u64, schedule: Option<SpeedSchedule>) -> u64 needs {
     scheduled_rates(JobRates { upload: normal }, schedule, week_minute(std.time.wall_ns())).upload
 }
 
+// A settings change also has to reach connections that started without a rate limit.
+priv fn queue_upload_rate(mut pool: UploadBudget, policy: SharePolicy, now: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let recent = pool.ceiling_checked is .Some(at) && now >= at && now - at < UPLOAD_LIMIT_REFRESH
+    if !recent {
+        // Cache failures too, so four busy workers cannot retry the same broken record for each block.
+        pool.ceiling = try { CeilingReading.Rate(upload_limit(policy.root)?) } catch {
+            Invalid {} => CeilingReading.Malformed,
+            std.sys.IoError { kind, path } => CeilingReading.Unreadable(std.sys.io(kind, path))
+        }
+        pool.ceiling_checked = .Some(now)
+    }
+    let ceiling = match pool.ceiling {
+        .Rate(n) => n,
+        .Malformed => fail Invalid {},
+        .Unreadable(error) => fail std.sys.io(error.kind, error.path)
+    }
+    cap_rate(upload_rate(policy.limit, pool.schedule), ceiling)
+}
+
 priv fn queued_upload_delay(mut pool: UploadBudget, now: u64, rate: u64, lane: u64) -> u64 fails { Invalid } {
     // Older waiters get first use of shared credit. A job waiting for its own
     // credit cannot hold the queue back when another job can send.
@@ -155,7 +183,11 @@ priv fn pace_upload(budget: std.sync.Mutex<UploadBudget>, policy: SharePolicy, s
     if size > MAX_PACED_BYTES { fail Invalid {} }
     if policy.root.is_empty() { return pace_standalone(budget, policy.limit, size) }
     let queued = budget.with { mut pool =>
-        if policy.limit == 0 && pool.jobs[policy.rate_slot].limit == 0 && pool.schedule.is_none() { return false }
+        let rate = queue_upload_rate(mut pool, policy, std.sys.Clock.now())?
+        if rate == 0 && pool.jobs[policy.rate_slot].limit == 0 && pool.pending.is_empty() {
+            pool.queue = Pacer {}
+            return false
+        }
         pool.pending.push(PacedBlock { lane: policy.lane, job: policy.rate_slot, size })
         true
     }
@@ -164,8 +196,9 @@ priv fn pace_upload(budget: std.sync.Mutex<UploadBudget>, policy: SharePolicy, s
     while true {
         if !UploadAccess.active() { fail Invalid {} }
         let delay = budget.with { mut pool =>
-            let rate = upload_rate(policy.limit, pool.schedule)
-            queued_upload_delay(mut pool, std.sys.Clock.now(), rate, policy.lane)?
+            let now = std.sys.Clock.now()
+            let rate = queue_upload_rate(mut pool, policy, now)?
+            queued_upload_delay(mut pool, now, rate, policy.lane)?
         }
         if delay == 0 { return }
         if interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }

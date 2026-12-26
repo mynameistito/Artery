@@ -1,5 +1,85 @@
 namespace artery
 
+test "bandwidth queue upload ceiling validates on disk and preserves the download rate" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("upload-ceiling")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        set_download_limit(root, "65536")?
+        assert upload_limit(root)? == 0
+        set_upload_limit(root, "32768")?
+        for value in ["", "-1", "32767", "1099511627777", "18446744073709551616"] {
+            let rejected: Option<()> = try set_upload_limit(root, value)
+            assert rejected.is_none() && upload_limit(root)? == 32768
+        }
+        set_upload_limit(root, "1099511627776")?
+        assert upload_limit(root)? == 1099511627776
+        std.sys.write_text(std.path.join(root, "upload-limit"), "oops")?
+        let malformed = try { let _ = upload_limit(root)?; false } catch { Invalid {} => true, _ => ? }
+        assert malformed
+        set_upload_limit(root, "0")?
+        assert upload_limit(root)? == 0 && download_limit(root)? == 65536
+    }
+}
+
+test "bandwidth queue upload ceiling constrains active lanes and reloads after invalid settings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("upload-lanes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"live")?, "51420")?
+        let path = folder(root, id)?
+        let policy = SharePolicy { root: root.clone(), path: path.clone(), revision: job_at(path)?.revision }
+        let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}] })
+        defer { let _ = std.sync.Mutex.into_inner(move budget) }
+        provide { std.sys.Clock.Test, OrdinaryUpload } {
+            let start = std.sys.Clock.now()
+            pace_upload(budget, policy, 16384)?
+            set_upload_limit(root, "32768")?
+            std.sys.Clock.sleep(std.time.millis(499))
+            pace_upload(budget, policy, 16384)?
+            assert std.sys.Clock.now() - start == 499000000
+            std.sys.Clock.sleep(std.time.millis(1))
+            pace_upload(budget, policy, 16384)?
+            assert std.sys.Clock.now() - start == 1000000000
+            policy.lane = 1
+            policy.limit = 65536
+            pace_upload(budget, policy, 16384)?
+            assert std.sys.Clock.now() - start == 1500000000
+            std.sys.write_text(std.path.join(root, "upload-limit"), "32767")?
+            std.sys.Clock.sleep(std.time.millis(500))
+            let refused = try { pace_upload(budget, policy, 16384)?; false } catch { Invalid {} => true, _ => ? }
+            assert refused
+            assert budget.with({ mut pool => pool.pending.is_empty() })
+            set_upload_limit(root, "0")?
+            policy.lane = 0
+            std.sys.Clock.sleep(std.time.millis(499))
+            let cached = try { pace_upload(budget, policy, 16384)?; false } catch { Invalid {} => true, _ => ? }
+            assert cached
+            std.sys.Clock.sleep(std.time.millis(1))
+            pace_upload(budget, policy, 16384)?
+            assert std.sys.Clock.now() - start == 2750000000
+            policy.limit = 0
+            for _ in 0..4u64 { pace_upload(budget, policy, 16384)? }
+            assert std.sys.Clock.now() - start == 2750000000
+            set_upload_limit(root, "32768")?
+            std.sys.Clock.sleep(std.time.millis(500))
+            pace_upload(budget, policy, 16384)?
+            assert std.sys.Clock.now() - start == 3750000000
+            set_upload_limit(root, "0")?
+            std.sys.Clock.sleep(std.time.millis(500))
+            for _ in 0..4u64 { pace_upload(budget, policy, 16384)? }
+            assert std.sys.Clock.now() - start == 4250000000
+            set_upload_limit(root, "32768")?
+            std.sys.Clock.sleep(std.time.millis(500))
+            pace_upload(budget, policy, 16384)?
+            assert std.sys.Clock.now() - start == 5250000000
+        }
+    }
+}
+
 test "bandwidth pacing changes rate while a block is waiting and bounds idle credit" {
     let bucket = Pacer {}
     assert pace_delay(mut bucket, 0, 32768, 16384) == 500000000

@@ -88,7 +88,11 @@ Choose the job's source at admission. [Public tracked jobs](docs/protocol/queue-
 
 Put `--interface INDEX LOCAL_IP` first on a CLI or daemon invocation to bind outgoing sockets to a specific interface and local address. [Interface selection](docs/protocol/interface-binding.md) requires numeric destinations and applies to that process.
 
-Choose **Preferences** in the desktop or run `bt queue jobs limit 262144` to cap aggregate requested payload bytes per second across configured slots. Each slot gets an equal share, even when another is idle. Omit the value to read the setting. Use 0 for unlimited or a value from 32,768 to 1,099,511,627,776. The setting applies on start or resume. `arteryd session.json 262144` caps uploads in a seed service. Limits exclude protocol overhead and standalone get or seed commands. [Per-job limits and UTC schedules](docs/protocol/bandwidth.md) can reduce or replace active rates at a time boundary. Configure [storage limits](docs/protocol/storage.md), [budget and completion export](docs/protocol/completion.md) before starting the daemon.
+Choose **Preferences** in the desktop or run `bt queue jobs limit 262144` to cap download requests at 256 KiB/s on start or resume. Each configured slot gets an equal share, even when another is idle.
+
+Run `bt queue jobs upload-limit 131072` to cap all queue uploads at 128 KiB/s, including active transfers. A stricter daemon rate or [schedule and per-job limits](docs/protocol/bandwidth.md) still apply. For either command, omit the value to read the setting. Use 0 to clear it or a value from 32,768 to 1,099,511,627,776 bytes per second. Limits exclude protocol overhead and standalone get or seed commands. `arteryd session.json 262144` caps uploads in a separate seed service.
+
+Configure [storage limits](docs/protocol/storage.md), [budget and completion export](docs/protocol/completion.md) before starting the daemon.
 
 ## File trees and priorities
 
