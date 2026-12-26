@@ -1,5 +1,35 @@
 namespace interop
 
+priv fn endgame_listener_occupied(port: u16) -> bool needs { std.sys.Net } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 1 }) catch {
+        std.sys.IoError { .. } => return true
+    }
+    std.sys.Net.close_quiet(move listener)
+    false
+}
+
+priv fn record_endgame_interruption(interrupted_at: std.sync.Shared<std.sync.Atomic<u64>>, now: u64) {
+    interrupted_at.with { value => value.store(now, .Release) }
+}
+
+priv layer InterruptEndgameReadiness(slow_path: str, fast_path: str, interrupted_at: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let text = std.sys.Fs.read_text(path)?
+        if path == fast_path {
+            let slow_text = std.sys.Fs.read_text(slow_path)?
+            let slow = endgame_run_port(slow_text) catch { artery.Invalid {} => fail std.sys.io(.Invalid, slow_path) }
+            let fast = endgame_run_port(text) catch { artery.Invalid {} => fail std.sys.io(.Invalid, fast_path) }
+            if slow == fast || !endgame_listener_occupied(slow) || !endgame_listener_occupied(fast) {
+                fail std.sys.io(.Invalid, "both endgame observers must hold distinct listeners")
+            }
+            record_endgame_interruption(interrupted_at, std.sys.Clock.now())
+            fail std.sys.io(.Denied, fast_path)
+        }
+        text
+    }
+    ..
+}
+
 test "Endgame runner accepts only canonical loopback port operands" {
     assert endgame_run_port("49152")? == 49152
     assert endgame_run_port("65535")? == 65535
@@ -26,5 +56,44 @@ test "Endgame runner refuses an existing trial directory before starting childre
         }
         assert refused
         assert std.sys.Fs.read(sentinel)?.view_of().eq("existing bytes")
+    }
+}
+
+test "Endgame runner releases both independent observers after a post-bind failure" {
+    provide { std.sys.Host } {
+        let bt = std.sys.Env.var("ARTERY_ENDGAME_BT")
+        let interop = std.sys.Env.var("ARTERY_ENDGAME_INTEROP")
+        if bt is .None && interop is .None {
+            std.sys.Stdio.eprintln("Endgame process regression skipped. Set ARTERY_ENDGAME_BT and ARTERY_ENDGAME_INTEROP to the built executables.")
+            return
+        }
+        assert bt is .Some(_) && interop is .Some(_)
+        let temp = std.r#test.TempDir.with_prefix("endgame-run")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("interrupted")?
+        let slow_path = std.path.join(dir, "slow.port")
+        let fast_path = std.path.join(dir, "fast.port")
+        let interrupted_at = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move interrupted_at)
+        let refused = try {
+            provide { InterruptEndgameReadiness(slow_path, fast_path, interrupted_at) } {
+                endgame_run(bt ?? "", interop ?? "", dir)?
+            }
+            false
+        } catch {
+            std.sys.IoError { kind: .Denied, path } => path == fast_path,
+            _ => ?,
+        }
+        assert refused
+        let start = interrupted_at.with({ value => value.load(.Acquire) })
+        assert start > 0
+        let slow = endgame_run_port(std.sys.Fs.read_text(slow_path)?)?
+        let fast = endgame_run_port(std.sys.Fs.read_text(fast_path)?)?
+        let slow_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(slow), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move slow_listener)
+        let fast_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(fast), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move fast_listener)
+        assert std.sys.Clock.now() - start < 5000000000
+        assert !std.sys.Fs.exists(std.path.join(dir, "get.log"))?
     }
 }
