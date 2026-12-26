@@ -27,6 +27,10 @@ Allow 20 seconds for each Transmission process to exit after SIGINT. Its
 drains pending announcements and IP cache updates with a
 [15-second default timeout](https://github.com/transmission/transmission/blob/56442e2929cf4e9e20c8604a229e99fbb352190c/libtransmission/transmission.h#L247).
 The handoff still requires the tracker evidence and a zero exit status.
+Use the tracker's 75-second lifetime for the tracker and the server spanning
+both clients. The generic 30-second child limit expires during two normal
+Transmission shutdowns. Keep the 30-second limits for individual transfer
+checks and reserve the shutdown allowance separately for each client.
 
 The fixture follows the private discovery and UDP announce rules.
 [BEP 27](https://www.bittorrent.org/beps/bep_0027.html)
