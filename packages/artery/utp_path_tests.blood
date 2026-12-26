@@ -160,6 +160,106 @@ test "uTP path recovery escalates only after a persist attempt for the same pack
     }
 }
 
+priv layer UtpWriterCredit(peer: std.sys.SocketAddr): UtpWait needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Net, std.os.Libc } {
+    fn send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_to(fd, peer, data)?
+    }
+    fn recv(_fd: std.os.Fd, mut _poll: std.sys.Poller, mut data: std.bytes.Bytes, until: u64) -> Option<std.sys.SocketAddr> {
+        let now = std.sys.Clock.now()
+        if now == 0 {
+            assert until == UTP_SECOND
+            std.sys.Clock.Test.advance(std.time.millis(100))
+            let ack = utp_encode(UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 65535, window: 31, timestamp: 100000 }, b"")
+            data.push_bytes(ack.view_of())
+            return .Some(peer)
+        }
+        let wait_ms = match now {
+            100000000 => 1000u64
+            1100000000 => 2000u64
+            3100000000 => 4000u64
+            _ => 0u64
+        }
+        assert wait_ms != 0 && until == now + wait_ms * 1000000
+        std.sys.Clock.Test.advance(std.time.millis(wait_ms.to_i64()))
+        .None
+    }
+    fn until(now: u64, deadline: u64) -> u64 fails { Invalid } {
+        // Stop before the third probe so the outstanding entry stays observable.
+        if now >= 7100000000 { fail Invalid {} }
+        deadline
+    }
+    fn path_send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8], fragment: bool) -> bool fails { std.sys.IoError } {
+        assert fragment && std.sys.Clock.now() == 3100000000
+        utp_path_send(fd, peer, data, fragment)?
+    }
+}
+
+priv layer UtpWriterOptionCheck: std.sys.Net needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    fn send_to(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> u64 fails { std.sys.IoError } {
+        if utp_path_option() is .Some((option, df)) {
+            let mode = std.os.get_option(fd, 0, option) catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "read uTP test socket option")
+            }
+            assert mode == (if std.sys.Clock.now() == 1100000000 { df } else { 0 })
+        }
+        std.sys.Net.send_to(fd, peer, data)?
+    }
+    ..
+}
+
+test "uTP writer persists an outstanding promoted datagram after credit shrinks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let receiver = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move receiver)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(receiver)?)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        utp_setup(receiver, mut poll)?
+        if utp_path_option() is .Some((option, df)) {
+            std.os.set_option(fd, 0, option, df)?
+        }
+
+        let s = utp_test_path_state()
+        utp_ack(mut s, UtpHeader { kind: UTP_STATE, id: 8, seq: 13, ack: 65535, window: 2400 }, 1)
+        assert s.path_promoted && s.payload_limit == UTP_PAYLOAD
+        let payload = Vec.zeroed_u8(UTP_PAYLOAD)
+        payload[0] = 17
+        payload[UTP_PAYLOAD - 1] = 23
+        utp_record_send(mut s, UTP_DATA, payload, 0)
+        s.rto = UTP_SECOND
+        let congestion = s.congestion
+        provide { std.sys.Clock.Test, UtpWriterOptionCheck, UtpWriterCredit(peer) } {
+            let cancelled = try { utp_write(fd, peer, mut poll, mut s, b"", false)?; false } catch {
+                Invalid {} => true
+                std.sys.IoError { .. } => false
+            }
+            assert cancelled && std.sys.Clock.Test.reading() == 7100000000
+        }
+
+        assert s.remote_window == 31 && s.congestion == congestion
+        assert s.send.len() == 1 && s.flight == UTP_PAYLOAD && s.next == 1
+        assert s.send[0].probed && s.send[0].retries == 0 && s.send[0].sent == 3100000000
+        assert s.send[0].seq == 0 && s.send[0].data.view_of().eq(payload)
+        assert s.payload_limit == UTP_PATH_BASE
+        if utp_path_option() is .Some((option, df)) {
+            assert std.os.get_option(fd, 0, option)? == df
+        }
+
+        let data = std.bytes.Bytes.new()
+        for sent in [1100000000u64, 3100000000] {
+            data.clear()
+            assert utp_recv(receiver, mut poll, mut data, std.sys.Clock.now() + UTP_SECOND)?.is_some()
+            let h = utp_decode(data)?
+            assert h.kind == UTP_DATA && h.seq == 0 && h.timestamp == utp_stamp(sent)
+            assert data.view_range(h.body, data.len()).eq(payload)
+        }
+        data.clear()
+        assert utp_recv(receiver, mut poll, mut data, std.sys.Clock.now() + 10000000)?.is_none()
+    }
+}
+
 priv layer RejectUtpRestore: UtpPathOptions {
     fn get(_fd: std.os.Fd, _option: i32) -> i32 { 0 }
     fn set(_fd: std.os.Fd, _option: i32, value: i32) fails { std.os.Errno } {
