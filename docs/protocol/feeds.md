@@ -131,7 +131,29 @@ poll should add one job and the second should make no enclosure request.
 `urn:local:1`, computed as the lowercase SHA-256 hex digest of the ID prefixed
 with `id:`.
 
-For the subscription controls, configure the same filters on a fresh queue.
+Build `bt`, `arteryd` and `interop` from the same checkout to run the automated
+subscription controls exercise. On Windows, choose a new directory on a private
+local NTFS volume. The runner expects IPv4 loopback on interface index 1.
+
+```powershell
+.\interop.exe feed-controls .\bt.exe .\arteryd.exe .\interop.exe .\feed-controls-run --check-trailing
+```
+
+For each format the runner checks the paused and active sequences below, verifies
+that the eligible receipt survives pause and resume, and compares the daemon
+download byte for byte with the 540,013-byte synthetic seed. The optional
+`--check-trailing` repeats the active RSS sequence in a fresh queue and requires
+the listener to reject an extra connection. The run directory retains logs and
+test queues.
+
+The automated run passed on Windows 11 x64 (build 26300) with Blood 0.0.22
+and all three executables built from the same checkout. RSS and Atom each
+completed the transfer with matching bytes and unchanged preview snapshots.
+The trailing RSS connection produced the fixture's usage diagnostic and exit
+code 2, and the runner exited successfully.
+
+To run the subscription controls manually, configure the same filters on a
+fresh queue.
 Pause `local`, then start `interop feed SAMPLE.torrent PORT rss-quiet` in
 another process. When it prints `Listening`, run these commands within the
 fixture's ten-second observation window. Substitute the actual IPv4 loopback
