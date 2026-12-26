@@ -102,8 +102,14 @@ its verified inventory.
 Archive bytes and metadata reproduce from identical executable bytes, a verified
 Blood notice set, the locked inputs, and the same source and builder labels.
 The archive uses fixed member order, zero timestamps, uid and gid zero, fixed
-modes and LF line endings for the lockfile. The workflow stages twice, compares the archive digests and
-verifies an independent extraction. Machine paths, clock time and run IDs are
+modes and LF line endings for the lockfile. The workflow compiles the deliverables
+serially in two clean checkouts of the same revision with separate workspace
+stores, output directories and temporary directories. It reuses the verified
+toolchain and package downloads, fetches offline for the second build, and
+checks the lockfile before and after compiling in each checkout. One packager
+stages and verifies both binary sets and checks both extractions. CI compares
+the full SHA-256 digests of every packaged binary and the archive. Machine
+paths, clock time and run IDs are
 excluded from generated metadata. Linker, SDK, sysroot or compiler changes can
 change executable bytes. A match establishes byte integrity against the inputs.
 An unsigned package has no authenticated publisher.
@@ -135,4 +141,5 @@ An unsigned package has no authenticated publisher.
 
 The dedicated CI workflow runs on relevant pull requests and on explicitly
 acknowledged manual requests. It uses read-only repository access and ephemeral
-runner outputs. The workflow retains the logs and the verified archive hash.
+runner outputs. Each platform's log and job summary record the full matching
+SHA-256 digests.

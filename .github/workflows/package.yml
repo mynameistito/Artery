@@ -11,6 +11,7 @@ on:
       - 'SECURITY.md'
       - 'docs/UPSTREAM.md'
       - 'docs/release.md'
+      - 'docs/compatibility/quality-gates.md'
   workflow_dispatch:
     inputs:
       controlled_test:
@@ -128,21 +129,21 @@ jobs:
 
           $revision = git rev-parse HEAD
           if ($revision -cne $env:GITHUB_SHA) { throw 'Unexpected source revision' }
-          & $blood pkg fetch
-          git diff --exit-code HEAD -- package.lock
-          & $blood check tools/distribution
-          & $blood lint tools/distribution
-          & $blood test tools/distribution --engine native --timeout 30
-
-          $bins = New-Item -ItemType Directory (Join-Path $root binaries)
+          $source = (Get-Location).Path
+          $replay = Join-Path $root replay
+          git worktree add --detach $replay $revision
+          $env:BLOOD_PKG_CACHE = Join-Path $root packages
+          $toolchain = Join-Path $root toolchain
           $suffix = $env:EXE_SUFFIX
           $pack = Join-Path $root "distribution$suffix"
-          & $blood build distribution.main -o $pack
-          & $blood build bt.main -o (Join-Path $bins "bt$suffix")
-          & $blood build daemon.main -o (Join-Path $bins "arteryd$suffix")
-          & $blood build management.main -o (Join-Path $bins "management$suffix")
-          & $blood build migrate.main -o (Join-Path $bins "artery-migrate$suffix")
+          $targets = [ordered]@{
+            "bt$suffix" = 'bt.main'
+            "arteryd$suffix" = 'daemon.main'
+            "management$suffix" = 'management.main'
+            "artery-migrate$suffix" = 'migrate.main'
+          }
           if ($IsWindows) {
+            $targets['Artery.exe'] = 'desktop.main'
             $redist = Join-Path $vs 'VC/Redist/MSVC'
             $runtime = Get-ChildItem -LiteralPath $redist -Directory -Filter '14.44.*' | ForEach-Object {
               $candidate = Join-Path $_.FullName 'x64/Microsoft.VC143.CRT/vcruntime140.dll'
@@ -154,21 +155,73 @@ jobs:
             if (!$runtime -or (Get-AuthenticodeSignature -LiteralPath $runtime).Status -ne 'Valid') {
               throw 'Pinned x64 Visual C++ runtime is missing or its vendor signature is invalid'
             }
-            Copy-Item -LiteralPath $runtime -Destination $bins.FullName
-            & $blood build desktop.main -o (Join-Path $bins 'Artery.exe')
           }
 
           $name = "artery-$env:PACKAGE_TARGET-unsigned-controlled-test.tar"
-          $first = Join-Path $root first
-          $second = Join-Path $root second
-          foreach ($out in $first, $second) {
-            & $pack stage --controlled-test $env:PACKAGE_TARGET $revision $builder $bins.FullName (Join-Path $root toolchain) package.lock $out
-            & $pack verify $env:PACKAGE_TARGET $revision $builder $out
+          $files = @($targets.Keys)
+          if ($IsWindows) { $files += 'vcruntime140.dll' }
+          $files += $name
+          $hashes = @{}
+          foreach ($pass in 'first', 'second') {
+            $build = New-Item -ItemType Directory (Join-Path $root $pass)
+            $bins = New-Item -ItemType Directory (Join-Path $build.FullName binaries)
+            $temp = New-Item -ItemType Directory (Join-Path $build.FullName tmp)
+            $env:TEMP = $env:TMP = $env:TMPDIR = $temp.FullName
+            $out = Join-Path $build.FullName package
+            $checkout = if ($pass -eq 'first') { $source } else { $replay }
+            Push-Location -LiteralPath $checkout
+            try {
+              if ((git rev-parse HEAD) -cne $revision -or (git status --porcelain)) {
+                throw "Expected a clean checkout at the pinned revision for the $pass build"
+              }
+              if ($pass -eq 'first') {
+                & $blood pkg fetch
+              } else {
+                & $blood pkg fetch --offline
+              }
+              git diff --exit-code HEAD -- package.lock
+              foreach ($file in $targets.Keys) {
+                & $blood build $targets[$file] -o (Join-Path $bins.FullName $file)
+              }
+              if ($IsWindows) { Copy-Item -LiteralPath $runtime -Destination $bins.FullName }
+              if ($pass -eq 'first') {
+                & $blood check tools/distribution
+                & $blood lint tools/distribution
+                & $blood test tools/distribution --engine native --timeout 30
+                & $blood build distribution.main -o $pack
+              }
+              git diff --exit-code HEAD -- package.lock
+              & $pack stage --controlled-test $env:PACKAGE_TARGET $revision $builder $bins.FullName $toolchain package.lock $out
+              & $pack verify $env:PACKAGE_TARGET $revision $builder $out
+              $archive = Join-Path $out $name
+              $extract = New-Item -ItemType Directory (Join-Path $build.FullName extracted)
+              tar -xpf $archive -C $extract.FullName
+              & $pack verify-stage $env:PACKAGE_TARGET $revision $builder $extract.FullName
+            } finally {
+              Pop-Location
+            }
+            foreach ($file in $files) {
+              $path = if ($file -eq $name) { $archive } else { Join-Path $bins.FullName $file }
+              $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+              if ($pass -eq 'first') {
+                $hashes[$file] = $hash
+              } elseif ($hashes[$file] -cne $hash) {
+                throw "Clean builds produced different SHA-256 digests for ${file}: $($hashes[$file]) and $hash"
+              }
+            }
           }
-          $firstHash = Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $first $name)
-          $secondHash = Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $second $name)
-          if ($firstHash.Hash -ne $secondHash.Hash) { throw 'Package staging was not reproducible' }
-          $extract = New-Item -ItemType Directory (Join-Path $root extracted)
-          tar -xpf (Join-Path $first $name) -C $extract.FullName
-          & $pack verify-stage $env:PACKAGE_TARGET $revision $builder $extract.FullName
-          $firstHash
+
+          @(
+            "## Unsigned controlled-test package ($env:PACKAGE_TARGET)"
+            ''
+            "Revision: $revision"
+            ''
+            'Two clean builds matched. Both packages and extractions passed verification.'
+            ''
+            '| File | SHA-256 (both builds) |'
+            '| --- | --- |'
+            foreach ($file in $files) {
+              Write-Host "$($hashes[$file])  $file"
+              "| $file | $($hashes[$file]) |"
+            }
+          ) >> $env:GITHUB_STEP_SUMMARY

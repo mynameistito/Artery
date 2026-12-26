@@ -21,6 +21,8 @@ The Artery manifest permits `SetFileInformationByHandle` for the [Windows queue 
 
 The [package matrix](../../.github/workflows/package.yml) pins the full Blood version line on each platform. Keep each banner quoted. YAML treats a space followed by `#` as a comment and would drop the standard store revision from an unquoted line. The package job checks the archive checksum, `sysroot.k2` and the exact compiler and store banner before building.
 
+The package job builds the same revision twice in separate source, workspace store, output and temporary directories. It reuses the verified toolchain and the job-local locked package cache, with an offline fetch in the second checkout. Distribution checks and packaging-tool compilation run once per platform. Both archives and extractions are verified. Logs and job summaries report full SHA-256 digests for the matching binaries and archive. Package files stay on the runner.
+
 ```sh
 git show :packages/artery/package.blood | sha256sum
 ```
