@@ -1,0 +1,236 @@
+namespace performance
+
+priv const CONTENTION_HOST: str = "192.0.2.20"
+priv const CONTENTION_QBITS: u64 = 4
+priv const CONTENTION_RATE: u64 = 524288
+priv const CONTENTION_NS: u64 = 115_000_000_000
+
+priv struct ContentionReceiver {
+    fixture: Fixture
+    dir: str
+    name: str
+    web: u64
+}
+
+priv struct ContentionEvidence {
+    progress: Set<str> = Set.new()
+    peak: u64 = 0
+    mixed: bool = false
+}
+
+priv fn observe_contention(mut evidence: ContentionEvidence, sample: artery.UploadActivity, jobs: Set<str>, transmission: str) -> () fails { Failure } {
+    let slots: Set<u64> = Set.new()
+    let active: Set<str> = Set.new()
+    let qbit_writing = false
+    let transmission_writing = false
+    for peer in sample.peers {
+        if peer.slot < 1 || peer.slot > 4 || !slots.insert(peer.slot) {
+            fail rejection("Adaptive contention exceeded the four upload permits")
+        }
+        if !jobs.contains(peer.id) || !active.insert(peer.id.clone()) || peer.transport != "tcp" || peer.fast || peer.v2 {
+            fail rejection("Unexpected sender during adaptive contention")
+        }
+        // Below one payload in aggregate, no receiver can have finished.
+        if sample.sent < PAYLOAD_BYTES && peer.sent > 0 { let _ = evidence.progress.insert(peer.id.clone()) }
+        if peer.sent > 0 && peer.bytes_per_second > 0 {
+            if peer.id == transmission { transmission_writing = true }
+            else { qbit_writing = true }
+        }
+    }
+    if sample.sent < PAYLOAD_BYTES {
+        evidence.peak = std.num.max(evidence.peak, slots.len())
+        evidence.mixed = evidence.mixed || (qbit_writing && transmission_writing)
+    }
+}
+
+priv fn contention_proved(evidence: ContentionEvidence) -> bool {
+    evidence.peak == 4 && evidence.mixed && evidence.progress.len() == CONTENTION_QBITS + 1
+}
+
+priv fn contention_receivers(p: SeedPrograms, base: str, root: str) -> Vec<ContentionReceiver> needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
+    let shared = create_fixture(base)?
+    let receivers: Vec<ContentionReceiver> = []
+    for index in 0..(CONTENTION_QBITS + 1) {
+        let dir = "$base/receiver-$index"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        let name = "payload-$index.bin"
+        let torrent = "$dir/source.torrent"
+        let _ = run(command(p.bt, ["create", shared.source.clone(), torrent.clone(), "--name", name.clone()]))?
+        let t = artery.load(torrent)?
+        let id = artery.enqueue(root, t, "49374")?
+        artery.control(root, id, "pause")?
+        let _ = run(command(p.bt, ["queue", root.clone(), "adopt", id.clone(), shared.source.clone()]))?
+        artery.control(root, id, "resume")?
+        receivers.push(ContentionReceiver {
+            fixture: Fixture { source: shared.source.clone(), torrent, digest: id },
+            dir, name, web: 49380 + index
+        })
+    }
+    receivers
+}
+
+priv fn contention_import(receiver: ContentionReceiver) -> () needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let port = receiver.web
+    wait_listening(port, "qBittorrent WebUI")?
+    let version = run(qapi("app/version", [], port))?.trim()
+    if version != "v5.1.4" { fail rejection("Expected qBittorrent v5.1.4, found $version") }
+    let build = run(qapi("app/buildInfo", [], port))?
+    let libtorrent = std.json.Cursor.new(build).str_or("libtorrent", "") ?? ""
+    if libtorrent.is_empty() { fail rejection("Missing qBittorrent build information") }
+    let _ = run(qapi("app/setPreferences", ["--data", "json={\"bittorrent_protocol\":1}"], port))?
+    let preferences = run(qapi("app/preferences", [], port))?
+    if (std.json.Cursor.new(preferences).u64_or("bittorrent_protocol", 0) ?? 0) != 1 {
+        fail rejection("qBittorrent did not select TCP only")
+    }
+    output("client,qbittorrent,$version,libtorrent,$libtorrent,$port")?
+    qbit_add(receiver.fixture, receiver.dir, port)?
+    let t = artery.load(receiver.fixture.torrent)?
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < DEADLINE_NS {
+        let listing = run(qapi("torrents/info?filter=downloading", [], port))?
+        let row: Option<std.json.Cursor> = try std.json.Cursor.new(listing).index(0)
+        if row is .Some(value) {
+            if qbit_seed_key(value, t)? != receiver.fixture.digest { fail rejection("Wrong contention wire key") }
+            return
+        }
+        tick()
+    }
+    fail rejection("qBittorrent did not import the contention torrent")
+}
+
+priv fn contention_add_peer(receiver: ContentionReceiver) -> () needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let key = receiver.fixture.digest
+    let command = qapi("torrents/addPeers", ["--data", "hashes=$key", "--data", "peers=$CONTENTION_HOST:$ARTERY_PORT"], receiver.web)
+    let response = run(command)?
+    let added: Option<u64> = try { std.json.Cursor.new(response).field(key)?.field("added")?.as_u64()? }
+    if added != .Some(1) { fail rejection("qBittorrent rejected the contention endpoint") }
+}
+
+priv fn contention_copies(receivers: Vec<ContentionReceiver>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.read(receivers[0].fixture.source)?
+    for receiver in receivers {
+        let path = "${receiver.dir}/${receiver.name}"
+        if !std.sys.Fs.exists(path)? || std.sys.Fs.lstat(path)?.len != PAYLOAD_BYTES { return false }
+        if !source.view_of().eq(std.sys.Fs.read(path)?) { return false }
+    }
+    true
+}
+
+priv fn watch_contention(root: str, receivers: Vec<ContentionReceiver>) -> () needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+    let ids: Set<str> = Set.new()
+    for receiver in receivers { let _ = ids.insert(receiver.fixture.digest.clone()) }
+    if ids.len() != CONTENTION_QBITS + 1 { fail rejection("Contention jobs did not have distinct identities") }
+    let transmission = receivers[CONTENTION_QBITS].fixture.digest
+    let run_id = std.sys.Fs.read_text("$root/run-id")?.trim()
+    let evidence = ContentionEvidence {}
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < CONTENTION_NS {
+        // The public activity accessor filters malformed slot samples. Inspect the
+        // daemon's atomic snapshot directly so an invalid sample fails the fixture.
+        if std.sys.Fs.exists("$root/uploads.json")? {
+            let raw = std.sys.Fs.read_text("$root/uploads.json")?
+            let sample = std.json.decode<artery.UploadActivity>(raw) catch { std.json.Bad { .. } => fail rejection("Invalid contention upload snapshot") }
+            if sample.run == run_id {
+                observe_contention(mut evidence, sample, ids, transmission)?
+                if sample.sent >= PAYLOAD_BYTES && !contention_proved(evidence) {
+                    fail rejection("Insufficient early contention: peak ${evidence.peak}, mixed ${evidence.mixed}, progress ${evidence.progress.len()}/5")
+                }
+                if sample.sent >= 5 * PAYLOAD_BYTES && contention_copies(receivers)? {
+                    output("contention,peak,${evidence.peak},mixed,${evidence.mixed},progress,${evidence.progress.len()}")?
+                    return
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail rejection("Contention receivers did not all finish before the transfer deadline")
+}
+
+priv fn contention_transfer(p: SeedPrograms, root: str, receivers: Vec<ContentionReceiver>) -> () needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let rx = receivers[CONTENTION_QBITS]
+    let probe = peer_profile(command(p.transmission, ["--version"]), rx.dir)
+    probe.stdout = .Capture
+    probe.stderr = .Capture
+    let version = run(probe)?.trim()
+    if !version.starts_with("transmission-cli 4.1.1 ") { fail rejection("Expected Transmission CLI 4.1.1, found $version") }
+    output("client,transmission,$version")?
+    let local = "${rx.dir}/local.torrent"
+    let tracker = launch(quiet(command(p.interop, [rx.fixture.torrent.clone(), local.clone(), "$PROBE_TRACKER", "$ARTERY_PORT", "udp-alias"]), rx.dir))?
+    defer tracker.abort()
+    let start = std.perf.now_ns()
+    while !std.sys.Fs.exists(local)? {
+        if std.perf.now_ns() - start >= DEADLINE_NS { fail rejection("No contention tracker metainfo") }
+        tick()
+    }
+    let client = transmission_peer(p.transmission, rx.dir, local, false, 200_000_000_000)?
+    defer client.abort()
+    for index in 0..CONTENTION_QBITS { contention_add_peer(receivers[index])? }
+    watch_contention(root, receivers) catch {
+        std.Malformed { .. } => fail rejection("Malformed contention upload snapshot")
+        _ => ?
+    }
+    if !(tracker.wait_within(5000000000)? is .Some(.Code { code: 0 })) {
+        fail rejection("The tracker did not refer Transmission to the contention seed")
+    }
+    let _ = run(command("/usr/bin/kill", ["-INT", "${client.pid()}"]))?
+    if !(client.wait_within(75_000_000_000)? is .Some(.Code { code: 0 })) {
+        fail rejection("Transmission contention receiver did not exit cleanly")
+    }
+}
+
+priv fn contention_clients(p: SeedPrograms, root: str, receivers: Vec<ContentionReceiver>, index: u64) -> () needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    if index == CONTENTION_QBITS { return contention_transfer(p, root, receivers)? }
+    let rx = receivers[index]
+    let cmd = qbit_command(p.qbit, rx.dir, 49390 + index, rx.web, "192.0.2.19")?
+    cmd.timeout_ns = 215_000_000_000
+    let client = launch(cmd)?
+    defer client.abort()
+    contention_import(rx)?
+    contention_clients(p, root, receivers, index + 1)?
+    let result = run(qapi("torrents/info?hashes=${rx.fixture.digest}&filter=seeding", [], rx.web))?
+    let row: Option<std.json.Cursor> = try std.json.Cursor.new(result).index(0)
+    let .Some(job) = row else { fail rejection("qBittorrent did not report completion") }
+    if (job.u64_or("amount_left", PAYLOAD_BYTES) ?? PAYLOAD_BYTES) != 0 {
+        fail rejection("qBittorrent reported bytes left after contention")
+    }
+    let _ = run(qapi("app/shutdown", ["-X", "POST"], rx.web))?
+    if !(client.wait_within(5000000000)? is .Some(.Code { code: 0 })) {
+        fail rejection("qBittorrent contention receiver did not exit cleanly")
+    }
+}
+
+priv fn adaptive_contention(p: SeedPrograms) -> () needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    verify_peer_isolation(p)?
+    let temp = std.r#test.TempDir.with_prefix("artery-adaptive-contention")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let base = temp.path()
+    let root = "$base/queue"
+    artery.queue_init(root)?
+    let receivers = contention_receivers(p, base, root)?
+    {
+        let prepare = launch(quiet(command(p.daemon, ["queue", root.clone(), "4"]), base))?
+        defer prepare.abort()
+        for rx in receivers { wait_seed_ready(root, rx.fixture.digest)? }
+        stop_seed_daemon(mut prepare, root)?
+    }
+    let server = command(p.daemon, ["queue", root.clone(), "4", "$CONTENTION_HOST:$ARTERY_PORT", "2000", "$CONTENTION_RATE", "--adaptive-choking"])
+    server.timeout_ns = 220_000_000_000
+    let daemon = launch(quiet(server, base))?
+    defer daemon.abort()
+    wait_listening(ARTERY_PORT, "adaptive contention seed", "140200C0")?
+    let t = artery.load(receivers[0].fixture.torrent)?
+    require_adaptive_handshake(CONTENTION_HOST, t.hash)?
+    contention_clients(p, root, receivers, 0)?
+    stop_seed_daemon(mut daemon, root)?
+    for rx in receivers {
+        let target = "${rx.dir}/${rx.name}"
+        check_copy(rx.fixture, target)?
+        let _ = run(command(p.bt, ["recheck", rx.fixture.torrent.clone(), target]))?
+        let uploaded = artery.uploaded(root, rx.fixture.digest)?
+        if uploaded < PAYLOAD_BYTES || uploaded > 2 * PAYLOAD_BYTES {
+            fail rejection("Settled contention upload fell outside the job's byte budget")
+        }
+        output("contention-copy,${rx.fixture.digest},${rx.name},$PAYLOAD_BYTES,$uploaded")?
+    }
+    if artery.queue_uploads(root)?.is_some() { fail rejection("Stopped contention queue still reports uploads") }
+}

@@ -8,7 +8,17 @@ A pass requires positive TCP upload activity, exact byte equality, an independen
 
 Before launching each receiver, a synthetic peer offers Fast Extension to the same daemon listener and checks the protocol header, v1 info hash and zero reserved bits in the reply. Adaptive sharing sends a base BEP 3 handshake. Ordinary queue seeding advertises extensions. In the negative control, a wrapper removed `--adaptive-choking` from the daemon command, and the harness rejected the ordinary handshake before starting the receiver.
 
-The test covers one receiver per daemon. See the [synthetic contention fixture](../protocol/adaptive-choking.md#contention-fixture) for upload permit rotation.
+The `adaptive-interop` mode covers one receiver per daemon. See the [synthetic contention fixture](../protocol/adaptive-choking.md#contention-fixture) for frame-level choke and unchoke checks.
+
+## Independent contention
+
+Use the same [build and namespace command](../../benchmarks/README.md#independent-queue-seeding), substituting `adaptive-contention` for `seed-interop` and `timeout -k 8 225` for `timeout -k 8 150`. Supply absolute paths to the Blood 0.0.22 builds of `performance`, `bt`, `arteryd` and `interop`, plus qBittorrent-nox 5.1.4 with WebUI support and Transmission CLI 4.1.1. The Linux runner also needs Bash, GNU timeout, util-linux unshare, iproute2, curl and `/usr/bin/kill`. Allow at least 128 MiB of private temporary disk space.
+
+Four qBittorrent processes use separate profiles, WebUI ports 49380–49383 and peer ports 49390–49393. Transmission keeps the original peer and controlled UDP tracker ports. All five receive different public v1 torrents containing the same synthetic 8,388,621-byte source. They share one adaptive daemon bound to 192.0.2.20:49370 with a 524,288-byte/s queue upload limit and a 2× per-job upload ratio. The harness checks the base handshake before starting any receiver.
+
+The daemon's atomic upload samples must show four held permits, concurrent positive writes to qBittorrent and Transmission in one sample, and payload writes for all five torrent identities. These observations must occur before the daemon writes one full payload in aggregate, so a finished receiver cannot explain the fifth turn. The harness rejects duplicate or out-of-range permits and unexpected sender identities or protocols. Each final file must match the source, pass a fresh `bt recheck` and have a settled upload counter within its job budget. Each receiver and the daemon must exit cleanly. The `contention` row reports peak permits, cross-client overlap and the number of participants that made early progress. Each `contention-copy` row reports the job ID, output name, payload size and settled upload bytes.
+
+The payloads take roughly 80 seconds at the configured aggregate limit. The receive deadline is 115 seconds, and Transmission has up to 75 seconds to stop because the one-shot tracker has already exited. The namespace command caps the full run at 225 seconds with an eight-second kill grace. Linux execution of this five-client case is pending.
 
 ## WSL2 results
 
