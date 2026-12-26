@@ -25,6 +25,37 @@ timeout 180s unshare --user --map-root-user --net --pid --fork --mount-proc --ki
 
 The runner requires PID 1, one interface named `lo` in the UP state and empty IPv4 and IPv6 main routing tables before launching any peer executable. The namespace has no external interface. Its PID namespace reaps remaining children if the run is interrupted. Use the invocation above with unprivileged namespaces. The harness uses ports 49370–49372 inside that namespace, one peer per TCP transfer and no tracker. It builds one trackerless synthetic v1 torrent and checks bytes and metainfo outside the timed windows. It rotates peer order and accepts one to five samples. A failed case ends the run with a diagnostic and a nonzero exit code. Each listener or transfer phase has a deadline.
 
+## DHT lookup latency
+
+Build the controlled responder and run 1 to 50 samples in the same isolated
+Linux namespace configuration. The harness checks for PID 1, loopback as the
+only interface and empty IPv4 and IPv6 main route tables before launch.
+
+```sh
+blood pkg fetch --offline
+blood build interop.main -o "$out/interop"
+set -o pipefail
+timeout 40s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
+  bash -ec 'ip link set lo up; exec "$@"' bash \
+  "$out/performance" dht-lookup "$out/interop" 50 | tee "$out/dht-lookup.csv"
+```
+
+The native runner times `artery.find_dht_peers` with a monotonic clock. It
+includes client socket and poller setup, a read-only `get_peers` exchange
+with an ephemeral IPv4 bootstrap socket, and a second exchange with the
+referred node. The responder uses the existing interop fixture's wire format
+and checks the synthetic torrent's info hash on both hops. The runner checks
+for exactly the expected IPv4 peer without connecting to it. Fixture startup,
+torrent parsing, peer verification and output are outside the timed interval.
+
+Every sample has a fresh client socket and routing walk. The fixture process
+and its two sockets are reused across samples. This API has no warm routing
+cache to measure. After all lookups are verified and the responder exits
+cleanly, the runner emits `dht_lookup,sample,elapsed_ns` rows in execution
+order, with a one-based sample index. Use the middle value (or average the
+two middle values) in the sorted timings for the median and the value at
+one-based rank `ceil(0.95 * samples)` for nearest-rank p95.
+
 ## Independent queue seeding
 
 Use the same pinned qBittorrent-nox executable and an absolute path to Transmission CLI 4.1.1. Set `transmission` to that path. Use the freshly built binaries above. Build the controlled tracker fixture before entering a disposable user, PID and network namespace. The two documentation addresses belong only to its loopback device. The local routing table directs every IPv4 address back to that device. Both main route tables must remain empty.
