@@ -1,13 +1,33 @@
 namespace interop
 
 priv const SHUTDOWN_RATE: str = "32768"
+priv const SHUTDOWN_BLOCK: u64 = 16384
+priv const SHUTDOWN_DEADLINE: u64 = 2000000000
 
 priv fn choking_shutdown_boundary(buffer: [u8]) fails { artery.Invalid } {
     if buffer.len() != 0 { fail artery.Invalid {} }
 }
 
+priv fn choking_shutdown_need(frame: [u8]) -> u64 fails { artery.Invalid } {
+    if frame.len() < 4 { return 4 - frame.len() }
+    let size = std.bytes.load_u32_be(frame, 0).to_u64()
+    if size == 0 || size > SHUTDOWN_BLOCK + 9 || frame.len() > size + 4 { fail artery.Invalid {} }
+    size + 4 - frame.len()
+}
+
+priv fn choking_shutdown_frame(mut peer: ChokeCapacityPeer, frame: [u8], data: [u8]) fails { artery.Invalid } {
+    if frame.len() != SHUTDOWN_BLOCK + 9 {
+        if frame.len() == 4105 && peer.bytes != 0 { fail artery.Invalid {} }
+        return choking_capacity_frame(mut peer, frame, data)?
+    }
+    if !peer.ready || !peer.pending || peer.bytes == 0 || frame[0] != 7 ||
+        !frame[1..9].eq([0, 0, 0, 0, 0, 0, 0, 0]) || !frame[9..frame.len()].eq(data) { fail artery.Invalid {} }
+    peer.bytes += SHUTDOWN_BLOCK
+    peer.pending = false
+}
+
 priv fn choking_shutdown_read(fd: std.os.Fd, mut peer: ChokeCapacityPeer, mut buffer: std.bytes.Bytes, data: [u8], stopping: bool) -> bool needs { std.sys.Net } fails { artery.Invalid, std.sys.IoError } {
-    let need = choking_capacity_need(buffer.view_of())?
+    let need = choking_shutdown_need(buffer.view_of())?
     let received = std.sys.Net.recv_upto(fd, mut buffer, need) catch {
         std.sys.IoError { kind: .WouldBlock, .. } => return true,
         std.sys.IoError { kind: .Other { code }, .. } if stopping && code == std.os.ECONNRESET => 0u64,
@@ -18,18 +38,31 @@ priv fn choking_shutdown_read(fd: std.os.Fd, mut peer: ChokeCapacityPeer, mut bu
         choking_shutdown_boundary(buffer.view_of())?
         return false
     }
-    if choking_capacity_need(buffer.view_of())? == 0 {
-        choking_capacity_frame(mut peer, buffer.view_range(4, buffer.len()), data)?
+    if choking_shutdown_need(buffer.view_of())? == 0 {
+        choking_shutdown_frame(mut peer, buffer.view_range(4, buffer.len()), data)?
         buffer.clear()
     }
     true
 }
 
-priv fn choking_shutdown_four(mut poller: std.sys.Poller, sockets: Vec<std.os.Fd>, mut peers: Vec<ChokeCapacityPeer>, mut frames: Vec<std.bytes.Bytes>, root: str, id: str, data: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv fn choking_shutdown_waiting(sample: artery.UploadActivity, id: str, requested_ms: u64, bytes: u64) -> bool {
+    if sample.sampled_ms <= requested_ms || sample.sent != bytes || sample.peers.len() != 4 { return false }
+    for peer in sample.peers {
+        if peer.id != id || peer.transport != "tcp" || !artery.waiting_for_credit(sample, peer) { return false }
+    }
+    true
+}
+
+priv fn choking_shutdown_four(mut poller: std.sys.Poller, sockets: Vec<std.os.Fd>, mut peers: Vec<ChokeCapacityPeer>, mut frames: Vec<std.bytes.Bytes>, root: str, id: str, data: [u8]) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let start = std.sys.Clock.now()
     for i in 0..sockets.len() { std.sys.Net.send(sockets.view_linear()[i], [0, 0, 0, 1, 2])? }
     let interested_ms = std.sys.Clock.now() / 1000000
     let events: Vec<std.sys.PollEvent> = []
+    let requested_ms = interested_ms
+    let requests: u64 = 0
+    let granted: u64 = 0
+    let productive: u64 = 0
+    let latest: u64 = 0
     // Complete the setup inside the first optimistic turn.
     while std.sys.Clock.now() - start < 3500000000 {
         if std.sys.Poll.wait(mut poller, mut events, .Some(25000000))? != 0 {
@@ -37,36 +70,44 @@ priv fn choking_shutdown_four(mut poller: std.sys.Poller, sockets: Vec<std.os.Fd
                 let i = event.token.raw
                 let fd = sockets.view_linear()[i]
                 let _ = choking_shutdown_read(fd, mut peers[i], mut frames[i], data, false)?
-                if peers[i].ready && !peers[i].pending && peers[i].bytes == 0 {
-                    choking_request(fd, 0)?
+                if peers[i].ready && !peers[i].pending {
+                    let size = if peers[i].bytes == 0 { 4096u32 } else { SHUTDOWN_BLOCK.to_u32() }
+                    choking_request(fd, 0, size)?
                     peers[i].pending = true
+                    requested_ms = std.sys.Clock.now() / 1000000
+                    if size != 4096 { requests += 1 }
                 }
             }
         }
-        let granted: u64 = 0
-        let productive: u64 = 0
+        granted = 0
+        productive = 0
+        let bytes: u64 = 0
         for peer in peers {
             if peer.choked { fail artery.Invalid {} }
             if peer.ready { granted += 1 }
-            if peer.ready && peer.bytes == 4096 { productive += 1 }
+            if peer.ready && peer.pending && peer.bytes >= 4096 { productive += 1 }
+            bytes += peer.bytes
         }
         if granted > 4 { fail artery.Invalid {} }
         if productive != 4 { continue }
-        let .Some(sample) = artery.adaptive_upload_sample(root, id)? else { continue }
-        let counts = sample.counts
-        if sample.sampled_ms > interested_ms && counts.active == 12 && counts.interested == 12 &&
-            counts.granted == 4 && counts.optimistic { return }
+        let .Some(sample) = artery.queue_uploads(root)? else { continue }
+        latest = sample.waiting_lanes
+        if !choking_shutdown_waiting(sample, id, requested_ms, bytes) { continue }
+        let .Some(adaptive) = artery.adaptive_upload_sample(root, id)? else { continue }
+        let counts = adaptive.counts
+        if adaptive.sampled_ms == sample.sampled_ms && counts.active == 12 && counts.interested == 12 &&
+            counts.granted == 4 && counts.optimistic { return requests }
     }
-    fail std.sys.io(.TimedOut, "fresh 12/12/4 sample with four verified first blocks")
+    fail std.sys.io(.TimedOut, "adaptive shutdown credit sample grants=$granted productive=$productive requests=$requests waiting_lanes=$latest")
 }
 
-priv fn choking_shutdown_drain(mut poller: std.sys.Poller, sockets: Vec<std.os.Fd>, mut peers: Vec<ChokeCapacityPeer>, mut frames: Vec<std.bytes.Bytes>, data: [u8]) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
-    let start = std.sys.Clock.now()
+priv fn choking_shutdown_drain(mut poller: std.sys.Poller, sockets: Vec<std.os.Fd>, mut peers: Vec<ChokeCapacityPeer>, mut frames: Vec<std.bytes.Bytes>, data: [u8], stop: u64) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let closed: u64 = 0
     let events: Vec<std.sys.PollEvent> = []
     while closed < sockets.len() {
-        if std.sys.Clock.now() - start >= 2000000000 { fail std.sys.io(.TimedOut, "adaptive shutdown socket closure") }
-        if std.sys.Poll.wait(mut poller, mut events, .Some(25000000))? == 0 { continue }
+        let elapsed = std.sys.Clock.now() - stop
+        if elapsed >= SHUTDOWN_DEADLINE { fail std.sys.io(.TimedOut, "adaptive shutdown sockets closed=$closed/12") }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(SHUTDOWN_DEADLINE - elapsed))? == 0 { continue }
         for event in events {
             let i = event.token.raw
             let fd = sockets.view_linear()[i]
@@ -88,7 +129,6 @@ priv fn choking_shutdown(bt: str, daemon: str, dir: str) needs { std.sys.Host } 
     let id = jobs[0].id
     let data = admission_data(0)
     let port = storage_port()?
-    // Leave time for STOP to interrupt the second round of requests.
     let limit = artery.rate_limit(SHUTDOWN_RATE)?
     let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "0", "$limit", "--adaptive-choking"], std.path.join(dir, "shutdown.log"))?
     defer std.sys.IoChild.abort(move service)
@@ -109,21 +149,22 @@ priv fn choking_shutdown(bt: str, daemon: str, dir: str) needs { std.sys.Host } 
         frames.push(std.bytes.Bytes.new())
         std.sys.Poll.register_fd(mut poller, sockets.view_linear()[i].borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))?
     }
-    choking_shutdown_four(mut poller, sockets, mut peers, mut frames, root, id, data)?
-    for i in 0..peers.len() {
-        if !peers[i].ready { continue }
-        choking_request(sockets.view_linear()[i], peers[i].offset)?
-        peers[i].pending = true
-    }
+    let requests = choking_shutdown_four(mut poller, sockets, mut peers, mut frames, root, id, data)?
     let stop = std.sys.Clock.now()
-    private_stop(mut service, root)?
+    std.sys.write_text(std.path.join(root, "stop"), "")?
+    let bytes = choking_shutdown_drain(mut poller, sockets, mut peers, mut frames, data, stop)?
+    let drained = std.sys.Clock.now() - stop
+    if drained >= SHUTDOWN_DEADLINE || !(service.wait_within(SHUTDOWN_DEADLINE - drained)? is .Some(.Code { code: 0 })) {
+        fail std.sys.io(.TimedOut, "adaptive shutdown process exit after closing 12 sockets")
+    }
     let stop_ms = (std.sys.Clock.now() - stop) / 1000000
-    let bytes = choking_shutdown_drain(mut poller, sockets, mut peers, mut frames, data)?
     let settled = artery.uploaded(root, id)?
-    if bytes < 16384 || bytes >= 32768 || settled != bytes || artery.adaptive_uploads(root, id)?.is_some() {
+    let charge = std.path.join(std.path.join(root, id), "upload-charge")
+    if stop_ms >= SHUTDOWN_DEADLINE / 1000000 || bytes < 16384 || settled != bytes ||
+        !std.sys.Fs.read(charge)?.view_of().eq("$bytes") || artery.adaptive_uploads(root, id)?.is_some() {
         std.sys.Stdio.eprintln("Adaptive shutdown wire_bytes=$bytes settled_bytes=$settled stop_ms=$stop_ms")
         fail artery.Invalid {}
     }
-    let additional_blocks = (bytes - 16384) / 4096
-    std.sys.Stdio.write_out("adaptive-shutdown active=12 interested=12 fast=6 granted=4 productive=4 additional_requests=4 additional_blocks=$additional_blocks closed=12 stop_ms=$stop_ms settled_bytes=$settled\n")?
+    let additional_blocks = (bytes - 16384) / SHUTDOWN_BLOCK
+    std.sys.Stdio.write_out("adaptive-shutdown active=12 interested=12 fast=6 granted=4 productive=4 waiting=4 additional_requests=$requests additional_blocks=$additional_blocks closed=12 stop_ms=$stop_ms settled_bytes=$settled\n")?
 }
