@@ -1,0 +1,159 @@
+namespace interop
+
+// Keep each response within one uTP DATA packet on the base path.
+priv const UTP_CACHE_BLOCK: u32 = 512
+priv const UTP_CACHE_ID: u16 = 0x3512
+
+@derive(Copy)
+priv struct UtpCacheProbe {
+    seq: u16 = 2
+    ack: u16
+}
+
+@overflow(wrap)
+priv fn utp_cache_next(seq: u16) -> u16 { seq + 1 }
+
+priv fn utp_cache_send(fd: std.os.Fd, peer: std.sys.SocketAddr, kind: u8, seq: u16, ack: u16, body: [u8])
+    needs { std.sys.Net, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let packet = std.bytes.Bytes.new()
+    packet.push_byte((kind << 4) | 1)
+    packet.push_byte(0)
+    packet.push_u16_be(UTP_CACHE_ID + 1)
+    packet.push_u32_be(((std.sys.Clock.now() / 1000) % 4294967296).to_u32())
+    packet.push_u32_be(0)
+    packet.push_u32_be(65536)
+    packet.push_u16_be(seq)
+    packet.push_u16_be(ack)
+    packet.push_bytes(body)
+    if std.sys.Net.send_to(fd, peer, packet)? != packet.len() { fail artery.Invalid {} }
+}
+
+priv fn utp_cache_receive(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, kind: u8, mut probe: UtpCacheProbe)
+    -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let until = std.sys.Clock.now() + 3000000000
+    let events: Vec<std.sys.PollEvent> = []
+    for _ in 0..64u64 {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        events.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(until - now))? == 0 { break }
+        let packet = std.bytes.Bytes.new()
+        if std.sys.Net.recv_from(fd, mut packet, 1501)?.addr != peer { continue }
+        let h = reconnect_packet(packet)?
+        if h.id != UTP_CACHE_ID { continue }
+        if kind == 2 {
+            if h.kind == 2 && h.ack == 1 {
+                probe.ack = reconnect_distance(h.seq, 1)
+                return packet
+            }
+            continue
+        }
+        if h.kind == 2 { continue }
+        if h.kind == 0 && h.seq == probe.ack {
+            utp_cache_send(fd, peer, 2, probe.seq, probe.ack, b"")?
+            continue
+        }
+        if h.kind != kind || h.seq != utp_cache_next(probe.ack) || h.ack != probe.seq - 1 { fail artery.Invalid {} }
+        probe.ack = h.seq
+        utp_cache_send(fd, peer, 2, probe.seq, probe.ack, b"")?
+        let body = std.bytes.Bytes.new()
+        body.push_bytes(packet.view_range(h.body, packet.len()))
+        return body
+    }
+    fail std.sys.io(.TimedOut, "uTP cache probe")
+}
+
+priv fn utp_cache_data(fd: std.os.Fd, peer: std.sys.SocketAddr, mut probe: UtpCacheProbe, body: [u8])
+    needs { std.sys.Net, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    utp_cache_send(fd, peer, 0, probe.seq, probe.ack, body)?
+    probe.seq += 1
+}
+
+priv fn utp_cache_mutate(path: str, at: u64, value: u8) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    if std.sys.Fs.write_at(fd, at, [value])? != 1 { fail artery.Invalid {} }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn utp_cache_peer(port: u16, t: artery.Torrent, data: [u8], payload: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "connect"
+    errdefer { std.sys.Stdio.eprintln("uTP cache probe failed during $stage") }
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let peer = std.sys.SocketAddr.localhost(port)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let syn = fixture_syn()
+    if std.sys.Net.send_to(fd, peer, syn)? != syn.len() { fail artery.Invalid {} }
+    let probe = UtpCacheProbe { ack: 0 }
+    let _ = utp_cache_receive(fd, peer, mut poll, 2, mut probe)?
+
+    stage = "negotiate the BitTorrent connection"
+    let hello = choking_greeting(t.hash, 82, false)?
+    utp_cache_data(fd, peer, mut probe, hello)?
+    let reply = utp_cache_receive(fd, peer, mut poll, 0, mut probe)?
+    if reply.len() != 68 || !reply.view_range(0, 20).eq(hello.view_range(0, 20))
+        || !reply.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+    if !utp_cache_receive(fd, peer, mut poll, 0, mut probe)?.view_of().eq([0, 0, 0, 2, 5, 192]) { fail artery.Invalid {} }
+    utp_cache_data(fd, peer, mut probe, [0, 0, 0, 1, 2])?
+    if !utp_cache_receive(fd, peer, mut poll, 0, mut probe)?.view_of().eq([0, 0, 0, 1, 1]) { fail artery.Invalid {} }
+
+    for turn in 0..3u64 {
+        if turn == 2 {
+            stage = "change the adopted image after requesting both pieces"
+            // A fresh read must fail whole-piece verification, even though the block itself is untouched.
+            let at = UTP_CACHE_BLOCK.to_u64()
+            utp_cache_mutate(payload, at, data[at] ^ 255)?
+        }
+        let index = (turn % 2).to_u32()
+        stage = "request and verify piece $index on turn $turn"
+        utp_cache_data(fd, peer, mut probe, partial_upload_request(6, index, 0, UTP_CACHE_BLOCK))?
+        let packet = utp_cache_receive(fd, peer, mut poll, 0, mut probe)?
+        if packet.len() != 13 + UTP_CACHE_BLOCK.to_u64()
+            || std.bytes.load_u32_be(packet, 0).to_u64() != packet.len() - 4 { fail artery.Invalid {} }
+        let start = index.to_u64() * t.piece
+        partial_block(packet.view_range(4, packet.len()), index, 0, data[start..start + UTP_CACHE_BLOCK.to_u64()])?
+    }
+
+    stage = "finish the uTP session"
+    utp_cache_send(fd, peer, 1, probe.seq, probe.ack, b"")?
+    probe.seq += 1
+    if !utp_cache_receive(fd, peer, mut poll, 1, mut probe)?.is_empty() { fail artery.Invalid {} }
+}
+
+priv fn utp_cache_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let root = std.path.join(dir, "queue")
+    let piece = artery.TREE_V2_PIECE
+    let data = Vec.zeroed_u8(piece + UTP_CACHE_BLOCK.to_u64())
+    for i in 0..data.len() { data[i] = ((i % piece + i / piece) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    if t.piece != piece || t.count != 2 { fail artery.Invalid {} }
+    artery.queue_init(root)?
+    let port = sharing_port()?
+    let id = artery.enqueue(root, t, "$port")?
+    artery.control(root, id, "pause")?
+    let _ = storage_command(bt, ["queue", root.clone(), "adopt", id.clone(), source.clone()])?
+    artery.control(root, id, "resume")?
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "--utp-seeds", "--upload-cache-bytes", "$piece"], std.path.join(dir, "daemon.log"))?
+    defer std.sys.IoChild.abort(move service)
+    private_wait_listener(port)?
+    storage_phase(root, id, "complete")?
+    utp_cache_peer(port, t, data, payload)?
+    private_stop(mut service, root)?
+    let sent = 3 * UTP_CACHE_BLOCK.to_u64()
+    partial_upload_charge(root, id, sent)?
+    let at = UTP_CACHE_BLOCK.to_u64()
+    if !data.view_of().eq(std.sys.Fs.read(source)?) { fail artery.Invalid {} }
+    data[at] ^= 255
+    if !data.view_of().eq(std.sys.Fs.read(payload)?) { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("uTP upload cache hit after in-place payload mutation. Pieces 0,1,0 matched and $sent bytes settled.\n")?
+}
