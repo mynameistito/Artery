@@ -81,7 +81,7 @@ qBittorrent-nox 5.1.4 with libtorrent 2.0.12. The IPv4 results apply to
 this setting. The reason earlier receivers did not connect remains
 unconfirmed. These timings describe loopback trials only.
 
-### IPv4 default-profile gap
+### IPv4 receiver with the default connection setting
 
 The repository's pinned qBittorrent source defaults
 `MultiConnectionsPerIp` to false and passes it to libtorrent. The pinned
@@ -95,5 +95,48 @@ The [source-address decision](../adr/0135-ipv4-dht-default-profile.md)
 records why a TCP relay on `127.0.0.2` alone cannot make the current
 Artery node advertise a second IPv4 address. Source translation on the
 UDP side would alter the endpoint Artery records for the receiver.
-Verified IPv4 reception with the default setting and distinct loopback
-addresses remains open.
+
+[ADR 0142](../adr/0142-distinct-dht-receiver.md) keeps the seed and node
+on `127.0.0.1` and moves only the receiver to `127.0.0.2`. The interop
+node accepts that specific source and port alongside the usual IPv4
+loopback sources. It uses the sender reported by the socket for tokens
+and peer records. The CLI and daemon keep their original address rules.
+
+Run `blood build interop.main --dev -o "$out/interop"` alongside the
+two binaries above. In the isolated namespace add `127.0.0.2/32` to
+`lo`. Capture the following traffic on `lo` with a 1,200-byte snapshot
+length and a 256-packet limit. Keep the capture process outside the
+benchmark's PID namespace. Run the benchmark as an unprivileged PID 1
+with a private procfs, profile and loopback-only network.
+
+```sh
+tcpdump -p -i lo -nn -U -s 1200 -c 256 -w - \
+  'udp port 49374 or udp port 49376 or (tcp port 49375 and tcp[tcpflags] & tcp-syn != 0)' > "$trial/capture.pcap"
+```
+
+```sh
+"$out/performance" dht-receiver "$out/bt" "$qbit" ipv4-default "$out/interop"
+```
+
+Stop the capture with SIGINT after the benchmark exits. Check the result
+with `tcpdump -nn -X -r "$trial/capture.pcap"`. Match the target hash in
+the seed's `announce_peer` and the receiver's `get_peers`. Check for
+the advertised endpoint in `values` and a SYN from the receiver to it.
+A successful IPC submission alone does not establish a transfer.
+
+At `0227cf6` two new profiles left `MultiConnectionsPerIp` unset. Both
+captures showed an announcement from `127.0.0.1` for port 49375, a
+104-byte query from `127.0.0.2:49376` for the same hash and a compact
+`7f000001c0df` peer. Both receivers initiated TCP to `127.0.0.1:49375`.
+Each capture contained 28 packets with zero kernel drops.
+
+| Receiver TCP source | Bytes compared | Submission to verified copy |
+| --- | ---: | ---: |
+| `127.0.0.2:59651` | 8,388,621 | 5,010,099,123 ns |
+| `127.0.0.2:39967` | 8,388,621 | 5,138,449,475 ns |
+
+The shared Debian 13 x64 KVM guest reported eight online CPUs, AMD EPYC
+9254 and 9,950 MiB RAM. The client used qBittorrent-nox 5.1.4 and
+libtorrent 2.0.12. An earlier invocation failed the PID 1 check before
+sending any packets. Each successful run used its own network namespace.
+These results cover isolated discovery and byte equality on loopback.
