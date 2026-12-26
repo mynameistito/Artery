@@ -17,6 +17,15 @@ A later X11 run with the adaptive counts panel in tree
 `4fca552029666e082e94fdcc5671c0f7ca67e2ec` passed the same four scale
 checks, offscreen rendering, transfer frame measurements and window resize.
 
+At `354a04b`, the direct and one-time DHT paused magnet checks passed in
+the same X11 setup. Each process reopened the queue, compared the exact
+info bytes with the seed and observed zero payload bytes. Both checks also
+passed on Windows x64. The Linux guest passed the accessibility, frame,
+measurement and resize checks above. The first guest had `lld-19` installed
+and the frame link failed on unresolved wgpu symbols. A clean guest using
+the documented Clang driver and system linker passed. The pinned store,
+source tree and wgpu archive did not change.
+
 ## Native Wayland on a headless compositor
 
 On 26 December 2026 UTC, `51e9568` opened an Artery queue under Sway

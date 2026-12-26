@@ -66,8 +66,7 @@ launches qBittorrent and contacts its WebUI. The importer stays offline.
   and upload caps to 65,536 and 131,072 bytes/s through the WebUI and
   confirms both values in the torrent listing. It checks both rates with
   `bt queue ROOT job-limit ID` while the job is paused and empty after
-  each import, including in the magnet-only trial. The historical results
-  below predate these assertions.
+  each import, including in the magnet-only trial. See the [per-torrent rate results](#per-torrent-rate-limits).
 - The INI run exercises primary and explicitly selected alternate rates
   of 65,536 and 131,072 bytes/s. The source also has a 98,304 bytes/s upload
   setting. Artery's INI command applies a single static download cap.
@@ -156,3 +155,18 @@ including the seven-byte tail. A previous trial at `25fb0ad` had lost its
 WebUI connection during the SQLite run. The driver now reports the
 failing WebUI operation and error kind without printing the request,
 credentials or profile contents.
+
+## Per-torrent rate limits
+
+At `e084ca4`, a disposable Debian 13 x86-64 guest ran both the full and
+`--magnet-only` trials with qBittorrent-nox 5.1.4 and libtorrent 2.0.12
+in separate loopback-only namespaces. The WebUI reported the stopped
+job's 65,536 bytes/s download cap and 131,072 bytes/s upload cap. Both
+legacy `.fastresume` and SQLite v8 imports preserved those limits on the
+first and repeat runs. The job was still paused with zero payload bytes.
+
+The full trial compared three transfers of 262,152, 262,150 and 262,151
+bytes for each format. The partial job reused 262,144 bytes and fetched
+the final seven. All comparisons and 20 selected Linux migration tests
+passed. SQLite v10 coverage uses synthetic records. A live v10 profile
+has yet to be tested.

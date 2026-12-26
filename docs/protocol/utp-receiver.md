@@ -107,4 +107,23 @@ fixture compared every logical byte and ran `bt recheck`.
 
 The v2 counter includes the rest of the final 16 KiB block. The comparison
 uses the declared file size. These results cover the standalone opt-in command
-on IPv4. Independent IPv6 receiver results are pending.
+on IPv4.
+
+### IPv6 receiver
+
+At `61f6216`, qBittorrent-nox 5.1.4 with libtorrent 2.0.12 received
+each magnet from the independent Artery seed using only uTP on `::1`.
+The fixture checked the child processes' UDP sockets in `/proc/net/udp6`,
+compared all 8,388,621 payload bytes in each case and ran `bt recheck`.
+All three reached 33 of 33 pieces. DHT and PEX were disabled.
+
+| Magnet | Info dictionary bytes | Peer addition to observed completion (ns) |
+| --- | ---: | ---: |
+| BTIH | 734 | 3,175,995,500 |
+| BTMH | 162 | 3,160,299,330 |
+| Hybrid | 851 | 3,208,956,869 |
+
+These single observations include polling delay. The shared ssh.gift
+guest ran Debian 13 x86-64 with eight virtual CPUs on an AMD EPYC 9254
+and 9,950 MiB of memory. The loopback-only namespace excludes WAN
+effects. See the [guest procedure](../compatibility/ssh-gift.md).
