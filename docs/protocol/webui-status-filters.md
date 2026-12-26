@@ -1,0 +1,20 @@
+# Web API transfer status filters
+
+Authenticated requests to `GET /api/v2/torrents/info` can filter the public queue by transfer status. The default is `all`.
+
+| Filter | Visible transfers selected |
+| --- | --- |
+| `downloading` | Running, queued, checking, stalled or stopped incomplete downloads |
+| `seeding` | Completed transfers with a current upload peer |
+| `completed` | Transfers with current evidence of complete progress |
+| `stopped`, `paused` | Paused transfers and completed transfers without a current upload peer |
+| `running` | Transfers outside the stopped filter, including queued transfers |
+| `active`, `inactive` | Transfers with or without a positive current upload or verified download rate |
+| `stalled` | Transfers in either stalled state |
+| `stalled_uploading` | Transfers with a current upload peer and zero measured upload rate |
+| `stalled_downloading` | Transfers pending discovery, retry or availability |
+| `checking`, `errored` | Transfers in the corresponding compatibility state |
+
+Download observations measure verified bytes. A missing or expired sample provides no evidence of activity. A download in progress can appear inactive while awaiting a verified piece.
+
+Filtering precedes sorting and paging. Unsupported values, including `moving`, return HTTP 400 even on an empty queue. Private transfers are excluded.
