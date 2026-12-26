@@ -1,11 +1,13 @@
 namespace interop
 
 priv const CHOKING_CAPACITY_PEERS: u64 = 12
+priv const CHOKING_OPTIMISTIC_PEER: u64 = 0
 
 @derive(Copy)
 priv struct ChokeCapacityPeer {
     fast: bool
     ready: bool = false
+    initial_grant: bool = false
     pending: bool = false
     choked: bool = false
     recovered: bool = false
@@ -66,18 +68,21 @@ priv fn choking_capacity_frame(mut peer: ChokeCapacityPeer, frame: [u8], data: [
 // can rotate before the first six-second regular turn ends.
 priv fn choking_early_rotation(peers: Vec<ChokeCapacityPeer>, elapsed: u64) -> bool {
     if elapsed < 4000000000 || elapsed >= 6000000000 { return false }
-    let held: u64 = 0
-    let yielded: u64 = 0
-    for peer in peers {
-        if peer.choked {
-            if peer.ready || peer.bytes == 0 { return false }
-            yielded += 1
-        } else if peer.ready {
-            if peer.bytes == 0 { return false }
-            held += 1
+    let regular: u64 = 0
+    let replacements: u64 = 0
+    for i in 0..peers.len() {
+        let peer = peers[i]
+        if i == CHOKING_OPTIMISTIC_PEER {
+            if !peer.initial_grant || !peer.choked || peer.ready || peer.bytes == 0 { return false }
+        } else if peer.initial_grant {
+            if peer.choked || !peer.ready || peer.bytes == 0 { return false }
+            regular += 1
+        } else if peer.choked || peer.ready {
+            if peer.choked || peer.bytes == 0 { return false }
+            replacements += 1
         }
     }
-    held == 4 && yielded == 1
+    regular == 3 && replacements == 1
 }
 
 priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.os.Fd>, mut peers: Vec<ChokeCapacityPeer>, root: str, id: str, data: [u8]) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
@@ -85,7 +90,10 @@ priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.o
     let events: Vec<std.sys.PollEvent> = []
     let frames: Vec<std.bytes.Bytes> = []
     for _ in 0..sockets.len() { frames.push(std.bytes.Bytes.new()) }
-    for i in 0..sockets.len() { std.sys.Net.send(sockets.view_linear()[i], [0, 0, 0, 1, 2])? }
+    // The scheduler fills the optimistic permit first. Keep every other peer uninterested
+    // until the sole wire grant is corroborated by the adaptive sample.
+    std.sys.Net.send(sockets.view_linear()[CHOKING_OPTIMISTIC_PEER], [0, 0, 0, 1, 2])?
+    let admitted = false
     let peak: u64 = 0
     let wire_peak: u64 = 0
     let excess: Option<u64> = .None
@@ -98,8 +106,17 @@ priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.o
     while std.sys.Clock.now() - start < 24000000000 {
         if artery.adaptive_uploads(root, id)? is .Some(counts) {
             if counts.granted > 4 || counts.active > CHOKING_CAPACITY_PEERS { fail artery.Invalid {} }
-            full_sample = full_sample || (counts.active == CHOKING_CAPACITY_PEERS &&
+            full_sample = full_sample || (admitted && std.sys.Clock.now() - start < 4000000000 &&
+                counts.active == CHOKING_CAPACITY_PEERS &&
                 counts.interested == CHOKING_CAPACITY_PEERS && counts.granted == 4 && counts.optimistic)
+            if !admitted && peers[CHOKING_OPTIMISTIC_PEER].ready &&
+                counts.interested == 1 && counts.granted == 1 && counts.optimistic {
+                for i in 0..sockets.len() {
+                    if i == CHOKING_OPTIMISTIC_PEER { continue }
+                    std.sys.Net.send(sockets.view_linear()[i], [0, 0, 0, 1, 2])?
+                }
+                admitted = true
+            }
             peak = std.num.max(peak, counts.granted)
         }
         let served: u64 = 0
@@ -117,7 +134,11 @@ priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.o
         // Different sockets can expose the two sides of a handoff out of order.
         excess = choking_capacity_excess(grants, now - start, excess)?
         if excess.is_none() { wire_peak = std.num.max(wire_peak, grants) }
-        early_rotation = early_rotation || choking_early_rotation(peers, now - start)
+        if !full_sample && now - start >= 4000000000 {
+            std.sys.Stdio.eprintln("No fresh full-capacity sample before optimistic turnover")
+            fail artery.Invalid {}
+        }
+        early_rotation = early_rotation || (full_sample && choking_early_rotation(peers, now - start))
         if !early_rotation && now - start >= 6000000000 {
             std.sys.Stdio.eprintln("No verified optimistic handoff before regular turnover")
             fail artery.Invalid {}
@@ -146,8 +167,15 @@ priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.o
                     }
                 }
                 if had_grant != peers[i].ready {
+                    let elapsed = std.sys.Clock.now() - start
+                    if !early_rotation && had_grant &&
+                        (i != CHOKING_OPTIMISTIC_PEER || elapsed < 4000000000 || !full_sample) {
+                        std.sys.Stdio.eprintln("Unexpected early choke on capacity peer $i")
+                        fail artery.Invalid {}
+                    }
+                    if !had_grant && elapsed < 4000000000 { peers[i].initial_grant = true }
                     if had_grant { grants -= 1 } else { grants += 1 }
-                    excess = choking_capacity_excess(grants, std.sys.Clock.now() - start, excess)?
+                    excess = choking_capacity_excess(grants, elapsed, excess)?
                 }
                 frames[i].clear()
                 if peers[i].probing && !peers[i].pending {
@@ -233,5 +261,5 @@ priv fn choking_capacity(daemon: str, root: str, dir: str, hash: [u8], id: str, 
     }
     let settled = artery.uploaded(root, id)?
     if settled != bytes { fail artery.Invalid {} }
-    std.sys.Stdio.write_out("A fresh sample showed 12 active, 12 interested and four granted. A fifth peer verified a block before regular turnover. All twelve peers verified and settled $bytes bytes. Peak $peak reconciled wire grants, recovered peers $recovered, Fast rejections during contention $rejects, startup rejections $startup_rejects.\n")?
+    std.sys.Stdio.write_out("A fresh sample showed 12 active, 12 interested and four granted. The initial optimistic peer yielded and a fifth peer verified a block while all three regular peers held their grants. All twelve peers verified and settled $bytes bytes. Peak $peak reconciled wire grants, recovered peers $recovered, Fast rejections during contention $rejects, startup rejections $startup_rejects.\n")?
 }
