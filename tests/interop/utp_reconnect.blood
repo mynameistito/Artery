@@ -5,6 +5,7 @@ priv const RECONNECT_BASE: u64 = 1024
 @derive(Copy)
 priv struct ReconnectPacket {
     kind: u8
+    id: u16 = 0
     seq: u16
     ack: u16
     body: u64
@@ -38,7 +39,8 @@ priv fn reconnect_packet(data: [u8]) -> ReconnectPacket fails { artery.Invalid }
     if (kind == 0 && body == data.len()) || (kind >= 2 && body != data.len()) { fail artery.Invalid {} }
     if padded && (data.len() != 1226 || data.len() - body != RECONNECT_BASE) { fail artery.Invalid {} }
     ReconnectPacket {
-        kind, seq: std.bytes.load_u16_be(data, 16), ack: std.bytes.load_u16_be(data, 18), body, padded, sack
+        kind, id: std.bytes.load_u16_be(data, 2), seq: std.bytes.load_u16_be(data, 16),
+        ack: std.bytes.load_u16_be(data, 18), body, padded, sack
     }
 }
 
@@ -46,6 +48,8 @@ priv struct ReconnectLoss {
     probe: Option<u16> = .None
     acked: bool = false
     dropped: Map<u16, std.bytes.Bytes> = Map.new()
+    missing: Option<u16> = .None
+    cumulative: Option<u16> = .None
     retried: bool = false
 }
 
@@ -57,7 +61,7 @@ priv fn reconnect_drop(mut loss: ReconnectLoss, header: ReconnectPacket, payload
     }
     if loss.dropped.get_view(header.seq) is .Some(original) {
         if header.padded || !payload.eq(original.view_of()) { fail artery.Invalid {} }
-        loss.retried = true
+        if loss.missing == .Some(header.seq) { loss.retried = true }
         return true
     }
     if header.padded {
@@ -66,6 +70,7 @@ priv fn reconnect_drop(mut loss: ReconnectLoss, header: ReconnectPacket, payload
     }
     if payload.len() <= RECONNECT_BASE { return false }
     if !loss.acked || loss.dropped.len() >= 32 { fail artery.Invalid {} }
+    if loss.missing.is_none() { loss.missing = .Some(header.seq) }
     let original = std.bytes.Bytes.new()
     original.push_bytes(payload)
     loss.dropped.insert(header.seq, move original)
@@ -76,7 +81,30 @@ priv fn reconnect_first_complete(loss: ReconnectLoss, failed: bool, verified: bo
     loss.acked && loss.retried && failed && !verified && !exact
 }
 
+@overflow(wrap)
+priv fn reconnect_distance(seq: u16, base: u16) -> u16 { seq - base }
+
+@overflow(wrap)
+priv fn reconnect_id(syn: ReconnectPacket, header: ReconnectPacket, from_seed: bool) -> bool {
+    if header.kind == 4 { return !from_seed && header.id == syn.id && header.seq == syn.seq }
+    header.id == (if from_seed { syn.id } else { syn.id + 1 })
+}
+
+priv fn reconnect_forward(loss: ReconnectLoss, header: ReconnectPacket) -> bool {
+    let .Some(missing) = loss.missing else { return true }
+    let .Some(previous) = loss.cumulative else { return false }
+    if header.kind >= 3 || header.sack { return false }
+    let advance = reconnect_distance(header.ack, previous)
+    // Permit only cumulative progress up to the packet preceding the first hole.
+    advance > 0 && advance < reconnect_distance(missing, previous)
+}
+
 priv fn reconnect_ack(mut loss: ReconnectLoss, header: ReconnectPacket) {
+    if header.kind >= 3 { return }
+    if loss.cumulative is .Some(previous) {
+        if reconnect_distance(header.ack, previous) >= 32768 { return }
+    }
+    loss.cumulative = .Some(header.ack)
     if header.kind == 2 && loss.probe == .Some(header.ack) { loss.acked = true }
 }
 
@@ -100,6 +128,7 @@ priv fn reconnect_client(bt: str, meta: str, dir: str, relay: std.os.Fd, seed: s
     let events: Vec<std.sys.PollEvent> = []
     let packet = std.bytes.Bytes.new()
     let client: Option<std.sys.SocketAddr> = .None
+    let syn: Option<ReconnectPacket> = .None
     let until = std.sys.Clock.now() + 25000000000
     let status = for _ in 0..100000u64 {
         let now = std.sys.Clock.now()
@@ -114,8 +143,14 @@ priv fn reconnect_client(bt: str, meta: str, dir: str, relay: std.os.Fd, seed: s
         if from != std.sys.SocketAddr.localhost(from.port()) { continue }
         if client.is_some() && from != seed && client != .Some(from) { continue }
         let header = reconnect_packet(packet)?
-        if client.is_none() && from != seed && header.kind == 4 { client = .Some(from) }
+        if client.is_none() && from != seed && header.kind == 4 {
+            client = .Some(from)
+            syn = .Some(header)
+        }
         let .Some(peer) = client else { continue }
+        let .Some(initial) = syn else { fail artery.Invalid {} }
+        stage = "verify the SYN-derived connection ID"
+        if !reconnect_id(initial, header, from == seed) { fail artery.Invalid {} }
         if from == seed {
             stage = "check seeder DATA size and sequence"
             let payload = packet.view_range(header.body, packet.len())
@@ -129,8 +164,7 @@ priv fn reconnect_client(bt: str, meta: str, dir: str, relay: std.os.Fd, seed: s
             if std.sys.Net.send_to(relay, peer, packet)? != packet.len() { fail artery.Invalid {} }
         } else {
             stage = "forward downloader traffic"
-            // Let the retransmission timer fire without gap-driven fast retransmits.
-            if first && !loss.dropped.is_empty() && header.kind == 2 && header.sack { continue }
+            if !reconnect_forward(loss, header) { continue }
             if std.sys.Net.send_to(relay, seed, packet)? != packet.len() { fail artery.Invalid {} }
             reconnect_ack(mut loss, header)
         }
@@ -164,11 +198,14 @@ priv fn utp_reconnect_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Ho
     artery.control(root, id, "pause")?
     let _ = storage_command(bt, ["queue", root.clone(), "adopt", id.clone(), source.clone()])?
     artery.control(root, id, "resume")?
-    stage = "start the opt-in queue seeder"
+    stage = "select a shared TCP and UDP loopback port"
     let port = sharing_port()?
+    stage = "start the opt-in queue seeder on port $port"
     let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "4000", "--utp-seeds"], std.path.join(dir, "daemon.log"))?
     defer std.sys.IoChild.abort(move service)
+    stage = "wait for the daemon listener on port $port (see daemon.log and stderr for bind errors)"
     private_wait_listener(port)?
+    stage = "wait for the adopted job to become complete"
     storage_phase(root, id, "complete")?
     let seed = std.sys.SocketAddr.localhost(port)
     stage = "bind two distinct relay ports"
