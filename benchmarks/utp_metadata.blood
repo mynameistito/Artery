@@ -1,0 +1,92 @@
+namespace performance
+
+priv const UTP_ONLY: u64 = 2
+
+priv fn utp_metadata_magnet(t: artery.Torrent) -> str {
+    let v1 = "xt=urn:btih:${artery.identifier(t)}"
+    if t.merkle is .Some(tree) {
+        let v2 = "magnet:?xt=urn:btmh:1220${tree.digest}"
+        if t.hashes.is_empty() { return v2 }
+        return "$v2&$v1"
+    }
+    "magnet:?$v1"
+}
+
+priv fn check_utp_metadata(expected: artery.Torrent, actual: artery.Torrent) fails { Failure } {
+    if !actual.info.view_of().eq(expected.info.view_of()) {
+        fail rejection("Resolved info dictionary differs from the original bytes")
+    }
+    if utp_metadata_magnet(actual) != utp_metadata_magnet(expected) {
+        fail rejection("Resolved torrent identities differ from the original")
+    }
+}
+
+priv fn utp_metadata_seed_ready(f: Fixture, dir: str, t: artery.Torrent, deadline: u64) -> str needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+    wait_listening(WEB_PORT, "qBittorrent WebUI", "0100007F", deadline)?
+    let version = run(qapi("app/version", []), deadline)?.trim()
+    if version != "v5.1.4" { fail rejection("Expected qBittorrent v5.1.4, found $version") }
+    let build = run(qapi("app/buildInfo", []), deadline)?
+    let libtorrent = std.json.Cursor.new(build).str_or("libtorrent", "") ?? ""
+    if libtorrent != "2.0.12.0" { fail rejection("Expected libtorrent 2.0.12.0, found $libtorrent") }
+    let preferences = std.json.Cursor.new(run(qapi("app/preferences", []), deadline)?)
+    if (preferences.u64_or("bittorrent_protocol", 0) ?? 0) != UTP_ONLY ||
+        (preferences.u64_or("listen_port", 0) ?? 0) != PEER_PORT {
+        fail rejection("qBittorrent did not select the fixed uTP-only peer endpoint")
+    }
+    qbit_add(f, dir, WEB_PORT, deadline)?
+    let key = wait_import(t, "seeding", deadline)?
+    let imported = f.clone()
+    imported.digest = key.clone()
+    qbit_wait(imported, "seeding", WEB_PORT, deadline)?
+    output("client,qbittorrent,$version,libtorrent,$libtorrent,utp-only,127.0.0.1:$PEER_PORT")?
+    key
+}
+
+priv fn utp_metadata_trial(bt: str, qbit: str, format: artery.TorrentFormat, kind: str, mode: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    output("testing,utp-metadata,$kind,$mode")?
+    let temp = std.r#test.TempDir.with_prefix("artery-qbit-utp-metadata")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path()
+    let f = create_fixture(dir, format)?
+    let expected = artery.load(f.torrent)?
+    let magnet = utp_metadata_magnet(expected)
+    let metadata_only = mode == "utp-resolve"
+    let target = if metadata_only { "$dir/resolved.torrent" } else { "$dir/received.bin" }
+
+    let deadline = std.perf.now_ns() + 80_000_000_000
+    let cmd = qbit_command(qbit, dir, PEER_PORT, WEB_PORT, "127.0.0.1", UTP_ONLY)?
+    cmd.timeout_ns = time_remaining(deadline, 80_000_000_000)?
+    cmd.stderr = .Inherit
+    let client = launch(cmd)?
+    defer client.abort()
+    let key = utp_metadata_seed_ready(f, dir, expected, deadline)?
+    let fetch = peer_profile(command(bt, [mode.clone(), magnet.clone(), target.clone(), "127.0.0.1:$PEER_PORT"]), dir)
+    fetch.stderr = .Capture
+    let _ = run(fetch, deadline)?
+    let verified_bytes = if metadata_only {
+        let actual = artery.load(target)?
+        check_utp_metadata(expected, actual)?
+        actual.info.len()
+    } else {
+        check_copy(f, target)?
+        let _ = run(command(bt, ["recheck", f.torrent.clone(), target.clone()]), deadline)?
+        PAYLOAD_BYTES
+    }
+    let _ = run(qapi("app/shutdown", ["-X", "POST"]), deadline)?
+    if !(client.wait_within(time_remaining(deadline, 5_000_000_000)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("qBittorrent did not shut down cleanly")
+    }
+    output("utp-metadata,$kind,$mode,$verified_bytes,$key,$magnet")?
+}
+
+priv fn utp_metadata_interop(bt: str, qbit: str, kind: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    if !bt.starts_with("/") || !qbit.starts_with("/") { fail rejection("Use absolute executable paths for bt and qBittorrent-nox") }
+    let format: artery.TorrentFormat = match kind {
+        "v1" => .V1,
+        "v2" => .V2,
+        "hybrid" => .Hybrid,
+        _ => fail rejection("Choose v1, v2 or hybrid")
+    }
+    verify_loopback()?
+    for mode in ["utp-resolve", "utp-get"] { utp_metadata_trial(bt, qbit, format, kind, mode)? }
+}

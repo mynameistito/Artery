@@ -22,3 +22,40 @@ blood build bt.main --dev -o bt.exe
 blood build interop.main --dev -o interop.exe
 .\interop.exe utp-metadata (Resolve-Path .\bt.exe).Path (Join-Path $env:TEMP "artery-utp-$([guid]::NewGuid())")
 ```
+
+## Independent qBittorrent fixture
+
+Use the [pinned qBittorrent-nox 5.1.4 and libtorrent 2.0.12 builds](../compatibility/ssh-gift.md#independent-peers)
+on a disposable Linux guest. Use that guide's private HOME, XDG directories
+and loopback-only name resolution. Set `qbit` to the absolute executable
+path and export the library and Qt plugin paths if using extracted packages.
+Build from the repository root before entering the isolated namespace.
+
+```sh
+export BLOOD_JOBS=1 BLOOD_THREADS=1
+out=$(mktemp -d)
+blood pkg fetch --offline
+blood build bt.main --dev -o "$out/bt"
+blood build performance.main --dev -o "$out/performance"
+
+kind=v1
+timeout 180s unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child \
+  bash -ec 'ip link set lo up; exec "$@"' bash \
+  "$out/performance" utp-metadata "$out/bt" "$qbit" "$kind"
+```
+
+Repeat with `kind=v2` and `kind=hybrid` in separate namespaces. Each run
+requires PID 1, a single active loopback interface and empty IPv4 and IPv6
+main route tables. Each command gets a new qBittorrent process and private
+profile, and qBittorrent must report uTP-only traffic at the fixed peer port.
+The loopback WebUI manages the seed separately from the UDP peer endpoint.
+The synthetic torrent has no tracker and the magnet carries only the exact
+topics. Artery uses the explicit UDP endpoint for each peer session.
+
+Expect two `utp-metadata` rows for each format, one for `utp-resolve` and
+one for `utp-get`. The first reports the verified info dictionary size after
+a byte-for-byte comparison and identity check. The second reports the
+verified payload size after a byte-for-byte comparison and `bt recheck`.
+Both rows include the WebUI wire key and the exact topics, and each is
+emitted after qBittorrent exits successfully. Live independent-peer results
+are pending for all three formats.
