@@ -6,6 +6,8 @@ The fixture creates a deterministic 1,680,021-byte public v1 torrent for each re
 
 A pass requires positive TCP upload activity, exact byte equality, an independent `bt recheck`, and clean receiver and daemon exits. After stopping the daemon, the durable upload count must equal 1,680,021 bytes and the active upload list must be empty. The `client` rows record executable versions. Each `adaptive` row records transport, receiver, creation mode, payload length, durable upload bytes and source SHA-256.
 
+Before launching each receiver, a synthetic peer offers Fast Extension to the same daemon listener and checks the protocol header, v1 info hash and zero reserved bits in the reply. Adaptive sharing sends a base BEP 3 handshake. Ordinary queue seeding advertises extensions. In the negative control, a wrapper removed `--adaptive-choking` from the daemon command, and the harness rejected the ordinary handshake before starting the receiver.
+
 The test covers one receiver per daemon. See the [synthetic contention fixture](../protocol/adaptive-choking.md#contention-fixture) for upload permit rotation.
 
 ## WSL2 results
