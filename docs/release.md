@@ -104,7 +104,8 @@ Blood notice set, the locked inputs, and the same source and builder labels.
 The archive uses fixed member order, zero timestamps, uid and gid zero, fixed
 modes and LF line endings for the lockfile. The workflow compiles the deliverables
 serially in two clean checkouts of the same revision with separate workspace
-stores, output directories and temporary directories. It reuses the verified
+stores, native object caches, output directories and temporary directories.
+It disables the compiler daemon and reuses the verified
 toolchain and package downloads, fetches offline for the second build, and
 checks the lockfile before and after compiling in each checkout. One packager
 stages and verifies both binary sets and checks both extractions. CI compares
