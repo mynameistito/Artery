@@ -58,7 +58,23 @@ priv fn observed_download_rate(text: str, id: str) -> Option<u64> fails { artery
     }
 }
 
+priv fn mixed_piece_states(text: str, count: u64) -> bool fails { artery.Invalid } {
+    let states = std.json.decode<Vec<u64>>(text) catch { std.json.Bad { .. } => fail artery.Invalid {} }
+    if states.is_empty() { return false }
+    if states.len() != count { fail artery.Invalid {} }
+    let in_progress = false
+    let verified = false
+    for state in states {
+        if state > 2 { fail artery.Invalid {} }
+        if state == 1 { in_progress = true }
+        if state == 2 { verified = true }
+    }
+    in_progress && verified
+}
+
 priv fn management_pieces(bt: str, daemon: str, dir: str, key: str, key_path: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare torrent and expected hashes"
+    errdefer { std.sys.Stdio.eprintln("Management pieces failed during $stage") }
     let root = std.path.join(dir, "pieces")
     let source = std.path.join(dir, "pieces.bin")
     let meta = std.path.join(dir, "pieces.torrent")
@@ -74,80 +90,120 @@ priv fn management_pieces(bt: str, daemon: str, dir: str, key: str, key_path: st
         let end = std.num.min(start + t.piece, bytes.len())
         expected.push(std.enc.hex_str(std.crypto.sha1(bytes.view_range(start, end))))
     }
+    stage = "start seed and enqueue rate-limited transfer"
     artery.queue_init(root)?
     let port = storage_port()?
     let seed = storage_seed(bt, source, meta, port, "${root}-seed.log")?
     defer std.sys.IoChild.abort(move seed)
     let id = artery.enqueue(root, t, "$port")?
     artery.set_job_rates(root, id, artery.JobRates { download: 196608 })?
+    stage = "start management worker"
     let api = storage_port()?
     let worker = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$api", key_path.clone(), "--compat"], "$root.log")?
     defer std.sys.IoChild.abort(move worker)
     private_wait_listener(api)?
+    stage = "check piece hashes"
     if compat_exchange(api, key, "pieceHashes?hash=$id", "", 200)? != std.json.encode(expected) { fail artery.Invalid {} }
-    let observed = false
+    let mixed = false
+    let available = false
+    let file_observed = false
     let measured = false
     let session_active = false
     let counted = false
     let query = "info?hashes=$id&sort=dlspeed"
     for _ in 0..150u64 {
+        stage = "read live piece states"
         let states = compat_exchange(api, key, "pieceStates?hash=$id", "", 200)?
-        if !measured {
-            let rate = observed_download_rate(compat_exchange(api, key, query, "", 200)?, id)?
-            if rate is .Some(speed) && speed > 0 && speed <= bytes.len() { measured = true }
-        }
-        if !session_active && download_measurement(api, key, false)? is .Some((total, speed)) {
-            if total > bytes.len() { fail artery.Invalid {} }
-            if total > 0 && speed > 0 { session_active = true }
-        }
-        if states.contains("1") && states.contains("2") && states.len() == 11 {
+        if mixed_piece_states(states, t.count)? { mixed = true }
+        // Each route samples independently. Keep evidence from earlier polls
+        // when a newer publication arrives between HTTP requests.
+        if mixed && !counted {
+            stage = "read live verified piece count"
             let props = management_properties(api, key, id, t.count)?
             if props.upload.is_some() { fail artery.Invalid {} }
             if props.have is .Some(n) && n > 0 && n < t.count { counted = true }
-            let copies = compat_exchange(api, key, "pieceAvailability?hash=$id", "", 200)?
-            if copies == "[1,1,1,1,1]" {
-                let files = compat_exchange(api, key, "files?hash=$id&indexes=0", "", 200)?
-                if observed_file(files, false)? { observed = true }
+        }
+        if mixed && !available {
+            stage = "read live piece availability"
+            available = compat_exchange(api, key, "pieceAvailability?hash=$id", "", 200)? == "[1,1,1,1,1]"
+        }
+        if mixed && !file_observed {
+            stage = "read live file progress and availability"
+            let files = compat_exchange(api, key, "files?hash=$id&indexes=0", "", 200)?
+            file_observed = observed_file(files, false)?
+        }
+        if !measured {
+            stage = "read live verified download rate"
+            let rate = observed_download_rate(compat_exchange(api, key, query, "", 200)?, id)?
+            if rate is .Some(speed) && speed > 0 && speed <= bytes.len() { measured = true }
+        }
+        if !session_active {
+            stage = "read live public download session rate"
+            if download_measurement(api, key, false)? is .Some((total, speed)) {
+                if total > bytes.len() { fail artery.Invalid {} }
+                if total > 0 && speed > 0 { session_active = true }
             }
         }
-        if observed && measured && counted && session_active { break }
+        if mixed && available && file_observed && measured && counted && session_active { break }
         if states == "[2,2,2,2,2]" { break }
         std.sys.Clock.sleep(std.time.millis(75))
     }
-    if !observed { fail std.sys.io(.TimedOut, "live piece inventory") }
-    if !measured { fail std.sys.io(.TimedOut, "verified download rate") }
-    if !session_active { fail std.sys.io(.TimedOut, "public download session rate") }
-    if !counted { fail std.sys.io(.TimedOut, "live verified piece count") }
+    stage = "collect all live observations"
+    if !(mixed && available && file_observed && measured && counted && session_active) {
+        std.sys.Stdio.eprintln("Live samples seen: mixed=$mixed availability=$available file=$file_observed count=$counted rate=$measured session=$session_active")
+        fail std.sys.io(.TimedOut, "live piece observations")
+    }
+    stage = "wait for transfer completion"
     storage_phase(root, id, "complete")?
+    stage = "check completed piece properties"
     let completed = management_properties(api, key, id, t.count)?
     if completed.have != .Some(t.count) || completed.upload.is_some() { fail artery.Invalid {} }
+    stage = "check download rate omission after completion"
     if observed_download_rate(compat_exchange(api, key, query, "", 200)?, id)?.is_some() { fail artery.Invalid {} }
+    stage = "check completed piece states"
     if compat_exchange(api, key, "pieceStates?hash=$id", "", 200)? != "[2,2,2,2,2]" { fail artery.Invalid {} }
+    stage = "check piece availability omission after completion"
     if compat_exchange(api, key, "pieceAvailability?hash=$id", "", 200)? != "[]" { fail artery.Invalid {} }
+    stage = "check completed file view"
     let files = compat_exchange(api, key, "files?hash=$id&indexes=0", "", 200)?
     if !observed_file(files, true)? { fail artery.Invalid {} }
+    stage = "check invalid file index refusal"
     let _ = compat_exchange(api, key, "files?hash=$id&indexes=1", "", 409)?
+    stage = "wait for seed exit"
     if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    stage = "verify settled download counters"
     settled_downloads(api, key, bytes.len())?
     // A paused payload without a display record has unknown piece locations.
+    stage = "wait for pause revision"
+    let completed_revision = artery.status(root, id)?.revision
     artery.control(root, id, "pause")?
-    storage_phase(root, id, "paused")?
+    storage_phase(root, id, "paused", completed_revision + 1)?
+    stage = "check omission after removing paused piece record"
     std.sys.Fs.remove(std.path.join(std.path.join(root, id), "verified-pieces"))?
     let missing = management_properties(api, key, id, t.count)?
     if missing.have.is_some() || missing.upload.is_some() { fail artery.Invalid {} }
+    stage = "wait for recheck revision"
+    let paused_revision = artery.status(root, id)?.revision
     artery.control(root, id, "recheck")?
-    storage_phase(root, id, "complete")?
+    storage_phase(root, id, "complete", paused_revision + 1)?
+    stage = "check verified count after recheck"
     if management_properties(api, key, id, t.count)?.have != .Some(t.count) { fail artery.Invalid {} }
+    stage = "verify recheck did not credit session counters"
     settled_downloads(api, key, bytes.len(), true)?
+    stage = "stop first worker"
     private_stop(mut worker, root)?
+    stage = "restart management worker"
     let next = storage_port()?
     let restart = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$next", key_path.clone(), "--compat"], "$root-restart.log")?
     defer std.sys.IoChild.abort(move restart)
     private_wait_listener(next)?
     storage_phase(root, id, "complete")?
+    stage = "check reset session counters after restart"
     settled_downloads(next, key, 0)?
+    stage = "stop restarted worker"
     private_stop(mut restart, root)?
     std.sys.Stdio.write_out("Both WebUI session totals matched the transfer, excluded recheck bytes and reset after restart.\n")?
+    stage = "compare and recheck downloaded payload"
     let payload = std.path.join(std.path.join(root, id), "payload")
     source_matches(payload, source)?
     let _ = storage_command(bt, ["recheck", meta, payload])?
