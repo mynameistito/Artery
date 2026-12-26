@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Adaptive TCP seeds now skip pure v2 jobs before reserving DHT publication slots. Hybrid jobs remain discoverable through their v1 identity.
+
 - Added bounded crash recovery for the generated Linux systemd user service. Verified that a replacement daemon reacquires the queue and that a cooperative stop leaves it offline.
 
 - The Linux fast-resume command now publishes its key atomically. Retrying after an interrupted first enable replaces a stale, owner-only staging file with a fresh key.
