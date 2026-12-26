@@ -17,7 +17,7 @@ its first payload sample before introducing the four direct qBittorrent
 peers. The initial bytes count against both the aggregate rate and the
 early handoff threshold. A missing referral fails the run.
 
-Use the same [build and namespace command](../../benchmarks/README.md#independent-queue-seeding), substituting `adaptive-contention` for `seed-interop` and `timeout -k 8 225` for `timeout -k 8 150`. Supply absolute paths to the Blood 0.0.22 builds of `performance`, `bt`, `arteryd` and `interop`, plus qBittorrent-nox 5.1.4 with WebUI support and Transmission CLI 4.1.1. The Linux runner also needs Bash, GNU timeout, util-linux unshare, iproute2, curl and `/usr/bin/kill`. Allow at least 128 MiB of private temporary disk space.
+Use the same [build and namespace command](../../benchmarks/README.md#independent-queue-seeding), substituting `adaptive-contention` for `seed-interop` and `timeout -k 8 270` for `timeout -k 8 150`. Supply absolute paths to the Blood 0.0.22 builds of `performance`, `bt`, `arteryd` and `interop`, plus qBittorrent-nox 5.1.4 with WebUI support and Transmission CLI 4.1.1. The Linux runner also needs Bash, GNU timeout, util-linux unshare, iproute2, curl and `/usr/bin/kill`. Allow at least 128 MiB of private temporary disk space.
 
 Four qBittorrent processes use separate profiles, WebUI ports 49380–49383 and peer ports 49390–49393. Transmission keeps the original peer and controlled UDP tracker ports. All five receive different public v1 torrents containing the same synthetic 8,388,621-byte source. They share one adaptive daemon bound to 192.0.2.20:49370 with a 524,288-byte/s queue upload limit and a 2× per-job upload ratio. The harness checks the base handshake before starting any receiver.
 
@@ -25,7 +25,7 @@ The scheduler records an interested waiting candidate when a turn sends a conten
 
 Each final file must match the source, pass a fresh `bt recheck` and have a settled upload counter within its job budget. Each receiver and the daemon must exit cleanly. The `contention` row reports sampled peak permits, cross-client overlap, the handoff result and the number of participants that made early progress. Each `contention-copy` row reports the job ID, output name, payload size and settled upload bytes.
 
-The payloads take roughly 80 seconds at the configured aggregate limit. Queue and client setup share a 110-second budget with the transfer. Receiver completion polling, shutdown and rechecks share a deadline 210 seconds after fixture setup begins. Transmission can spend up to 75 seconds of that budget stopping because the one-shot tracker has already exited. The namespace command caps the full run at 225 seconds with an eight-second kill grace, leaving time to abort and reap children if the inner deadline expires. Linux execution of this five-client case is pending.
+At 524,288 bytes per second the five payloads need at least 80 seconds. A 45-second setup deadline covers isolation checks, queue preparation, WebUI imports, the tracker referral and the first Transmission payload sample. That sample starts a single 110-second window for the four direct introductions and all five copies. Individual commands and waits use the smaller of their own timeout and the remaining phase budget. Receiver shutdown and rechecks must finish within 255 seconds of fixture start. Transmission can spend up to 75 seconds stopping because the one-shot tracker has already exited. The outer namespace command allows 270 seconds plus an eight-second kill grace for cleanup.
 
 ## WSL2 results
 
