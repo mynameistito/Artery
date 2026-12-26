@@ -45,7 +45,7 @@ priv fn queue_tracker_refresh(mut session: QueueTrackerSession, t: Torrent, prog
     let snapshot = queue_tracker_stats(session, t, progress)
     let .Some(stats) = queue_refresh_stats(mut session, snapshot) else { return }
     stats.queue_pool = !t.restricted
-    refresh_announcement(mut session, t.hash, t.restricted, stats, filter, schedule)?
+    refresh_announcement(mut session, t.hash, t.restricted, stats, filter, schedule, .Some(progress))?
 }
 
 priv fn queue_tracker_candidates(mut session: QueueTrackerSession, candidates: [std.sys.SocketAddr], restricted: bool, stats: TrackerStats, filter: IpFilter) -> u64 {
@@ -95,7 +95,7 @@ priv fn queue_refresh_stats(mut session: QueueTrackerSession, stats: TrackerStat
     .Some(stats)
 }
 
-priv fn refresh_announcement(mut session: QueueTrackerSession, hash: [u8], restricted: bool, stats: TrackerStats, filter: IpFilter, schedule: std.sync.Mutex<Scheduler>) needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+priv fn refresh_announcement(mut session: QueueTrackerSession, hash: [u8], restricted: bool, stats: TrackerStats, filter: IpFilter, schedule: std.sync.Mutex<Scheduler>, download: Option<view std.sync.Mutex<Progress>> = .None) needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
     let id = session.id
     let identity = session.identity
     let path = session.path
@@ -105,13 +105,14 @@ priv fn refresh_announcement(mut session: QueueTrackerSession, hash: [u8], restr
     session.due = tracker_due(15)
     for tier in mut session.tiers {
         for index in 0..tier.len() {
-            if tracker_interrupted(schedule, attempt) { return }
+            if tracker_interrupted(schedule, attempt, download) { return }
             if std.sys.Clock.now() < tier[index].next_regular { continue }
             let event: TrackerEvent = if tier[index].started { .Regular } else { .Started }
             let request = stats
             request.deadline_ns = tracker_cutoff(std.sys.Clock.now(), QUEUE_ANNOUNCE_NS)
-            let result = watched_announce(schedule, attempt, tier[index].url, hash, id, identity, event, request)
+            let result = watched_announce(schedule, attempt, tier[index].url, hash, id, identity, event, request, download)
             let .Some(reply) = result else {
+                if tracker_schedule_blocked(download) { return }
                 session.report.failures += 1
                 if restricted {
                     session.peers.clear()
@@ -134,7 +135,7 @@ priv fn refresh_announcement(mut session: QueueTrackerSession, hash: [u8], restr
             else { session.report.regular += 1 }
             // Keep the acknowledged registration for cleanup, but never dial
             // or grant an upload based on an obsolete reply.
-            if tracker_interrupted(schedule, attempt) {
+            if tracker_interrupted(schedule, attempt, download) {
                 save_announce_status(schedule, path, session.report)
                 return
             }
@@ -192,6 +193,12 @@ priv fn send_terminal(mut session: QueueTrackerSession, hash: [u8], stats: Track
     }
 }
 
+priv fn tracked_peer_workers(attempt: QueuePeerAttempt, peers: Vec<std.sys.SocketAddr>, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, received: std.sync.Atomic<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    provide { TrackedPeerPoll(progress), QueuePeerPoll(attempt, false), QueuePeerDial(attempt) } {
+        swarm_workers(peers, 0, t, file, progress, .None, received)
+    }
+}
+
 priv fn queue_tracker_batch(mut session: QueueTrackerSession, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, filter: IpFilter, mut record: Status, received: std.sync.Atomic<u64>, schedule: std.sync.Mutex<Scheduler>) needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid } {
     let peers = queue_tracker_take(mut session, t.restricted)
     session.dialing = true
@@ -200,9 +207,7 @@ priv fn queue_tracker_batch(mut session: QueueTrackerSession, t: Torrent, file: 
     let attempt = QueuePeerAttempt { root: session.root.clone(), path: session.path.clone(), revision: record.revision }
     scope {
         let task = fork {
-            let clean = provide { QueuePeerPoll(attempt, false), QueuePeerDial(attempt) } {
-                swarm_workers(peers, 0, t, file, progress, .None, received)
-            }
+            let clean = tracked_peer_workers(attempt, peers, t, file, progress, received)
             done.store(true, .Release)
             clean
         }
@@ -213,12 +218,15 @@ priv fn queue_tracker_batch(mut session: QueueTrackerSession, t: Torrent, file: 
                     let sampled: Option<()> = try sample_download(session.path, record, progress, mut current)
                     if sampled.is_some() { cursor = .Some(move current) }
                 }
-                let (pieces, bytes, ready) = progress.with { mut p => (p.verified, p.bytes, selected_ready(p) || p.stopping || schedule_blocked(p.bandwidth.cached_schedule)) }
+                let (pieces, bytes, ready, blocked) = progress.with { mut p =>
+                    (p.verified, p.bytes, selected_ready(p) || p.stopping, schedule_blocked(p.bandwidth.cached_schedule))
+                }
                 if pieces != record.verified {
                     record.verified = pieces
                     record.bytes = bytes
                     publish(session.path, record)?
                 }
+                if blocked { break }
                 if !ready && !session.retry && std.sys.Clock.now() >= session.due { queue_tracker_refresh(mut session, t, progress, filter, schedule)? }
             }
         }
