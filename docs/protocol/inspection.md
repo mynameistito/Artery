@@ -21,3 +21,11 @@ Public jobs store this display inventory in `trackers.json`. Older jobs whose tr
 The native JSON result contains `metadata`, `restricted` and `tiers`. The `available` state includes a possibly empty array of tiers. The `unavailable` state means there is no saved inventory. The `invalid` state means the metainfo’s tracker fields could not be parsed. A corrupted queue inventory fails the read.
 
 The compatibility response contains one row per entry, with a zero-based `tier` and the redacted origin in `url`. The display inventory has no per-origin session state. Its compatibility status is `1` and its peer, seed, leech and download counts are `-1`. Read `bt queue ROOT tracker-status ID` for actual announce counters. Empty, unavailable and invalid inventories return an empty array. The compatibility listener requires its existing explicit opt-in and API authentication.
+
+## Web seed origins
+
+With `--compat` enabled, an authenticated `GET /api/v2/torrents/webseeds?hash=INFO_HASH` returns an array such as `[{"url":"https://mirror.example"}]`. A well-formed hash that does not resolve to a unique public job returns 404. This also hides private jobs and jobs awaiting removal. Missing, repeated or malformed parameters return 400.
+
+Artery inspects the [BEP 19 list](../adr/0133-web-seed-origins.md) in public metainfo at admission and saves distinct HTTP and HTTPS origins in `webseeds.json`. It drops credentials, IP literals, local names, paths, queries and fragments. Hostnames and nondefault ports remain visible. An older job without a saved record uses any origins available from its metainfo. A job with no usable origins returns `[]`. A malformed record fails the read.
+
+Use these values for inspection only. The request does not resolve the host or start a download.

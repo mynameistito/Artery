@@ -41,6 +41,7 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | GET torrents/tags | No parameters. Returns a sorted JSON array of distinct saved tag names on visible torrents |
 | GET torrents/categories | No parameters. Returns an object keyed by the distinct categories assigned to visible torrents. Each entry has its saved `name` and an empty `savePath` |
 | GET torrents/trackers | One hash. Returns [redacted tracker origins](protocol/inspection.md) |
+| GET torrents/webseeds | One public hash. Returns [web seed origins](protocol/inspection.md#web-seed-origins) with paths, queries and fragments removed |
 | GET torrents/downloadLimit, torrents/uploadLimit | Up to 32 distinct public hashes separated by pipes in `hashes`. Returns a hash-to-bytes-per-second map. Unlimited is zero |
 | GET torrents/files | One hash and optional pipe-separated `indexes`. Skips padding files |
 | GET torrents/properties | One hash |
