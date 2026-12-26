@@ -1,0 +1,70 @@
+namespace artery
+
+priv fn relocation_errno(source: std.os.DirFd, destination: std.os.DirFd, leaf: str) -> i32 needs { CompletionPlatform } {
+    try {
+        CompletionPlatform.relocate(source, destination, leaf)?
+        0
+    } catch { std.os.Errno { code } => code }
+}
+
+test "payload relocation is refused by the unavailable layer" {
+    provide { std.sys.Host, std.os.Libc, CompletionPlatform.Unavailable } {
+        let temp = std.r#test.TempDir.with_prefix("relocation-unavailable")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.os.DirFd.open_dir_nofollow(temp.path())?
+        defer std.os.DirFd.close_quiet(move dir)
+        assert relocation_errno(dir, dir, "moved.bin") == std.os.ENOTSUP
+    }
+}
+
+test "native payload relocation validates the leaf and preserves occupied entries" {
+    provide { std.sys.Host, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let temp = std.r#test.TempDir.with_prefix("relocation-native")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let from = temp.join("source")?
+        let to = temp.join("destination")?
+        std.sys.Fs.create_dir_mode(from, 448)?
+        std.sys.Fs.create_dir_mode(to, 448)?
+        let payload = std.path.join(from, "payload")
+        let moved = std.path.join(to, "moved.bin")
+        std.sys.write_text(payload, "verified fixture")?
+        let source = std.os.DirFd.open_dir_nofollow(from)?
+        defer std.os.DirFd.close_quiet(move source)
+        let destination = std.os.DirFd.open_dir_nofollow(to)?
+        defer std.os.DirFd.close_quiet(move destination)
+        let identity = std.sys.Fs.lstat(payload)?.file_id()
+        if !std.os.linux() || !std.os.host_arch_raw().is_some() {
+            assert relocation_errno(source, destination, "moved.bin") == std.os.ENOTSUP
+            assert std.sys.Fs.lstat(payload)?.file_id() == identity
+            assert !std.sys.Fs.exists(moved)?
+            return
+        }
+        let held = source.open_at_bytes("payload", std.sys.open_flags(.Read) | std.os.o_nofollow(), 0)?
+        defer std.os.close_quiet(move held)
+        assert std.sys.Fs.stat_fd(held)?.file_id() == identity
+        for leaf in ["", ".", "..", "../escape", "/absolute", "nested/file", "nested\\file", "nul\0byte", "tail."] {
+            assert relocation_errno(source, destination, leaf) == std.os.EINVAL
+        }
+        assert std.sys.Fs.list(to)?.len() == 0
+        assert !std.sys.Fs.exists(temp.join("escape")?)?
+
+        let occupied = std.path.join(to, "occupied")
+        std.sys.write_text(occupied, "keep me")?
+        assert relocation_errno(source, destination, "occupied") == std.os.EEXIST
+        assert std.sys.Fs.read_text(occupied)? == "keep me"
+
+        let link = std.path.join(to, "link")
+        std.sys.Fs.symlink(moved, link)?
+        defer { let _ = try std.sys.Fs.remove(link) }
+        assert relocation_errno(source, destination, "link") == std.os.EEXIST
+        assert std.sys.Fs.lstat(link)?.kind is .Symlink
+        assert !std.sys.Fs.exists(moved)?
+        assert std.sys.Fs.lstat(payload)?.file_id() == identity
+
+        CompletionPlatform.relocate(source, destination, "moved.bin")?
+        assert !std.sys.Fs.exists(payload)?
+        assert std.sys.Fs.lstat(moved)?.file_id() == identity
+        assert std.sys.Fs.stat_fd(held)?.file_id() == identity
+        assert std.sys.Fs.read_text(moved)? == "verified fixture"
+    }
+}
