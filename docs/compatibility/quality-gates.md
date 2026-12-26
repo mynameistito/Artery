@@ -4,6 +4,8 @@ The Linux verification job uses the SHA-256-verified Blood 0.0.22 release and it
 
 Both x64 verification jobs run the five-job tracker saturation fixture after the tracked queue fixture. Each uses fresh synthetic files, one loopback tracker and independent CLI and daemon processes. The fixture checks that the waiting fifth job acquires a registration after a pause and that all five uploads match their sources.
 
+The reviewed [verification workflow](../../.github/workflows/verify.yml) also runs authenticated management, tracker shutdown, adaptive metadata, uTP reconnection, TCP and uTP upload caching, schedule repair, tracked cancellation, metadata remapping and proof recovery on both x64 platforms. On Linux these ten trials share a fresh loopback-only network and private profile. Both this setup and the isolated HTTPS tracker trial require one link and check all IPv4 and IPv6 routing tables before dropping privileges. A failed query or any route outside the local table on `lo` stops the trial. Each trial has its own output directory. Management retains its 75-second timeout and the remaining trials have 120 seconds each within a 420-second step.
+
 Both x64 jobs also exercise reserve-mode recovery, adaptive TCP upload permits, DHT publication and partial-peer layer resolution. Linux creates isolated networks for the multicast and private HTTPS fixtures. The hosted runner refused the user namespace UID map on its first run. The workflow now uses the [runner's passwordless sudo](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#administrative-privileges) for namespace setup, then runs the Blood programs as the invoking account with no supplementary groups, an empty capability bounding set and `no_new_privs`.
 
 ## Security scan
