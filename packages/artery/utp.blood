@@ -149,6 +149,7 @@ priv struct UtpState {
     buffered: u64 = 0
     end: Option<u16> = .None
     eof: bool = false
+    closing_syn: Option<UtpHeader> = .None
     congestion: u64 = 2400
     flight: u64 = 0
     rtt: i64 = 0
@@ -428,21 +429,29 @@ priv fn utp_connect(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.P
     fail Invalid {}
 }
 
-@derive(Copy)
 priv struct PreviousUtpSession {
     peer: std.sys.SocketAddr
     id: u16
+    early: Option<UtpHeader> = .None
 }
 
 priv fn utp_accept(fd: std.os.Fd, mut poll: std.sys.Poller, seq: u16, filter: IpFilter, until: u64,
     previous: Option<PreviousUtpSession> = .None) -> (std.sys.SocketAddr, UtpState) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let early: Option<(std.sys.SocketAddr, UtpHeader)> = .None
+    if previous is .Some(old) && old.early is .Some(h) { early = .Some((old.peer, h)) }
     let data = std.bytes.Bytes.new()
     while std.sys.Clock.now() < until {
-        data.clear()
-        let .Some(peer) = utp_recv(fd, mut poll, mut data, until)? else { continue }
-        if peer.port() == 0 || !unicast(peer) || !allowed_dial(filter, peer) { continue }
-        let h = utp_decode(data) catch { Invalid {} => continue }
+        let (peer, h) = if early is .Some(buffered) {
+            early = .None
+            buffered
+        } else {
+            data.clear()
+            let .Some(from) = utp_recv(fd, mut poll, mut data, until)? else { continue }
+            let header = utp_decode(data) catch { Invalid {} => continue }
+            (from, header)
+        }
         if h.kind != UTP_SYN { continue }
+        if peer.port() == 0 || !unicast(peer) || !allowed_dial(filter, peer) { continue }
         if previous is .Some(old) && (peer != old.peer || h.id == old.id) { continue }
         let now = std.sys.Clock.now()
         let s = utp_accepted(h, seq, now)
@@ -472,6 +481,9 @@ priv fn utp_pump(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poll
         if h.id == s.send_id && s.syn == .Some(h.seq) {
             s.reply_delay = utp_delay(utp_stamp(now), h.timestamp)
             utp_state_packet(fd, peer, s, now)?
+        } else if s.eof && h.id != s.send_id && s.closing_syn.is_none() && !s.send.is_empty() && s.send[0].kind == UTP_FIN {
+            // The next SYN can overtake the final ACK. Never acknowledge it on this connection.
+            s.closing_syn = .Some(h)
         }
         return
     }

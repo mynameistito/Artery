@@ -22,5 +22,7 @@ verified block reads still apply. Do not extend the wait on unrelated
 traffic, reopen a failed socket or start a third connection. This leaves
 the daemon's separate session policy unchanged.
 
+A SYN from that endpoint can arrive ahead of the last FIN acknowledgement. Keep at most one decoded SYN with a different connection ID while the peer has closed its stream and our FIN is outstanding. Reply only after clean shutdown, after checking eligibility and reapplying the address filter. Discard the saved header on any error.
+
 See the pinned [metadata extension](https://github.com/bittorrent/bittorrent.org/blob/7b7b41f46d57ff1d1cb1e24ed6e9bacfbf958c06/beps/bep_0009.rst)
 and [uTP connection lifecycle](https://github.com/bittorrent/bittorrent.org/blob/7b7b41f46d57ff1d1cb1e24ed6e9bacfbf958c06/beps/bep_0029.rst).
