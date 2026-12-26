@@ -15,7 +15,10 @@ Resolving charges every handshake and unrelated frame against the existing
 existing metadata ceiling, and consistent for the exchange.
 
 The resolver sends one request at a time once both a size and an enabled ID
-are known. Handshakes preserve the outstanding request and its read
-deadline. Data received while disabled or without an outstanding request is
+are known. Sending the first or a subsequent request starts a response
+window within the existing lookup deadline. Handshakes preserve the
+outstanding request and its deadline. Incidental hash rejects use the
+same active deadline for writes on either transport. Data received while
+disabled or without an outstanding request is
 invalid. After a valid block, the next request uses the latest enabled ID.
 Existing block validation and metadata identity verification still apply.
