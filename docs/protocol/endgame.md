@@ -27,15 +27,6 @@ The slow peer serves the first block, then holds eight requests. The backup peer
 
 The runner requires both observers to exit successfully, invokes `bt recheck` and compares all 131,073 synthetic bytes with the downloaded copy. It terminates any remaining children on failure and leaves the trial directory with the files and process logs for inspection. Use a different directory for each run. The individual `interop endgame slow|fast SOURCE.torrent PAYLOAD DIRECTORY` commands remain available.
 
-Run the post-bind failure regression with the same executables.
-
-```powershell
-$env:ARTERY_ENDGAME_BT = $bt
-$env:ARTERY_ENDGAME_INTEROP = $interop
-blood test tests/interop/endgame_run_tests.blood --engine native --timeout 30 --show-output
-Remove-Item Env:ARTERY_ENDGAME_BT, Env:ARTERY_ENDGAME_INTEROP
-```
-
-The test uses the ordinary runner and interrupts its readiness read after both independent observers publish distinct ports and both ports refuse a concurrent bind. It checks that the runner returns the injected error before launching the downloader and that both ports can be rebound immediately, within five seconds of injection. The process test requires both executable paths and reports a skip when neither is set.
+Every `endgame-run` also starts a second pair of observers in the `interrupted` subdirectory. After both observers publish distinct ports and both binds report address in use, the fixture injects a read error. The runner must return that error before launching the downloader. Both ports must be available again within five seconds of injection.
 
 Three successful downloads and the post-bind failure regression passed on Windows x64 build 26300 with Blood 0.0.22 (`#bf91a928`) and the independent `FE0001` fixtures. The verified payload SHA-256 was `dd84db969f4ff2abb79c8c2fbc06e8d8e02c46d6481c958e057f7ad7a24c58a7`.
