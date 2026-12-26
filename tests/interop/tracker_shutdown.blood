@@ -1,6 +1,7 @@
 namespace interop
 
 priv const TRACKER_SHUTDOWN_NS: u64 = 5000000000
+priv const TRACKER_UDP_CANCEL_NS: u64 = 1500000000
 
 priv fn tracker_shutdown_live(root: str, port: u16) needs { std.sys.Host } fails { std.sys.IoError } {
     let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 100000000 }))?
@@ -18,17 +19,22 @@ priv fn tracker_shutdown_stop(root: str) -> u64 needs { std.sys.Host } fails { s
     requested
 }
 
-priv fn tracker_shutdown_finish(mut child: std.sys.IoChild, root: str, port: u16, requested: u64, trial: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
-    let elapsed = std.sys.Clock.now() - requested
-    if elapsed >= TRACKER_SHUTDOWN_NS || !(child.wait_within(TRACKER_SHUTDOWN_NS - elapsed)? is .Some(.Code { code: 0 })) {
-        fail std.sys.io(.TimedOut, "tracker shutdown $trial did not exit successfully within five seconds")
+priv fn tracker_shutdown_remaining(elapsed: u64, budget: u64) -> u64 {
+    if elapsed >= budget { return 0 }
+    budget - elapsed
+}
+
+priv fn tracker_shutdown_finish(mut child: std.sys.IoChild, root: str, port: u16, requested: u64, trial: str, budget: u64 = TRACKER_SHUTDOWN_NS) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let remaining = tracker_shutdown_remaining(std.sys.Clock.now() - requested, budget)
+    if remaining == 0 || !(child.wait_within(remaining)? is .Some(.Code { code: 0 })) {
+        fail std.sys.io(.TimedOut, "tracker shutdown $trial did not exit successfully within ${budget / 1000000} ms")
     }
     let lease = artery.acquire_queue(root)?
     defer artery.release_queue(move lease)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 1 })?
     defer std.sys.Net.close_quiet(move listener)
     let finished = std.sys.Clock.now() - requested
-    if finished >= TRACKER_SHUTDOWN_NS { fail std.sys.io(.TimedOut, "tracker shutdown $trial lease and listener release") }
+    if finished >= budget { fail std.sys.io(.TimedOut, "tracker shutdown $trial lease and listener release") }
     std.sys.Stdio.write_out("tracker-shutdown $trial exit=0 lease=reacquired tcp_listener=rebound elapsed_ms=${finished / 1000000}\n")?
 }
 
@@ -42,13 +48,47 @@ priv fn tracker_shutdown_report(root: str, id: str, started: u64) needs { std.sy
 priv fn tracker_shutdown_registered(root: str, id: str) needs { std.sys.Clock, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
     let start = std.sys.Clock.now()
     while std.sys.Clock.now() - start < TRACKER_SHUTDOWN_NS {
-        if artery.queue_tracker_status(root, id)?.last is .Some(report) && report.started == 1 { return }
+        if artery.queue_tracker_status(root, id)?.last is .Some(report) && report.started == 2 { return }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    fail std.sys.io(.TimedOut, "tracker shutdown started acknowledgement was not recorded")
+    fail std.sys.io(.TimedOut, "tracker shutdown did not record both started acknowledgements")
 }
 
-priv fn tracker_shutdown_http(tracker: std.os.Fd, mut child: std.sys.IoChild, root: str, id: str, hash: [u8], port: u16, stopped: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv fn tracker_shutdown_stopped(tracker: std.os.Fd, requested: u64, hash: [u8], start: FixtureAnnounce) -> std.os.Fd needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, tracker.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let remaining = tracker_shutdown_remaining(std.sys.Clock.now() - requested, TRACKER_SHUTDOWN_NS)
+    if remaining == 0 || std.sys.Poll.wait(mut poller, mut events, .Some(remaining))? == 0 {
+        fail std.sys.io(.TimedOut, "tracker shutdown did not send stopped to both trackers")
+    }
+    let pending = std.sys.Net.accept(tracker)?
+    errdefer std.sys.Net.close_quiet(move pending)
+    let stop = read_http_announce(pending, hash)?
+    if stop.event != 3 || stop.port != start.port || stop.key != start.key || !stop.peer.view_of().eq(start.peer)
+        || stop.left != start.left || stop.downloaded != 0 || stop.uploaded != 0 || stop.want != 0 { fail artery.Invalid {} }
+    move pending
+}
+
+priv fn tracker_shutdown_fallback(tracker: std.os.Fd, fallback: std.os.Fd, hash: [u8], start: FixtureAnnounce) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    // A failed regular announce leaves the primary registered and advances to the next tier.
+    ready_socket(tracker)?
+    let refresh = std.sys.Net.accept(tracker)?
+    defer std.sys.Net.close_quiet(move refresh)
+    let regular = read_http_announce(refresh, hash)?
+    if regular.event != 0 || regular.port != start.port || regular.key != start.key
+        || !regular.peer.view_of().eq(start.peer) || regular.left != start.left
+        || regular.downloaded != 0 || regular.uploaded != 0 || regular.want != start.want { fail artery.Invalid {} }
+    std.sys.Net.send(refresh, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
+    ready_socket(fallback)?
+    let second = std.sys.Net.accept(fallback)?
+    defer std.sys.Net.close_quiet(move second)
+    check_announce(read_http_announce(second, hash)?, announce_identity(start), 0, false, true)?
+    seed_http_reply(second, 60, 0)?
+}
+
+priv fn tracker_shutdown_http(tracker: std.os.Fd, fallback: std.os.Fd, mut child: std.sys.IoChild, root: str, id: str, hash: [u8], port: u16, stopped: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     ready_socket(tracker)?
     let first = std.sys.Net.accept(tracker)?
     defer std.sys.Net.close_quiet(move first)
@@ -63,25 +103,18 @@ priv fn tracker_shutdown_http(tracker: std.os.Fd, mut child: std.sys.IoChild, ro
         tracker_shutdown_finish(mut child, root, port, requested, "http-started")?
         tracker_shutdown_report(root, id, 0)?
     } else {
-        seed_http_reply(first, 60, 0)?
+        seed_http_reply(first, 1, 0)?
+        tracker_shutdown_fallback(tracker, fallback, hash, start)?
         tracker_shutdown_registered(root, id)?
-        let poller = std.sys.Poll.open()?
-        defer { let _ = try std.sys.Poll.close(mut poller) }
-        std.sys.Poll.register_fd(mut poller, tracker.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-        let events: Vec<std.sys.PollEvent> = []
         let requested = tracker_shutdown_stop(root)?
-        let elapsed = std.sys.Clock.now() - requested
-        if elapsed >= TRACKER_SHUTDOWN_NS || std.sys.Poll.wait(mut poller, mut events, .Some(TRACKER_SHUTDOWN_NS - elapsed))? == 0 {
-            fail std.sys.io(.TimedOut, "tracker shutdown did not send stopped")
-        }
-        let pending = std.sys.Net.accept(tracker)?
+        let pending = tracker_shutdown_stopped(tracker, requested, hash, start)?
         defer std.sys.Net.close_quiet(move pending)
-        let stop = read_http_announce(pending, hash)?
-        if stop.event != 3 || stop.port != start.port || stop.key != start.key || !stop.peer.view_of().eq(start.peer)
-            || stop.left != start.left || stop.downloaded != 0 || stop.uploaded != 0 || stop.want != 0 { fail artery.Invalid {} }
-        std.sys.Stdio.write_out("tracker-shutdown http-stopped observed stopped with started identity, withholding reply\n")?
+        let second = tracker_shutdown_stopped(fallback, requested, hash, start)?
+        defer std.sys.Net.close_quiet(move second)
+        std.sys.Stdio.write_out("tracker-shutdown http-stopped observed two stopped announces with started identity, withholding both replies\n")?
         tracker_shutdown_finish(mut child, root, port, requested, "http-stopped")?
-        tracker_shutdown_report(root, id, 1)?
+        tracker_shutdown_report(root, id, 2)?
+        require_quiet(fallback)?
     }
     require_quiet(tracker)?
 }
@@ -106,7 +139,7 @@ priv fn tracker_shutdown_udp(tracker: std.os.Fd, mut child: std.sys.IoChild, roo
         || std.bytes.load_u32_be(request, 80) != 2 || std.bytes.load_u16_be(request, 96) != port { fail artery.Invalid {} }
     let requested = tracker_shutdown_stop(root)?
     std.sys.Stdio.write_out("tracker-shutdown udp-started observed connect and started announce, withholding announce reply\n")?
-    tracker_shutdown_finish(mut child, root, port, requested, "udp-started")?
+    tracker_shutdown_finish(mut child, root, port, requested, "udp-started", TRACKER_UDP_CANCEL_NS)?
     tracker_shutdown_report(root, id, 0)?
     require_quiet(tracker)?
 }
@@ -118,19 +151,25 @@ priv fn tracker_shutdown_trial(bt: str, daemon: str, dir: str, trial: str) needs
     let tracker = if udp { std.sys.bind_udp(std.sys.SocketAddr.localhost(0))? }
         else { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })? }
     defer std.sys.Net.close_quiet(move tracker)
+    let fallback = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+    defer std.sys.Net.close_quiet(move fallback)
     let scheme = if udp { "udp" } else { "http" }
     let url = "$scheme://127.0.0.1:${std.sys.Net.local_port(tracker)?}/announce"
+    let stopped = trial == "http-stopped"
+    let secondary = if stopped { "http://127.0.0.1:${std.sys.Net.local_port(fallback)?}/announce" } else { url.clone() }
     let root = std.path.join(dir, "queue")
     let meta = std.path.join(dir, "sample.torrent")
-    let torrent = tracker_fixture_metadata(meta, url, url, false)?
+    let torrent = tracker_fixture_metadata(meta, url, secondary, false)?
     let id = artery.identifier(torrent)
     artery.queue_init(root)?
-    let _ = storage_command(bt, ["queue", root.clone(), "add-tracked", meta, url])?
+    let args: Vec<str> = ["queue", root.clone(), "add-tracked", meta, url]
+    if stopped { args.push(secondary.clone()) }
+    let _ = storage_command(bt, move args)?
     let port = storage_port()?
     let child = storage_child(daemon, ["queue", root.clone(), "1", "$port"], std.path.join(dir, "daemon.log"))?
     defer std.sys.IoChild.abort(move child)
     if udp { tracker_shutdown_udp(tracker, mut child, root, id, torrent.hash, port)? }
-    else { tracker_shutdown_http(tracker, mut child, root, id, torrent.hash, port, trial == "http-stopped")? }
+    else { tracker_shutdown_http(tracker, fallback, mut child, root, id, torrent.hash, port, stopped)? }
 }
 
 priv fn tracker_shutdown(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
