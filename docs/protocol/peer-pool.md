@@ -15,4 +15,19 @@ blood build daemon.main -o arteryd
 blood build interop.main -o interop
 ./interop peer-pool ./bt /path/to/new-directory
 ./interop peer-pool ./bt ./arteryd /path/to/new-queue-fixture-directory
+./interop peer-pool --full-pool ./bt /path/to/new-full-directory
+./interop peer-pool --full-pool ./bt ./arteryd /path/to/new-full-queue-directory
 ```
+
+The default runs ten candidate listeners alongside the bootstrap publisher.
+`--full-pool` uses exactly 32 ephemeral IPv4 loopback sockets, including the
+two explicit bootstrap endpoints and 30 referrals. It holds the early peers
+at an eight-lane handshake checkpoint and requires every referral to be
+consumed. Only endpoint 32 serves the last piece. Both entry points compare all
+262,145 final bytes with the source within the fixture's 45-second deadline.
+See [ADR 0118](../adr/0118-full-pex-pool.md).
+
+On Windows NT 10.0.26300 with Blood 0.0.22 and synthetic peer ID
+`-ARPOOL-000000000001`, both direct and queued full-pool trials consumed all
+30 referrals. The source and both output images had SHA-256
+`c40afd116064f92a7957080dc5fce872650938f321f15a74bba08b0104f0db95`.
