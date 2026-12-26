@@ -18,16 +18,26 @@ priv fn fixture_metainfo(name: str, restricted: bool) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move metadata)
 }
 
-priv fn fixture_resume(hash: [u8; 20], ranks: str) -> Vec<u8> {
+priv fn fixture_schema_v8() -> str {
+    FIXTURE_SCHEMA.replace("`comment` TEXT,", "")
+        .replace("`share_limits_mode` TEXT NOT NULL DEFAULT `Default`,", "")
+        .replace("'version', 10", "'version', 8")
+}
+
+priv fn fixture_resume(hash: [u8; 20], ranks: str, rates: Option<artery.JobRates> = .None) -> Vec<u8> {
     let resume = std.bytes.Bytes.new()
-    resume.push_str("d11:file-format22:libtorrent resume file12:file-versioni2e13:file_priorityl${ranks}e9:info-hash20:")
+    resume.push_str("d")
+    if rates is .Some(pair) { resume.push_str("19:download_rate_limiti${pair.download}e") }
+    resume.push_str("11:file-format22:libtorrent resume file12:file-versioni2e13:file_priorityl${ranks}e9:info-hash20:")
     resume.push_bytes(hash)
     resume.push_str("10:info-hash232:")
     resume.push_bytes(std.bytes.Bytes.zeroed(32))
     resume.push_str("5:peers6:foobar6:pieces2:")
     resume.push_byte(1)
     resume.push_byte(1)
-    resume.push_str("13:renamed_filesd1:08:../othere9:save_path9:../unsafe19:sequential_downloadi1ee")
+    resume.push_str("13:renamed_filesd1:08:../othere9:save_path9:../unsafe19:sequential_downloadi1e")
+    if rates is .Some(pair) { resume.push_str("17:upload_rate_limiti${pair.upload}e") }
+    resume.push_str("e")
     std.bytes.Bytes.into_vec(move resume)
 }
 
@@ -170,10 +180,7 @@ test "SQLite migration reads qBittorrent 5.1.4 schema v8 and requires its exact 
         {
             let db = bsqlite.Database.open_rw(file)?
             defer bsqlite.Database.close(move db)
-            let schema = FIXTURE_SCHEMA.replace("`comment` TEXT,", "")
-                .replace("`share_limits_mode` TEXT NOT NULL DEFAULT `Default`,", "")
-                .replace("'version', 10", "'version', 8")
-            let _ = db.exec(schema)?
+            let _ = db.exec(fixture_schema_v8())?
             fixture_insert(mut db, id, "Local/Fixture", "one,two", move metadata, fixture_resume(torrent.hash, "i7ei0e"))?
         }
         let key = std.crypto.SipKey.from_bytes([0; 16])
@@ -196,6 +203,56 @@ test "SQLite migration reads qBittorrent 5.1.4 schema v8 and requires its exact 
         let invalid: Option<artery.ImportReport> = try import_sqlite(other, file, "51987", key)
         assert invalid.is_none()
         assert artery.queue_list(other)?.is_empty()
+    }
+}
+
+test "SQLite migration preserves static job caps in v8 and v10 backups" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("sqlite-job-caps")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.SipKey.from_bytes([0; 16])
+        let pairs = [
+            artery.JobRates { download: 65536, upload: 131072 },
+            artery.JobRates { download: 0, upload: 32768 },
+            artery.JobRates { download: 32767, upload: 131072 },
+            artery.JobRates { download: 65536, upload: 32767 }
+        ]
+        for version in [8u64, 10u64] {
+            let file = temp.join("torrents-$version.db")?
+            let queue = temp.join("queue-$version")?
+            artery.queue_init(queue)?
+            let ids: Vec<str> = []
+            {
+                let db = bsqlite.Database.open_rw(file)?
+                defer bsqlite.Database.close(move db)
+                let schema = if version == 8 { fixture_schema_v8() } else { FIXTURE_SCHEMA.clone() }
+                let _ = db.exec(schema)?
+                for i in 0..pairs.len() {
+                    let metadata = fixture_metainfo("rate-$i", false)
+                    let torrent = artery.parse(metadata)?
+                    let id = artery.identifier(torrent)
+                    fixture_insert(mut db, id, "", "", move metadata, fixture_resume(torrent.hash, "", .Some(pairs[i])))?
+                    ids.push(move id)
+                }
+            }
+            let report = import_sqlite(queue, file, "51987", key)?
+            assert report.added == 2 && report.existing == 0 && report.rejected == 2
+            for i in 0..2u64 {
+                assert artery.status(queue, ids[i])?.phase == "paused"
+                let rates = artery.job_rates(queue, ids[i])?
+                assert rates.download == pairs[i].download && rates.upload == pairs[i].upload
+            }
+            artery.set_job_rates(queue, ids[0], artery.JobRates { download: 262144, upload: 32768 })?
+            let again = import_sqlite(queue, file, "51988", key)?
+            assert again.added == 0 && again.existing == 2 && again.rejected == 2
+            let revised = artery.job_rates(queue, ids[0])?
+            assert revised.download == 262144 && revised.upload == 32768
+            assert artery.status(queue, ids[0])?.phase == "paused"
+            assert artery.queue_list(queue)?.len() == 2
+            for i in 2..pairs.len() {
+                assert !std.sys.Fs.exists(std.path.join(queue, ids[i]))?
+            }
+        }
     }
 }
 
