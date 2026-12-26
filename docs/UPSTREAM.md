@@ -18,6 +18,8 @@ Shallow clones were inspected outside the application repository. Reproduce each
 
 Ubuntu 26.04 WSL2 tests used Clang 21.1.8 and Transmission CLI 4.1.1 (56442e2929) from Ubuntu packages, extracted in a user cache. The Linux UI experiment used [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1), Linux x86_64 release ZIP SHA-256 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a. Neither Transmission nor wgpu-native is bundled in this repository.
 
+The [Debian 13 interoperability environment](compatibility/ssh-gift.md) records the three Ubuntu package versions and SHA-256 values used for qBittorrent-nox 5.1.4, libtorrent 2.0.12 and Transmission CLI 4.1.1 on the disposable x64 guests. These independent test programs run in fresh namespaces and stay outside the packages.
+
 ## Provenance
 
 The [IPv6 multicast adapter](adr/0029-ipv6-local-discovery.md) [shared by the CLI and daemon](adr/0039-local-queue.md) uses operating system socket APIs through native Blood declarations. It links the system Winsock library on Windows. No additional code is bundled.

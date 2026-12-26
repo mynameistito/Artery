@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The private daemon kept its live tracker registration while downloading from one qBittorrent process and seeding a complete copy to another. The fixture verifies the receiver, shutdown announce and durable upload count.
+- Two uTP receivers can now share a queue listener with TCP peers. Oversized outstanding datagrams retain their stream position after an IPv4 path reduction. Recovery can require working IP fragmentation.
+- Added `bt dht-node-dual` for separate IPv4 and IPv6 loopback routing tables and persistent snapshots in a single private directory.
+- The desktop can edit the running queue's saved upload limit. Authenticated WebUI file queries support index filters and report verified progress. Replacing a completed payload invalidates stale completion data.
+- Added RSS and Atom pause, resume and read-only preview commands, and opt-in search across up to four Torznab providers.
+- Hosted Windows and Linux packaging now compares two clean builds per x64 target.
+
 - Queue downloads now preserve the first storage error across TCP workers and sync reverified data before reporting completion to a tracker.
 
 - A failed restore of an IPv4 socket option now stops uTP traffic on that socket, including the shared listener.

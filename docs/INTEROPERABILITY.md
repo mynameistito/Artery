@@ -6,6 +6,8 @@ On Windows, three synthetic jobs of 800,007 to 800,009 bytes shared two download
 
 The Linux workflow starts a two-slot queue before its peer comes online, waits for retrying, brings up the seed and retrieves a 700,013-byte hybrid image from the queue's loopback listener. It compares bytes, checks the persisted upload count and requires exit 3 with no output data on a second download at ratio 1.0. The commands passed locally under WSL2. Windows also passed a separate live upload, pause and forced restart exercise. These runs used independent Artery processes. Cross-client PEX and local discovery remain unverified.
 
+At `36ddee0` on Windows 11 x64 and Debian 13 x64, `queue-sharing` served two simultaneous uTP copies alongside a TCP copy from a single capped daemon. A later IPv6 uTP magnet transfer used the same payload. Each of the four 710,019-byte copies matched the source and SHA-256 `f9b42810a927101d3c8d9067da54a1a37bd3d67473eab995c92667e500db2816`. The process test checked ratio enforcement across restart and shutdown with an unfinished handshake. The separate TCP-only sample at `311dc6a` required three peers each reporting positive bytes and rate in the same sample.
+
 ## External clients
 
 For persistent daemon uploads run the [isolated queue seeding harness](../benchmarks/README.md#independent-queue-seeding). On Ubuntu 26.04 x64 under WSL2, qBittorrent-nox 5.1.4 received v1, hybrid and v2 over uTP and Transmission CLI 4.1.1 received v1. The four copies each matched 1,680,021 source bytes with SHA-256 `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`. qBittorrent's v2 transfer accounted for 1,687,552 wire payload bytes including final padding.
@@ -19,6 +21,8 @@ Tested on Windows 11 Pro x64. The deterministic 700,013-byte fixture was filled 
 5. Run the README daemon with the same input and two successive get processes using distinct filenames. Both matched by byte comparison. The stop command drained the service with exit code 0.
 
 ## Private transfers with independent clients
+
+The [live handoff](compatibility/private-handoff.md) passed on the [isolated Debian guest](compatibility/ssh-gift.md) at `3bd5895`. The original qBittorrent-nox 5.1.4 seed stopped before a fresh receiver joined. Artery kept its tracker identity while completing the download and serving the second copy. Both files matched the 1,680,021-byte source and passed independent rechecks. The final tracker and daemon upload counts were both 1,680,021 bytes. All twelve additional private cases passed with qBittorrent and Transmission CLI 4.1.1.
 
 On Ubuntu 26.04.1 x86-64 under WSL2, the [private tracker harness](../benchmarks/README.md#private-tracker-transfers) transferred 1,680,021 bytes per case with qBittorrent-nox 5.1.4 (libtorrent 2.0.12) for v1, hybrid and v2, and Transmission CLI 4.1.1 (56442e2929) for v1. Each client seeded a private job through normal daemon intake, then downloaded from the dedicated daemon after a cold restart and from the standalone `bt tracked-seed-private` command in a separate trial. The tests used the approved UDP tracker in a loopback-only namespace with disposable profiles.
 
