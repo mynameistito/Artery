@@ -22,4 +22,6 @@ The [mixed TCP benchmark](docs/performance/mixed-transfers.md) compared Artery a
 
 The [native transfer list benchmark](docs/performance/transfer-frames.md) measures offscreen drawing and pixel readback for one through 10,000 rows. It includes per-frame verification and timings for three Windows runs. Queue loading, sorting and display presentation are outside the measurement.
 
+The [two-hop DHT benchmark](docs/performance/dht-lookup.md) records three 50-sample runs on one shared Linux guest. Every lookup used fresh client state and an isolated IPv4 responder. It includes the raw timings and the variation between runs.
+
 For comparative runs use identical hardware, data, peer counts and cache state. Record startup, CPU, idle memory, network and disk throughput, hash rate, lookup latency, restoration and frame time for 1, 10, 100, 1,000 and 10,000 torrents. Include multi-gigabyte data. The Linux listing benchmark reached 10,000 jobs on tmpfs. Active transfer scaling, sustained disk and network throughput, and the desktop frame-time matrix remain unmeasured.
