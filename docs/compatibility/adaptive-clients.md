@@ -52,6 +52,20 @@ runs with clean shutdown and 1,680,021 bytes each. The shutdown deadline
 remained five seconds. The earlier failure lacked an exit code or a timeout
 diagnostic, so its cause remains unresolved.
 
+## Fast negotiation by receiver
+
+At `6ab0aef`, [a disposable Debian 13 x86-64 guest](ssh-gift.md) ran
+`adaptive-interop` with Blood 0.0.22. qBittorrent-nox 5.1.4 with libtorrent
+2.0.12.0 and Transmission CLI 4.1.1 (`56442e2929`) each produced a
+`fast` negotiation row for the `create` case. The probe requires a payload
+write from the actual receiver connection. A synthetic handshake alone
+cannot satisfy it.
+
+Each run settled 1,680,021 uploaded bytes. Both files matched the source
+byte for byte, passed `bt recheck` and had SHA-256
+`531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`.
+These single-receiver trials did not force a cancellation during a choke.
+
 ## WSL2 results
 
 Ubuntu 26.04.1 LTS x86_64 under WSL2 kernel `6.18.58.1-microsoft-standard-WSL2` ran the fixture with Blood 0.0.22 (compiler `#22a8a91f`, store `#97d9c993`). qBittorrent-nox 5.1.4 with libtorrent 2.0.12.0 and Transmission CLI 4.1.1 (`56442e2929`) each received all 1,680,021 bytes over TCP. Both files compared byte for byte, passed `bt recheck` and had SHA-256 `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`. Both daemon runs exited cleanly and settled at exactly 1,680,021 uploaded bytes with no active upload entries.

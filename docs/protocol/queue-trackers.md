@@ -13,7 +13,7 @@ Exact URLs live in the account-private queue's `job.json` command records. The `
 
 ## Session limits
 
-The first successful request to an endpoint carries `started`. While the download is active, regular announces honor the larger of the returned interval and minimum interval. Unusable peers occupy no peer sockets, while a waiting download still occupies its queue slot. The daemon does not schedule regular announces beyond 24 hours and reports `tracker-interval` if discovery cannot continue. HTTP accepts replies up to 64 KiB and gives a discovery request five seconds. UDP accepts replies up to 4 KiB and gives each connect or announce exchange three seconds. Failure across all trackers before an acknowledgement uses the queue's normal retry schedule.
+The first successful request to an endpoint carries `started`. While the download is active, regular announces honor the larger of the returned interval and minimum interval. Unusable peers occupy no peer sockets, while a waiting download still occupies its queue slot. The daemon does not schedule regular announces beyond 24 hours and reports `tracker-interval` if discovery cannot continue. HTTP accepts replies up to 64 KiB and gives a discovery request five seconds. UDP accepts replies up to 4 KiB. Each UDP exchange has at most three seconds within a single five-second discovery budget. Failure across all trackers before an acknowledgement uses the queue's normal retry schedule.
 
 Public queue downloads request 32 peers and admit up to 32 unique endpoints per sweep after transport address checks, loopback self exclusion and the queue IP filter. A batch opens at most eight TCP peer connections. Once a batch drains, the next batch can use the remaining candidates immediately and keep pieces verified by partial peers. When a refresh fills the current sweep, the daemon can retain up to 32 additional newcomers for immediate use after that sweep drains. This caps retention at 64 endpoints. Repeated, empty and failed replies preserve pending candidates and their order. Once both sweeps drain, a scheduled announce can start another sweep.
 
@@ -26,6 +26,24 @@ Run `arteryd queue ROOT SLOTS SEED_BIND [RATIO_MILLI [UPLOAD_BYTES_PER_SECOND]] 
 After a full recheck the daemon hands off the peer ID, tracker key, active tiers, interval and transfer totals. A new peer can request the same identity at the advertised port. The daemon ignores returned peers while seeding. `tracker-status` shows `seeding` during registration and `closed` after shutdown. A restarted daemon rechecks each eligible payload before using a fresh peer ID and counters. An already complete image sends `started` with zero bytes left and no duplicate `completed`.
 
 Four registrations may remain active independently of download and upload slots. When all four are busy a finishing download closes its session. Up to 10,000 waiting IDs can register later as slots open. Active seeds have no time limit, so a waiting job might never reach the front. Pause a registered job to free a slot. Revision, approval and payload changes, exhausted ratios, unusable intervals above 24 hours or three consecutive failed refresh rounds end registration. Restarting or resuming can start a new session. Each acknowledged endpoint receives a best-effort `stopped` request.
+
+## Shutdown deadlines
+
+The daemon watches for a stop marker, a changed job revision or scheduler shutdown while waiting on a tracker. It joins the request before closing the session. A valid reply that raced with cancellation still counts toward registration. A superseded request cannot supply a peer for a new dial or authorize a private upload.
+
+Each `completed` round gets two seconds. A `stopped` round shares a separate two seconds among acknowledged registrations, dividing the time left between the remaining endpoints. During daemon shutdown all lanes and pending handoffs use the same stop deadline. A pause affects only that job. An unacknowledged or expired terminal request increases the failure count. The [deadline policy](../adr/0134-bound-queue-tracker-shutdown.md) covers socket waits. System name resolution, HTTPS trust-store loading and disk stalls can still delay exit.
+
+Run `interop tracker-shutdown BT ARTERYD NEW_DIRECTORY` with absolute executable paths. The command holds back a first HTTP reply, delays UDP connect then holds back the announce reply, and leaves two HTTP stop requests unanswered. The third case fails a regular announce to register the fallback tracker. It checks the peer identity at both stops. Every case requires a clean daemon exit, a reusable queue lease and a reusable TCP listener.
+
+At `f8bdd1d` the first Windows trial missed the five-second exit limit. The revised trials below used Blood 0.0.22. Windows used the daemon at `c34b0c4` and the driver at `6ab0aef`. A shared Debian 13 x86-64 guest ran both at `6ab0aef` in a [loopback-only namespace](../compatibility/ssh-gift.md). Times measure the interval after requesting shutdown.
+
+| Silent tracker | Windows x64 (ms) | Linux x64 (ms) | Limit (ms) |
+| --- | ---: | ---: | ---: |
+| HTTP started | 509 | 1,005 | 5,000 |
+| UDP started | 539 | 1,003 | 1,500 |
+| Two HTTP stopped | 2,331 | 2,418 | 5,000 |
+
+Both platforms also passed `tracked-queue` and `private-queue`, including private registration, pause, restart, revocation, ratio limits and byte comparisons.
 
 ## Loopback verification
 
