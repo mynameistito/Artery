@@ -37,6 +37,8 @@ Click a column heading to sort and click again to reverse the order. The name co
 
 Opening transfer details moves focus to **Back to transfers**. Tab to **Files** and press Down to reach the first editable priority. Escape or **Back to transfers** returns focus to the transfer row, or to transfer search if the row is gone. File priority buttons expose their current priority and file path to accessibility tools.
 
+If a refresh removes the open transfer, keyboard focus moves from its details to transfer search. Page Up and Page Down reach the nearest remaining editable file at either end when a page jump lands in padding.
+
 Choose **Actions** beside a transfer name, or press Shift+F10 with that row focused. The panel names the transfer and offers **Details**, **Pause** or **Resume** as applicable, **Recheck**, and **Remove**. These actions apply to that transfer alone, including while several transfers are selected. The panel follows the same transfer through sorting and refresh. **Close** or Escape returns focus to its Actions button if the row still matches the filter. Save or cancel any open label edits before opening Actions. On Windows, use the button or shortcut to open the panel.
 
 Open **Files** and select **Peers and pieces** for current download inventories and availability across up to 16 ranges. While seeding, this tab shows the incoming TCP and uTP connections, their IP addresses where available, protocol versions, connection ages, sent bytes and rates. **Seeding** in Transfers selects completed jobs with recent incoming connections. They remain visible under **Complete**. The graph uses the sharing daemon’s session counter when available so that closing a socket cannot add the same data twice. The tab keeps pending priority edits. Configured endpoints are shown separately. Changing views or closing the desktop leaves the daemon running.
@@ -101,7 +103,7 @@ Run `frames --accessibility` to render a synthetic transfer at four effective sc
 
 The same run checks the Pieces tab with 400,000 in-memory pieces. It checks semantic text for verification and availability, the jump to the final page, keyboard focus, compact layout, and the rendered change when observations become unknown.
 
-The Files fixture checks focus on entry, Tab to **Files**, Down into the priority list and past padding, and End to the last editable file. It checks the file path, priority and unsaved state in the semantic tree after a keyboard edit. Escape returns focus to the transfer row without saving.
+The Files fixture checks focus on entry, Tab to **Files**, Down into the priority list and past padding, and page jumps through padding at both ends. It checks the file path, priority and unsaved state in the semantic tree after a keyboard edit. Escape returns focus to the transfer row without saving. When a refresh removes the open transfer, the checker verifies that focus moves to transfer search.
 
 All four headless configurations passed on Windows x64 with Blood 0.0.22 (`#bf91a928`, store `#97d9c993`).
 
