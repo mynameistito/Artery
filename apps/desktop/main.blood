@@ -15,6 +15,7 @@ priv enum Msg {
     ApprovalPath(str), ApproveTrackers, SubmitWorkflow, CancelWorkflow, LeaveWorkflow,
     SelectMode, SelectAll, ClearSelection, Move(MoveRow, f32, str), MoveFile(MoveRow, f32, u64),
     MovePiecePage(MoveRow), ExpirePieces(str, u64),
+    WorkReady(Completion, u64),
     ScrollRows(ScrollList, f32, f32), ScrollTo(ScrollList, f32, f32),
     RefreshHistory, SelectEvent(u64), MoveEvent(MoveRow, f32, u64),
     EditLabels, Category(str), Tags(str), SaveLabels, CancelLabels, Remove, ConfirmRemove, CancelRemove, FocusSearch
@@ -164,6 +165,10 @@ priv fn watches_queue(s: State) -> bool {
 }
 
 priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) {
+    complete_at(mut s, move result, 0, mut cmds)
+}
+
+priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: ui.Cmds<Msg>) {
     if result.kind != .Preferences {
         if result.epoch != s.epoch { return }
         s.active_work = .None
@@ -182,12 +187,11 @@ priv fn complete(mut s: State, move result: Completion, mut cmds: ui.Cmds<Msg>) 
                 }
                 s.native_notice_armed = true
             }
-            let at = snapshot.at / 1000000
             apply_snapshot(mut s.queue, move snapshot)
             if s.queue.details.piece_sample.sampled_ms is .Some(sampled) {
-                let remaining = 3500u64.saturating_sub(at.saturating_sub(sampled))
+                let remaining = piece_time_left(sampled, now)
                 if remaining == 0 { s.queue.details.piece_sample = PieceSample {} }
-                else { cmds.after(std.time.millis(remaining.to_i64()), .ExpirePieces(s.queue.details.id.clone(), sampled)) }
+                else { cmds.after(std.time.nanos(remaining), .ExpirePieces(s.queue.details.id.clone(), sampled)) }
             }
             s.queue.watching = true
             if !note.is_empty() { s.queue.note = move note }
@@ -385,11 +389,15 @@ priv fn keyboard_move(mut q: QueueView, direction: MoveRow, height: f32, row: f3
 }
 
 priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    if queue_limit_save_pending(s) && !(msg is .Pump) {
+    if queue_limit_save_pending(s) && !(msg is .Pump || msg is .WorkReady(_, _)) {
         s.announcement = LIMIT_SAVE_PENDING
         return
     }
     match move msg {
+        .WorkReady(result, now) => {
+            s.running = false
+            complete_at(mut s, move result, now, mut cmds)
+        }
         .Start => {
             if s.screen == .Inspector { request_inspection(mut s) }
             else { queue_request(mut s, .Open) }
@@ -609,6 +617,8 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 let first = page * PIECE_PAGE
                 let end = std.num.min(first + PIECE_PAGE, count)
                 s.announcement = "Pieces ${first + 1} through $end of $count"
+                if page == 0 { cmds.focus(piece_page_key("next")) }
+                else if page + 1 == piece_page_count(count) { cmds.focus(piece_page_key("previous")) }
             }
         }
         .ExpirePieces(id, sampled) => {
@@ -723,7 +733,7 @@ priv fn transfer_search_key() -> ui.Id {
     ui.key("app").child("queue").child("filters").child("search")
 }
 
-priv fn drive(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Completion>, epoch: std.sync.Atomic<u64>, progress: std.sync.Atomic<u64>) -> ui.Cmds<Msg> {
+priv fn drive(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, inbox: std.sync.Channel<Request>, epoch: std.sync.Atomic<u64>, progress: std.sync.Atomic<u64>) -> ui.Cmds<Msg> {
     update(mut s, move msg, mut cmds)
     if s.cancel_workflow {
         s.cancel_workflow = false
@@ -736,10 +746,6 @@ priv fn drive(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, inbox: std.s
     }
     if s.active_work is .Some(kind) && workflow_kind(kind) && s.pending.is_none() { s.workflow_phase = progress.load(.Acquire) }
     epoch.store(s.epoch, .Release)
-    if outbox.try_recv() is .Ok(result) {
-        s.running = false
-        complete(mut s, move result, mut cmds)
-    }
     if !s.running {
         if std.mem.take(mut s.pending) is .Some(request) {
             epoch.store(s.epoch, .Release)
@@ -757,7 +763,7 @@ priv fn drive(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, inbox: std.s
 priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Request>, outbox: std.sync.Channel<Completion>, epoch: std.sync.Atomic<u64>, progress: std.sync.Atomic<u64>) -> bool needs { ui.WindowHost, TorrentPicker, DesktopTray, WindowsAppearance, std.Unsafe, std.sys.Clock } {
     let scene = ui.Scene.new<Msg>(1120.0, 780.0)
     ui.dispatch_with(mut scene, mut s, .Start, draw) { mut s, move msg, move cmds =>
-        drive(mut s, move msg, move cmds, inbox, outbox, epoch, progress)
+        drive(mut s, move msg, move cmds, inbox, epoch, progress)
     }
     let empty = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
     let events = std.buf.filled<ui.engine.HostEvent>(32, empty)
@@ -765,6 +771,11 @@ priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Req
     let tray = TraySession {}
     defer tray_close(mut tray)
     loop {
+        if outbox.try_recv() is .Ok(result) {
+            ui.dispatch_with(mut scene, mut s, .WorkReady(move result, std.sys.Clock.now()), draw) { mut s, move msg, move cmds =>
+                drive(mut s, move msg, move cmds, inbox, epoch, progress)
+            }
+        }
         let frame = scene.step_host_with(s, mut sh, draw)
         let active = scene.wants_frame()
         if !(frame is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
@@ -774,14 +785,14 @@ priv fn window_loop(mut sh: ui.Window, mut s: State, inbox: std.sync.Channel<Req
         let light = desktop_light(s)
         let followed_system = s.prefs.follow_system
         let open = sh.poll_inputs_with(16, mut buffer, mut scene, mut s, ui.OutlineText {}, draw) { mut s, move msg, move cmds =>
-            drive(mut s, move msg, move cmds, inbox, outbox, epoch, progress)
+            drive(mut s, move msg, move cmds, inbox, epoch, progress)
         }
         if !open { return true }
         if tray_step(mut tray, mut s, std.sys.Clock.now()) { scene.invalidate() }
         if resolve_picker(mut s) is .Some(result) {
             if result is .DirectoryLost { return false }
             ui.dispatch_with(mut scene, mut s, .TorrentPicked(move result), draw) { mut s, move msg, move cmds =>
-                drive(mut s, move msg, move cmds, inbox, outbox, epoch, progress)
+                drive(mut s, move msg, move cmds, inbox, epoch, progress)
             }
         }
         if s.native_options && s.prefs.follow_system {
