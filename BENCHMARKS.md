@@ -2,6 +2,8 @@
 
 The [storage benchmark](docs/performance/storage-method.md#memory-backed-linux-run) measured 15 verified 32 MiB samples on a shared Linux guest at `f26c0fb`. Median v1 verification took 29.79 ms. Writes with 128 sync calls took 8.42 ms and immediate reads took 5.31 ms at the median. The filesystem was memory-backed. Physical disk timings remain open.
 
+The [active queue trials](docs/performance/active-queue.md) verified all 333 downloads across three shared Linux guests at `a2375c7`. With four slots and a 512 KiB/s receiver cap, 100 jobs of 256 KiB each finished in a median 50.774 seconds. Both release binaries matched across the three builds.
+
 The [queue scheduler comparison](docs/performance/dispatch.md) covers 30 isolated samples from one through 10,000 paused jobs. At 10,000 jobs median process CPU time in three idle seconds fell from 7.05 to 0.02 seconds. The short sample excludes the recovery scan.
 
 Windows CLI profiling with `blood profile bt.main --runs 3 --warmup 1 -- inspect sample.torrent` at b4a17f0 reported median wall time 33.02 ms for the three-piece fixture. RSS and hardware counters were unavailable. The profiler flagged bounds checks in dependencies. This includes process startup and inspection.

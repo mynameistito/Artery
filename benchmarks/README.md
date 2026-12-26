@@ -148,6 +148,8 @@ Columns give the workload name, slots, jobs, startup to first pause acknowledgem
 
 ## Active TCP download queue
 
+See [nine recorded samples](../docs/performance/active-queue.md) for the guest configuration, release binary digests and raw measurements.
+
 From the repository root, build a fresh results bundle. Run each size in its
 own disposable Linux namespace and private temporary directory. The three
 watchdogs allow at most 12 minutes and 15 seconds combined, excluding builds.
