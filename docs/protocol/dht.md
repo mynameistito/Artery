@@ -1,16 +1,30 @@
 # Persistent DHT protocol
 
-Artery's persistent UDP listener is an opt-in, single-family loopback service for controlled testing. It supports BEP 5 `ping`, `find_node`, `get_peers` and `announce_peer`. IPv6 uses the BEP 32 `nodes6` field and 18-byte compact peer addresses. External lookup requires an explicit public source address for BEP 42 identity generation and checks external responder and referral IDs against their addresses. The existing `bt dht` command remains available.
+Artery's persistent UDP listener is an opt-in loopback service for controlled testing. It supports BEP 5 `ping`, `find_node`, `get_peers` and `announce_peer`. IPv6 uses the BEP 32 `nodes6` field and 18-byte compact peer addresses. External lookup requires an explicit public source address for BEP 42 identity generation and checks external responder and referral IDs against their addresses. The existing `bt dht` command remains available.
 
 The listener admits only same-family loopback traffic and returns at most one datagram no larger than the request. Artery pads loopback find and lookup queries to make room for compact contacts. Incoming queries can refresh previously verified contacts. New contacts enter the routing table only after matching a solicited response by address, transaction and known identity. The node never starts a query in response to an unsolicited packet.
 
-For `find_node` and `get_peers`, a BEP 32 `want` list can request IPv4 contacts with `n4`, IPv6 contacts with `n6`, or both. Each instance returns verified contacts from its own table. A requested family without a table receives an empty compact string. The sender’s address family determines which peer values it receives. The listener reserves room for the requested fields and limits the entire response to the smaller of 1,024 bytes and the query size.
+For `find_node` and `get_peers`, a BEP 32 `want` list can request IPv4 contacts with `n4`, IPv6 contacts with `n6`, or both. A requested family with no eligible contacts receives an empty compact string. The sender’s address family determines which peer values it receives. The listener reserves room for the requested fields and limits the entire response to the smaller of 1,024 bytes and the query size.
 
 Peer publication uses 16-byte HMAC-SHA-256 tags bound to the source IP and torrent hash. The current and previous five-minute epochs are accepted. Each process starts with a fresh random key. Announcements expire after 30 minutes. Keep private torrents out of discovery and publication. The CLI refuses torrents marked private before contacting nodes or opening transfer endpoints.
 
 Each routing bucket holds eight contacts. Full buckets containing the local ID can be split up to 32 buckets, and contacts with two missed queries can be replaced. The node refreshes stale buckets using random targets in their ranges. Only verified contacts heard from in the last 15 minutes are returned. Each ordinary lookup makes at most 12 queries with a two-second deadline each and considers up to 64 addresses. An announcement then contacts up to four nodes that returned tokens. The server accepts datagrams up to 1,200 bytes and keeps at most eight peer entries per hash and 256 entries overall. Invalid requests are dropped.
 
 The atomically replaced snapshot holds the node identity, bind endpoint and up to 64 routing contacts. Keep it and its lock file in a private directory. Reuse the same bind endpoint on restart. Saved endpoints are candidates until they respond again. Peer announcements and token keys are process-local.
+
+## Serve both loopback families
+
+```text
+bt dht-node-dual ipv4.snapshot 51491 ipv6.snapshot [::1]:51491 51490 [::1]:51490
+```
+
+Use a distinct snapshot path for each family. The command accepts one IPv4 loopback bind and one IPv6 loopback bind. The port numbers may be equal. Omit both bootstrap operands to use the snapshots alone, or use `-` for either unused bootstrap. A bootstrap must use its bind's family and a different endpoint.
+
+The dual listener maintains independent routing tables, node IDs, snapshot locks, token keys and peer announcements. Either socket can return verified contacts from both tables when requested. Under a tight byte budget it alternates between the closest contacts from each requested family, starting with the receiving family. With no `want`, a dual listener returns contacts for the receiving family, including when a `get_peers` reply has peer values. Bootstrap, probes and refresh remain in their own family. Stopping the process releases both binds and snapshot locks.
+
+The `interop dht-dual BT NEW_DIRECTORY` fixture starts independent Artery processes on both loopback families, checks compact contacts, restarts the dual node without bootstraps, and verifies a payload transfer over each family. Run it in a loopback-only Linux network namespace with a private temporary directory.
+
+On Windows 11 x64 build 26300 with Blood 0.0.22, the fixture recovered both identities and routes after restart. Each loopback transfer passed `bt recheck` and a direct comparison of all 180,003 bytes against the source.
 
 ## Loopback transfer
 
@@ -73,4 +87,4 @@ The mixed queue run on Ubuntu 26.04.1 x86-64 under WSL2 used Blood 0.0.22 and a 
 
 ## Scope
 
-The persistent listener, probe and announcement commands accept only `127.0.0.1` and `::1`. `bt dht-fetch TORRENT NEW_IMAGE BOOTSTRAP OWN_PUBLIC_IP` explicitly enables external read-only discovery with numeric endpoints. It reveals the torrent hash to queried nodes. Public swarm interoperability is unverified. Dual-family routing tables, automatic bootstrap, torrent `nodes` import and peer-protocol `PORT` exchange remain open.
+The persistent listener, probe and announcement commands accept only `127.0.0.1` and `::1`. `bt dht-fetch TORRENT NEW_IMAGE BOOTSTRAP OWN_PUBLIC_IP` explicitly enables external read-only discovery with numeric endpoints. It reveals the torrent hash to queried nodes. Public swarm interoperability is unverified. Automatic bootstrap, torrent `nodes` import and peer-protocol `PORT` exchange remain open.

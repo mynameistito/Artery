@@ -137,14 +137,28 @@ priv fn dht_maintain(fd: std.os.Fd, routing: DhtRouting, mut maintenance: DhtMai
     .Some(dht_send(fd, routing.own, next, .Find, maintenance.walk.target, false, 0, b"")?)
 }
 
-pub fn serve_dht(fd: std.os.Fd, bind: std.sys.SocketAddr, path: str, bootstrap: Option<std.sys.SocketAddr>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv struct DhtService {
+    priv node: DhtNode
+    priv maintenance: DhtMaintenance
+    priv saved_at: u64
+    priv active: Option<DhtProbe> = .None
+}
+
+priv fn dht_validate_bind(bind: std.sys.SocketAddr, bootstrap: Option<std.sys.SocketAddr>) fails { Invalid } {
     if !udp_tracker_loopback(bind) || bind.port() < 1024 { fail Invalid {} }
     if bootstrap is .Some(address) {
         if !dht_scope(address, bind) || address == bind { fail Invalid {} }
     }
+}
+
+priv fn dht_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
-    defer std.sys.close_quiet(move lock)
+    errdefer std.sys.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    move lock
+}
+
+priv fn dht_start(bind: std.sys.SocketAddr, path: str, bootstrap: Option<std.sys.SocketAddr>) -> DhtService needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let saved = dht_load(path, bind)?
     let snapshot = if saved is .Some(value) { value } else {
         DhtSnapshot { own: DhtContact { address: bind, id: dht_new_id(bind)? } }
@@ -156,54 +170,129 @@ pub fn serve_dht(fd: std.os.Fd, bind: std.sys.SocketAddr, path: str, bootstrap: 
     for contact in snapshot.contacts { dht_add(mut walk, contact, bind) }
     let maintenance = DhtMaintenance { walk: move walk, restoring: !snapshot.contacts.is_empty() }
     if saved.is_none() { dht_save(path, node.routing, now)? }
-    let saved_at = now
+    DhtService { node: move node, maintenance: move maintenance, saved_at: now }
+}
+
+priv fn dht_tick(fd: std.os.Fd, mut service: DhtService, path: str, bootstrap: Option<std.sys.SocketAddr>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let current = std.sys.Clock.now()
+    if service.active is .Some(probe) {
+        if current - probe.started >= DHT_TIMEOUT {
+            dht_missed(mut service.node.routing, probe.contact)
+            service.active = .None
+        }
+    }
+    if service.active.is_none() {
+        let limit = if service.maintenance.restoring { DHT_CANDIDATES } else { DHT_ROUND }
+        if service.maintenance.recheck.is_none() && (service.maintenance.walk.pending.is_empty() || service.maintenance.walk.queried >= limit) {
+            service.maintenance.restoring = false
+            dht_refresh(mut service.node.routing, mut service.maintenance, bootstrap, current)?
+        }
+        service.active = dht_maintain(fd, service.node.routing, mut service.maintenance, limit) catch {
+            std.sys.IoError { .. } => .None,
+            _ => ?
+        }
+    }
+    if service.node.routing.dirty && !service.maintenance.restoring && current - service.saved_at >= DHT_SAVE {
+        dht_save(path, service.node.routing, current)?
+        service.node.routing.dirty = false
+        service.saved_at = current
+    }
+}
+
+priv fn dht_query(fd: std.os.Fd, mut service: DhtService, mut data: std.bytes.Bytes) -> Option<DhtQuery> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(sender) = dht_receive(fd, mut data)? else { return .None }
+    let bind = service.node.routing.own.address
+    if !dht_scope(sender, bind) { return .None }
+    if service.active is .Some(probe) {
+        let now = std.sys.Clock.now()
+        if sender == probe.contact.address && now - probe.started < DHT_TIMEOUT {
+            let answer: Option<DhtReply> = try dht_decode_reply(data, probe.contact, sender, probe.tx, probe.method)
+            if answer is .Some(reply) {
+                dht_verified(mut service.node.routing, reply.contact, now)
+                for contact in reply.nodes { dht_add(mut service.maintenance.walk, contact, bind) }
+                if probe.method is .Ping { service.maintenance.recheck = .None }
+                service.active = .None
+                return .None
+            }
+        }
+    }
+    try dht_decode_query(data, sender)
+}
+
+priv fn dht_reply(fd: std.os.Fd, mut node: DhtNode, query: DhtQuery, size: u64, now: u64, opposite: [DhtContact], dual: bool = false) needs { std.sys.Net } {
+    let response: Option<std.bytes.Bytes> = try dht_response(mut node, query, std.num.min(size, 1024), now, opposite, dual)
+    if response is .Some(reply) {
+        // A failed response must not stop the listener.
+        let _ = try std.sys.Net.send_to(fd, query.contact.address, reply)
+    }
+}
+
+pub fn serve_dht(fd: std.os.Fd, bind: std.sys.SocketAddr, path: str, bootstrap: Option<std.sys.SocketAddr>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    dht_validate_bind(bind, bootstrap)?
+    let lock = dht_lock(path)?
+    defer std.sys.close_quiet(move lock)
+    let service = dht_start(bind, path, bootstrap)?
     let poller = dht_poll(fd)?
     defer { let _ = try std.sys.Poll.close(mut poller) }
     let events: Vec<std.sys.PollEvent> = []
     let data = std.bytes.Bytes.new()
-    let active: Option<DhtProbe> = .None
     while true {
-        let current = std.sys.Clock.now()
-        if active is .Some(probe) {
-            if current - probe.started >= DHT_TIMEOUT {
-                dht_missed(mut node.routing, probe.contact)
-                active = .None
-            }
-        }
-        if active.is_none() {
-            let limit = if maintenance.restoring { DHT_CANDIDATES } else { DHT_ROUND }
-            if maintenance.recheck.is_none() && (maintenance.walk.pending.is_empty() || maintenance.walk.queried >= limit) {
-                maintenance.restoring = false
-                dht_refresh(mut node.routing, mut maintenance, bootstrap, current)?
-            }
-            active = dht_maintain(fd, node.routing, mut maintenance, limit) catch {
-                std.sys.IoError { .. } => .None,
-                _ => ?
-            }
-        }
-        if node.routing.dirty && !maintenance.restoring && current - saved_at >= DHT_SAVE {
-            dht_save(path, node.routing, current)?
-            node.routing.dirty = false
-            saved_at = current
-        }
+        dht_tick(fd, mut service, path, bootstrap)?
         if std.sys.Poll.wait(mut poller, mut events, .Some(DHT_TICK))? == 0 { continue }
-        let .Some(sender) = dht_receive(fd, mut data)? else { continue }
-        if active is .Some(probe) {
-            if sender == probe.contact.address && std.sys.Clock.now() - probe.started < DHT_TIMEOUT {
-                let answer: Option<DhtReply> = try dht_decode_reply(data, probe.contact, sender, probe.tx, probe.method)
-                if answer is .Some(reply) {
-                    dht_verified(mut node.routing, reply.contact, std.sys.Clock.now())
-                    for contact in reply.nodes { dht_add(mut maintenance.walk, contact, bind) }
-                    if probe.method is .Ping { maintenance.recheck = .None }
-                    active = .None
-                    continue
-                }
-            }
+        if dht_query(fd, mut service, mut data)? is .Some(query) {
+            dht_reply(fd, mut service.node, query, data.len(), std.sys.Clock.now(), [])
         }
-        let response: Option<std.bytes.Bytes> = try dht_answer(mut node, sender, data, std.sys.Clock.now())
-        if response is .Some(reply) {
-            // Keep listening after a failed UDP response.
-            let _ = std.sys.Net.send_to(fd, sender, reply) catch { std.sys.IoError { .. } => continue }
+    }
+}
+
+pub struct DhtEndpoint {
+    pub bind: std.sys.SocketAddr
+    pub path: str
+    pub bootstrap: Option<std.sys.SocketAddr> = .None
+}
+
+priv fn dht_dual_receive(fd: std.os.Fd, mut local: DhtService, other: DhtRouting, mut data: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(query) = dht_query(fd, mut local, mut data)? else { return }
+    let now = std.sys.Clock.now()
+    let opposite = if query.want is .Some(want) {
+        if (other.own.address.is_v6() && want.v6) || (!other.own.address.is_v6() && want.v4) {
+            dht_nearest(other, query.target, now, false, other.own.address, DHT_K)
+        } else { [] }
+    } else { [] }
+    dht_reply(fd, mut local.node, query, data.len(), now, opposite, true)
+}
+
+pub fn serve_dht_dual(v4: DhtEndpoint, v6: DhtEndpoint) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if v4.bind.is_v6() || !v6.bind.is_v6() || v4.path == v6.path
+        || v4.path == "${v6.path}.lock" || v6.path == "${v4.path}.lock" { fail Invalid {} }
+    dht_validate_bind(v4.bind, v4.bootstrap)?
+    dht_validate_bind(v6.bind, v6.bootstrap)?
+    let socket4 = std.sys.bind_udp(v4.bind)?
+    defer std.sys.Net.close_quiet(move socket4)
+    let socket6 = std.sys.bind_udp(v6.bind)?
+    defer std.sys.Net.close_quiet(move socket6)
+    let lock4 = dht_lock(v4.path)?
+    defer std.sys.close_quiet(move lock4)
+    let lock6 = dht_lock(v6.path)?
+    defer std.sys.close_quiet(move lock6)
+    let four = dht_start(v4.bind, v4.path, v4.bootstrap)?
+    let six = dht_start(v6.bind, v6.path, v6.bootstrap)?
+    let poller = dht_poll(socket4)?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, socket6.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let data = std.bytes.Bytes.new()
+    while true {
+        dht_tick(socket4, mut four, v4.path, v4.bootstrap)?
+        dht_tick(socket6, mut six, v6.path, v6.bootstrap)?
+        if std.sys.Poll.wait(mut poller, mut events, .Some(DHT_TICK))? == 0 { continue }
+        // A UDP receive can block on a socket without a readiness event.
+        for event in events {
+            if event.token.raw == 1 {
+                dht_dual_receive(socket4, mut four, six.node.routing, mut data)?
+            } else if event.token.raw == 2 {
+                dht_dual_receive(socket6, mut six, four.node.routing, mut data)?
+            }
         }
     }
 }

@@ -1,0 +1,128 @@
+namespace interop
+
+priv fn dual_routes(socket: std.os.Fd, mut poller: std.sys.Poller, entry: std.sys.SocketAddr, four: std.sys.SocketAddr, six: std.sys.SocketAddr, opposite_only: bool) -> bool needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let packet = std.bytes.Bytes.new()
+    packet.push_str("d1:ad2:id20:ArteryFixtureNode0006:target20:ArteryFixtureHash0004:want")
+    if !opposite_only {
+        packet.push_str("l2:n42:n6e")
+    } else if entry.is_v6() {
+        packet.push_str("l2:n4e")
+    } else {
+        packet.push_str("l2:n6e")
+    }
+    packet.push_str("e1:p128:")
+    packet.push_bytes(Vec.zeroed_u8(128))
+    let tx = if opposite_only { "do" } else { "dr" }
+    packet.push_str("1:q9:find_node2:roi1e1:t2:${tx}1:y1:qe")
+    artery.validate(packet)?
+    if std.sys.Net.send_to(socket, entry, packet)? != packet.len() { fail artery.Invalid {} }
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(1000000000))? == 0 {
+        if opposite_only { fail std.sys.io(.TimedOut, "dual DHT opposite-only query on ${entry.text()}") }
+        return false
+    }
+    let out = std.bytes.Bytes.new()
+    let sender = std.sys.Net.recv_from(socket, mut out, 1025)?
+    if sender.addr != entry || out.len() > packet.len() || out.len() > 1024 {
+        fail std.sys.io_of(std.os.EINVAL, "dual DHT response source or size")
+    }
+    artery.validate(out)?
+    let echoed = artery.string_field(out, "t")?
+    if !out.view_range(echoed.start, echoed.end).eq(tx) { fail std.sys.io_of(std.os.EINVAL, "dual DHT response transaction") }
+    let r = artery.required(out, "r")?
+    let body = out.view_range(r.start, r.end)
+    for address in [four, six] {
+        let key = if address.is_v6() { "nodes6" } else { "nodes" }
+        if opposite_only && address.is_v6() == entry.is_v6() {
+            if artery.field(body, key)?.is_some() { fail std.sys.io_of(std.os.EINVAL, "dual DHT returned an unrequested field") }
+            continue
+        }
+        let compact = artery.string_field(body, key)?
+        let width = if address.is_v6() { 38u64 } else { 26u64 }
+        if compact.start == compact.end {
+            if opposite_only { fail std.sys.io_of(std.os.EINVAL, "dual DHT opposite contact was empty") }
+            return false
+        }
+        if compact.end - compact.start != width || std.bytes.load_u16_be(body, compact.end - 2) != address.port() {
+            fail std.sys.io_of(std.os.EINVAL, "dual DHT compact width or port")
+        }
+        let ip = body[compact.start + 20..compact.end - 2]
+        let valid = if address.is_v6() {
+            std.bytes.load_u64_be(ip, 0) == 0 && std.bytes.load_u64_be(ip, 8) == 1
+        } else { std.bytes.load_u32_be(ip, 0) == 0x7f000001 }
+        if !valid { fail std.sys.io_of(std.os.EINVAL, "dual DHT compact address") }
+    }
+    true
+}
+
+priv fn await_dual_routes(entry: std.sys.SocketAddr, four: std.sys.SocketAddr, six: std.sys.SocketAddr) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let socket = std.sys.bind_udp(entry.with_port(0))?
+    defer std.sys.Net.close_quiet(move socket)
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 10000000000 {
+        if dual_routes(socket, mut poller, entry, four, six, false)? {
+            if !dual_routes(socket, mut poller, entry, four, six, true)? { fail artery.Invalid {} }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail std.sys.io(.TimedOut, "dual DHT routes")
+}
+
+priv fn dht_dual_fixture(bt: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let store4 = route_endpoint(false)?
+    let store6 = route_endpoint(true)?
+    let storage4 = storage_child(bt, ["dht-node", std.path.join(dir, "store4.snapshot"), store4.text()], std.path.join(dir, "store4.log"))?
+    defer std.sys.IoChild.abort(move storage4)
+    let storage6 = storage_child(bt, ["dht-node", std.path.join(dir, "store6.snapshot"), store6.text()], std.path.join(dir, "store6.log"))?
+    defer std.sys.IoChild.abort(move storage6)
+    let _ = route_identity(store4)?
+    let _ = route_identity(store6)?
+    let entry4 = route_endpoint(false)?
+    let entry6 = route_endpoint(true)?
+    let state4 = std.path.join(dir, "entry4.snapshot")
+    let state6 = std.path.join(dir, "entry6.snapshot")
+    let args: Vec<str> = ["dht-node-dual", state4.clone(), entry4.text(), state6.clone(), entry6.text()]
+    let ids = {
+        let initial = args.clone()
+        initial.push(store4.text())
+        initial.push(store6.text())
+        let child = storage_child(bt, move initial, std.path.join(dir, "entry.log"))?
+        defer std.sys.IoChild.abort(move child)
+        let identities = [route_identity(entry4)?, route_identity(entry6)?]
+        await_dual_routes(entry4, store4, store6)?
+        await_dual_routes(entry6, store4, store6)?
+        await_contacts(state4, 31)?
+        await_contacts(state6, 43)?
+        identities
+    }
+    let child = storage_child(bt, move args, std.path.join(dir, "restart.log"))?
+    defer std.sys.IoChild.abort(move child)
+    if route_identity(entry4)? != ids[0] || route_identity(entry6)? != ids[1] { fail artery.Invalid {} }
+    await_dual_routes(entry4, store4, store6)?
+    await_dual_routes(entry6, store4, store6)?
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let original: Vec<u8> = []
+    for i in 0..180003u64 { original.push((i % 251).to_u8()) }
+    std.sys.Fs.write(source, original)?
+    let _ = storage_command(bt, ["create", source.clone(), meta.clone()])?
+    let torrent = artery.load(meta)?
+    for ipv6 in [false, true] {
+        let store = if ipv6 { store6 } else { store4 }
+        let entry = if ipv6 { entry6 } else { entry4 }
+        let opposite = if ipv6 { entry4 } else { entry6 }
+        let suffix = if ipv6 { "6" } else { "4" }
+        let peer = route_endpoint(ipv6, true)?
+        let seed = storage_child(bt, ["dht-seed", meta.clone(), source.clone(), peer.text(), store.text()], std.path.join(dir, "seed$suffix.log"))?
+        defer std.sys.IoChild.abort(move seed)
+        await_dht_seed(torrent, store, peer)?
+        if dht_seed_visible(torrent, opposite, peer) { fail artery.Invalid {} }
+        fetch_published_seed(bt, meta, source, std.path.join(dir, "copy$suffix.bin"), entry)?
+    }
+    std.sys.Stdio.write_out("Dual DHT restored both routes and verified both loopback transfers\n")?
+}
