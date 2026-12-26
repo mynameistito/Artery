@@ -22,9 +22,15 @@ blood build interop.main -o interop
 The default runs ten candidate listeners alongside the bootstrap publisher.
 `--full-pool` uses exactly 32 ephemeral IPv4 loopback sockets, including the
 two explicit bootstrap endpoints and 30 referrals. It holds the early peers
-at an eight-lane handshake checkpoint and requires every referral to be
-consumed. Only endpoint 32 serves the last piece. Both entry points compare all
-262,145 final bytes with the source within the fixture's 45-second deadline.
+at an eight-lane checkpoint before advertising candidate 8. A single readiness
+poll checks the bootstrap publisher, stalled handshake and six negotiated
+referrals. The fixture releases the barrier only when all eight sockets are
+quiet. A readable socket, including EOF on the stalled connection, fails the
+checkpoint. The oversized-frame peer is excluded from the checkpoint. Every
+referral must be consumed, and only endpoint 32 serves the last piece. Both
+entry points compare all 262,145 final bytes and check the original 45-second
+deadline after comparison and worker teardown, including daemon shutdown when
+used.
 See [ADR 0118](../adr/0118-full-pex-pool.md).
 
 On Windows NT 10.0.26300 with Blood 0.0.22 and synthetic peer ID

@@ -70,7 +70,44 @@ priv fn peer_pool_message(peer: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Ne
     fail artery.Invalid {}
 }
 
-priv fn peer_pool_client(bt: str, daemon: str, dir: str, t: artery.Torrent, ports: Vec<u16>, deadline: u64, failed: std.sync.Atomic<bool>, mut stage: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv struct PeerPoolBarrier {
+    poller: std.sys.Poller,
+    joined: u64,
+}
+
+priv fn peer_pool_register(peer: std.os.Fd, barrier: std.sync.Mutex<PeerPoolBarrier>, slot: u64) needs { std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    barrier.with { mut state =>
+        if slot >= 8 { fail artery.Invalid {} }
+        let bit = 1u64 << slot
+        if state.joined & bit != 0 { fail artery.Invalid {} }
+        std.sys.Poll.register_fd(mut state.poller, peer.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))?
+        let joined = state.joined | bit
+        if joined == 255 {
+            // All eight sockets must still be quiet at the same checkpoint.
+            let events: Vec<std.sys.PollEvent> = []
+            if std.sys.Poll.wait(mut state.poller, mut events, .Some(0))? != 0 { fail artery.Invalid {} }
+        }
+        state.joined = joined
+    }
+}
+
+priv fn peer_pool_barrier(peer: std.os.Fd, barrier: std.sync.Mutex<PeerPoolBarrier>, slot: u64, deadline: u64, failed: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    peer_pool_register(peer, barrier, slot)?
+    while barrier.with({ mut state => state.joined }) != 255 {
+        let _ = peer_pool_remaining(deadline, failed)?
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn peer_pool_read_referral_reply(peer: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let header = peer_pool_read(peer, 4)?
+    let size = std.bytes.load_u32_be(header, 0).to_u64()
+    if size < 2 || size > 8194 { fail artery.Invalid {} }
+    let reply = peer_pool_read(peer, size)?
+    if !reply.view_range(0, 2).eq([20, 9]) { fail artery.Invalid {} }
+}
+
+priv fn peer_pool_client(bt: str, daemon: str, dir: str, t: artery.Torrent, ports: Vec<u16>, barrier: std.sync.Mutex<PeerPoolBarrier>, deadline: u64, failed: std.sync.Atomic<bool>, mut stage: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let listener = dispatch_listener()?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
@@ -98,12 +135,19 @@ priv fn peer_pool_client(bt: str, daemon: str, dir: str, t: artery.Torrent, port
     stage = "bootstrap handshake and referral"
     peer_pool_hello(peer, t)?
     peer_pool_advertise(peer, ports[1])?
+    if ports.len() == peer_pool_candidates(true) {
+        stage = "bootstrap live socket checkpoint"
+        peer_pool_read_referral_reply(peer)?
+        peer_pool_barrier(peer, barrier, 1, deadline, failed)?
+    }
     stage = "transfer and recheck"
     loop {
         let left = peer_pool_remaining(deadline, failed)?
         if !daemon.is_empty() && artery.status(root, id)?.phase == "complete" {
             stage = "daemon shutdown"
-            private_stop(mut child, root)?
+            std.sys.write_text(std.path.join(root, "stop"), "")?
+            let stop_left = peer_pool_remaining(deadline, failed)?
+            if !(child.wait_within(std.num.min(stop_left, 5000000000))? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
             break
         }
         if child.wait_within(std.num.min(left, 100000000))? is .Some(exit) {
@@ -113,6 +157,7 @@ priv fn peer_pool_client(bt: str, daemon: str, dir: str, t: artery.Torrent, port
     }
     stage = "byte comparison"
     source_matches(target, std.path.join(dir, "source"))?
+    let _ = peer_pool_remaining(deadline, failed)?
 }
 
 priv fn peer_pool_hello(peer: std.os.Fd, t: artery.Torrent) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
@@ -150,7 +195,7 @@ priv fn peer_pool_drain(peer: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fai
     fail artery.Invalid {}
 }
 
-priv fn peer_pool_offer(peer: std.os.Fd, t: artery.Torrent, data: [u8], candidate: u64, ports: [u16], ready: std.sync.Atomic<u64>, deadline: u64, failed: std.sync.Atomic<bool>, mut stage: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+priv fn peer_pool_offer(peer: std.os.Fd, t: artery.Torrent, data: [u8], candidate: u64, ports: [u16], ready: std.sync.Atomic<u64>, barrier: std.sync.Mutex<PeerPoolBarrier>, deadline: u64, failed: std.sync.Atomic<bool>, mut stage: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
     stage = "handshake"
     std.sys.Net.set_nonblocking(peer, true)?
     if candidate == 0 {
@@ -158,6 +203,10 @@ priv fn peer_pool_offer(peer: std.os.Fd, t: artery.Torrent, data: [u8], candidat
         if !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
         // Keep the handshake stalled until the verified download closes it.
         let _ = ready.fetch_add(1, .AcqRel)
+        if ports.len() == peer_pool_candidates(true) {
+            stage = "stalled live socket checkpoint"
+            peer_pool_barrier(peer, barrier, 0, deadline, failed)?
+        }
         stage = "stalled handshake closure"
         peer_pool_ready(peer)?
         let bytes = std.bytes.Bytes.new()
@@ -165,6 +214,11 @@ priv fn peer_pool_offer(peer: std.os.Fd, t: artery.Torrent, data: [u8], candidat
         return
     }
     peer_pool_hello(peer, t)?
+    let full = ports.len() == peer_pool_candidates(true)
+    if full && candidate == 7 {
+        stage = "live socket checkpoint before releasing referrals"
+        peer_pool_barrier(peer, barrier, candidate, deadline, failed)?
+    }
     if peer_pool_next(ports, candidate) is .Some(next) {
         let _ = ready.fetch_add(1, .AcqRel)
         stage = "referral advertisement"
@@ -182,14 +236,11 @@ priv fn peer_pool_offer(peer: std.os.Fd, t: artery.Torrent, data: [u8], candidat
         std.sys.Net.send(peer, [255, 255, 255, 255])?
         return peer_pool_drain(peer)?
     }
-    if ports.len() == peer_pool_candidates(true) {
-        if candidate < 8 {
-            // Bootstrap, stalled handshake and candidates 2 through 7 fill eight lanes.
-            stage = "eight-lane handshake checkpoint"
-            while ready.load(.Acquire) < 8 {
-                let _ = peer_pool_remaining(deadline, failed)?
-                std.sys.Clock.sleep(std.time.millis(10))
-            }
+    if full {
+        if candidate < 7 {
+            stage = "live socket checkpoint"
+            peer_pool_read_referral_reply(peer)?
+            peer_pool_barrier(peer, barrier, candidate, deadline, failed)?
         }
         if candidate >= 9 && candidate + 1 < ports.len() {
             // The successor may be reserved by any lane. Close this side so the
@@ -223,23 +274,23 @@ priv fn peer_pool_offer(peer: std.os.Fd, t: artery.Torrent, data: [u8], candidat
     if !peer_pool_message(peer)?.view_of().eq([3]) { fail artery.Invalid {} }
 }
 
-priv fn peer_pool_serve(listeners: Vec<std.os.Fd>, t: artery.Torrent, data: [u8], ports: [u16], candidate: u64, ready: std.sync.Atomic<u64>, deadline: u64, failed: std.sync.Atomic<bool>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+priv fn peer_pool_serve(listeners: Vec<std.os.Fd>, t: artery.Torrent, data: [u8], ports: [u16], candidate: u64, ready: std.sync.Atomic<u64>, barrier: std.sync.Mutex<PeerPoolBarrier>, deadline: u64, failed: std.sync.Atomic<bool>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let stage = "accept"
     let served: Option<()> = try {
         let listener = listeners.view_linear()[candidate]
         peer_pool_ready(listener)?
         let peer = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move peer)
-        peer_pool_offer(peer, t, data, candidate, ports, ready, deadline, failed, mut stage)?
+        peer_pool_offer(peer, t, data, candidate, ports, ready, barrier, deadline, failed, mut stage)?
     }
     if served.is_none() { peer_pool_failure(failed, "candidate $candidate", stage) }
     served.is_some()
 }
 
-priv fn peer_pool_listen(bt: str, daemon: str, dir: str, t: artery.Torrent, data: [u8], listeners: Vec<std.os.Fd>, ports: Vec<u16>, candidate: u64, ready: std.sync.Atomic<u64>, deadline: u64, failed: std.sync.Atomic<bool>) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid } {
+priv fn peer_pool_listen(bt: str, daemon: str, dir: str, t: artery.Torrent, data: [u8], listeners: Vec<std.os.Fd>, ports: Vec<u16>, candidate: u64, ready: std.sync.Atomic<u64>, barrier: std.sync.Mutex<PeerPoolBarrier>, deadline: u64, failed: std.sync.Atomic<bool>) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid } {
     if candidate == 10 {
         let stage = "CLI setup"
-        let result: Option<()> = try peer_pool_client(bt, daemon, dir, t, ports, deadline, failed, mut stage)
+        let result: Option<()> = try peer_pool_client(bt, daemon, dir, t, ports, barrier, deadline, failed, mut stage)
         if result.is_none() { peer_pool_failure(failed, "CLI", stage); fail artery.Invalid {} }
         return
     }
@@ -247,10 +298,10 @@ priv fn peer_pool_listen(bt: str, daemon: str, dir: str, t: artery.Torrent, data
         let server = fork {
             let end = if candidate == 9 { ports.len() } else { candidate + 1 }
             for index in candidate..end {
-                if !peer_pool_serve(listeners, t, data, ports, index, ready, deadline, failed) { break false }
+                if !peer_pool_serve(listeners, t, data, ports, index, ready, barrier, deadline, failed) { break false }
             } else { true }
         }
-        let downloaded: Option<()> = try peer_pool_listen(bt, daemon, dir, t, data, listeners, ports, candidate + 1, ready, deadline, failed)
+        let downloaded: Option<()> = try peer_pool_listen(bt, daemon, dir, t, data, listeners, ports, candidate + 1, ready, barrier, deadline, failed)
         if downloaded.is_none() { peer_pool_failure(failed, "candidate ${candidate + 1}", "setup") }
         if !std.tasks.Task.join_ok(move server) || downloaded.is_none() { fail artery.Invalid {} }
     }
@@ -280,14 +331,21 @@ priv fn peer_pool_fixture(bt: str, dir: str, daemon: str, full: bool) needs { st
     defer { let _ = std.sync.Atomic.into_inner(move failed) }
     let deadline = std.sys.Clock.now() + 45000000000
     peer_pool_run(bt, daemon, dir, t, data, listeners, ports, ready, deadline, failed)?
+    let _ = peer_pool_remaining(deadline, failed)?
     if full {
         std.sys.Stdio.write_out("Verified 32 distinct endpoints including 30 consumed IPv4 loopback referrals.\n")?
     }
     std.sys.Stdio.write_out("Matched ${data.len()} bytes across the public PEX pool with synthetic peers -ARPOOL-.\n")?
 }
 
-priv fn peer_pool_run(bt: str, daemon: str, dir: str, t: artery.Torrent, data: [u8], listeners: Vec<std.os.Fd>, ports: Vec<u16>, ready: std.sync.Atomic<u64>, deadline: u64, failed: std.sync.Atomic<bool>) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid } {
+priv fn peer_pool_run(bt: str, daemon: str, dir: str, t: artery.Torrent, data: [u8], listeners: Vec<std.os.Fd>, ports: Vec<u16>, ready: std.sync.Atomic<u64>, deadline: u64, failed: std.sync.Atomic<bool>) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let barrier = std.sync.Mutex.new(PeerPoolBarrier { poller: move poller, joined: 0 })
+    defer {
+        let PeerPoolBarrier { poller, .. } = std.sync.Mutex.into_inner(move barrier)
+        let _ = try std.sys.Poll.close(mut poller)
+    }
     provide { PeerPoolPoll(deadline, failed) } {
-        peer_pool_listen(bt, daemon, dir, t, data, listeners, ports, 0, ready, deadline, failed)?
+        peer_pool_listen(bt, daemon, dir, t, data, listeners, ports, 0, ready, barrier, deadline, failed)?
     }
 }
