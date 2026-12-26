@@ -5,6 +5,24 @@ priv fn deliver_utp_route(mut endpoint: UtpEndpoint, peer: std.sys.SocketAddr, k
     utp_route(mut endpoint, peer, header, utp_encode(header, b""))
 }
 
+test "queued uTP admits disjoint connection pairs on the same tuple across ID wrap" {
+    let endpoint = UtpEndpoint { inboxes: [UtpInbox {}, UtpInbox {}] }
+    let peer = std.sys.SocketAddr.localhost(40001)
+    deliver_utp_route(mut endpoint, peer, UTP_SYN, 65535, 1)
+    deliver_utp_route(mut endpoint, peer, UTP_SYN, 0, 2)
+    deliver_utp_route(mut endpoint, peer, UTP_SYN, 65534, 2)
+    deliver_utp_route(mut endpoint, peer, UTP_SYN, 65535, 2)
+    assert endpoint.inboxes[0].packets.len() == 1 && endpoint.inboxes[1].route.is_none()
+    deliver_utp_route(mut endpoint, peer, UTP_SYN, 1, 2)
+    deliver_utp_route(mut endpoint, peer, UTP_SYN, 65535, 1)
+    deliver_utp_route(mut endpoint, peer, UTP_STATE, 0, 3)
+    deliver_utp_route(mut endpoint, peer, UTP_STATE, 2, 4)
+    deliver_utp_route(mut endpoint, peer, UTP_STATE, 1, 5)
+    assert endpoint.inboxes[0].packets.len() == 3 && endpoint.inboxes[1].packets.len() == 2
+    assert utp_decode(endpoint.inboxes[0].packets[2])?.seq == 3
+    assert utp_decode(endpoint.inboxes[1].packets[1])?.seq == 4
+}
+
 test "queued uTP routing isolates tuples and IDs and bounds each inbox" {
     let endpoint = UtpEndpoint { inboxes: [UtpInbox {}, UtpInbox {}] }
     let first = std.sys.SocketAddr.localhost(40001)
@@ -31,4 +49,125 @@ test "queued uTP routing isolates tuples and IDs and bounds each inbox" {
     assert endpoint.inboxes[1].packets.len() == 1
     endpoint.closed = true
     assert utp_take_packet(mut endpoint, 0).is_none() && utp_take_packet(mut endpoint, 1).is_none()
+}
+
+priv fn utp_test_interested(fd: std.os.Fd, address: std.sys.SocketAddr, mut poll: std.sys.Poller, mut state: UtpState, torrent: Torrent) needs { std.sys.Clock, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    utp_handshake(fd, address, mut poll, mut state, torrent, true)?
+    let .Some(bitmap) = utp_frame(fd, address, mut poll, mut state, torrent)? else { fail Invalid {} }
+    assert bitmap.view_of().eq([5, 128])
+    utp_write(fd, address, mut poll, mut state, packet(2, 1), false)?
+    let .Some(unchoke) = utp_frame(fd, address, mut poll, mut state, torrent)? else { fail Invalid {} }
+    assert unchoke.view_of().eq([1])
+}
+
+priv fn utp_test_shared_reply(fd: std.os.Fd, address: std.sys.SocketAddr, mut poll: std.sys.Poller, mut state: UtpState, torrent: Torrent, header: UtpHeader, bytes: [u8]) -> u64 needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+    if header.kind == UTP_RESET { return 2 }
+    let now = std.sys.Clock.now()
+    utp_ack(mut state, header, now)
+    if header.kind != UTP_DATA { return 0 }
+    utp_stream_packet(mut state, header, bytes[header.body..bytes.len()])
+    utp_state_packet(fd, address, state, now)?
+    // A whole PIECE frame contains the length prefix, block coordinates and three bytes.
+    if utp_unread(state) < 16 { return 0 }
+    let .Some(reply) = utp_frame(fd, address, mut poll, mut state, torrent)? else { fail Invalid {} }
+    let piece = assembly(0, 3)
+    piece.requested = 1
+    accept_block(mut piece, reply)?
+    assert piece.data.view_of().eq(b"abc")
+    assert state.send.is_empty()
+    1
+}
+
+priv fn utp_test_same_socket(address: std.sys.SocketAddr, torrent: Torrent, capped: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let first = utp_connect(fd, address, mut poll, 65535)?
+    let second = utp_connect(fd, address, mut poll, 1)?
+    utp_test_interested(fd, address, mut poll, mut first, torrent)?
+    utp_test_interested(fd, address, mut poll, mut second, torrent)?
+    let piece = assembly(0, 3)
+    let request = requests(mut piece, 1)
+    utp_enqueue(fd, address, mut first, UTP_DATA, request, std.sys.Clock.now())?
+    utp_enqueue(fd, address, mut second, UTP_DATA, request, std.sys.Clock.now())?
+    let left: u64 = 0
+    let right: u64 = 0
+    let deadline = std.sys.Clock.now() + UTP_SECOND
+    let bytes = std.bytes.Bytes.new()
+    while left == 0 || right == 0 {
+        bytes.clear()
+        let .Some(source) = utp_recv(fd, mut poll, mut bytes, deadline)? else { fail Invalid {} }
+        assert source == address
+        let header = utp_decode(bytes)?
+        if header.id == first.recv_id && left == 0 {
+            left = utp_test_shared_reply(fd, address, mut poll, mut first, torrent, header, bytes)?
+        } else if header.id == second.recv_id && right == 0 {
+            right = utp_test_shared_reply(fd, address, mut poll, mut second, torrent, header, bytes)?
+        }
+    }
+    if capped { assert left + right == 3 }
+    else { assert left == 1 && right == 1 }
+    if left == 1 { utp_write(fd, address, mut poll, mut first, packet(3, 1), false)? }
+    if right == 1 { utp_write(fd, address, mut poll, mut second, packet(3, 1), false)? }
+}
+
+priv fn utp_test_restart_cap(address: std.sys.SocketAddr, torrent: Torrent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let state = utp_connect(fd, address, mut poll, 65535)?
+    let admitted: Option<()> = try utp_handshake(fd, address, mut poll, mut state, torrent, true)
+    assert admitted.is_none()
+}
+
+priv fn utp_test_quota_run(root: str, torrent: Torrent, capped: bool, restarted: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, UtpPathOptions, UtpWait } fails { Invalid, std.sys.IoError } {
+    let state = scheduler(1)
+    restore_shares(root, mut state)?
+    let schedule = std.sync.Mutex.new(move state)
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}], sending: [Sending {}, Sending {}, Sending {}, Sending {}] })
+    defer { let _ = std.sync.Mutex.into_inner(move budget) }
+    let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move listener)
+    let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let settings = Sharing { utp: true, ratio_milli: if capped { 1000 } else { 2000 } }
+    scope {
+        let seed = fork { utp_share_group(root, listener, settings, schedule, IpFilter.disabled(), budget) }
+        let result: Option<()> = try {
+            if restarted { utp_test_restart_cap(address, torrent)? }
+            else { utp_test_same_socket(address, torrent, capped)? }
+        }
+        schedule.with { mut s => s.stopping = true }
+        assert std.tasks.Task.join_ok(move seed)
+        assert result.is_some()
+    }
+}
+
+test "queued uTP serves two IDs on one socket and durably arbitrates a final block" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, NativeUtpPathOptions, StandaloneUtpWait } {
+        let dir = std.r#test.TempDir.with_prefix("utp-shared-ids")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let metadata = dir.join("source.torrent")?
+        std.sys.Fs.write(source, std.bytes.of_str("abc"))?
+        create(source, metadata)?
+        let torrent = load(metadata)?
+        for capped in [false, true] {
+            let root = dir.join(if capped { "capped" } else { "uncapped" })?
+            queue_init(root)?
+            let id = enqueue(root, torrent, "51720")?
+            let path = folder(root, id)?
+            std.sys.Fs.write(std.path.join(path, "payload"), std.bytes.of_str("abc"))?
+            queue_tick(root)?
+            utp_test_quota_run(root, torrent, capped, false)?
+            if capped { utp_test_quota_run(root, torrent, true, true)? }
+            let expected: u64 = if capped { 3 } else { 6 }
+            let (sent, charged) = upload_counters(path)?
+            assert sent == expected && charged == expected
+        }
+    }
 }
