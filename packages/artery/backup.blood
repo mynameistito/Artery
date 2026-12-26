@@ -24,10 +24,18 @@ priv struct QueueBackup {
 }
 
 @derive(std.Json)
+priv struct LegacySettingsJob {
+    pub job: BackupJob
+    pub selection: str
+    pub rates: JobRates
+}
+
+@derive(std.Json)
 priv struct SettingsJob {
     pub job: BackupJob
     pub selection: str
     pub rates: JobRates
+    pub first_last_piece_priority: bool
 }
 
 @derive(std.Json)
@@ -36,7 +44,7 @@ priv struct VersionThreeBackup {
     pub download_limit: u64
     pub schedule: Option<SpeedSchedule>
     pub storage: StoragePolicy
-    pub jobs: Vec<SettingsJob>
+    pub jobs: Vec<LegacySettingsJob>
 }
 
 @derive(std.Json)
@@ -46,7 +54,18 @@ priv struct VersionFourBackup {
     pub schedule: Option<SpeedSchedule>
     pub storage: StoragePolicy
     pub max_payload_bytes: u64 = 0
-    pub jobs: Vec<SettingsJob>
+    pub jobs: Vec<LegacySettingsJob>
+}
+
+@derive(std.Json)
+priv struct VersionFiveBackup {
+    pub version: u64
+    pub download_limit: u64
+    pub upload_limit: u64
+    pub schedule: Option<SpeedSchedule>
+    pub storage: StoragePolicy
+    pub max_payload_bytes: u64 = 0
+    pub jobs: Vec<LegacySettingsJob>
 }
 
 @derive(std.Json)
@@ -78,7 +97,7 @@ priv fn require_no_pending_restore(root: str) needs { std.sys.Fs } fails { std.s
 
 priv fn backup_revision(dir: str, id: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let job = job_at(dir)?
-    if job.id != id || job.action == "remove" || job.revision == 0 { fail Invalid {} }
+    if job.id != id || job.action == "remove" || job.revision == 0 || job.private_tracker.is_some() { fail Invalid {} }
     job.revision
 }
 
@@ -98,7 +117,7 @@ pub fn backup_queue(root: str, target: str) needs { std.sys.Fs } fails { Invalid
     let commands = command_lock(root)?
     defer std.sys.close_quiet(move commands)
     let backup = SettingsBackup {
-        version: 5, download_limit: download_limit(root)?, upload_limit: upload_limit(root)?,
+        version: 6, download_limit: download_limit(root)?, upload_limit: upload_limit(root)?,
         schedule: queue_schedule(root)?,
         storage: queue_storage(root)?, max_payload_bytes: payload_budget(root)?, jobs: []
     }
@@ -110,7 +129,10 @@ pub fn backup_queue(root: str, target: str) needs { std.sys.Fs } fails { Invalid
             labels: labels(root, id)?, priorities: priorities(root, id)?
         }
         validate_backup_job(root, job)?
-        backup.jobs.push(SettingsJob { job: move job, selection: selection(root, id)?, rates: job_rates(root, id)? })
+        backup.jobs.push(SettingsJob {
+            job: move job, selection: selection(root, id)?, rates: job_rates(root, id)?,
+            first_last_piece_priority: first_last_piece_priority(root, id)?
+        })
     }
     let encoded = std.json.encode(backup)
     if encoded.len() > BACKUP_MAX_BYTES { fail Invalid {} }
@@ -138,12 +160,25 @@ priv fn legacy_settings(legacy: QueueBackup) -> SettingsBackup {
     let jobs: Vec<SettingsJob> = []
     for i in 0..legacy.jobs.len() {
         let mode = if legacy.version == 2 { legacy.modes[i].clone() } else { "" }
-        jobs.push(SettingsJob { job: legacy.jobs[i].clone(), selection: move mode, rates: JobRates {} })
+        jobs.push(SettingsJob {
+            job: legacy.jobs[i].clone(), selection: move mode, rates: JobRates {}, first_last_piece_priority: false
+        })
     }
     SettingsBackup {
         version: legacy.version, download_limit: legacy.download_limit, upload_limit: 0, schedule: .None,
         storage: StoragePolicy { allocation: "sparse", max_image_bytes: 0 }, jobs: move jobs
     }
+}
+
+priv fn legacy_settings_jobs(move legacy: Vec<LegacySettingsJob>) -> Vec<SettingsJob> {
+    let jobs = Vec<SettingsJob>.with_capacity(legacy.len())
+    for entry in move legacy {
+        jobs.push(SettingsJob {
+            job: move entry.job, selection: move entry.selection, rates: entry.rates,
+            first_last_piece_priority: false
+        })
+    }
+    jobs
 }
 
 priv fn parse_backup(text: str) -> SettingsBackup fails { Invalid } {
@@ -174,15 +209,21 @@ priv fn parse_backup(text: str) -> SettingsBackup fails { Invalid } {
         let old = decode_backup<VersionThreeBackup>(text)?
         SettingsBackup {
             version: old.version, download_limit: old.download_limit, upload_limit: 0, schedule: old.schedule,
-            storage: old.storage, jobs: move old.jobs
+            storage: old.storage, jobs: legacy_settings_jobs(move old.jobs)
         }
     } else if text.starts_with("{\"version\":4,") {
         let old = decode_backup<VersionFourBackup>(text)?
         SettingsBackup {
             version: old.version, download_limit: old.download_limit, upload_limit: 0, schedule: old.schedule,
-            storage: old.storage, max_payload_bytes: old.max_payload_bytes, jobs: move old.jobs
+            storage: old.storage, max_payload_bytes: old.max_payload_bytes, jobs: legacy_settings_jobs(move old.jobs)
         }
     } else if text.starts_with("{\"version\":5,") {
+        let old = decode_backup<VersionFiveBackup>(text)?
+        SettingsBackup {
+            version: old.version, download_limit: old.download_limit, upload_limit: old.upload_limit, schedule: old.schedule,
+            storage: old.storage, max_payload_bytes: old.max_payload_bytes, jobs: legacy_settings_jobs(move old.jobs)
+        }
+    } else if text.starts_with("{\"version\":6,") {
         decode_backup<SettingsBackup>(text)?
     } else if text.starts_with("{\"modes\":") {
         let old = decode_backup<QueueBackup>(text)?
@@ -242,6 +283,9 @@ pub fn restore_queue(root: str, source: str) needs { std.sys.Fs } fails { Invali
         let job = entry.job
         let dir = std.path.join(root, job.id)
         if backup.version >= 2 { std.sys.Fs.write_atomic(std.path.join(dir, "selection"), entry.selection)? }
+        if backup.version >= 6 {
+            std.sys.Fs.write_atomic(std.path.join(dir, "first-last-piece-priority"), if entry.first_last_piece_priority { "1" } else { "0" })?
+        }
         std.sys.Fs.write_atomic(std.path.join(dir, "labels.json"), std.json.encode(job.labels))?
         std.sys.Fs.write_atomic(std.path.join(dir, "priorities"), job.priorities)?
         if backup.version >= 3 { std.sys.Fs.write_atomic(std.path.join(dir, "bandwidth.json"), std.json.encode(entry.rates))? }
