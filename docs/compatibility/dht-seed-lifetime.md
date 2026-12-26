@@ -15,7 +15,7 @@ unshare -Urn blood pkg fetch
 blood build interop.main -o interop
 blood build bt.main -o bt
 blood build daemon.main -o arteryd
-unshare -Urn sh -ec '
+unshare -Urn --pid --fork --kill-child --mount-proc sh -ec '
   ip link set lo up
   test "$(ip -o link show | wc -l)" -eq 1
   test -z "$(ip route show table main)$(ip -6 route show table main)"
@@ -36,18 +36,23 @@ to observe the node without publishing peer data.
 
 A separate `bt` process downloads the image using the replacement node.
 The fixture compares the bytes, runs `bt recheck`, pauses the queue job and
-verifies that discovery still returns the endpoint but a fresh transfer
-fails. The publisher remains running with the job paused. The fixture
+verifies that discovery still returns the endpoint. A TCP connection to
+that endpoint must close without sending any bytes after a valid handshake
+request. A fresh DHT download must also fail and leave an empty output
+file. The publisher remains running with the job paused. The fixture
 requires the peer to remain visible immediately before the earliest
 possible 30-minute expiry and to be absent immediately after the latest
 possible expiry. The node must give a valid empty lookup and answer a ping
 with its original replacement identity. The output reports monotonic time
 bounds derived from the lookup observations.
 
-## Observed run
+## Observed run of the original fixture
 
-The real-time run used Ubuntu 26.04.1 LTS x86-64 under WSL2. The CLI
-and daemon were built from Artery `41ea517` with Blood 0.0.22
+The real-time run of fixture commit `d5ceeff` used Ubuntu 26.04.1 LTS
+x86-64 under WSL2. These timings predate the PID namespace, direct
+TCP refusal check and pre-query timestamp for the lower expiry bound.
+The revised fixture awaits a full-duration run. The CLI and daemon
+for the original run were built from Artery `41ea517` with Blood 0.0.22
 (`#22a8a91f`, store `#97d9c993`).
 
 | Observation | Elapsed time |
