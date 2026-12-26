@@ -34,13 +34,13 @@ priv fn choking_hello(fd: std.os.Fd, hash: [u8], peer: u64, fast: bool = false) 
     } else if bits.view_of()[0] != 5 { fail artery.Invalid {} }
 }
 
-priv fn choking_request(fd: std.os.Fd, offset: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn choking_request(fd: std.os.Fd, offset: u64, size: u32 = 4096) needs { std.sys.Net } fails { std.sys.IoError } {
     let request = std.bytes.Bytes.new()
     request.push_u32_be(13)
     request.push_byte(6)
     request.push_u32_be(0)
     request.push_u32_be(offset.to_u32())
-    request.push_u32_be(4096)
+    request.push_u32_be(size)
     std.sys.Net.send(fd, request)?
 }
 
@@ -184,6 +184,70 @@ priv fn choking_active_stop(daemon: str, root: str, dir: str, hash: [u8], id: st
     std.sys.Stdio.write_out("Active stop verified and settled a separate 4096-byte block before closing the unchoked connection.\n")?
 }
 
+priv fn choking_expect_reject(fd: std.os.Fd, size: u32) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    choking_request(fd, 0, size)?
+    let expected = std.bytes.Bytes.new()
+    expected.push_byte(16)
+    expected.push_u32_be(0)
+    expected.push_u32_be(0)
+    expected.push_u32_be(size)
+    if !choking_frame(fd)?.view_of().eq(expected.view_of()) { fail artery.Invalid {} }
+}
+
+priv fn choking_hybrid_limit(daemon: str, root: str, dir: str, hash: [u8], id: str, data: [u8], ratio: u64, settled: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let port = storage_port()?
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "$ratio", "--adaptive-choking"], std.path.join(dir, "hybrid-$ratio.log"))?
+    defer std.sys.IoChild.abort(move service)
+    storage_phase(root, id, "complete")?
+    if ratio == 0 { choking_probe(port, hash, data)? }
+    let fd = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    choking_hello(fd, hash, 8, true)?
+    std.sys.Net.send(fd, [0, 0, 0, 1, 2])?
+    if !choking_frame(fd)?.view_of().eq([1]) { fail artery.Invalid {} }
+    let blocks = if ratio == 0 { 2u64 } else { 1u64 }
+    for _ in 0..blocks {
+        choking_request(fd, 0)?
+        let piece = choking_frame(fd)?
+        if piece.len() != 4105 || !piece.view_range(0, 9).eq([7, 0, 0, 0, 0, 0, 0, 0, 0]) || !piece.view_range(9, 4105).eq(data[0..4096]) { fail artery.Invalid {} }
+    }
+    if ratio != 0 {
+        std.sys.Net.send(fd, [0, 0, 0, 1, 3])?
+        if !choking_frame(fd)?.view_of().eq([0]) { fail artery.Invalid {} }
+        choking_expect_reject(fd, 4096)?
+        std.sys.Net.send(fd, [0, 0, 0, 1, 2])?
+        if !choking_frame(fd)?.view_of().eq([1]) { fail artery.Invalid {} }
+        choking_expect_reject(fd, 4096)?
+    } else {
+        choking_expect_reject(fd, 6144)?
+    }
+    choking_closed(fd)?
+    private_stop(mut service, root)?
+    let delivered = if ratio == 0 { 12288u64 } else { 4096u64 }
+    if artery.uploaded(root, id)? != settled + delivered { fail artery.Invalid {} }
+}
+
+priv fn choking_hybrid_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let root = std.path.join(dir, "hybrid-queue")
+    let source = std.path.join(dir, "hybrid-source")
+    let meta = "$source.torrent"
+    let data = Vec.zeroed_u8(6144)
+    for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    let _ = storage_command(bt, ["create-hybrid", source.clone(), meta.clone()])?
+    let t = artery.load(meta)?
+    artery.queue_init(root)?
+    let id = artery.enqueue(root, t, "51420")?
+    artery.control(root, id, "pause")?
+    let _ = storage_command(bt, ["queue", root.clone(), "adopt", id.clone(), source])?
+    artery.control(root, id, "resume")?
+    // A 1.0 ratio allows 6144 bytes. The first Fast block leaves 2048.
+    choking_hybrid_limit(daemon, root, dir, t.hash, id, data, 1000, 0)?
+    // With the ratio disabled, two blocks leave 4096 of the connection's 12288 bytes.
+    choking_hybrid_limit(daemon, root, dir, t.hash, id, data, 0, 4096)?
+    std.sys.Stdio.write_out("Hybrid v1 fallback, Fast re-choke, ratio and connection rejection verified with exact payload accounting.\n")?
+}
+
 priv fn choking_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
     std.sys.Fs.create_dir_mode(dir, 448)?
     let root = std.path.join(dir, "queue")
@@ -243,4 +307,5 @@ priv fn choking_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host, st
     choking_check_ratio(daemon, root, dir, t.hash, id, settled)?
     std.sys.Stdio.write_out("A waiting peer verified 4096 bytes while the pipelined request was incomplete. Six contention peers verified ${report.bytes} bytes with ${report.unchokes} unchokes and ${report.chokes} chokes. Last first block at ${report.first_ms}ms. Peak $peak upload slots. Settled $settled bytes including the probe. Silent and stalled sockets closed.\n")?
     choking_active_stop(daemon, root, dir, t.hash, id, data, settled)?
+    choking_hybrid_fixture(bt, daemon, dir)?
 }
