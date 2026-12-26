@@ -16,11 +16,26 @@ A valid ACK of a confirmed DF send raises the session ceiling to 1,200 stream by
 
 After promotion, a timeout or size rejection when retrying a packet above 1,024 stream bytes lowers the ceiling for new data. The retry uses the same sequence and complete payload with temporary IPv4 fragmentation enabled when available. This preserves stream order even if the receiver already buffered the packet. The existing deadline still applies. Paths that discard fragments or cannot carry base datagrams can stall the write. [Recovery boundary](../adr/0069-utp-path-recovery.md)
 
+When the advertised window is smaller than the oldest outstanding packet, the first timed persist attempt uses the ordinary retry path. If the next persist timer fires with the same sequence still outstanding, an oversized packet uses fragmentation recovery. Reopening the window resets this persist history.
+
 ## Loopback verification
 
 Run `interop utp-flow BT NEW_DIRECTORY` with absolute paths. The relay tests a zero window, a lost persist probe and a 31-byte reopening. It then forwards the padded path probe on v1 and hybrid and checks that subsequent datagrams use the larger ceiling. For v2 it drops the padded probe, checks the smaller retransmission's bytes and sequence, and checks that the sender stays at base size. The fixture uses separate downloader and seeder processes, compares their files and runs `bt recheck` for each 700,013-byte transfer.
 
-With `ARTERY_UTP_PATH_SHRINK=1` on native Linux or Windows, the v1 relay drops the first larger packet after promotion and withholds gap ACKs until the timer retry arrives. It verifies that the retry preserves the sequence and bytes and that subsequent packets stay at base size. This simulates packet loss after promotion. An actual interface MTU change and IP fragment delivery require separate verification.
+With `ARTERY_UTP_PATH_SHRINK=1` on native Linux or Windows, the v1 relay drops the first larger packet after promotion and withholds gap ACKs until the timer retry arrives. It verifies that retries of outstanding oversized sequences preserve their bytes and that newly assigned sequences stay at base size. This simulates packet loss after promotion.
+
+### Native Linux MTU reduction
+
+Prepare absolute paths to the Linux `bt` and `interop` binaries and a new output directory under a disposable workspace. From an unprivileged account, start a private namespace with `unshare --user --map-root-user --mount --pid --fork --kill-child --mount-proc --net bash`. Inside that shell, verify that both `$$` and the first field in `/proc/self/stat` are 1 by reading the latter with the Bash builtin `read`. Confirm that `ip -o link show` lists only `lo` and that both IPv4 and IPv6 main routing tables are empty. Stop if any guard fails. Bring up only loopback at MTU 65,536.
+
+Start a loopback packet capture with `tcpdump -i lo -n -s 0 -U -w /absolute/scratch/shrink.pcap ip`. In the same private namespace, start a second capture using `tcpdump -i lo -n -l -c 1 'ip and udp[4:2] > 1052 and udp[4:2] <= 1228 and udp[8] = 1'`. This selects oversized DATA while excluding the padded probe. Once both captures are listening, run the v1-only fixture under `strace`.
+
+```sh
+ARTERY_UTP_PATH_SHRINK=only strace -f -tt -e trace=setsockopt,sendto,sendmsg -o /absolute/scratch/shrink.trace \
+  /absolute/bin/interop utp-flow /absolute/bin/bt /absolute/scratch/shrink-output
+```
+
+As soon as the second capture observes the first oversized DATA packet, run `ip link set dev lo mtu 1140` inside that namespace. The capture and MTU command can run as one prestarted background shell job joined by `&&`. Check the trace for `IP_MTU_DISCOVER` changing to `IP_PMTUDISC_DONT` around the oversized retry and then restoring the saved value. Check the capture for IPv4 fragments with `tcpdump -nr /absolute/scratch/shrink.pcap 'ip[6:2] & 0x3fff != 0'`. Require fragments for the retry, a successful v1 fixture byte comparison and `bt recheck`. If the MTU change misses the retry, repeat with a fresh namespace and output directory. Exit the private shell to tear down the namespace.
 
 In a disposable Linux network namespace with only loopback, lower the loopback MTU to 1,140 and set `ARTERY_UTP_REDUCED_MTU=1` for the fixture. This makes the 1,226-byte UDP candidate exceed the interface MTU after IPv4 and UDP headers. The relay checks that there is no padded datagram or promotion and verifies all three files.
 
