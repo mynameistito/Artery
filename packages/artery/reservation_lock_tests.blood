@@ -28,47 +28,122 @@ priv layer ObserveFileContention(events: std.sync.Shared<std.sync.Channel<u64>>)
 
 test "cooperative reservation refuses a stale revision under NTFS contention and retries after release" {
     if !std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, CompletionFs, CompletionPlatform.Native } { reservation_contention_fixture()? }
+}
+
+test "Linux cooperative reservation cancels contention, refuses a stale revision and reserves after release" {
+    if !linux_reservation_host() { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, CompletionFs, CompletionPlatform.Native } { reservation_contention_fixture()? }
+}
+
+priv fn reservation_contention_fixture() needs { std.sys.Host, std.os.Libc, CompletionPlatform, std.tasks.Tasks } fails { Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("reservation")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let locks = dir.join("coordination")?
+    std.sys.Fs.create_dir_mode(locks, 448)?
+    let lock_path = std.path.join(locks, RESERVATION_LOCK)
+    let owner = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNew, 384)?
+    defer std.sys.close_quiet(move owner)
+    let lock = reservation_lock(locks)?
+    std.sys.Fs.lock(owner, .ExclusiveNonBlocking)?
+    let job_path = dir.join("job.json")?
+    std.sys.write_text(job_path, std.json.encode(Job { id: "", peers: "", action: "resume", revision: 1 }))?
+    let path = dir.join("payload")?
+    let file = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    defer std.sys.close_quiet(move file)
+    let schedule = std.sync.Mutex.new(scheduler(1))
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    let policy = StoragePolicy { allocation: "reserve", max_image_bytes: 0 }
+    let root = dir.path()
+    let events = std.sync.Shared.new(std.sync.Channel.new<u64>(1))
+    defer std.sync.Shared.release_with(move events, { move channel => std.sync.Channel.release(move channel) })
+    scope {
+        let waiter = fork {
+            provide { ObserveFileContention(events) } {
+                let phase: Option<str> = try allocate_scheduled_image(policy, file, root, 4096, schedule, .None, .Some(copy_reservation_lock(lock)))
+                phase ?? "fixture-error"
+            }
+        }
+        assert events.with({ channel => reservation_event(channel) }) == 1
+        std.tasks.scope_token().cancel()
+        assert std.tasks.Task.join_ok(move waiter) == "checking"
+    }
+    assert std.sys.Fs.size(file)? == 0
+    assert schedule.with({ state => state.payload_volumes.is_empty() })
+    provide { StaleReservation(job_path) } {
+        assert allocate_scheduled_image(policy, file, dir.path(), 4096, schedule, .Some((dir.path(), 1)), .Some(copy_reservation_lock(lock)))? == "checking"
+    }
+    assert std.sys.Fs.size(file)? == 0
+    assert schedule.with({ state => state.payload_volumes.is_empty() })
+    std.sys.Fs.lock(owner, .Unlock)?
+    assert allocate_scheduled_image(policy, file, dir.path(), 4096, schedule, .Some((dir.path(), 2)), .Some(copy_reservation_lock(lock)))? == ""
+    assert std.sys.Fs.size(file)? == 4096
+    assert try_reservation_lock(owner)?
+}
+
+test "Linux cooperative reservation rejects unsafe paths, permissions, links and replacement" {
+    if !linux_reservation_host() { return }
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, CompletionFs, CompletionPlatform.Native } {
-        let dir = std.r#test.TempDir.with_prefix("ntfs-reservation")?
+        let dir = std.r#test.TempDir.with_prefix("linux-lock-identity")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let lock_path = dir.join(RESERVATION_LOCK)?
-        let owner = std.sys.Fs.open(lock_path, .ReadWriteCreateNew)?
+        let locks = dir.join("coordination")?
+        std.sys.Fs.create_dir_mode(locks, 448)?
+        let path = std.path.join(locks, RESERVATION_LOCK)
+        let absent: Option<ReservationLock> = try reservation_lock(locks)
+        assert absent.is_none()
+        assert !std.sys.Fs.exists(path)?
+        let source = dir.join("original")?
+        let owner = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(source), .ReadWriteCreateNew, 384)?
         defer std.sys.close_quiet(move owner)
-        let lock = reservation_lock(dir.path())?
-        std.sys.Fs.lock(owner, .ExclusiveNonBlocking)?
-        let job_path = dir.join("job.json")?
-        std.sys.write_text(job_path, std.json.encode(Job { id: "", peers: "", action: "resume", revision: 1 }))?
-        let path = dir.join("payload")?
-        let file = std.sys.Fs.open(path, .ReadWriteCreateNew)?
-        defer std.sys.close_quiet(move file)
+        std.sys.Fs.symlink(source, path)?
+        let symlink: Option<ReservationLock> = try reservation_lock(locks)
+        assert symlink.is_none()
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(path))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(path))?
+        let hardlink: Option<ReservationLock> = try reservation_lock(locks)
+        assert hardlink.is_none()
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(path))?
+        std.sys.Fs.rename(source, path)?
+        let lock = reservation_lock(locks)?
+        let alias = dir.join("alias")?
+        std.sys.Fs.symlink(dir.path(), alias)?
+        for bad in ["$alias/coordination", "$locks/", "$locks/.", "$locks/../coordination", "${dir.path()}//coordination"] {
+            let invalid: Option<ReservationLock> = try reservation_lock(bad)
+            assert invalid.is_none()
+        }
+        let public_dir = dir.join("public")?
+        std.sys.Fs.create_dir_mode(public_dir, 493)?
+        std.sys.Fs.rename(path, std.path.join(public_dir, RESERVATION_LOCK))?
+        let public_parent: Option<ReservationLock> = try reservation_lock(public_dir)
+        assert public_parent.is_none()
+        std.sys.Fs.rename(std.path.join(public_dir, RESERVATION_LOCK), path)?
+        let payload = std.sys.Fs.open(dir.join("payload")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move payload)
         let schedule = std.sync.Mutex.new(scheduler(1))
         defer { let _ = std.sync.Mutex.into_inner(move schedule) }
         let policy = StoragePolicy { allocation: "reserve", max_image_bytes: 0 }
-        let root = dir.path()
-        let events = std.sync.Shared.new(std.sync.Channel.new<u64>(1))
-        defer std.sync.Shared.release_with(move events, { move channel => std.sync.Channel.release(move channel) })
-        scope {
-            let waiter = fork {
-                provide { ObserveFileContention(events) } {
-                    let phase: Option<str> = try allocate_scheduled_image(policy, file, root, 4096, schedule, .None, .Some(copy_reservation_lock(lock)))
-                    phase ?? "fixture-error"
-                }
-            }
-            assert events.with({ channel => reservation_event(channel) }) == 1
-            std.tasks.scope_token().cancel()
-            assert std.tasks.Task.join_ok(move waiter) == "checking"
-        }
-        assert std.sys.Fs.size(file)? == 0
+        let mismatch: Option<str> = try reserve_with_file_lock(lock, payload, dir.path(), 4096, "other-device", schedule, .None)
+        assert mismatch.is_none()
+        std.sys.Fs.rename(path, source)?
+        let broad = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 420)?
+        std.sys.close_quiet(move broad)
+        let public_file: Option<ReservationLock> = try reservation_lock(locks)
+        assert public_file.is_none()
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(path))?
+        let replacement = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384)?
+        std.sys.close_quiet(move replacement)
+        let replaced: Option<str> = try allocate_scheduled_image(policy, payload, dir.path(), 4096, schedule, .None, .Some(copy_reservation_lock(lock)))
+        assert replaced.is_none()
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(path))?
+        std.sys.Fs.rename(source, path)?
+        let old_dir = dir.join("old-coordination")?
+        std.sys.Fs.rename(locks, old_dir)?
+        std.sys.Fs.create_dir_mode(locks, 448)?
+        std.sys.Fs.rename(std.path.join(old_dir, RESERVATION_LOCK), path)?
+        let moved: Option<str> = try allocate_scheduled_image(policy, payload, dir.path(), 4096, schedule, .None, .Some(copy_reservation_lock(lock)))
+        assert moved.is_none()
+        assert std.sys.Fs.size(payload)? == 0
         assert schedule.with({ state => state.payload_volumes.is_empty() })
-        provide { StaleReservation(job_path) } {
-            assert allocate_scheduled_image(policy, file, dir.path(), 4096, schedule, .Some((dir.path(), 1)), .Some(copy_reservation_lock(lock)))? == "checking"
-        }
-        assert std.sys.Fs.size(file)? == 0
-        assert schedule.with({ state => state.payload_volumes.is_empty() })
-        std.sys.Fs.lock(owner, .Unlock)?
-        assert allocate_scheduled_image(policy, file, dir.path(), 4096, schedule, .Some((dir.path(), 2)), .Some(copy_reservation_lock(lock)))? == ""
-        assert std.sys.Fs.size(file)? == 4096
-        assert try_reservation_lock(owner)?
     }
 }
 
