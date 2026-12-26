@@ -1,0 +1,120 @@
+namespace daemon
+
+test "compatibility properties report verified pieces and current payload upload speed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("compat-properties")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let id = artery.enqueue(root, file_fixture()?, "51410")?
+        let payload = std.path.join(std.path.join(root, id), "payload")
+        let source = dir.join("private-source")?
+        let metadata = dir.join("private.torrent")?
+        let tracker = "http://127.0.0.1:51403/announce?passkey=synthetic"
+        std.sys.write_text(source, "private data")?
+        artery.create_file(source, metadata, artery.AuthorOptions { trackers: [tracker.clone()], restricted: true })?
+        let hidden = artery.enqueue_private(root, metadata, tracker)?
+        std.sys.write_text(payload, "abcdxxx\x00hi")?
+        artery.set_priorities(root, id, "10011")?
+        artery.control(root, id, "recheck")?
+        artery.queue_tick(root)?
+        let policy = Policy {
+            port: 47809, key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            server: admin.Server { root: root.clone(), api: true, listener: true }, compat: true
+        }
+        let auth = "Host: 127.0.0.1:47809\r\nAuthorization: Bearer ${policy.key}\r\n"
+        let url = "/api/v2/torrents/properties?hash="
+        provide { Gateway(move policy), std.sys.Clock.Test } {
+            let private_response = http.call(.Get, "$url$hidden", auth)
+            assert private_response.status == 400
+            assert http.call(.Get, "${url}bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", auth).status == private_response.status
+            let partial = http.call(.Get, "$url$id", auth)
+            assert partial.status == 200
+            let view = std.json.Cursor.new(partial.body.as_bytes())
+            assert view.field("pieces_have")?.as_u64()? == 2 && view.field("pieces_num")?.as_u64()? == 3
+            for key in ["total_downloaded", "dl_speed", "up_speed", "save_path", "peers"] {
+                assert view.get_field(key)?.is_none()
+            }
+            std.sys.write_text(payload, "a")?
+            let stale = http.call(.Get, "$url$id", auth)
+            assert std.json.Cursor.new(stale.body.as_bytes()).get_field("pieces_have")?.is_none()
+            artery.set_priorities(root, id, "")?
+            std.sys.write_text(payload, "abcdefg\x00hi")?
+            artery.control(root, id, "recheck")?
+            artery.queue_tick(root)?
+            let row = artery.status(root, id)?
+            assert row.phase == "complete"
+            let run = "aaaaaaaaaaaaaaaaaaaaaaaa"
+            std.sys.Fs.write_atomic(std.path.join(root, "run-id"), run)?
+            let ready = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteCreateNoFollow)?
+            defer std.sys.close_quiet(move ready)
+            std.sys.Fs.lock(ready, .ExclusiveNonBlocking)?
+            let first = artery.UploadPeer {
+                id: id.clone(), slot: 1, revision: row.revision, ip: .Some("127.0.0.42"),
+                sent: 12, bytes_per_second: 12, connected_ms: 0, fast: false, v2: false
+            }
+            let second = first.clone()
+            second.slot = 2
+            second.bytes_per_second = 7
+            let sample = artery.UploadActivity {
+                run: run.clone(), sampled_ms: std.sys.Clock.now() / 1000000, sent: 24, peers: [move first, move second]
+            }
+            let uploads = std.path.join(root, "uploads.json")
+            std.sys.Fs.write_atomic(uploads, std.json.encode(sample))?
+            let fresh = http.call(.Get, "$url$id", auth)
+            assert fresh.status == 200
+            let properties = std.json.Cursor.new(fresh.body.as_bytes())
+            assert properties.field("pieces_have")?.as_u64()? == 3
+            assert properties.field("up_speed")?.as_u64()? == 19
+            assert properties.get_field("total_downloaded")?.is_none()
+            assert !std.text.from_utf8_slice(fresh.body.as_bytes())?.contains("127.0.0.42")
+            sample.peers[0].revision += 1
+            sample.peers[1].bytes_per_second = 0
+            std.sys.Fs.write_atomic(uploads, std.json.encode(sample))?
+            let measured_zero = http.call(.Get, "$url$id", auth)
+            assert std.json.Cursor.new(measured_zero.body.as_bytes()).field("up_speed")?.as_u64()? == 0
+            std.sys.Clock.Test.advance(std.time.millis(3501))
+            let expired = http.call(.Get, "$url$id", auth)
+            assert std.json.Cursor.new(expired.body.as_bytes()).get_field("up_speed")?.is_none()
+            std.sys.Fs.write_atomic(uploads, "{")?
+            let malformed = http.call(.Get, "$url$id", auth)
+            assert malformed.status == 200
+            assert std.json.Cursor.new(malformed.body.as_bytes()).get_field("up_speed")?.is_none()
+        }
+    }
+}
+
+test "compatibility properties omit stale live piece counts and verified download rates" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compat-properties-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let id = artery.enqueue(root, file_fixture()?, "51410")?
+        let run = "aaaaaaaaaaaaaaaaaaaaaaaa"
+        std.sys.Fs.write_atomic(std.path.join(root, "run-id"), run)?
+        let ready = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move ready)
+        std.sys.Fs.lock(ready, .ExclusiveNonBlocking)?
+        provide { std.sys.Clock.Test } {
+            let live = download_fixture(root, id, run, 21)?
+            let row = artery.status(root, id)?
+            let packed: Vec<u8> = [242, 241, 240]
+            std.sys.Fs.write(std.path.join(std.path.join(root, id), "live-pieces"), packed)?
+            let sample = artery.DownloadActivity {
+                run: run.clone(), attempt: row.attempt.clone(), revision: row.revision,
+                sampled_ms: std.sys.Clock.now() / 1000000, verified_per_second: 21,
+                bands: [artery.PieceBand { first: 0, count: 3, selected: 2, verified: 1, receiving: 1 }],
+                piece_map: std.enc.hex_str(std.crypto.sha256(packed))
+            }
+            std.sys.Fs.write_atomic(live, std.json.encode(sample))?
+            let fresh = torrent_properties(root, id)?
+            let props = std.json.Cursor.new(fresh)
+            assert props.field("pieces_have")?.as_u64()? == 1
+            assert props.get_field("total_downloaded")?.is_none() && props.get_field("dl_speed")?.is_none()
+            std.sys.Clock.Test.advance(std.time.millis(3501))
+            let expired = torrent_properties(root, id)?
+            assert std.json.Cursor.new(expired).get_field("pieces_have")?.is_none()
+        }
+    }
+}
