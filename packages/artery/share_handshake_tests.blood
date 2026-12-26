@@ -1,0 +1,67 @@
+namespace artery
+
+priv layer StopDuringGreeting(stop: str, polls: std.sync.Atomic<u64>): std.sys.Poll needs { std.sys.Poll, std.sys.Fs } {
+    fn wait(mut _poller: std.sys.Poller, mut _events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        assert (timeout ?? 0) > 0 && (timeout ?? 0) <= 100000000
+        let attempt = polls.fetch_add(1, .Relaxed)
+        if attempt == 0 { return 1 }
+        assert attempt == 1
+        std.sys.write_text(stop, "")?
+        0
+    }
+    ..
+}
+
+priv fn expect_stopped_greeting(seed: std.os.Fd, stop: str, schedule: std.sync.Mutex<Scheduler>, polls: view std.sync.Atomic<u64>) needs { std.sys.Host } fails { std.sys.IoError } {
+    provide { StopDuringGreeting(stop.clone(), polls) } {
+        let stopped = try {
+            let _ = receive_share_handshake(seed, stop, schedule)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert stopped
+    }
+}
+
+test "queued TCP greeting stops after a partial read with the peer still open" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-greeting-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop = dir.join("stop")?
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        let seed = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move seed)
+        std.sys.Net.set_nonblocking(seed, true)?
+        std.sys.Net.send(peer, [19, 66, 105, 116])?
+        let polls = std.sync.Atomic.new(0u64)
+        expect_stopped_greeting(seed, stop, schedule, polls)?
+        assert polls.load(.Relaxed) == 2
+    }
+}
+
+test "queued TCP greeting preserves the bytes after a complete handshake" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-greeting-complete")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        let seed = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move seed)
+        std.sys.Net.set_nonblocking(seed, true)?
+        let packet = greeting(Vec.zeroed_u8(20), Vec.zeroed_u8(20), false, true)?
+        let combined = std.bytes.Bytes.new()
+        combined.push_bytes(packet.view_of())
+        combined.push_u32_be(0)
+        std.sys.Net.send(peer, combined)?
+        assert receive_share_handshake(seed, dir.join("stop")?, schedule)?.view_of().eq(packet.view_of())
+        assert receive_by(seed, 4, std.sys.Clock.now())?.view_of().eq([0, 0, 0, 0])
+    }
+}
