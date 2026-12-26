@@ -1,0 +1,7 @@
+# Web API property observations
+
+The pinned qBittorrent properties action returns `dl_speed` from the torrent's received payload rate. Artery measures newly verified bytes per job and received payload across the queue. A per-job payload rate requires a sampler that attributes received bytes to the public torrent and associates each sample with the current daemon run, control revision and download attempt. Until that evidence is available, omit `dl_speed` even when both existing observations are fresh. This preserves the field boundary from [ADR 0079](0079-webui-transfer-properties.md). [Pinned properties action](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L785-L801)
+
+The pinned share ratio uses all-time received and sent bytes with a fallback for missing historical statistics. The peer fields distinguish connected seeds, connected leechers and swarm totals. Artery's verified progress and upload sender records cannot establish those quantities. [Pinned torrent implementation](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/base/bittorrent/torrentimpl.cpp#L1409-L1500)
+
+Retain the verified-piece and fresh upload sample checks. Before appending `up_speed`, recheck that the job and status still match the completed observation. Recheck public visibility before returning the response.
