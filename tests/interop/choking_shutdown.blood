@@ -53,7 +53,33 @@ priv fn choking_shutdown_waiting(sample: artery.UploadActivity, id: str, request
     true
 }
 
-priv fn choking_shutdown_four(mut poller: std.sys.Poller, sockets: Vec<std.os.Fd>, mut peers: Vec<ChokeCapacityPeer>, mut frames: Vec<std.bytes.Bytes>, root: str, id: str, data: [u8]) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+// Start partway through a 500 ms activity interval. This puts the next full
+// waiting window around a sample, instead of racing the next credit grant.
+priv fn choking_shutdown_align(root: str, id: str) needs { std.sys.Clock, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 1500000000 {
+        if artery.adaptive_upload_sample(root, id)? is .Some(sample) {
+            let now = std.sys.Clock.now() / 1000000
+            if sample.counts.active == 12 && sample.counts.interested == 0 && sample.counts.granted == 0 &&
+                now >= sample.sampled_ms && now - sample.sampled_ms <= 200 {
+                std.sys.Clock.sleep(std.time.millis((200 - (now - sample.sampled_ms)).to_i64()))
+                return
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, "adaptive shutdown initial twelve idle connections")
+}
+
+// The cold 32 KiB/s bucket starts no earlier than Interested. Four 4 KiB
+// probes and each subsequent 16 KiB block consume 500 ms of shared credit.
+priv fn choking_shutdown_no_credit(elapsed: u64, bytes: u64) -> bool {
+    bytes >= SHUTDOWN_BLOCK && bytes <= 7 * SHUTDOWN_BLOCK && bytes % SHUTDOWN_BLOCK == 0 &&
+        elapsed < (bytes / SHUTDOWN_BLOCK + 1) * 500000000
+}
+
+priv fn choking_shutdown_four(mut poller: std.sys.Poller, sockets: Vec<std.os.Fd>, mut peers: Vec<ChokeCapacityPeer>, mut frames: Vec<std.bytes.Bytes>, root: str, id: str, data: [u8]) -> (u64, u64, u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    choking_shutdown_align(root, id)?
     let start = std.sys.Clock.now()
     for i in 0..sockets.len() { std.sys.Net.send(sockets.view_linear()[i], [0, 0, 0, 1, 2])? }
     let interested_ms = std.sys.Clock.now() / 1000000
@@ -96,7 +122,8 @@ priv fn choking_shutdown_four(mut poller: std.sys.Poller, sockets: Vec<std.os.Fd
         let .Some(adaptive) = artery.adaptive_upload_sample(root, id)? else { continue }
         let counts = adaptive.counts
         if adaptive.sampled_ms == sample.sampled_ms && counts.active == 12 && counts.interested == 12 &&
-            counts.granted == 4 && counts.optimistic { return requests }
+            counts.granted == 4 && counts.optimistic &&
+            choking_shutdown_no_credit(std.sys.Clock.now() - start, bytes) { return (requests, bytes, start) }
     }
     fail std.sys.io(.TimedOut, "adaptive shutdown credit sample grants=$granted productive=$productive requests=$requests waiting_lanes=$latest")
 }
@@ -149,9 +176,12 @@ priv fn choking_shutdown(bt: str, daemon: str, dir: str) needs { std.sys.Host } 
         frames.push(std.bytes.Bytes.new())
         std.sys.Poll.register_fd(mut poller, sockets.view_linear()[i].borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))?
     }
-    let requests = choking_shutdown_four(mut poller, sockets, mut peers, mut frames, root, id, data)?
+    let (requests, before_stop, started) = choking_shutdown_four(mut poller, sockets, mut peers, mut frames, root, id, data)?
     let stop = std.sys.Clock.now()
     std.sys.write_text(std.path.join(root, "stop"), "")?
+    if !choking_shutdown_no_credit(std.sys.Clock.now() - started, before_stop) {
+        fail std.sys.io(.TimedOut, "adaptive shutdown stop did not precede next credit")
+    }
     let bytes = choking_shutdown_drain(mut poller, sockets, mut peers, mut frames, data, stop)?
     let drained = std.sys.Clock.now() - stop
     if drained >= SHUTDOWN_DEADLINE || !(service.wait_within(SHUTDOWN_DEADLINE - drained)? is .Some(.Code { code: 0 })) {
@@ -160,7 +190,7 @@ priv fn choking_shutdown(bt: str, daemon: str, dir: str) needs { std.sys.Host } 
     let stop_ms = (std.sys.Clock.now() - stop) / 1000000
     let settled = artery.uploaded(root, id)?
     let charge = std.path.join(std.path.join(root, id), "upload-charge")
-    if stop_ms >= SHUTDOWN_DEADLINE / 1000000 || bytes < 16384 || settled != bytes ||
+    if stop_ms >= SHUTDOWN_DEADLINE / 1000000 || bytes != before_stop || settled != bytes ||
         !std.sys.Fs.read(charge)?.view_of().eq("$bytes") || artery.adaptive_uploads(root, id)?.is_some() {
         std.sys.Stdio.eprintln("Adaptive shutdown wire_bytes=$bytes settled_bytes=$settled stop_ms=$stop_ms")
         fail artery.Invalid {}
