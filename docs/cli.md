@@ -32,11 +32,16 @@ Use `--json` for one JSON value on stdout. Errors go to stderr. A successful mut
 
 ## Queue picker preferences
 
-`bt queue ROOT selection ID [rarest|sequential]` reads or sets the piece selection mode.
+```text
+bt --queue ROOT [--json] selection ID [rarest|sequential]
+bt --queue ROOT [--json] first-last-piece-priority ID [on|off]
+```
 
-`bt queue ROOT first-last-piece-priority ID [on|off]` reads or sets first/last-piece priority for an existing public job. Omit the value to query it. Both forms print the saved value as `on` or `off`. The default is `off`.
+Use a full lowercase ID for an existing public job. Jobs awaiting removal and removed jobs are refused. Omit the value to query the preference. Each setting applies on the next download attempt and can be changed independently. The defaults are `rarest` and `off`.
 
-This preference applies on the next download attempt and is independent of the selection mode.
+Plain stdout contains the saved value. With `--json`, stdout contains an object with `id` and either `selection` (a string) or `firstLastPiecePriority` (a boolean).
+
+The legacy commands `bt queue ROOT selection ID [rarest|sequential]` and `bt queue ROOT first-last-piece-priority ID [on|off]` keep their plain-text output.
 
 ## Outgoing network interface
 
