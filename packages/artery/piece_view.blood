@@ -60,11 +60,31 @@ priv fn unpack_live_pieces(data: [u8], kind: PieceReport) -> Vec<u8> fails { Inv
         let value = data[i]
         let peers = value >> 4
         let state = value & 15
-        if state > 2 || (peers > 8 && peers != 15) { fail Invalid {} }
+        if !valid_live_piece(value) { fail Invalid {} }
         if kind is .Availability && peers == 15 { return [] }
         out[i] = if kind is .States { state } else { peers }
     }
     out
+}
+
+priv fn valid_live_piece(value: u8) -> bool {
+    let peers = value >> 4
+    (value & 15) <= 2 && (peers <= 8 || peers == 15)
+}
+
+priv fn count_live_pieces(data: [u8]) -> u64 fails { Invalid } {
+    let count: u64 = 0
+    for value in data {
+        if !valid_live_piece(value) { fail Invalid {} }
+        if (value & 15) == 2 { count += 1 }
+    }
+    count
+}
+
+priv fn current_live_piece_count(root: str, row: Status, sample: DownloadActivity, data: [u8]) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let count = count_live_pieces(data)?
+    if !current_download_activity(root, row, sample.run, sample)? { return .None }
+    .Some(count)
 }
 
 priv fn read_live_pieces(path: str, count: u64, digest: str, kind: PieceReport) -> Vec<u8> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -141,13 +161,48 @@ priv fn read_verified_pieces(path: str, row: Status) -> Vec<u8> needs { std.sys.
 pub fn piece_report(root: str, id: str, kind: PieceReport) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     if !public_queue_job(root, id) { fail Invalid {} }
     let path = folder(root, id)?
-    let row = status(root, id)?
+    let snapshot: Option<Status> = try snapshot_at(path, id)
+    let .Some(row) = snapshot else { return [] }
     if row.pieces == 0 || row.pieces > VIEW_MAX || row.phase == "removed" { fail Invalid {} }
     if row.phase == "downloading" {
         let .Some(sample) = download_activity(root, id)? else { return [] }
-        return read_live_pieces(path, row.pieces, sample.piece_map, kind) ?? []
+        let values = read_live_pieces(path, row.pieces, sample.piece_map, kind) ?? []
+        return if current_download_activity(root, row, sample.run, sample) ?? false { move values } else { [] }
     }
     if kind is .Availability || row.phase == "checking" || row.phase == "damaged" || row.phase == "error" { return [] }
     if row.verified == 0 { return Vec.zeroed_u8(row.pieces) }
     read_verified_pieces(path, row) ?? []
+}
+
+pub fn verified_piece_count(root: str, expected: Status) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    if !public_queue_job(root, expected.id) { return .None }
+    let path = folder(root, expected.id)?
+    let row = snapshot_at(path, expected.id)?
+    if !same_piece_status(row, expected) || row.pieces == 0 || row.pieces > VIEW_MAX { return .None }
+    if row.phase == "downloading" {
+        let .Some(sample) = download_activity(root, row.id)? else { return .None }
+        let data = live_piece_record(path, row.pieces, sample.piece_map)?
+        return current_live_piece_count(root, row, sample, data)?
+    }
+    if row.phase == "removed" || row.phase == "checking" || row.phase == "damaged" || row.phase == "error" { return .None }
+    let job = job_at(path)?
+    if job.id != row.id || job.action == "remove" { return .None }
+    if row.verified == 0 && row.revision == 0 {
+        let stamp = std.sys.Fs.lstat(std.path.join(path, "payload"))?
+        if !(stamp.kind is .File) || stamp.nlink != 1 || stamp.len != 0 { return .None }
+    }
+    if row.verified == row.pieces {
+        let _ = verified_piece_record(path, row)?
+    } else if row.verified > 0 {
+        let _ = read_verified_pieces(path, row)?
+    }
+    let after = snapshot_at(path, row.id)?
+    let current = job_at(path)?
+    if !same_piece_status(after, row) || current.id != row.id || current.revision != job.revision { return .None }
+    .Some(row.verified)
+}
+
+priv fn same_piece_status(a: Status, b: Status) -> bool {
+    a.id == b.id && a.phase == b.phase && a.revision == b.revision && a.attempt == b.attempt &&
+        a.pieces == b.pieces && a.verified == b.verified && a.total == b.total && a.bytes == b.bytes
 }

@@ -1,5 +1,7 @@
 # Web API transfer properties
 
+A missing or malformed status snapshot supplies no piece observation. The worker's synthetic recovery status does not establish an empty payload. Live counts recheck the sample age, queue run, control revision and attempt after reading and counting the piece map.
+
 The pinned [qBittorrent controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp) and [torrent implementation](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/base/bittorrent/torrentimpl.cpp) obtain `pieces_have` from libtorrent's torrent-wide piece count. Artery counts verified pieces in physical order from its current piece display view. The count includes verified pieces that happen to cover skipped files. A missing, invalid or expired view omits the count. A complete image uses the same identity and timestamp check as the completed listing.
 
 `up_speed` is payload bytes per second from current upload peers matching the public job and control revision. A matching observation may measure zero. Without matching peers or a current completed image the field is absent. No peer or storage details enter the response.
