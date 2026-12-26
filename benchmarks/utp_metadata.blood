@@ -30,7 +30,39 @@ priv fn check_utp_endpoint(raw: str) fails { Failure } {
     }
 }
 
-priv fn utp_metadata_seed_ready(f: Fixture, dir: str, t: artery.Torrent, deadline: u64) -> str needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+priv fn check_utp_ipv6_preferences(raw: str) fails { Failure } {
+    let preferences = std.json.Cursor.new(raw)
+    if (preferences.str_or("current_interface_name", "") ?? "") != "lo" ||
+        (preferences.str_or("current_interface_address", "") ?? "") != "::1" {
+        fail rejection("Expected qBittorrent peer binding to ::1 on lo")
+    }
+}
+
+priv fn utp_ipv6_bound(table: str, port_hex: str) -> bool {
+    for line in table.lines() {
+        let words = fields(line)
+        // Linux procfs prints the IPv6 address as four native-endian words.
+        if words.len() >= 4 && words[2] == "00000000000000000000000000000000:0000" && words[3] == "07" {
+            if words[1] == "00000000000000000000000001000000:$port_hex" ||
+                words[1] == "00000000000000000000000000000001:$port_hex" { return true }
+        }
+    }
+    false
+}
+
+priv fn wait_utp_ipv6(deadline: u64) needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError, std.Malformed } {
+    let hex = std.bytes.Bytes.new()
+    hex.push_hex(PEER_PORT, 4, .Upper)
+    let port = hex.to_str()?
+    let end = std.num.min(deadline, std.perf.now_ns() + DEADLINE_NS)
+    while std.perf.now_ns() < end {
+        if utp_ipv6_bound(std.sys.Fs.read_text("/proc/net/udp6")?, port) { return }
+        tick_before(end)
+    }
+    fail rejection("Timed out waiting for qBittorrent UDP bind on [::1]:$PEER_PORT")
+}
+
+priv fn utp_metadata_seed_ready(f: Fixture, dir: str, t: artery.Torrent, ipv6: bool, deadline: u64) -> str needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
     wait_listening(WEB_PORT, "qBittorrent WebUI", "0100007F", deadline)?
     let version = run(qapi("app/version", []), deadline)?.trim()
     if version != "v5.1.4" { fail rejection("Expected qBittorrent v5.1.4, found $version") }
@@ -39,18 +71,27 @@ priv fn utp_metadata_seed_ready(f: Fixture, dir: str, t: artery.Torrent, deadlin
     if libtorrent != "2.0.12.0" { fail rejection("Expected libtorrent 2.0.12.0, found $libtorrent") }
     let settings = "json={\"bittorrent_protocol\":$UTP_ONLY,\"listen_port\":$PEER_PORT}"
     let _ = run(qapi("app/setPreferences", ["--data", settings]), deadline)?
-    check_utp_endpoint(run(qapi("app/preferences", []), deadline)?)?
+    let preferences = run(qapi("app/preferences", []), deadline)?
+    check_utp_endpoint(preferences)?
+    if ipv6 {
+        check_utp_ipv6_preferences(preferences)?
+        wait_utp_ipv6(deadline)?
+    }
     qbit_add(f, dir, WEB_PORT, deadline)?
     let key = wait_import(t, "seeding", deadline)?
     let imported = f.clone()
     imported.digest = key.clone()
     qbit_wait(imported, "seeding", WEB_PORT, deadline)?
-    output("client,qbittorrent,$version,libtorrent,$libtorrent,utp-only,127.0.0.1:$PEER_PORT")?
+    let endpoint = if ipv6 { "[::1]:$PEER_PORT" } else { "127.0.0.1:$PEER_PORT" }
+    output("client,qbittorrent,$version,libtorrent,$libtorrent,utp-only,$endpoint")?
     key
 }
 
-priv fn utp_metadata_trial(bt: str, qbit: str, format: artery.TorrentFormat, kind: str, mode: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
-    output("testing,utp-metadata,$kind,$mode")?
+priv fn utp_metadata_trial(bt: str, qbit: str, format: artery.TorrentFormat, kind: str, mode: str, ipv6: bool) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let trial = if ipv6 { "utp-metadata6" } else { "utp-metadata" }
+    let source = if ipv6 { "::1" } else { "127.0.0.1" }
+    let endpoint = if ipv6 { "[$source]:$PEER_PORT" } else { "$source:$PEER_PORT" }
+    output("testing,$trial,$kind,$mode")?
     let temp = std.r#test.TempDir.with_prefix("artery-qbit-utp-metadata")?
     defer std.r#test.TempDir.close_quiet(move temp)
     let dir = temp.path()
@@ -61,13 +102,13 @@ priv fn utp_metadata_trial(bt: str, qbit: str, format: artery.TorrentFormat, kin
     let target = if metadata_only { "$dir/resolved.torrent" } else { "$dir/received.bin" }
 
     let deadline = std.perf.now_ns() + 80_000_000_000
-    let cmd = qbit_command(qbit, dir, PEER_PORT, WEB_PORT, "127.0.0.1", UTP_ONLY)?
+    let cmd = qbit_command(qbit, dir, PEER_PORT, WEB_PORT, source, UTP_ONLY)?
     cmd.timeout_ns = time_remaining(deadline, 80_000_000_000)?
     cmd.stderr = .Inherit
     let client = launch(cmd)?
     defer client.abort()
-    let key = utp_metadata_seed_ready(f, dir, expected, deadline)?
-    let fetch = peer_profile(command(bt, [mode.clone(), magnet.clone(), target.clone(), "127.0.0.1:$PEER_PORT"]), dir)
+    let key = utp_metadata_seed_ready(f, dir, expected, ipv6, deadline)?
+    let fetch = peer_profile(command(bt, [mode.clone(), magnet.clone(), target.clone(), endpoint]), dir)
     fetch.stderr = .Capture
     let _ = run(fetch, deadline)?
     let verified_bytes = if metadata_only {
@@ -76,17 +117,19 @@ priv fn utp_metadata_trial(bt: str, qbit: str, format: artery.TorrentFormat, kin
         actual.info.len()
     } else {
         check_copy(f, target)?
-        let _ = run(command(bt, ["recheck", f.torrent.clone(), target.clone()]), deadline)?
+        let recheck = peer_profile(command(bt, ["recheck", f.torrent.clone(), target.clone()]), dir)
+        recheck.stderr = .Capture
+        let _ = run(recheck, deadline)?
         PAYLOAD_BYTES
     }
     let _ = run(qapi("app/shutdown", ["-X", "POST"]), deadline)?
     if !(client.wait_within(time_remaining(deadline, 5_000_000_000)?)? is .Some(.Code { code: 0 })) {
         fail rejection("qBittorrent did not shut down cleanly")
     }
-    output("utp-metadata,$kind,$mode,$verified_bytes,$key,$magnet")?
+    output("$trial,$kind,$mode,$verified_bytes,$key,$magnet")?
 }
 
-priv fn utp_metadata_interop(bt: str, qbit: str, kind: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+priv fn utp_metadata_interop(bt: str, qbit: str, kind: str, ipv6: bool) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
     if !bt.starts_with("/") || !qbit.starts_with("/") { fail rejection("Use absolute executable paths for bt and qBittorrent-nox") }
     let format: artery.TorrentFormat = match kind {
         "v1" => .V1,
@@ -95,5 +138,5 @@ priv fn utp_metadata_interop(bt: str, qbit: str, kind: str) needs { std.sys.Host
         _ => fail rejection("Choose v1, v2 or hybrid")
     }
     verify_loopback()?
-    for mode in ["utp-resolve", "utp-get"] { utp_metadata_trial(bt, qbit, format, kind, mode)? }
+    for mode in ["utp-resolve", "utp-get"] { utp_metadata_trial(bt, qbit, format, kind, mode, ipv6)? }
 }

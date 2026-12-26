@@ -24,6 +24,29 @@ Run `interop utp-flow BT NEW_DIRECTORY` with absolute paths. The relay tests a z
 
 Set `ARTERY_UTP_IPV6=1` on native Linux or Windows to run the same relay and both peers on IPv6 loopback. Windows 11 at `4b0525c` and isolated Debian 13 at `795692f` passed all three IPv6 transfers and a separate v1 run with `ARTERY_UTP_PATH_SHRINK=persist`. The live MTU reduction below uses IPv4.
 
+### Independent IPv6 magnet peer
+
+Run the following once per format, substituting `v2` and `hybrid` for `v1` in
+separate namespaces. Use absolute executable paths and a disposable Linux
+workspace.
+
+```sh
+timeout 180s unshare --user --map-root-user --mount --pid --fork --kill-child --mount-proc --net \
+  /bin/sh -c '/usr/sbin/ip link set dev lo up && exec "$@"' sh \
+  /absolute/bin/performance utp-metadata6 /absolute/bin/bt /absolute/bin/qbittorrent-nox v1
+```
+
+The fixture checks qBittorrent-nox 5.1.4 with libtorrent 2.0.12.0, the uTP-only
+setting and the `[::1]:49371` UDP bind. Its WebUI uses `127.0.0.1:49372`.
+Each format runs separate metadata resolution and magnet transfer trials with
+fresh profiles. Resolution compares the original info dictionary and torrent
+identities. Transfer compares the entire 8,388,621-byte payload and runs
+`bt recheck` against the original torrent. A successful CSV row starts with
+`utp-metadata6` and follows clean shutdown of the seeder. Independent IPv6
+peer results require the Linux run. [Fixture boundary](../adr/0103-ipv6-utp-magnets.md)
+
+### Path-size recovery
+
 With `ARTERY_UTP_PATH_SHRINK=1` on native Linux or Windows, the v1 relay drops the first larger packet after promotion and withholds gap ACKs until the timer retry arrives. It verifies that retries of outstanding oversized sequences preserve their bytes and that newly assigned sequences stay at base size. This simulates packet loss after promotion.
 
 Set `ARTERY_UTP_PATH_SHRINK=persist` for a v1-only run that advertises 31 bytes of credit after dropping the first oversized packet. The relay also drops its first byte-identical retry. It requires the next retry to carry the same sequence and complete payload, then passes the receiver's actual window only after an ACK covers the recovered sequence. The relay gives recovery and reopening eight seconds from the initial drop. The fixture still compares the completed image and runs `bt recheck`.
