@@ -40,9 +40,9 @@ Allowed Fast grants. After all eight handshakes, one peer advertises the ninth
 endpoint. The driver drains the bootstrap connections while watching for that
 dial. It requires the dial from 60 to under 120 seconds after the first
 bootstrap advertisement begins, leaving a margin before the 150-second idle
-timeout. It checks that exactly one bootstrap closed before the ninth peer
-serves the payload, then
-checks the child exit and compares the output bytes.
+timeout. It requires exactly one bootstrap closure before the ninth peer
+serves the payload and measures that closure from the retiring peer's own
+advertisement. It then checks the child exit and compares the output bytes.
 
 ```sh
 blood test --timeout 30 -k "choked peer pool fixture"

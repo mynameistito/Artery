@@ -3,6 +3,7 @@ namespace interop
 priv const CHOKED_BOOTSTRAPS: u64 = 8
 priv const CHOKED_SETUP: u64 = 15000000000
 priv const CHOKED_WAIT: u64 = 60000000000
+priv const CHOKED_EOF_GRACE: u64 = 250000000
 // Leave a full 30-second margin before the client's peer idle timeout.
 priv const CHOKED_DIAL_LIMIT: u64 = 120000000000
 
@@ -16,8 +17,8 @@ priv fn choked_in_window(start: u64, now: u64) -> bool {
     now >= start && now - start >= CHOKED_WAIT && now - start < CHOKED_DIAL_LIMIT
 }
 
-priv fn choked_retire(mut observed: ChokedObservation, start: u64, now: u64) fails { std.sys.IoError } {
-    if observed.retired != 0 || !choked_in_window(start, now) {
+priv fn choked_retire(mut observed: ChokedObservation, advertised: [u64], slot: u64, now: u64) fails { std.sys.IoError } {
+    if observed.retired != 0 || !choked_in_window(advertised[slot], now) {
         fail std.sys.io(.Invalid, "expected one delayed bootstrap retirement before payload")
     }
     observed.retired += 1
@@ -103,18 +104,18 @@ priv fn choked_drain(peer: std.os.Fd, mut frame: std.bytes.Bytes) -> bool needs 
     true
 }
 
-priv fn choked_poll(mut poller: std.sys.Poller, peers: Vec<std.os.Fd>, mut frames: Vec<std.bytes.Bytes>, mut observed: ChokedObservation, start: u64, wait: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+priv fn choked_poll(mut poller: std.sys.Poller, peers: Vec<std.os.Fd>, mut frames: Vec<std.bytes.Bytes>, mut observed: ChokedObservation, advertised: [u64], wait: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     let count = std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
     let now = std.sys.Clock.now()
     for event in events {
         let slot = event.token.raw
         if slot == CHOKED_BOOTSTRAPS {
-            choked_dial(mut observed, start, now)?
+            choked_dial(mut observed, advertised[0], now)?
         } else {
             let peer = peers.view_linear()[slot]
             if !choked_drain(peer, mut frames[slot])? {
-                choked_retire(mut observed, start, now)?
+                choked_retire(mut observed, advertised, slot, now)?
                 std.sys.Poll.deregister_fd(mut poller, peer.borrow())?
             }
         }
@@ -129,7 +130,7 @@ priv fn choked_transfer(listeners: Vec<std.os.Fd>, t: artery.Torrent, data: [u8]
     defer { let _ = try std.sys.Poll.close(mut poller) }
     let frames: Vec<std.bytes.Bytes> = []
     let setup = std.sys.Clock.now()
-    let start: u64 = 0
+    let advertisements: Vec<u64> = []
     let code: u8 = 0
     provide { PeerPoolPoll(setup + CHOKED_SETUP, failed) } {
         for slot in 0..CHOKED_BOOTSTRAPS {
@@ -137,10 +138,8 @@ priv fn choked_transfer(listeners: Vec<std.os.Fd>, t: artery.Torrent, data: [u8]
             peers.push(move peer)
             let connected = peers.view_linear()[slot]
             let (negotiated, advertised) = choked_bootstrap(connected, t, slot)?
-            if slot == 0 {
-                start = advertised
-                code = negotiated
-            }
+            advertisements.push(advertised)
+            if slot == 0 { code = negotiated }
             choked_register(mut poller, connected, slot)?
             frames.push(std.bytes.Bytes.new())
         }
@@ -152,15 +151,15 @@ priv fn choked_transfer(listeners: Vec<std.os.Fd>, t: artery.Torrent, data: [u8]
     choked_register(mut poller, listener, CHOKED_BOOTSTRAPS)?
     let observed = ChokedObservation {}
     // All eight peers have negotiated and remain open before publishing the referral.
-    while choked_poll(mut poller, peers, mut frames, mut observed, start, 0)? != 0 {
+    while choked_poll(mut poller, peers, mut frames, mut observed, advertisements, 0)? != 0 {
         let _ = peer_pool_remaining(setup + CHOKED_SETUP, failed)?
     }
     choked_referral(peers.view_linear()[0], code, std.sys.Net.local_port(listener)?)?
-    let deadline = start + CHOKED_DIAL_LIMIT
+    let deadline = advertisements[0] + CHOKED_DIAL_LIMIT
     while observed.dial.is_none() {
         let now = std.sys.Clock.now()
         if now >= deadline { fail std.sys.io(.TimedOut, "waiting for the ninth peer dial") }
-        let _ = choked_poll(mut poller, peers, mut frames, mut observed, start, deadline - now)?
+        let _ = choked_poll(mut poller, peers, mut frames, mut observed, advertisements, deadline - now)?
     }
     std.sys.Poll.deregister_fd(mut poller, listener.borrow())?
     let peer = std.sys.Net.accept(listener)?
@@ -171,10 +170,16 @@ priv fn choked_transfer(listeners: Vec<std.os.Fd>, t: artery.Torrent, data: [u8]
         std.sys.Net.send(peer, [0, 0, 0, 2, 5, 128, 0, 0, 0, 1, 1])?
         let request = peer_pool_message(peer)?
         if !request.view_of().eq([6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]) { fail artery.Invalid {} }
-        while choked_poll(mut poller, peers, mut frames, mut observed, start, 0)? != 0 {
+        // The request and bootstrap EOF arrive on different sockets.
+        let eof_deadline = std.num.min(deadline, std.sys.Clock.now() + CHOKED_EOF_GRACE)
+        while observed.retired == 0 {
+            let now = std.sys.Clock.now()
+            if now >= eof_deadline { fail std.sys.io(.Invalid, "no bootstrap retired before the first payload") }
+            let _ = choked_poll(mut poller, peers, mut frames, mut observed, advertisements, eof_deadline - now)?
+        }
+        while choked_poll(mut poller, peers, mut frames, mut observed, advertisements, 0)? != 0 {
             let _ = peer_pool_remaining(deadline, failed)?
         }
-        if observed.retired != 1 { fail std.sys.io(.Invalid, "no bootstrap retired before the first payload") }
         endgame_piece(peer, request, data)?
         if !peer_pool_message(peer)?.view_of().eq([3]) { fail artery.Invalid {} }
     }
