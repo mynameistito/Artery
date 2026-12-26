@@ -1,0 +1,102 @@
+namespace artery
+
+priv layer StaleReservation(job_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(file: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        std.sys.Fs.lock(file, how) catch {
+            std.sys.IoError { kind: .WouldBlock, path } => {
+                std.sys.write_text(job_path, std.json.encode(Job { id: "", peers: "", action: "resume", revision: 2 }))?
+                fail std.sys.io(.WouldBlock, path)
+            }
+            _ => ?
+        }
+    }
+    ..
+}
+
+priv layer ObserveFileContention(events: std.sync.Shared<std.sync.Channel<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(file: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        std.sys.Fs.lock(file, how) catch {
+            std.sys.IoError { kind: .WouldBlock, path } => {
+                let _ = events.with({ channel => channel.try_send(1) })
+                fail std.sys.io(.WouldBlock, path)
+            }
+            _ => ?
+        }
+    }
+    ..
+}
+
+test "cooperative reservation refuses a stale revision under NTFS contention and retries after release" {
+    if !std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, CompletionFs, CompletionPlatform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("ntfs-reservation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let lock_path = dir.join(RESERVATION_LOCK)?
+        let owner = std.sys.Fs.open(lock_path, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move owner)
+        let lock = reservation_lock(dir.path())?
+        std.sys.Fs.lock(owner, .ExclusiveNonBlocking)?
+        let job_path = dir.join("job.json")?
+        std.sys.write_text(job_path, std.json.encode(Job { id: "", peers: "", action: "resume", revision: 1 }))?
+        let path = dir.join("payload")?
+        let file = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move file)
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let policy = StoragePolicy { allocation: "reserve", max_image_bytes: 0 }
+        let root = dir.path()
+        let events = std.sync.Shared.new(std.sync.Channel.new<u64>(1))
+        defer std.sync.Shared.release_with(move events, { move channel => std.sync.Channel.release(move channel) })
+        scope {
+            let waiter = fork {
+                provide { ObserveFileContention(events) } {
+                    let phase: Option<str> = try allocate_scheduled_image(policy, file, root, 4096, schedule, .None, .Some(copy_reservation_lock(lock)))
+                    phase ?? "fixture-error"
+                }
+            }
+            assert events.with({ channel => reservation_event(channel) }) == 1
+            std.tasks.scope_token().cancel()
+            assert std.tasks.Task.join_ok(move waiter) == "checking"
+        }
+        assert std.sys.Fs.size(file)? == 0
+        assert schedule.with({ state => state.payload_volumes.is_empty() })
+        provide { StaleReservation(job_path) } {
+            assert allocate_scheduled_image(policy, file, dir.path(), 4096, schedule, .Some((dir.path(), 1)), .Some(copy_reservation_lock(lock)))? == "checking"
+        }
+        assert std.sys.Fs.size(file)? == 0
+        assert schedule.with({ state => state.payload_volumes.is_empty() })
+        std.sys.Fs.lock(owner, .Unlock)?
+        assert allocate_scheduled_image(policy, file, dir.path(), 4096, schedule, .Some((dir.path(), 2)), .Some(copy_reservation_lock(lock)))? == ""
+        assert std.sys.Fs.size(file)? == 4096
+        assert try_reservation_lock(owner)?
+    }
+}
+
+test "cooperative reservation refuses incompatible and replaced coordination paths" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, CompletionFs, CompletionPlatform.Native } {
+        let relative: Option<ReservationLock> = try reservation_lock("relative")
+        assert relative.is_none()
+        if !std.os.windows() { return }
+        let dir = std.r#test.TempDir.with_prefix("ntfs-lock-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let absent: Option<ReservationLock> = try reservation_lock(dir.path())
+        assert absent.is_none()
+        let path = dir.join(RESERVATION_LOCK)?
+        let owner = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move owner)
+        let lock = reservation_lock(dir.path())?
+        let payload = std.sys.Fs.open(dir.join("payload")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move payload)
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let mismatch: Option<str> = try reserve_with_file_lock(lock, payload, dir.path(), 4096, "other-volume", schedule, .None)
+        assert mismatch.is_none()
+        std.sys.Fs.rename(path, dir.join("original")?)?
+        std.sys.write_text(path, "")?
+        let policy = StoragePolicy { allocation: "reserve", max_image_bytes: 0 }
+        let replaced: Option<str> = try allocate_scheduled_image(policy, payload, dir.path(), 4096, schedule, .None, .Some(copy_reservation_lock(lock)))
+        assert replaced.is_none()
+        assert std.sys.Fs.size(payload)? == 0
+        assert schedule.with({ state => state.payload_volumes.is_empty() })
+    }
+}

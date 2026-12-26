@@ -1,0 +1,100 @@
+namespace artery
+
+priv const RESERVATION_LOCK: str = "reservation.lock"
+
+pub struct ReservationLock {
+    priv directory: str
+    priv volume: str
+    priv parent: u64
+    priv file: std.sys.FileId
+}
+
+priv fn copy_reservation_lock(config: ReservationLock) -> ReservationLock {
+    ReservationLock {
+        directory: config.directory.clone(), volume: config.volume.clone(),
+        parent: config.parent, file: config.file
+    }
+}
+
+priv fn lock_leaf_stat(dir: std.os.DirFd) -> std.sys.Stat needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+    let raw = dir.fstatat(RESERVATION_LOCK, std.os.AT_SYMLINK_NOFOLLOW)?
+    let stat = std.sys.stat_meta(raw)
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.file_id().is_none() { fail Invalid {} }
+    stat
+}
+
+priv fn check_lock_leaf(dir: std.os.DirFd, file: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError, std.os.Errno } {
+    let entry = lock_leaf_stat(dir)?
+    let opened = std.sys.Fs.stat_fd(file)?
+    if !(opened.kind is .File) || opened.nlink != 1 || opened.file_id() != entry.file_id() { fail Invalid {} }
+    opened
+}
+
+priv fn open_reservation_leaf(dir: std.os.DirFd) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    dir.open_at_bytes(RESERVATION_LOCK, std.sys.open_flags(.ReadWriteNoFollow), 0)?
+}
+
+pub fn reservation_lock(directory: str) -> ReservationLock needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    if !std.os.windows() || std.os.host_arch_raw() != .Some(std.os.CpuArch.X86_64) ||
+        !windows_drive_absolute(directory) { fail Invalid {} }
+    try {
+        let dir = export_dir(directory)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let parent = export_dir_stat(dir)?
+        let _ = lock_leaf_stat(dir)?
+        let file = open_reservation_leaf(dir)?
+        defer std.os.close_quiet(move file)
+        let entry = check_lock_leaf(dir, file)?
+        let .Some(identity) = entry.file_id() else { fail Invalid {} }
+        let volume = CompletionPlatform.payload_volume_key(file)
+        if volume == "" || entry.dev != std.sys.stat_dev(parent) { fail Invalid {} }
+        ReservationLock {
+            directory: directory.clone(), volume, parent: std.sys.stat_ino(parent), file: identity
+        }
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, directory), _ => ? }
+}
+
+priv fn check_reservation_parent(dir: std.os.DirFd, config: ReservationLock) needs { std.os.Libc } fails { Invalid, std.os.Errno } {
+    let stat = export_dir_stat(dir)?
+    if std.sys.stat_dev(stat) != config.file.dev || std.sys.stat_ino(stat) != config.parent { fail Invalid {} }
+    let entry = lock_leaf_stat(dir)?
+    if entry.file_id() != .Some(config.file) { fail Invalid {} }
+}
+
+priv fn try_reservation_lock(file: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.lock(file, .ExclusiveNonBlocking)?
+        true
+    } catch { std.sys.IoError { kind: .WouldBlock, .. } => false, _ => ? }
+}
+
+priv fn reserve_with_file_lock(config: ReservationLock, payload: std.os.Fd, path: str, length: u64, key: str, schedule: std.sync.Mutex<Scheduler>, queue: Option<(str, u64)>) -> str needs { std.sys.Fs, std.os.Libc, CompletionPlatform, std.tasks.Tasks } fails { Invalid, std.sys.IoError } {
+    if key == "" || key != config.volume { fail Invalid {} }
+    let payload_stat = std.sys.Fs.stat_fd(payload)?
+    if !(payload_stat.kind is .File) || payload_stat.nlink != 1 || payload_stat.file_id().is_none() ||
+        payload_stat.dev != config.file.dev || payload_stat.file_id() == .Some(config.file) { fail Invalid {} }
+    let lock_path = std.path.join(config.directory, RESERVATION_LOCK)
+    try {
+        let dir = export_dir(config.directory)?
+        defer std.os.DirFd.close_quiet(move dir)
+        check_reservation_parent(dir, config)?
+        let file = open_reservation_leaf(dir)?
+        defer std.os.close_quiet(move file)
+        let entry = check_lock_leaf(dir, file)?
+        if entry.file_id() != .Some(config.file) ||
+            CompletionPlatform.payload_volume_key(file) != key { fail Invalid {} }
+        while !try_reservation_lock(file)? {
+            if !wait_reservation(queue, path, schedule)? { return "checking" }
+            check_reservation_parent(dir, config)?
+        }
+        let current = export_dir(config.directory)?
+        defer std.os.DirFd.close_quiet(move current)
+        check_reservation_parent(current, config)?
+        let current_file = open_reservation_leaf(current)?
+        defer std.os.close_quiet(move current_file)
+        let current_entry = check_lock_leaf(current, current_file)?
+        if current_entry.file_id() != entry.file_id() ||
+            CompletionPlatform.payload_volume_key(current_file) != key { fail Invalid {} }
+        admit_reservation(payload, path, length, key, true, schedule, queue)?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, lock_path), _ => ? }
+}

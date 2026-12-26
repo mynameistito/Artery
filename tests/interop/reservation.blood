@@ -1,0 +1,91 @@
+namespace interop
+
+priv const RESERVATION_FIXTURE_BYTES: u64 = 32768
+
+pub fn reservation_main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if !std.os.windows() || args.len() != 1 {
+        std.sys.Stdio.eprintln("reservation.exe PATH_TO_ARTERYD.exe (Windows x64 NTFS)")
+        return 2
+    }
+    try {
+        reservation_processes(args[0])?
+        std.sys.Stdio.write_out("Two separate daemons waited on the same NTFS lock and reserved byte-checked payloads after release.\n")?
+        0
+    } catch {
+        artery.Invalid {} => { std.sys.Stdio.eprintln("Reservation fixture assertion failed"); 3 }
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path ${kind.message()}"); 4 }
+    }
+}
+
+priv fn reservation_fixture_queue(root: str, meta: str, port: u16) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    artery.queue_init(root)?
+    artery.set_storage_policy(root, "reserve", "$RESERVATION_FIXTURE_BYTES")?
+    artery.enqueue(root, artery.load(meta)?, "$port")?
+}
+
+priv fn reservation_payload(root: str, id: str) -> str {
+    std.path.join(std.path.join(root, id), "payload")
+}
+
+priv fn reservation_daemon(daemon: str, root: str, locks: str, log: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(daemon)
+    cmd.args = ["queue", root.clone(), "--reservation-lock-dir", locks.clone()]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone() }, stderr: .Inherit,
+        own_group: true, reset_sigpipe: true
+    })?
+}
+
+priv fn wait_reservation_fixture(root: str, id: str, held: bool) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let payload = reservation_payload(root, id)
+    for _ in 0..1000u64 {
+        let status = artery.status(root, id)?
+        let length = std.sys.Fs.lstat(payload)?.len
+        if status.phase == "error" || status.phase == "storage-unsupported" { fail artery.Invalid {} }
+        if held {
+            if length != 0 { fail artery.Invalid {} }
+            if status.phase == "checking" { return }
+        } else if length == RESERVATION_FIXTURE_BYTES && status.phase == "downloading" { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, payload)
+}
+
+priv fn reservation_processes(daemon: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("reservation-processes")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let locks = dir.join("coordination")?
+    std.sys.Fs.create_dir_mode(locks, 448)?
+    let owner = std.sys.Fs.open(std.path.join(locks, "reservation.lock"), .ReadWriteCreateNew)?
+    defer std.sys.close_quiet(move owner)
+    std.sys.Fs.lock(owner, .ExclusiveNonBlocking)?
+    let source = dir.join("source")?
+    let meta = dir.join("fixture.torrent")?
+    let bytes = Vec.zeroed_u8(RESERVATION_FIXTURE_BYTES)
+    bytes[0] = 1
+    std.sys.Fs.write(source, bytes)?
+    artery.create(source, meta)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let first = dir.join("first")?
+    let second = dir.join("second")?
+    let a = reservation_fixture_queue(first, meta, port)?
+    let b = reservation_fixture_queue(second, meta, port)?
+    let run_a = reservation_daemon(daemon, first, locks, dir.join("first.log")?)?
+    defer std.sys.IoChild.abort(move run_a)
+    let run_b = reservation_daemon(daemon, second, locks, dir.join("second.log")?)?
+    defer std.sys.IoChild.abort(move run_b)
+    wait_reservation_fixture(first, a, true)?
+    wait_reservation_fixture(second, b, true)?
+    std.sys.Clock.sleep(std.time.millis(200))
+    wait_reservation_fixture(first, a, true)?
+    wait_reservation_fixture(second, b, true)?
+    std.sys.Fs.lock(owner, .Unlock)?
+    wait_reservation_fixture(first, a, false)?
+    wait_reservation_fixture(second, b, false)?
+    bytes[0] = 0
+    if !std.sys.Fs.read(reservation_payload(first, a))?.view_of().eq(bytes) ||
+        !std.sys.Fs.read(reservation_payload(second, b))?.view_of().eq(bytes) { fail artery.Invalid {} }
+}

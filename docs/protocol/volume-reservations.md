@@ -18,8 +18,54 @@ reservation can proceed.
 
 The claim ends when the reservation attempt settles, including on error.
 The logical image and queue payload ceilings still apply. Sparse mode skips
-the physical admission check. The coordination covers a single scheduler and
+the physical admission check. By default, coordination covers a single scheduler and
 follows the volume identities reported by Windows and Linux. Distinct Linux
 device identities can still share a backing storage pool.
 Other processes, sparse writes, imports, and exports can consume space during
 an attempt. The allocator and sync can still report `storage-full`.
+
+## Cooperative locking on Windows
+
+Windows x64 daemons with separate queue roots can coordinate reservations by
+passing `--reservation-lock-dir DIR` after the queue arguments and before any
+API flags. Use the same absolute directory and a pre-existing, dedicated
+`reservation.lock` file for all participating daemons. The file may be empty.
+It must be regular, singly linked and writable by the account running them.
+Keep it outside all queues and payload directories.
+
+The directory chain and file must be ACL-private and stable for the entire
+life of every participating daemon. Use a fixed local NTFS drive and keep the
+drive mapping stable. Artery checks volume and file identities. Windows opens
+allow delete sharing, so the checks cannot enforce replacement protection on
+paths writable by other users. Never rename, replace or unlink the file or
+its ancestors while a participant is running.
+
+Each reserve-mode job must use the same volume GUID as the lock file. An
+unsupported platform, invalid lock path, unverifiable identity or mismatched
+volume fails closed. Contending workers wait outside the scheduler mutex and
+check cancellation, shutdown and job revision. Once admitted, the worker
+resamples space and holds the lock through allocation and stable sync.
+Windows releases the lock when its handle closes, including on process exit.
+
+### Windows process fixture
+
+On Windows x64, use Blood 0.0.22 and an account-private NTFS temporary
+directory. Build the daemon and the standalone fixture in sequence.
+
+```powershell
+$env:BLOOD_JOBS = '1'
+$env:BLOOD_THREADS = '1'
+blood build --dev daemon.main -o arteryd.exe
+blood build --dev interop.reservation.main -o reservation.exe
+.\reservation.exe "$PWD\arteryd.exe"
+```
+
+The fixture holds the shared lock while starting two daemons on separate
+queue roots. It checks that both payloads remain empty until release, then
+verifies the reserved lengths and zero-filled contents. The peer endpoint
+is an ephemeral loopback listener and serves no payload.
+
+Verified on Windows 11 Pro x64 build 26300 with Blood 0.0.22, compiler
+`#bf91a928` and store `#97d9c993`. Both daemons advanced to downloading
+after release, and both 32,768-byte reserved images matched the expected
+zero-filled bytes.
