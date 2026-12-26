@@ -63,3 +63,32 @@ A follow-up run checked the deadline again after polling and before accepting ei
 | --- | ---: | ---: | ---: | ---: |
 | Artery | 4,424,844,708 | 4,224,145,944 | 27 | 8,076 |
 | qBittorrent | 23,958,937,169 | 10,006,883,540 | 57 | 52,096 |
+
+## Shared KVM guest, 26 December 2026
+
+At `24d4c7a`, a [disposable ssh.gift VM](../compatibility/ssh-gift.md) ran Debian 13 x86-64 with Linux 6.12.96+deb13-amd64. The guest reported an AMD EPYC 9254, six allowed logical CPUs (0–5), 11,966 MiB RAM, no swap and 100 clock ticks per second. The timed processes inherited affinity to guest CPUs 0 and 1. Guest topology cannot establish physical core isolation. CPU steal ticks did not increase during the run.
+
+The build used Blood 0.0.22, store `97d9c993`, LLVM 19.1.7 and `BLOOD_CPU=generic` without `--dev`. The isolated run used tmpfs, loopback only, qBittorrent-nox 5.1.4, libtorrent 2.0.12 and the same two fixture hashes as above. It alternated five samples per client. All ten samples met the overlap requirement and all twenty destination files matched. The 2 MiB/s reference limits, client startup, polling and shared virtual hardware make these results specific to this workload.
+
+| Sample | Timed client | Upload elapsed ns | Download elapsed ns | CPU ticks | End RSS KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Artery | 4,210,894,520 | 4,210,894,520 | 9 | 8,432 |
+| 1 | qBittorrent | 23,284,503,165 | 10,051,656,377 | 59 | 52,996 |
+| 2 | qBittorrent | 23,247,139,809 | 9,911,998,963 | 71 | 53,656 |
+| 2 | Artery | 4,222,447,189 | 4,272,615,258 | 18 | 8,372 |
+| 3 | Artery | 4,167,360,352 | 4,217,499,901 | 35 | 8,476 |
+| 3 | qBittorrent | 23,310,138,431 | 9,938,422,113 | 66 | 52,552 |
+| 4 | qBittorrent | 23,467,392,443 | 8,569,718,379 | 28 | 54,104 |
+| 4 | Artery | 4,212,437,941 | 4,212,437,941 | 7 | 8,336 |
+| 5 | Artery | 4,211,729,937 | 4,211,729,937 | 8 | 10,204 |
+| 5 | qBittorrent | 23,149,168,976 | 10,032,590,131 | 59 | 52,960 |
+
+An earlier run at `f26c0fb` ended during the fifth pair. Its 30-second child lifetime included setup and verification. These results exclude that run. The harness now allows 90 seconds for a child process across all three phases and retains the 30-second deadline for measured transfer.
+
+| Binary | SHA-256 |
+| --- | --- |
+| bt | `c2de0d410498c60edc5c6db93176a769a14a987f3c27f1c67b10523482f3ac5d` |
+| arteryd | `0dab33e7c3faaf8cbde55ccbea39cca8eea97c096217575204ef0d4031dc85c5` |
+| performance | `3e4786fb71034f6c89a84b5507f8be2ca73f4070c515393571aab6b1a01b7848` |
+| qbittorrent-nox | `fabd0eb025b9aedd8b6cdd76f567416c3e314186fee6fd621ab2fa5982431dfd` |
+| libtorrent-rasterbar.so.2.0.12 | `bbe6713f187140db190cc86e1140de36d006954d9b1ee1c581eeeb5cd98af427` |
