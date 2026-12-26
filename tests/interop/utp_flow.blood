@@ -1,7 +1,7 @@
 namespace interop
 
 @derive(Copy)
-priv enum UtpPathCase { Confirm, Drop, Shrink, Reduced, Disabled }
+priv enum UtpPathCase { Confirm, Drop, Shrink, PersistShrink, Reduced, Disabled }
 
 // Hold the seed's send window closed until it retransmits a dropped persist probe.
 priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr, path: UtpPathCase) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
@@ -24,15 +24,20 @@ priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr, path: UtpPat
     let lost: Option<u16> = .None
     let outstanding: Map<u16, std.bytes.Bytes> = Map.new()
     let recovered = false
+    let last_state = std.bytes.Bytes.new()
+    let persist_lost = false
+    let persist_reopened = false
+    let persist_by: u64 = 0
     let seed_fin: Option<u16> = .None
     let client_fin: Option<u16> = .None
     let seed_closed = false
     let client_closed = false
     while !seed_closed || !client_closed {
         let now = std.sys.Clock.now()
-        if now >= until { fail artery.Invalid {} }
+        let wake = if persist_by != 0 && !persist_reopened { std.num.min(until, persist_by) } else { until }
+        if now >= wake { fail artery.Invalid {} }
         events.clear()
-        if std.sys.Poll.wait(mut poll, mut events, .Some(until - now))? == 0 { fail artery.Invalid {} }
+        if std.sys.Poll.wait(mut poll, mut events, .Some(wake - now))? == 0 { fail artery.Invalid {} }
         packet.clear()
         let from = std.sys.Net.recv_from(socket, mut packet, 1500)?.addr
         if packet.len() < 20 || packet.view_of()[0] & 15 != 1 { continue }
@@ -66,12 +71,19 @@ priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr, path: UtpPat
                 if path is .Drop { continue }
             } else if kind == 0 && resumed {
                 if packet.len() > 1050 { promoted = true }
-                if path is .Shrink && packet.len() > 1044 {
+                if path is .PersistShrink && lost == .Some(seq) && packet.len() <= 1044 { fail artery.Invalid {} }
+                if (path is .Shrink || path is .PersistShrink) && packet.len() > 1044 {
                     if packet.view_of()[1] != 0 { fail artery.Invalid {} }
                     let payload = packet.view_range(20, packet.len())
                     if outstanding.get_view(seq) is .Some(original_payload) {
                         if !payload.eq(original_payload.view_of()) { fail artery.Invalid {} }
-                        if lost == .Some(seq) { recovered = true }
+                        if lost == .Some(seq) {
+                            if path is .PersistShrink && !persist_lost {
+                                persist_lost = true
+                                continue
+                            }
+                            recovered = true
+                        }
                     } else {
                         if recovered || outstanding.len() == 32 { fail artery.Invalid {} }
                         let copy = std.bytes.Bytes.new()
@@ -81,6 +93,11 @@ priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr, path: UtpPat
                     if lost.is_none() {
                         if candidate.is_none() { fail artery.Invalid {} }
                         lost = .Some(seq)
+                        if path is .PersistShrink {
+                            if last_state.len() != 20 { fail artery.Invalid {} }
+                            persist_by = now + 8000000000
+                            let _ = std.sys.Net.send_to(socket, seed, last_state)?
+                        }
                         continue
                     }
                 }
@@ -95,6 +112,21 @@ priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr, path: UtpPat
         } else if from == peer {
             // Withhold gap ACKs to exercise the retransmission timer.
             if path is .Shrink && lost.is_some() && !recovered && kind == 2 && packet.view_of()[1] == 1 { continue }
+            if path is .PersistShrink && kind == 2 {
+                if lost is .Some(missing) {
+                    let progress = (ack.to_u64() + 65536 - missing.to_u64()) & 65535
+                    if recovered && progress < 32 && std.bytes.load_u32_be(packet, 12) >= 1200 { persist_reopened = true }
+                    if !persist_reopened {
+                        let window = packet.slice_mut(12, 16)
+                        std.bytes.store_u32_be_slice(mut window, 0, 31)
+                    }
+                } else if resumed && packet.len() == 20 {
+                    last_state.clear()
+                    last_state.push_bytes(packet)
+                    let window = last_state.slice_mut(12, 16)
+                    std.bytes.store_u32_be_slice(mut window, 0, 31)
+                }
+            }
             if retried && kind == 2 && probe_seq == .Some(ack) { opened = true }
             if !resumed {
                 let window = packet.slice_mut(12, 16)
@@ -110,6 +142,7 @@ priv fn utp_flow_relay(socket: std.os.Fd, seed: std.sys.SocketAddr, path: UtpPat
         .Confirm => { if candidate.is_none() || !promoted { fail artery.Invalid {} } }
         .Drop => { if !fallback || promoted { fail artery.Invalid {} } }
         .Shrink => { if !recovered { fail artery.Invalid {} } }
+        .PersistShrink => { if !persist_lost || !recovered || !persist_reopened { fail artery.Invalid {} } }
         .Reduced => { if promoted { fail artery.Invalid {} } }
         .Disabled => ()
     }
@@ -133,6 +166,7 @@ priv fn utp_flow_transfer(bt: str, root: str, meta: str, source: str, kind: str,
         .Confirm => "confirmed path probe",
         .Drop => "lost path probe with same-sequence fallback",
         .Shrink => "post-promotion loss with same-sequence recovery",
+        .PersistShrink => "post-promotion persist loss with same-sequence recovery",
         .Reduced => "reduced MTU without promotion",
         .Disabled => "path probing disabled",
     }
@@ -148,7 +182,7 @@ priv fn utp_flow_fixture(bt: str, directory: str) needs { std.sys.Host } fails {
     std.sys.Fs.write(source, data)?
     let shrink = std.sys.Env.var("ARTERY_UTP_PATH_SHRINK")
     for kind in ["v1", "v2", "hybrid"] {
-        if shrink == .Some("only") && kind != "v1" { break }
+        if (shrink == .Some("only") || shrink == .Some("persist")) && kind != "v1" { break }
         let root = std.path.join(directory, kind)
         std.sys.Fs.create_dir_mode(root, 448)?
         let meta = std.path.join(root, "source.torrent")
@@ -157,6 +191,7 @@ priv fn utp_flow_fixture(bt: str, directory: str) needs { std.sys.Host } fails {
         let path: UtpPathCase = if !native { .Disabled }
             else if std.sys.Env.var("ARTERY_UTP_REDUCED_MTU") == .Some("1") { .Reduced }
             else if kind == "v2" { .Drop }
+            else if shrink == .Some("persist") { .PersistShrink }
             else if kind == "v1" && (shrink == .Some("1") || shrink == .Some("only")) { .Shrink }
             else { .Confirm }
         utp_flow_transfer(bt, root, meta, source, kind, size, path)?
