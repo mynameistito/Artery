@@ -43,8 +43,26 @@ Each format runs separate metadata resolution and magnet transfer trials with
 fresh profiles. Resolution compares the original info dictionary and torrent
 identities. Transfer compares the entire 8,388,621-byte payload and runs
 `bt recheck` against the original torrent. A successful CSV row starts with
-`utp-metadata6` and follows clean shutdown of the seeder. Independent IPv6
-peer results require the Linux run. [Fixture boundary](../adr/0103-ipv6-utp-magnets.md)
+`utp-metadata6` and follows clean shutdown of the seeder.
+[Fixture boundary](../adr/0103-ipv6-utp-magnets.md)
+
+All six trials passed on 26 December 2026 UTC at `51e9568` on an isolated
+Debian 13 x86-64 guest with Blood 0.0.22. Each run checked the [configured
+interface](https://github.com/qbittorrent/qBittorrent/blob/release-5.1.4/src/webui/api/appcontroller.cpp#L350-L355)
+in `current_network_interface`, the address in `current_interface_address`
+and the UDP inode in the launched process. An earlier preflight used
+`current_interface_name`, which may be empty even when the device ID is
+`lo`. It stopped all three formats before contacting the peer.
+
+| Magnet | Verified info bytes | Verified payload bytes |
+| --- | ---: | ---: |
+| v1 | 734 | 8,388,621 |
+| v2 | 162 | 8,388,621 |
+| Hybrid | 851 | 8,388,621 |
+
+The clients used IPv6 for peer traffic and IPv4 for local management.
+This run used the default loopback MTU. It does not establish behavior on
+a routed path or during MTU changes.
 
 ### Path-size recovery
 
