@@ -12,6 +12,7 @@ priv struct QueueTrackerSession {
     due: u64 = 0
     retry: bool = false
     peers: Vec<std.sys.SocketAddr> = []
+    next_sweep: Vec<std.sys.SocketAddr> = []
     next_peer: u64 = 0
     dialing: bool = false
     report: QueueAnnounceStatus
@@ -51,11 +52,21 @@ priv fn queue_tracker_candidates(mut session: QueueTrackerSession, candidates: [
     let peers: Vec<std.sys.SocketAddr> = []
     let pooled = stats.queue_pool && !restricted
     let limit: u64 = if pooled { 32 } else { 8 }
+    let ongoing = session.dialing || session.next_peer < session.peers.len()
+    if pooled && !ongoing && session.next_sweep.is_empty() && stats.left != 0 {
+        session.peers.clear()
+        session.next_peer = 0
+    }
     for peer in candidates {
-        if stats.left == 0 || peers.len() == limit { break }
+        if stats.left == 0 { break }
+        if peers.len() == limit && (!pooled || !ongoing || session.next_sweep.len() == limit) { break }
         if peer.port() == session.identity.port && udp_tracker_loopback(peer) { continue }
         if pooled && !udp_tracker_allowed(peer) { continue }
-        if allowed_dial(filter, peer) && !peers.contains(peer) { peers.push(peer) }
+        if !allowed_dial(filter, peer) { continue }
+        if peers.len() < limit && !peers.contains(peer) { peers.push(peer) }
+        if !pooled || session.peers.contains(peer) || session.next_sweep.contains(peer) { continue }
+        if session.peers.len() < limit { session.peers.push(peer) }
+        else if ongoing && session.next_sweep.len() < limit { session.next_sweep.push(peer) }
     }
     let count = peers.len()
     if !pooled {
@@ -63,19 +74,15 @@ priv fn queue_tracker_candidates(mut session: QueueTrackerSession, candidates: [
         session.next_peer = 0
         return count
     }
-    if !session.dialing && session.next_peer == session.peers.len() && !peers.is_empty() {
-        session.peers.clear()
-        session.next_peer = 0
-    }
-    for peer in peers {
-        if session.peers.len() == limit { break }
-        if !session.peers.contains(peer) { session.peers.push(peer) }
-    }
     count
 }
 
 priv fn queue_tracker_take(mut session: QueueTrackerSession, restricted: bool) -> Vec<std.sys.SocketAddr> {
     if restricted { return std.mem.take(mut session.peers) }
+    if session.next_peer == session.peers.len() && !session.next_sweep.is_empty() {
+        session.peers = std.mem.take(mut session.next_sweep)
+        session.next_peer = 0
+    }
     let end = std.num.min(session.next_peer + 8, session.peers.len())
     let peers = session.peers.slice(session.next_peer, end)
     session.next_peer = end
@@ -239,6 +246,7 @@ priv fn run_announced(root: str, path: str, schedule: std.sync.Mutex<Scheduler>,
                 session.complete_confirmed = true
                 if !interrupted(root, path, record.revision)? {
                     queue_tracker_terminal(mut session, t, progress, .Completed)
+                    session.next_sweep.clear()
                     let stats = queue_tracker_stats(session, t, progress)
                     let size = payload_size(t)
                     transferred = schedule.with { mut s => continue_seed(mut s, record.id, session, t, stamp, stats, size) }
@@ -248,7 +256,7 @@ priv fn run_announced(root: str, path: str, schedule: std.sync.Mutex<Scheduler>,
             return .None
         }
         if session.retry { return .None }
-        if session.next_peer < session.peers.len() {
+        if session.next_peer < session.peers.len() || !session.next_sweep.is_empty() {
             queue_tracker_batch(mut session, t, file, progress, filter, mut record, received)?
         } else if std.sys.Clock.now() >= session.due {
             queue_tracker_refresh(mut session, t, progress, filter)?
