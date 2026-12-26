@@ -85,6 +85,14 @@ The Blood runner checks PID 1, loopback isolation and the local route before sta
 
 Each successful row contains the transport, receiving client, creation mode, source size, settled upload counter and SHA-256 of the source. Each destination must compare byte for byte and pass an independent `bt recheck`. The harness also requires a positive uTP sample and rejects TCP fallback. The v2 wire count can include padding. These checks establish interoperability and do not measure throughput.
 
+## Incomplete v2 peers
+
+Run the [partial v2 trials](../docs/protocol/bep52.md#incomplete-qbittorrent-peers)
+in separate loopback namespaces. The proof trial obtains a missing hash
+batch from qBittorrent. The payload trial reconstructs a file from two
+complementary piece maps. Both require the interop executable as well as
+the CLI and qBittorrent.
+
 ## Adaptive TCP seeding
 
 Use the same namespace command and binaries, with `adaptive-interop` in place of `seed-interop`. This mode adopts the synthetic public v1 image and waits for queue completion before starting a fresh daemon with `--adaptive-choking`. qBittorrent uses the verified TCP-only WebUI setting and an explicitly added peer. Transmission CLI 4.1.1 uses TCP with a controlled UDP tracker referral. See the [adaptive client fixture](../docs/compatibility/adaptive-clients.md) for the pass conditions and run evidence.
