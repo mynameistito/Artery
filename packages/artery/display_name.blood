@@ -31,11 +31,37 @@ pub fn valid_display_name(name: str) -> bool {
     !trailing_space
 }
 
+@derive(std.Json)
+priv struct DisplayNameRecord {
+    name: str
+    generation: u64
+}
+
+@derive(Copy, Eq)
+pub struct DisplayNameVersion {
+    priv revision: u64
+    priv generation: u64
+}
+
+priv fn display_name_record_at(path: str) -> Option<DisplayNameRecord> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let text = read_record(std.path.join(path, "display-name.json"), 1600) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => ?
+    }
+    let legacy: Option<str> = try std.json.decode<str>(text)
+    if legacy is .Some(name) {
+        if !valid_display_name(name) { fail Invalid {} }
+        return .Some(DisplayNameRecord { name: move name, generation: 0 })
+    }
+    let record = std.json.decode<DisplayNameRecord>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    // Accept only the writer's format, including exactly one of each field.
+    if record.generation == 0 || !valid_display_name(record.name) || std.json.encode(record) != text { fail Invalid {} }
+    .Some(move record)
+}
+
 priv fn display_name_at(path: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    let text = read_record(std.path.join(path, "display-name.json"), 512)?
-    let name = std.json.decode<str>(text) catch { std.json.Bad { .. } => fail Invalid {} }
-    if !valid_display_name(name) { fail Invalid {} }
-    name
+    let .Some(record) = display_name_record_at(path)? else { fail Invalid {} }
+    record.name.clone()
 }
 
 priv fn current_display_job(path: str, id: str) -> Job needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -60,12 +86,23 @@ pub fn set_display_name(root: str, id: str, name: str) needs { std.sys.Fs } fail
     let _ = write_display_name(root, id, name, .None)?
 }
 
-// False means the observed status no longer matches.
-pub fn set_display_name_if_current(root: str, id: str, name: str, revision: u64, previous_name: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    write_display_name(root, id, name, .Some((revision, previous_name.clone())))?
+// The caller supplies the public projection it is displaying.
+pub fn observe_display_name(root: str, id: str, projected_name: str) -> DisplayNameVersion needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = folder(root, id)?
+    let job = current_display_job(path, id)?
+    let generation: u64 = if display_name_record_at(path)? is .Some(alias) {
+        if alias.name != projected_name { fail Invalid {} }
+        alias.generation
+    } else { 0 }
+    DisplayNameVersion { revision: job.revision, generation }
 }
 
-priv fn write_display_name(root: str, id: str, name: str, expected: Option<(u64, str)>) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+// False means the observed committed job or alias no longer matches.
+pub fn set_display_name_if_current(root: str, id: str, name: str, version: DisplayNameVersion, previous_name: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    write_display_name(root, id, name, .Some((version, previous_name.clone())))?
+}
+
+priv fn write_display_name(root: str, id: str, name: str, expected: Option<(DisplayNameVersion, str)>) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     if !valid_id(id) || !valid_display_name(name) { fail Invalid {} }
     check_root(root)?
     let lock = command_lock(root)?
@@ -73,13 +110,15 @@ priv fn write_display_name(root: str, id: str, name: str, expected: Option<(u64,
     let path = folder(root, id)?
     let job = current_display_job(path, id)?
     let t = load_queue_torrent(path, job)?
-    if expected is .Some((revision, previous_name)) {
-        let saved: Option<Status> = try snapshot_at(path, id)
-        let row = if saved is .Some(record) { record } else { new_status(t, id)? }
-        if row.phase == "removed" || row.revision != revision { return false }
-        let alias: Option<str> = try display_name_at(path)
-        if (alias ?? row.name) != previous_name { return false }
+    let alias = display_name_record_at(path)?
+    let generation: u64 = if alias is .Some(record) { record.generation } else { 0 }
+    if expected is .Some((version, previous_name)) {
+        if job.revision != version.revision || generation != version.generation { return false }
+        let current = if alias is .Some(record) { record.name.clone() } else { new_status(t, id)?.name }
+        if current != previous_name { return false }
     }
-    std.sys.Fs.write_atomic(std.path.join(path, "display-name.json"), std.json.encode(name))?
+    if generation == std.u64.MAX { fail Invalid {} }
+    let record = DisplayNameRecord { name: name.clone(), generation: generation + 1 }
+    std.sys.Fs.write_atomic(std.path.join(path, "display-name.json"), std.json.encode(record))?
     true
 }

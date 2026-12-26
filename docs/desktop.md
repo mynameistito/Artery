@@ -55,8 +55,9 @@ Select **Trackers** in the transfer details to see the torrent’s saved tracker
 
 To rename a public transfer, open **Transfer Details → Options**, edit
 **Display name**, press Tab to reach **Save display name** and press
-Enter. A successful save refreshes the row. If the transfer has changed,
-refresh the details and check the current name before saving again.
+Enter. A successful save refreshes the row. If another command changes the
+transfer or another edit saves its name while you have a draft, refresh the
+details and check the current name before saving again.
 The [display name](adr/0105-public-display-names.md) leaves the original
 files and their locations intact.
 
