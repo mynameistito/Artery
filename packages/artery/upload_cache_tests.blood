@@ -11,10 +11,11 @@ priv layer UploadReads.Live(): UploadReads {
     fn count() -> u64 { reads.load(.Relaxed) }
 }
 
-priv layer CountUploadReads: std.sys.Fs needs { std.sys.Fs, UploadReads } {
+priv layer CountUploadReads(split: u64, grow: bool): std.sys.Fs needs { std.sys.Fs, UploadReads } {
     fn read_at(fd: std.os.Fd, at: u64, count: u64, mut result: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
         UploadReads.record()
-        std.sys.Fs.read_at(fd, at, count, mut result)?
+        if grow { result.reserve(65) }
+        std.sys.Fs.read_at(fd, at, std.num.min(count, split), mut result)?
     }
     ..
 }
@@ -37,7 +38,7 @@ test "verified upload cache avoids the third read and expires with its turn" {
         assert std.sys.Fs.write_at(file, 0, b"abcde")? == 5
         let t = upload_cache_fixture()?
         for limit in [0u64, 2u64, 3u64] {
-            provide { UploadReads.Live(), CountUploadReads } {
+            provide { UploadReads.Live(), CountUploadReads(std.u64.MAX, false) } {
                 {
                     let cache = UploadCache { limit }
                     upload_piece(mut cache, file, t, 0)?
@@ -51,6 +52,29 @@ test "verified upload cache avoids the third read and expires with its turn" {
                 let next_turn = UploadCache { limit }
                 upload_piece(mut next_turn, file, t, 0)?
                 assert UploadReads.count() == before + 1
+            }
+        }
+    }
+}
+
+test "verified upload cache bounds backing capacity across short reads" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("upload-cache-capacity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.sys.Fs.open(dir.join("payload")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move file)
+        assert std.sys.Fs.write_at(file, 0, b"abcde")? == 5
+        let t = upload_cache_fixture()?
+        for grow in [false, true] {
+            provide { UploadReads.Live(), CountUploadReads(2, grow) } {
+                let cache = UploadCache { limit: 3 }
+                upload_piece(mut cache, file, t, 0)?
+                assert cache.current.bytes.len() == 3
+                assert (cache.current.bytes.cap() > 3) == grow
+                upload_piece(mut cache, file, t, 1)?
+                assert cache.previous.bytes.cap() == (if grow { 0u64 } else { 3u64 })
+                upload_piece(mut cache, file, t, 0)?
+                assert UploadReads.count() == (if grow { 5u64 } else { 3u64 })
             }
         }
     }
@@ -90,7 +114,7 @@ test "verified upload cache retains the v2 tail without wire padding" {
         let t = load(metadata)?
         let file = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
         defer std.sys.close_quiet(move file)
-        provide { UploadReads.Live(), CountUploadReads } {
+        provide { UploadReads.Live(), CountUploadReads(std.u64.MAX, false) } {
             let cache = UploadCache { limit: 1 }
             upload_piece(mut cache, file, t, 1)?
             upload_piece(mut cache, file, t, 0)?

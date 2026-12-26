@@ -14,7 +14,8 @@ four active senders. Private, partial and standalone uploads keep their
 single current piece.
 
 Admit pieces after an exact read and the existing torrent hash checks.
-Use actual piece length for the limit, including a short tail. The
+Preallocate pieces that fit by their actual length, including a short
+tail, and check backing capacity before retaining a piece. The
 existing BEP 3 request checks and BEP 52 verification and synthetic
 wire padding still apply. Keep authorization, rate pacing, byte
 reservation and settlement in the send path. See the pinned protocol
