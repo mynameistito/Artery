@@ -147,6 +147,11 @@ priv fn share_file(path: str, t: Torrent) -> std.os.Fd needs { std.sys.Fs } fail
     move file
 }
 
+priv layer PublicQueueUpload(schedule: view std.sync.Mutex<Scheduler>): UploadAccess {
+    fn active() -> bool { !schedule.with({ mut s => s.stopping }) }
+    fn delivered(_size: u64) {}
+}
+
 priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, lane: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, SeedAddress } fails { Invalid, std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let other = receive_by(fd, 68, std.sys.Clock.now())?
@@ -186,7 +191,7 @@ priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
     defer detach_sender(budget, lane)
     let ticket = UploadTicket {}
     defer finish_upload(budget, target.path, ticket)
-    provide { OrdinaryUpload } {
+    provide { PublicQueueUpload(schedule) } {
         let _ = upload_blocks(fd, target.torrent, file, negotiated, policy, budget, mut ticket)?
     }
 }
@@ -246,11 +251,16 @@ priv fn share_loop(root: str, listener: std.os.Fd, fourth: std.os.Fd, settings: 
             let served = choke_group(root, listener, settings, schedule, filter, pool, candidates, CHOKE_CANDIDATES)
             let _ = std.sync.Mutex.into_inner(move candidates)
             served
+        } else if settings.utp {
+            let tcp = fork { share_group(root, listener, settings, schedule, filter, pool, UPLOAD_SLOTS - UTP_SHARE_SLOTS) }
+            let udp_ok = provide { NativeUtpPathOptions } {
+                utp_share_group(root, fourth, settings, schedule, filter, pool)
+            }
+            let tcp_ok = std.tasks.Task.join_ok(move tcp)
+            udp_ok && tcp_ok
         } else {
             let tcp = fork { share_group(root, listener, settings, schedule, filter, pool, UPLOAD_SLOTS - 1) }
-            let served: Option<()> = if settings.utp {
-                try utp_share_lane(root, fourth, settings, schedule, filter, pool, UPLOAD_SLOTS - 1)
-            } else { try share_lane(root, fourth, settings, schedule, filter, pool, UPLOAD_SLOTS - 1) }
+            let served: Option<()> = try share_lane(root, fourth, settings, schedule, filter, pool, UPLOAD_SLOTS - 1)
             if served.is_none() { schedule.with { mut s => s.stopping = true } }
             let tcp_ok = std.tasks.Task.join_ok(move tcp)
             served.is_some() && tcp_ok

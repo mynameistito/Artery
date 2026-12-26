@@ -65,23 +65,20 @@ priv layer RejectUtpRestore: UtpPathOptions {
     }
 }
 
-priv layer RestoreTestUtpWait: UtpWait needs { std.sys.Net, UtpPathOptions } {
-    fn until(_now: u64, deadline: u64) -> u64 { deadline }
-    fn path_send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> bool fails { std.sys.IoError } {
-        utp_path_send_with(fd, peer, data)?
-    }
-}
-
-priv layer ObserveRestoredProbe(probed: view std.sync.Mutex<bool>): UtpWait needs { std.sys.Net, std.os.Libc } {
-    fn until(_now: u64, deadline: u64) -> u64 { deadline }
-    fn path_send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> bool fails { std.sys.IoError } {
-        let sent = utp_path_send(fd, peer, data)?
-        probed.with { mut observed => observed = sent }
-        sent
-    }
-}
-
 priv fn utp_restore_listener_peer(peer: std.sys.SocketAddr, t: Torrent, reject: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    let other = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move other)
+    let other_poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut other_poll) }
+    utp_setup(other, mut other_poll)?
+    if reject {
+        // Occupy the other slot before poisoning the shared socket.
+        let syn = UtpHeader { kind: UTP_SYN, id: 1233, seq: 1, window: 8192 }
+        utp_emit(other, peer, syn, b"")?
+        let reply = std.bytes.Bytes.new()
+        assert utp_recv(other, mut other_poll, mut reply, std.sys.Clock.now() + UTP_SECOND)?.is_some()
+        assert utp_decode(reply)?.kind == UTP_STATE
+    }
     let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
     defer std.sys.Net.close_quiet(move fd)
     let poll = std.sys.Poll.open()?
@@ -100,8 +97,10 @@ priv fn utp_restore_listener_peer(peer: std.sys.SocketAddr, t: Torrent, reject: 
         assert data.len() == UTP_PATH_SIZE && utp_decode(data)?.kind == UTP_DATA
         // A listener that swallows the error can still accept a fresh connection.
         utp_emit(fd, peer, UtpHeader { kind: UTP_SYN, id: 1234, seq: 1, window: 8192 }, b"")?
+        utp_emit(other, peer, UtpHeader { kind: UTP_SYN, id: 1233, seq: 1, window: 8192 }, b"")?
         data.clear()
         assert utp_recv(fd, mut poll, mut data, std.sys.Clock.now() + 400000000)?.is_none()
+        assert utp_recv(other, mut other_poll, mut data, std.sys.Clock.now() + 400000000)?.is_none()
     } else {
         assert utp_frame(fd, peer, mut poll, mut s, t)?.is_some()
         // A downloader cannot send a PIECE message to the seeder.
@@ -111,23 +110,16 @@ priv fn utp_restore_listener_peer(peer: std.sys.SocketAddr, t: Torrent, reject: 
     }
 }
 
-priv fn utp_restore_listener(root: str, listener: std.os.Fd, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, reject: bool, probed: std.sync.Mutex<bool>) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } {
+priv fn utp_restore_listener(root: str, listener: std.os.Fd, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, reject: bool) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, std.tasks.Tasks } {
     let settings = Sharing { port: 0, utp: true }
     let filter = IpFilter.disabled()
     if reject {
-        provide { RejectUtpRestore, RestoreTestUtpWait } {
-            return try {
-                utp_share_lane_with(root, listener, settings, schedule, filter, budget, 0)?
-                false
-            } catch {
-                std.sys.IoError { path, .. } => path == UTP_PATH_RESTORE
-                Invalid {} => false
-            }
+        provide { RejectUtpRestore } {
+            return !utp_share_group(root, listener, settings, schedule, filter, budget)
         }
     }
-    provide { ObserveRestoredProbe(probed) } {
-        let served: Option<()> = try utp_share_lane_with(root, listener, settings, schedule, filter, budget, 0)
-        served.is_some() && probed.with({ mut observed => observed })
+    provide { NativeUtpPathOptions } {
+        utp_share_group(root, listener, settings, schedule, filter, budget)
     }
 }
 
@@ -151,15 +143,13 @@ test "uTP shared listener retires the socket on failed restore and resets ordina
             restore_shares(root, mut state)?
             let schedule = std.sync.Mutex.new(move state)
             defer { let _ = std.sync.Mutex.into_inner(move schedule) }
-            let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}], sending: [Sending {}] })
+            let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}], sending: [Sending {}, Sending {}, Sending {}, Sending {}] })
             defer { let _ = std.sync.Mutex.into_inner(move budget) }
             let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
             defer std.sys.Net.close_quiet(move listener)
             let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
-            let probed = std.sync.Mutex.new(false)
-            defer { let _ = std.sync.Mutex.into_inner(move probed) }
             scope {
-                let seed = fork { utp_restore_listener(root, listener, schedule, budget, reject, probed) }
+                let seed = fork { utp_restore_listener(root, listener, schedule, budget, reject) }
                 let result: Option<()> = provide { StandaloneUtpWait } { try utp_restore_listener_peer(address, t, reject) }
                 schedule.with { mut s => s.stopping = true }
                 assert std.tasks.Task.join_ok(move seed)

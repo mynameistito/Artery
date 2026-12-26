@@ -139,7 +139,7 @@ Append `--announce-seeds` before any API flags to keep up to four completed [pub
 
 Append `--dht-seeds BOOTSTRAP` with an explicit loopback TCP sharing bind to [publish completed public DHT jobs](docs/protocol/dht.md#publish-completed-queue-seeds) whose saved route selects that node. For example, `arteryd queue jobs 1 51381 --dht-seeds 51490` publishes eligible jobs routed to `127.0.0.1:51490`.
 
-Append `--utp-seeds` to reserve one of the four upload slots for [uTP](docs/protocol/utp-queue.md). The TCP and UDP listeners share the same address, port, IP filter and upload budget. `arteryd queue jobs 2 51381 2000 524288 --utp-seeds --announce-seeds` keeps public tracker registrations active and accepts uTP peers.
+Append `--utp-seeds` to reserve two of the four upload slots for [uTP](docs/protocol/utp-queue.md) and two for TCP. Both listeners share the same address, port, IP filter and upload budget. This option serves eligible public jobs and is mutually exclusive with adaptive choking and dedicated private seeding. `arteryd queue jobs 2 51381 2000 524288 --utp-seeds --announce-seeds` keeps public tracker registrations active and accepts uTP peers.
 
 Append `--adaptive-choking` to let more TCP peers wait on an explicit public seed listener while up to four upload. See the [adaptive choking guide](docs/protocol/adaptive-choking.md) for supported torrents and how to reproduce the contention test.
 

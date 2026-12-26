@@ -27,9 +27,9 @@ See [uTP transfers](utp.md) for the BEP 29 transport limits.
 
 ## Serving completed jobs
 
-Run `arteryd queue jobs 2 51378 2000 524288 --utp-seeds` to share completed public jobs on TCP and UDP at 127.0.0.1 port 51378. Use `[::1]:51378` to serve IPv6 loopback. Both binds must succeed. The daemon keeps three TCP slots and one uTP slot with a common 512 KiB/s upload limit and a per-job ratio cap of 2.000 in this example. Omit `--utp-seeds` for four TCP slots. You can combine it with `--announce-seeds` before the API flags.
+Run `arteryd queue jobs 2 51378 2000 524288 --utp-seeds` to share completed public jobs on TCP and UDP at 127.0.0.1 port 51378. Use `[::1]:51378` to serve IPv6 loopback. Both binds must succeed. The daemon keeps two TCP slots and two uTP slots with a common 512 KiB/s upload limit and a per-job ratio cap of 2.000 in this example. Omit `--utp-seeds` for four TCP slots. You can combine it with `--announce-seeds` before the API flags.
 
-One worker reads the UDP socket and accepts one peer at a time. A new peer may need to retry while that slot is busy. The daemon checks the source against the IP filter before replying to a SYN. It then uses the same job and file checks as for TCP. A known info hash grants access to an eligible image. Use an address and network you trust.
+One reader routes packets to two independent uTP workers by source address, port and connection ID. Each worker has room for 32 incoming datagrams. A new peer may need to retry when both slots are busy. The daemon checks the source against the IP filter before allocating a slot. It then uses the same public job and file checks as for TCP. A known info hash grants access to an eligible image. Use an address and network you trust.
 
 The upload sample includes `transport` as `tcp` or `utp`. uTP records a payload frame when it is acknowledged. Rate and ratio limits count padding sent on the wire, including implicit zeros requested for a final v2 block. A ratio of exactly 1.000 can therefore be too small for one full copy. The daemon retains charges for a send that might have been partially delivered.
 

@@ -330,10 +330,10 @@ priv fn utp_recv(fd: std.os.Fd, mut poll: std.sys.Poller, mut data: std.bytes.By
     .Some(from.addr)
 }
 
-priv fn utp_emit(fd: std.os.Fd, peer: std.sys.SocketAddr, h: UtpHeader, payload: [u8]) needs { std.sys.Net } fails { Invalid, std.sys.IoError } {
+priv fn utp_emit(fd: std.os.Fd, peer: std.sys.SocketAddr, h: UtpHeader, payload: [u8]) needs { UtpWait } fails { Invalid, std.sys.IoError } {
     if payload.len() > UTP_PAYLOAD { fail Invalid {} }
     let data = utp_encode(h, payload)
-    let sent = std.sys.Net.send_to(fd, peer, data) catch {
+    let sent = UtpWait.send(fd, peer, data) catch {
         // Treat local queue pressure as a lost datagram. Reliable packets keep their sequence.
         std.sys.IoError { kind: .WouldBlock, .. } => return
         _ => ?
@@ -353,21 +353,35 @@ priv fn utp_header(s: UtpState, kind: u8, seq: u16, now: u64) -> UtpHeader {
     }
 }
 
-priv fn utp_state_packet(fd: std.os.Fd, peer: std.sys.SocketAddr, s: UtpState, now: u64) needs { std.sys.Net } fails { Invalid, std.sys.IoError } {
+priv fn utp_state_packet(fd: std.os.Fd, peer: std.sys.SocketAddr, s: UtpState, now: u64) needs { UtpWait } fails { Invalid, std.sys.IoError } {
     utp_emit(fd, peer, utp_header(s, UTP_STATE, s.next, now), b"")?
 }
 
 priv service UtpWait {
+    fn send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> u64 fails { std.sys.IoError }
+    fn recv(fd: std.os.Fd, mut poll: std.sys.Poller, mut data: std.bytes.Bytes, until: u64) -> Option<std.sys.SocketAddr> fails { std.sys.IoError }
     fn until(now: u64, deadline: u64) -> u64 fails { Invalid }
     fn path_send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> bool fails { std.sys.IoError }
 }
 
-priv layer StandaloneUtpWait: UtpWait {
+priv layer StandaloneUtpWait: UtpWait needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    fn send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_to(fd, peer, data)?
+    }
+    fn recv(fd: std.os.Fd, mut poll: std.sys.Poller, mut data: std.bytes.Bytes, until: u64) -> Option<std.sys.SocketAddr> fails { std.sys.IoError } {
+        utp_recv(fd, mut poll, mut data, until)?
+    }
     fn until(_now: u64, deadline: u64) -> u64 { deadline }
     fn path_send(_fd: std.os.Fd, _peer: std.sys.SocketAddr, _data: [u8]) -> bool { false }
 }
 
-priv layer NativeUtpWait: UtpWait needs { std.sys.Net, std.os.Libc } {
+priv layer NativeUtpWait: UtpWait needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Poll } {
+    fn send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_to(fd, peer, data)?
+    }
+    fn recv(fd: std.os.Fd, mut poll: std.sys.Poller, mut data: std.bytes.Bytes, until: u64) -> Option<std.sys.SocketAddr> fails { std.sys.IoError } {
+        utp_recv(fd, mut poll, mut data, until)?
+    }
     fn until(_now: u64, deadline: u64) -> u64 { deadline }
     fn path_send(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> bool fails { std.sys.IoError } {
         utp_path_send(fd, peer, data)?
@@ -415,22 +429,26 @@ priv fn utp_accept(fd: std.os.Fd, mut poll: std.sys.Poller, seq: u16, filter: Ip
         let h = utp_decode(data) catch { Invalid {} => continue }
         if h.kind != UTP_SYN { continue }
         let now = std.sys.Clock.now()
-        let s = UtpState {
-            send_id: h.id, recv_id: utp_next(h.id), next: seq, ack: h.seq, remote_ack: utp_previous(seq)
-            remote_window: h.window.to_u64()
-            window_stamp: .Some(h.timestamp)
-            reply_delay: utp_delay(utp_stamp(now), h.timestamp)
-            syn: .Some(h.seq)
-        }
-        utp_state_packet(fd, peer, s, now)?
+        let s = utp_accepted(h, seq, now)
+        provide { StandaloneUtpWait } { utp_state_packet(fd, peer, s, now)? }
         return (peer, move s)
     }
     fail Invalid {}
 }
 
-priv fn utp_pump(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+priv fn utp_accepted(h: UtpHeader, seq: u16, now: u64) -> UtpState {
+    UtpState {
+        send_id: h.id, recv_id: utp_next(h.id), next: seq, ack: h.seq, remote_ack: utp_previous(seq)
+        remote_window: h.window.to_u64()
+        window_stamp: .Some(h.timestamp)
+        reply_delay: utp_delay(utp_stamp(now), h.timestamp)
+        syn: .Some(h.seq)
+    }
+}
+
+priv fn utp_pump(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, until: u64) needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
     let data = std.bytes.Bytes.new()
-    let .Some(from) = utp_recv(fd, mut poll, mut data, until)? else { return }
+    let .Some(from) = UtpWait.recv(fd, mut poll, mut data, until)? else { return }
     if from != peer { return }
     let h = utp_decode(data) catch { Invalid {} => return }
     let now = std.sys.Clock.now()
@@ -455,7 +473,7 @@ priv fn utp_pump(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poll
     }
 }
 
-priv fn utp_retransmit(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, now: u64, until: u64) -> u64 needs { std.sys.Net } fails { Invalid, std.sys.IoError } {
+priv fn utp_retransmit(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, now: u64, until: u64) -> u64 needs { UtpWait } fails { Invalid, std.sys.IoError } {
     if s.send.is_empty() { return until }
     let resend = s.send[0].sent + s.rto * (1u64 << std.num.min(s.send[0].retries, 4).to_u8())
     if now < resend && !utp_fast_loss(s) { return std.num.min(resend, until) }
@@ -470,7 +488,7 @@ priv fn utp_retransmit(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState,
     std.num.min(until, now + s.rto * (1u64 << s.send[0].retries.to_u8()))
 }
 
-priv fn utp_enqueue(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, kind: u8, payload: [u8], now: u64) needs { std.sys.Net } fails { Invalid, std.sys.IoError } {
+priv fn utp_enqueue(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, kind: u8, payload: [u8], now: u64) needs { UtpWait } fails { Invalid, std.sys.IoError } {
     let seq = s.next
     utp_emit(fd, peer, utp_header(s, kind, seq, now), payload)?
     utp_record_send(mut s, kind, payload, now)
@@ -514,7 +532,7 @@ priv fn utp_write_size(s: UtpState, remaining: u64) -> u64 {
     std.num.min(s.payload_limit, std.num.min(limit - s.flight, remaining))
 }
 
-priv fn utp_send_data(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, payload: [u8], now: u64) -> u64 needs { std.sys.Net, UtpWait } fails { Invalid, std.sys.IoError } {
+priv fn utp_send_data(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, payload: [u8], now: u64) -> u64 needs { UtpWait } fails { Invalid, std.sys.IoError } {
     if s.path_ready && s.syn.is_none() && s.send.is_empty() && s.congestion >= UTP_PATH_SIZE && payload.len() == UTP_PATH_BASE {
         s.path_ready = false
         let seq = s.next
@@ -537,7 +555,7 @@ priv fn utp_send_data(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, 
     payload.len()
 }
 
-priv fn utp_probe(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, remaining: [u8], now: u64) -> u64 needs { std.sys.Net } fails { Invalid, std.sys.IoError } {
+priv fn utp_probe(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, remaining: [u8], now: u64) -> u64 needs { UtpWait } fails { Invalid, std.sys.IoError } {
     if s.send.is_empty() {
         // This byte belongs to the stream and is retained for retransmission.
         utp_enqueue(fd, peer, mut s, UTP_DATA, remaining[0..1], now)?
@@ -552,7 +570,7 @@ priv fn utp_probe(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, rema
     0
 }
 
-priv fn utp_write(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, payload: [u8], fin: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+priv fn utp_write(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, payload: [u8], fin: bool) needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
     let offset: u64 = 0
     let persist = UtpPersist {}
     let until = std.sys.Clock.now() + UTP_DEADLINE
@@ -583,7 +601,7 @@ priv fn utp_write(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Pol
     }
 }
 
-priv fn utp_read(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, count: u64, until: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+priv fn utp_read(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, count: u64, until: u64) -> Option<std.bytes.Bytes> needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
     let out = std.bytes.Bytes.with_capacity(count)
     while out.len() < count {
         let now = std.sys.Clock.now()
