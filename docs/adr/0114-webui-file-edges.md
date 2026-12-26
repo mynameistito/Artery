@@ -16,3 +16,17 @@ the saved value before pagination when requested. The preference is
 independent of sequential mode and takes effect on the next download
 attempt. Altering it does not cancel outstanding requests, restart a job,
 or change the command revision.
+
+## Picker preferences at admission
+
+The same controller accepts `firstLastPiecePrio` and `sequentialDownload`
+on add. When either parameter is present, parse both flags before audit
+and require a new queue directory. Write enabled preferences in the
+staging directory before publishing the job. This prevents an eager
+worker from claiming the first piece with the wrong picker. Omitted
+options default to false. A request without either field keeps the
+existing reopen behavior of the approved-magnet route.
+
+Neither flag changes the startup approval, the source of peer addresses,
+or the ban on private torrents. Other administrative protocols keep
+their existing arguments.
