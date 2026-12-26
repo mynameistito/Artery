@@ -1,0 +1,61 @@
+namespace daemon
+
+priv layer SpeedModeClock(ns: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns } }
+    ..
+}
+
+priv fn speed_mode_policy(root: str, key: str) -> Policy {
+    let server = admin.Server { root: root.clone(), api: true, listener: true }
+    Policy { port: 47809, key: key.clone(), server: move server, compat: true }
+}
+
+test "WebUI speed mode follows the UTC window and reports selected rates" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("webui-speed-mode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        artery.set_download_limit(root, "65536")?
+        artery.set_upload_limit(root, "131072")?
+        let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let host = "Host: 127.0.0.1:47809\r\n"
+        let headers = "${host}Authorization: Bearer $key\r\n"
+        let form = "${headers}Content-Type: application/x-www-form-urlencoded\r\n"
+        let uri = "/api/v2/transfer/speedLimitsMode"
+        provide { Gateway(speed_mode_policy(root, key)) } {
+            assert http.call(.Get, uri, host).status == 401
+            assert http.call(.Get, "$uri?mode=1", headers).status == 400
+            assert http.call(.Post, uri, form).status == 403
+            let absent = http.call(.Get, uri, headers)
+            assert absent.status == 200 && std.text.from_utf8_slice(absent.body.as_bytes())? == "0"
+        }
+        let rule = artery.speed_schedule("thu", "23:00", "01:00", artery.JobRates { upload: 32768 })?
+        artery.set_queue_schedule(root, .Some(rule))?
+        let cases: Vec<(i64, bool)> = [(82799999999999, false), (82800000000000, true), (89999999999999, true), (90000000000000, false)]
+        for (ns, active) in cases {
+            provide { SpeedModeClock(ns), Gateway(speed_mode_policy(root, key)) } {
+                let mode = http.call(.Get, uri, headers)
+                assert mode.status == 200 && std.text.from_utf8_slice(mode.body.as_bytes())? == (if active { "1" } else { "0" })
+                let info = http.call(.Get, "/api/v2/transfer/info", headers)
+                assert info.status == 200
+                let rates = std.json.Cursor.new(info.body.as_bytes())
+                assert rates.field("dl_rate_limit")?.as_u64()? == (if active { 0u64 } else { 65536u64 })
+                assert rates.field("up_rate_limit")?.as_u64()? == (if active { 32768u64 } else { 131072u64 })
+                let sync = http.call(.Get, "/api/v2/sync/maindata", headers)
+                assert sync.status == 200
+                let state = std.json.Cursor.new(sync.body.as_bytes()).field("server_state")?
+                assert state.field("use_alt_speed_limits")?.as_bool()? == active
+            }
+        }
+        provide { Gateway(speed_mode_policy(root, key)) } {
+            artery.set_queue_schedule(root, .None)?
+            let disabled = http.call(.Get, uri, headers)
+            assert disabled.status == 200 && std.text.from_utf8_slice(disabled.body.as_bytes())? == "0"
+            std.sys.write_text(std.path.join(root, "speed-schedule"), "{synthetic-invalid")?
+            let invalid = http.call(.Get, uri, headers)
+            assert invalid.status == 400 && !std.text.from_utf8_slice(invalid.body.as_bytes())?.contains("synthetic-invalid")
+            assert !std.sys.Fs.exists(std.path.join(root, "audit"))?
+        }
+    }
+}
