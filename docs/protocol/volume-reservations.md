@@ -47,6 +47,11 @@ check cancellation, shutdown and job revision. Once admitted, the worker
 resamples space and holds the lock through allocation and stable sync.
 Windows releases the lock when its handle closes, including on process exit.
 
+For a public job, each reservation attempt emits one `reservation-wait`
+queue event when its first lock attempt reports contention. The job phase
+remains `checking` while it waits. Read the queue journal with a version of
+Artery that recognizes the new event.
+
 ### Windows process fixture
 
 On Windows x64, use Blood 0.0.22 and an account-private NTFS temporary
@@ -60,12 +65,14 @@ blood build --dev interop.reservation.main -o reservation.exe
 .\reservation.exe "$PWD\arteryd.exe"
 ```
 
-The fixture holds the shared lock while starting two daemons on separate
-queue roots. It checks that both payloads remain empty until release, then
-verifies the reserved lengths and zero-filled contents. The peer endpoint
-is an ephemeral loopback listener and serves no payload.
+The fixture holds the shared lock and waits for each daemon's
+`reservation-wait` event on a separate queue root. It requests shutdown of
+one daemon while holding the lock, checks its exit and empty payload, and
+then releases the lock. The other two daemons reserve their payloads. The
+peer endpoint is an ephemeral loopback listener and serves no payload.
 
 Verified on Windows 11 Pro x64 build 26300 with Blood 0.0.22, compiler
-`#bf91a928` and store `#97d9c993`. Both daemons advanced to downloading
-after release, and both 32,768-byte reserved images matched the expected
-zero-filled bytes.
+`#bf91a928` and store `#97d9c993`. The stopped daemon exited successfully
+with an empty payload while the lock stayed held. The two remaining daemons
+advanced to downloading after release, and both 32,768-byte reserved images
+matched the expected zero-filled bytes.

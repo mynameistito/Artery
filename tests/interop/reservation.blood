@@ -10,7 +10,7 @@ pub fn reservation_main() -> u8 needs { std.sys.Host } {
     }
     try {
         reservation_processes(args[0])?
-        std.sys.Stdio.write_out("Two separate daemons waited on the same NTFS lock and reserved byte-checked payloads after release.\n")?
+        std.sys.Stdio.write_out("Three daemons reported NTFS lock contention. One shut down with an empty payload while the lock stayed held. Two reserved byte-checked payloads after release.\n")?
         0
     } catch {
         artery.Invalid {} => { std.sys.Stdio.eprintln("Reservation fixture assertion failed"); 3 }
@@ -42,14 +42,42 @@ priv fn wait_reservation_fixture(root: str, id: str, held: bool) needs { std.sys
     for _ in 0..1000u64 {
         let status = artery.status(root, id)?
         let length = std.sys.Fs.lstat(payload)?.len
-        if status.phase == "error" || status.phase == "storage-unsupported" { fail artery.Invalid {} }
+        if status.phase == "error" || status.phase == "storage-unsupported" { fail std.sys.io(.Invalid, "$payload ${status.phase}") }
         if held {
-            if length != 0 { fail artery.Invalid {} }
-            if status.phase == "checking" { return }
+            if length != 0 { fail std.sys.io(.Invalid, "$payload reserved while lock held") }
+            // The journal can be replaced between its open and identity check.
+            let page: Option<artery.EventPage> = try { .Some(artery.queue_events(root, 0)?) } catch {
+                artery.Invalid {} => .None,
+                _ => ?
+            }
+            if page is .Some(observed) {
+                for event in observed.events {
+                    if event.id == id && event.revision == status.revision && event.phase == "reservation-wait" { return }
+                }
+            }
         } else if length == RESERVATION_FIXTURE_BYTES && status.phase == "downloading" { return }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     fail std.sys.io(.TimedOut, payload)
+}
+
+priv fn stop_contended_daemon(daemon: str, root: str, id: str, locks: str, log: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let child = reservation_daemon(daemon, root, locks, log)?
+    defer std.sys.IoChild.abort(move child)
+    wait_reservation_fixture(root, id, true)?
+    let marker = std.path.join(root, "stop")
+    {
+        let gate = artery.queue_stop_transition(root)?
+        defer std.sys.close_quiet(move gate)
+        let stop = std.sys.Fs.open(marker, .CreateNew)?
+        std.sys.Fs.close(move stop)?
+    }
+    if !(child.wait_within(5000000000)? is .Some(.Code { code: 0 })) {
+        fail std.sys.io(.TimedOut, marker)
+    }
+    if std.sys.Fs.exists(marker)? { fail std.sys.io(.Invalid, "$marker still present after shutdown") }
+    let payload = reservation_payload(root, id)
+    if std.sys.Fs.lstat(payload)?.len != 0 { fail std.sys.io(.Invalid, "$payload reserved during shutdown") }
 }
 
 priv fn reservation_processes(daemon: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
@@ -79,9 +107,9 @@ priv fn reservation_processes(daemon: str) needs { std.sys.Host } fails { artery
     defer std.sys.IoChild.abort(move run_b)
     wait_reservation_fixture(first, a, true)?
     wait_reservation_fixture(second, b, true)?
-    std.sys.Clock.sleep(std.time.millis(200))
-    wait_reservation_fixture(first, a, true)?
-    wait_reservation_fixture(second, b, true)?
+    let stopped = dir.join("stopped")?
+    let c = reservation_fixture_queue(stopped, meta, port)?
+    stop_contended_daemon(daemon, stopped, c, locks, dir.join("stopped.log")?)?
     std.sys.Fs.lock(owner, .Unlock)?
     wait_reservation_fixture(first, a, false)?
     wait_reservation_fixture(second, b, false)?

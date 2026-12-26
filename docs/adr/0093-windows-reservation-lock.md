@@ -16,6 +16,8 @@ Keep the scheduler's local claim first. Wait on the file lock outside the
 scheduler mutex, retry only contention, and check cancellation, stop and job
 revision. Sample free space after admission and hold the lock through stable
 sync. Close the lock handle on every exit. Sparse mode bypasses admission.
+Record the first contended attempt for a public job in the bounded queue
+journal. Keep the job in its existing checking phase.
 
 Blood's Windows opens allow delete sharing. Identity checks detect observed
 replacement but cannot prevent races with writers that can rename or replace
