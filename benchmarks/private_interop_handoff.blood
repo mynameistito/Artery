@@ -1,10 +1,12 @@
 namespace performance
 
 priv fn require_handoff(t: PrivateTrial, stopped: u64) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
-    if private_record(t, "violations")? != 0 || private_record(t, "registered")? != 1
-        || private_record(t, "started")? != 1 || private_record(t, "handoff_completed")? != 1
-        || private_record(t, "source_stopped")? != 1 || private_record(t, "identity_verified")? != 1
-        || private_record(t, "completed")? != 1 || private_record(t, "seed_stopped")? != stopped {
+    let report = std.json.Cursor.new(private_report(t)?)
+    if private_field(report, "violations") != 0 { fail handoff_rejection(t, "lifecycle check")? }
+    if private_field(report, "registered") != 1 || private_field(report, "started") != 1
+        || private_field(report, "handoff_completed") != 1 || private_field(report, "source_stopped") != 1
+        || private_field(report, "identity_verified") != 1 || private_field(report, "completed") != 1
+        || private_field(report, "seed_stopped") != stopped {
         fail rejection("Private handoff did not preserve one live registration through receiver completion")
     }
 }
@@ -48,6 +50,12 @@ priv fn private_handoff(p: SeedPrograms, format: artery.TorrentFormat, transmiss
         fail rejection("Private queue did not complete a hidden, verified image before handoff")
     }
     let _ = run(command(p.bt, ["recheck", t.meta.clone(), t.target.clone()]))?
+    while true {
+        let status = artery.queue_tracker_status(root, t.id)?
+        if status.last is .Some(last) && last.phase == "seeding" { break }
+        if std.perf.now_ns() - start >= DEADLINE_NS { fail rejection("Private handoff daemon did not enter seeding") }
+        tick()
+    }
     private_client_stop(mut source, transmission)?
     private_expect(t, "source_stopped")?
     t.peer_dir = "${t.dir}/receiving"
@@ -60,18 +68,29 @@ priv fn private_handoff(p: SeedPrograms, format: artery.TorrentFormat, transmiss
     private_client_stop(mut recipient, transmission)?
     private_expect(t, "client_stopped")?
     require_handoff(t, 0)?
+    let received = private_record(t, "received")?
+    let shutdown_deadline = std.perf.now_ns() + 15_000_000_000
+    while !private_upload_covers(artery.uploaded(root, t.id)?, received) {
+        if std.perf.now_ns() >= shutdown_deadline { fail rejection("Private handoff upload did not settle after receiver shutdown") }
+        tick_before(shutdown_deadline)
+    }
     std.sys.write_text("$root/stop", "")?
-    if !(daemon.wait_within(15000000000)? is .Some(.Code { code: 0 })) { fail rejection("Private handoff daemon did not stop") }
+    if !(daemon.wait_within(time_remaining(shutdown_deadline, 15_000_000_000)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("Private handoff daemon did not stop")
+    }
+    // A graceful daemon exit only guarantees an attempted terminal announce.
+    let .Some(last) = artery.queue_tracker_status(root, t.id)?.last else { fail rejection("No private handoff announce counters after daemon exit") }
+    if last.started != 1 || last.completed != 1 || last.stopped != 1 || last.phase != "closed" {
+        let seen = private_record(t, "seed_stopped")?
+        let rejected = private_record(t, "rejected")?
+        let sent = artery.uploaded(root, t.id)?
+        fail rejection("Private handoff daemon exited with announce phase ${last.phase}, ${last.started} starts, ${last.regular} refreshes, ${last.completed} completions, ${last.stopped} acknowledged stops, ${last.failures} failures; tracker saw $seen stops and $rejected rejections; durable upload $sent bytes")
+    }
     private_expect(t, "seed_stopped")?
     std.sys.write_text("${t.tracker}/stop", "")?
     if !(tracker.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("Private handoff tracker did not stop") }
     require_handoff(t, 1)?
-    let .Some(last) = artery.queue_tracker_status(root, t.id)?.last else { fail rejection("No private handoff announce counters") }
-    if last.started != 1 || last.completed != 1 || last.stopped != 1 || last.phase != "closed" {
-        fail rejection("Private handoff queue did not retain its completed announce lifecycle")
-    }
     let sent = artery.uploaded(root, t.id)?
-    let received = private_record(t, "received")?
     if !private_upload_covers(sent, received) || sent > 2 * PROBE_SIZE || sent != private_record(t, "seed_sent")? {
         fail rejection("Private handoff upload counters disagree or exceed the configured budget")
     }
