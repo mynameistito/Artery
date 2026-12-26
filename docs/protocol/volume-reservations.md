@@ -100,5 +100,6 @@ all three queue daemons waiting on one lock. The stopped daemon left
 its payload empty while the lock was still held. Both remaining jobs
 reserved byte-checked payloads after release. The separate ext4
 [recovery trial](storage.md#linux-filesystem-checks-on-disposable-guests)
-in that batch timed out. Arm64 runtime coverage of this locking path
-remains open.
+in that batch timed out. Two [AArch64 trials under QEMU](../compatibility/linux-arm64.md#emulated-volume-reservations)
+passed at `7946c52` on tmpfs and rootfs. Native ARM64 hardware remains
+untested.

@@ -4,7 +4,7 @@ Artery's headless CLI built for AArch64 and ran under QEMU user mode on Ubuntu 2
 
 ## Prepare a private environment
 
-Open `wsl.exe -d Ubuntu --exec bash --noprofile --norc` from PowerShell 7 and run these blocks in the same Bash session. Set `ARTERY_REPO` to the WSL path of the main Artery checkout containing the recorded commit. Use Ubuntu 26.04 x86-64 with Git, curl, dpkg-deb, binutils and iproute2 available. Running the Blood native test runner also requires unprivileged user and mount namespaces with private binfmt_misc support.
+The Ubuntu results below are historical. To reproduce them, run the blocks together in a private Bash session on a disposable Ubuntu 26.04 x86-64 guest with Git, curl, dpkg-deb, binutils and iproute2. Set `ARTERY_REPO` to the Linux checkout containing the recorded commit. Running the Blood native test runner also requires unprivileged user and mount namespaces with private binfmt_misc support.
 
 ```bash
 set -euo pipefail
@@ -264,6 +264,50 @@ timeout -k 5s 240s unshare --user --map-root-user --mount --net -- \
 ```
 
 The platform and v2 run passed all eight tests, including real TCP and UDP loopback, scoped tasks, filesystem reopen and v2 file recheck. The new recheck case changes the sole byte in the final piece, confirms the file size is unchanged, requires a typed refusal, then restores the byte and verifies the file again. The transfer run passed all six tests, including partial recovery, short final pieces and peer shutdown handling. Both runs recorded zero skips and refusals.
+
+## Emulated volume reservations
+
+On 26 December 2026 UTC, `7946c5215be7d2dda29c68601161e26e938ddc48` passed the [three-daemon reservation fixture](../protocol/volume-reservations.md#cooperative-locking-on-linux) twice under QEMU user mode. Both the driver and all queue daemons were AArch64 executables. In each trial, three independent queues reported contention while the driver held a shared volume's allocation lock. One daemon stopped with an empty payload before release. The other two reserved and verified 32,768 zero bytes apiece after release.
+
+The disposable Debian 13 x86-64 KVM guest reported kernel `6.12.96+deb13-amd64`, eight online AMD EPYC 9254 CPUs and 11,966 MiB RAM. The first private temporary directory was on `/dev/shm` (tmpfs) and the second on `/work` (rootfs). Both ran unprivileged in a loopback-only network and private PID and mount namespaces. These checks cover emulated processes and the guest kernel's file locking. Native ARM64 hardware, persistent storage and power loss remain untested here.
+
+The build used pinned x86-64 Blood 0.0.22 and its matching store, Debian Clang and LLD `1:19.1.7-3+b1`, `gcc-aarch64-linux-gnu` `4:14.2.0-1`, `libc6-dev-arm64-cross` `2.41-11cross1` and `qemu-user` `1:10.0.13+ds-0+deb13u1`. From a verified checkout with dependencies already fetched, use a private writable `/work/bin` in the isolated guest.
+
+```bash
+export BLOOD_JOBS=5 BLOOD_THREADS=3 BLOOD_DAEMON=0 BLOOD_CPU=generic
+export BLOOD_CC=/work/bin/clang-arm64
+cat > "$BLOOD_CC" <<'DRIVER'
+#!/bin/sh
+exec /usr/bin/clang-19 --target=aarch64-unknown-linux-gnu --gcc-toolchain=/usr \
+  -isystem /usr/aarch64-linux-gnu/include -B/usr/aarch64-linux-gnu/lib \
+  -L/usr/aarch64-linux-gnu/lib --ld-path=/usr/bin/ld.lld-19 "$@"
+DRIVER
+cat > /work/bin/daemon-under-emu <<'DAEMON'
+#!/bin/sh
+exec /usr/bin/qemu-aarch64 -cpu max -L / \
+  /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 \
+  --library-path /usr/aarch64-linux-gnu/lib /work/bin/daemon-arm64 "$@"
+DAEMON
+chmod 700 "$BLOOD_CC" /work/bin/daemon-under-emu
+blood build daemon.main --dev --target linux-arm64 -o /work/bin/daemon-arm64
+blood build interop.reservation.main --dev --target linux-arm64 -o /work/bin/reservation-arm64
+sha256sum /work/bin/{daemon,reservation}-arm64
+unset BLOOD_THREADS BLOOD_JOBS
+for volume in /dev/shm /work; do
+  trial=$(mktemp -d "$volume/artery.XXXXXXXX")
+  TMPDIR="$trial" timeout -k 5s 65s qemu-aarch64 -cpu max -L / \
+    /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 \
+    --library-path /usr/aarch64-linux-gnu/lib /work/bin/reservation-arm64 \
+    /work/bin/daemon-under-emu
+done
+```
+
+| ELF executable | SHA-256 |
+| --- | --- |
+| daemon-arm64 | `a2bc2b42517cabccac78efeb3c6e01c53826081b25525e8ffe896a52694fb720` |
+| reservation-arm64 | `bbcc3a01b8abde5f13f6e848c9fe04a5bc3f5e96eecb41637f8e3d2bc0805d6e` |
+
+Two earlier trials with the same executable digests timed out under `-L /usr/aarch64-linux-gnu`. Tracing showed that opening `/` succeeded, then the directory-relative open of `dev` failed with `ENOENT`. Running a native x86-64 driver with emulated daemons also failed. Selecting the AArch64 loader and libraries explicitly with `-L /` kept absolute paths rooted in the guest filesystem. No fixture deadlines changed.
 
 ## Workspace and desktop limits
 
