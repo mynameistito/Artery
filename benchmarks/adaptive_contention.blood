@@ -55,10 +55,27 @@ priv fn contention_proved(evidence: ContentionEvidence) -> bool {
     evidence.rotated && evidence.mixed && evidence.progress.len() == CONTENTION_QBITS + 1
 }
 
-priv fn contention_rate_ok(sent: u64, elapsed_ms: u64) -> bool {
+priv struct ContentionPacing {
+    last_sent: u64 = 0
+    minimum: i64 = 0
+}
+
+priv fn contention_rate_ok(mut pacing: ContentionPacing, sent: u64, elapsed_ms: u64) -> bool {
     // A 32 KiB bucket, four prepaid blocks and one millisecond of rounding.
-    let allowance: u64 = 32768 + 4 * 16384 + 525
-    sent <= allowance + (std.num.min(elapsed_ms, 230000) * CONTENTION_RATE) / 1000
+    let allowance: i64 = 32768 + 4 * 16384 + 525
+    if sent < pacing.last_sent || sent > 10 * PAYLOAD_BYTES { return false }
+    let expected = (std.num.min(elapsed_ms, 230000) * CONTENTION_RATE) / 1000
+    let offset = sent.to_i64() - expected.to_i64()
+    if offset - pacing.minimum > allowance { return false }
+    pacing.last_sent = sent
+    pacing.minimum = std.num.min(pacing.minimum, offset)
+    true
+}
+
+priv fn contention_remaining(deadline: u64, limit: u64) -> u64 fails { Failure } {
+    let now = std.perf.now_ns()
+    if now >= deadline { fail rejection("Contention cleanup deadline expired") }
+    std.num.min(limit, deadline - now)
 }
 
 priv fn contention_receivers(p: SeedPrograms, base: str, root: str) -> Vec<ContentionReceiver> needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
@@ -137,8 +154,7 @@ priv fn watch_contention(root: str, receivers: Vec<ContentionReceiver>, start_ms
     let transmission = receivers[CONTENTION_QBITS].fixture.digest
     let run_id = std.sys.Fs.read_text("$root/run-id")?.trim()
     let evidence = ContentionEvidence {}
-    let previous_ms = start_ms
-    let previous_sent: u64 = 0
+    let pacing = ContentionPacing {}
     while std.perf.now_ns() < deadline {
         // The public activity accessor filters malformed slot samples. Inspect the
         // daemon's atomic snapshot directly so an invalid sample fails the fixture.
@@ -147,16 +163,8 @@ priv fn watch_contention(root: str, receivers: Vec<ContentionReceiver>, start_ms
             let sample = std.json.decode<artery.UploadActivity>(raw) catch { std.json.Bad { .. } => fail rejection("Invalid contention upload snapshot") }
             if sample.run == run_id {
                 let elapsed = sample.sampled_ms - std.num.min(sample.sampled_ms, start_ms)
-                if !contention_rate_ok(sample.sent, elapsed) {
+                if !contention_rate_ok(mut pacing, sample.sent, elapsed) {
                     fail rejection("Contention exceeded the aggregate upload ceiling")
-                }
-                if sample.sampled_ms > previous_ms {
-                    if sample.sent < previous_sent ||
-                        !contention_rate_ok(sample.sent - previous_sent, sample.sampled_ms - previous_ms) {
-                        fail rejection("Contention upload samples exceeded the aggregate upload allowance")
-                    }
-                    previous_ms = sample.sampled_ms
-                    previous_sent = sample.sent
                 }
                 observe_contention(mut evidence, sample, ids, transmission)?
                 if sample.sent >= PAYLOAD_BYTES && !contention_proved(evidence) {
@@ -173,7 +181,7 @@ priv fn watch_contention(root: str, receivers: Vec<ContentionReceiver>, start_ms
     fail rejection("Contention receivers did not all finish before the transfer deadline")
 }
 
-priv fn contention_transfer(p: SeedPrograms, root: str, receivers: Vec<ContentionReceiver>, deadline: u64) -> () needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+priv fn contention_transfer(p: SeedPrograms, root: str, receivers: Vec<ContentionReceiver>, deadline: u64, cleanup: u64) -> () needs { std.sys.Host } fails { Failure, std.sys.IoError } {
     let rx = receivers[CONTENTION_QBITS]
     let probe = peer_profile(command(p.transmission, ["--version"]), rx.dir)
     probe.stdout = .Capture
@@ -197,34 +205,40 @@ priv fn contention_transfer(p: SeedPrograms, root: str, receivers: Vec<Contentio
         std.Malformed { .. } => fail rejection("Malformed contention upload snapshot")
         _ => ?
     }
-    if !(tracker.wait_within(5000000000)? is .Some(.Code { code: 0 })) {
+    if !(tracker.wait_within(contention_remaining(cleanup, 5000000000)?)? is .Some(.Code { code: 0 })) {
         fail rejection("The tracker did not refer Transmission to the contention seed")
     }
-    let _ = run(command("/usr/bin/kill", ["-INT", "${client.pid()}"]))?
-    if !(client.wait_within(75_000_000_000)? is .Some(.Code { code: 0 })) {
+    let interrupt = command("/usr/bin/kill", ["-INT", "${client.pid()}"])
+    interrupt.timeout_ns = contention_remaining(cleanup, 2_000_000_000)?
+    let _ = run(interrupt)?
+    if !(client.wait_within(contention_remaining(cleanup, 75_000_000_000)?)? is .Some(.Code { code: 0 })) {
         fail rejection("Transmission contention receiver did not exit cleanly")
     }
 }
 
-priv fn contention_clients(p: SeedPrograms, root: str, receivers: Vec<ContentionReceiver>, index: u64, deadline: u64) -> () needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
-    if index == CONTENTION_QBITS { return contention_transfer(p, root, receivers, deadline)? }
+priv fn contention_clients(p: SeedPrograms, root: str, receivers: Vec<ContentionReceiver>, index: u64, deadline: u64, cleanup: u64) -> () needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    if index == CONTENTION_QBITS { return contention_transfer(p, root, receivers, deadline, cleanup)? }
     let rx = receivers[index]
     let cmd = qbit_command(p.qbit, rx.dir, 49390 + index, rx.web, "192.0.2.19")?
     cmd.timeout_ns = 215_000_000_000
     let client = launch(cmd)?
     defer client.abort()
     contention_import(rx)?
-    contention_clients(p, root, receivers, index + 1, deadline)?
-    qbit_wait(rx.fixture, "seeding", rx.web)?
-    let _ = run(qapi("app/shutdown", ["-X", "POST"], rx.web))?
-    if !(client.wait_within(5000000000)? is .Some(.Code { code: 0 })) {
+    contention_clients(p, root, receivers, index + 1, deadline, cleanup)?
+    qbit_wait(rx.fixture, "seeding", rx.web, cleanup)?
+    let shutdown = qapi("app/shutdown", ["-X", "POST"], rx.web)
+    shutdown.timeout_ns = contention_remaining(cleanup, 2_000_000_000)?
+    let _ = run(shutdown)?
+    if !(client.wait_within(contention_remaining(cleanup, 5000000000)?)? is .Some(.Code { code: 0 })) {
         fail rejection("qBittorrent contention receiver did not exit cleanly")
     }
 }
 
 priv fn adaptive_contention(p: SeedPrograms) -> () needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let start = std.perf.now_ns()
+    let deadline = start + CONTENTION_NS
+    let cleanup = start + 210_000_000_000
     verify_peer_isolation(p)?
-    let deadline = std.perf.now_ns() + CONTENTION_NS
     let temp = std.r#test.TempDir.with_prefix("artery-adaptive-contention")?
     defer std.r#test.TempDir.close_quiet(move temp)
     let base = temp.path()
@@ -246,13 +260,17 @@ priv fn adaptive_contention(p: SeedPrograms) -> () needs { std.sys.Host } fails 
     wait_listening(ARTERY_PORT, "adaptive contention seed", "140200C0")?
     let t = artery.load(receivers[0].fixture.torrent)?
     require_adaptive_handshake(CONTENTION_HOST, t.hash)?
-    contention_clients(p, root, receivers, 0, deadline)?
-    stop_seed_daemon(mut daemon, root)?
+    contention_clients(p, root, receivers, 0, deadline, cleanup)?
+    std.sys.write_text("$root/stop", "")?
+    if !(daemon.wait_within(contention_remaining(cleanup, 5000000000)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("Contention daemon did not stop cleanly")
+    }
     for rx in receivers {
+        let _ = contention_remaining(cleanup, 2_000_000_000)?
         let target = "${rx.dir}/${rx.name}"
         check_copy(rx.fixture, target)?
         let recheck = command(p.bt, ["recheck", rx.fixture.torrent.clone(), target])
-        recheck.timeout_ns = 2_000_000_000
+        recheck.timeout_ns = contention_remaining(cleanup, 2_000_000_000)?
         let _ = run(recheck)?
         let uploaded = artery.uploaded(root, rx.fixture.digest)?
         if uploaded < PAYLOAD_BYTES || uploaded > 2 * PAYLOAD_BYTES {
@@ -261,4 +279,5 @@ priv fn adaptive_contention(p: SeedPrograms) -> () needs { std.sys.Host } fails 
         output("contention-copy,${rx.fixture.digest},${rx.name},$PAYLOAD_BYTES,$uploaded")?
     }
     if artery.queue_uploads(root)?.is_some() { fail rejection("Stopped contention queue still reports uploads") }
+    let _ = contention_remaining(cleanup, 1)?
 }

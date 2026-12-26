@@ -20,7 +20,7 @@ The scheduler records an interested waiting candidate when a turn sends a conten
 
 Each final file must match the source, pass a fresh `bt recheck` and have a settled upload counter within its job budget. Each receiver and the daemon must exit cleanly. The `contention` row reports sampled peak permits, cross-client overlap, the handoff result and the number of participants that made early progress. Each `contention-copy` row reports the job ID, output name, payload size and settled upload bytes.
 
-The payloads take roughly 80 seconds at the configured aggregate limit. Queue and client setup share a 110-second budget with the transfer. The remaining time covers receiver shutdown, daemon shutdown and rechecks. Transmission can spend up to 75 seconds stopping because the one-shot tracker has already exited. The namespace command caps the full run at 225 seconds with an eight-second kill grace. Linux execution of this five-client case is pending.
+The payloads take roughly 80 seconds at the configured aggregate limit. Queue and client setup share a 110-second budget with the transfer. Receiver completion polling, shutdown and rechecks share a deadline 210 seconds after fixture setup begins. Transmission can spend up to 75 seconds of that budget stopping because the one-shot tracker has already exited. The namespace command caps the full run at 225 seconds with an eight-second kill grace, leaving time to abort and reap children if the inner deadline expires. Linux execution of this five-client case is pending.
 
 ## WSL2 results
 
