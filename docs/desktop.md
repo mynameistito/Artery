@@ -14,6 +14,8 @@ blood build desktop.main -o Artery.exe
 
 Use **All categories** and **All tags** to choose labels assigned in the open queue. Type in the picker to narrow its choices, then press Tab to reach the matching labels. A named choice matches the full label, including capitalization. Hidden formatting characters appear as decimal Unicode escapes in the picker and active filter button. **Unassigned** shows transfers without a category and **Untagged** shows transfers without any tags. Category, tag, state and search filters apply together. Transfer search still matches partial names, hashes, categories and tags. Press Escape or choose **Back to transfers** to leave a picker without changing its filter. Choose **All categories** or **All tags** again to clear that filter. Refresh keeps the chosen filters and drops selections that no longer match.
 
+You can search the picker using either the original label or the escape text it shows. Shortened choices preserve the beginning and end. Open a long choice to read its full label, then choose **Apply exact filter**. Use **View current label** in the picker to read a shortened active filter.
+
 With a queue open, choose **Add transfer**. Select **Torrent file** and enter the path, or select **Magnet link** and paste the URI. Choose how to find peers.
 
 - **Explicit peers** accepts up to eight unique numeric IP:port peers separated by commas. Torrent files also accept bare ports for IPv4 loopback.
