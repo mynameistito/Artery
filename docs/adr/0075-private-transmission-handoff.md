@@ -6,6 +6,10 @@ transfer suite. Keep the exact loopback UDP tracker approval, fresh process
 profiles, and the packet, ticket, time and byte limits of the existing live
 handoff.
 
+The tracker can receive a withdrawal before the first source registration.
+For Transmission, acknowledge that packet with an empty response. It cannot
+register a peer, authorize a referral or satisfy the required source withdrawal.
+
 Keep the source referral on IPv4 loopback. Bind the dedicated Artery peer
 listener to the existing documentation address on the isolated loopback
 device. The tracker proves local ownership before using that address for the
@@ -17,6 +21,12 @@ the corresponding stopped announce before starting the receiver. Wait for the
 receiver's completion and stopped announces before stopping the daemon. Check
 the original bytes, both fresh copies and both metainfo rechecks as in
 [ADR 0062](0062-private-handoff-interop.md).
+
+Allow 20 seconds for each Transmission process to exit after SIGINT. Its
+[session close](https://github.com/transmission/transmission/blob/56442e2929cf4e9e20c8604a229e99fbb352190c/libtransmission/session.cc#L1455-L1500)
+drains pending announcements and IP cache updates with a
+[15-second default timeout](https://github.com/transmission/transmission/blob/56442e2929cf4e9e20c8604a229e99fbb352190c/libtransmission/transmission.h#L247).
+The handoff still requires the tracker evidence and a zero exit status.
 
 The fixture follows the private discovery and UDP announce rules.
 [BEP 27](https://www.bittorrent.org/beps/bep_0027.html)
