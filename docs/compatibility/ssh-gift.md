@@ -116,3 +116,22 @@ The first peer batch saw a qBittorrent shutdown failure, a WebUI timeout
 and a missing TCP delivery. The completed single-client and private cases
 above used the isolated resolver configuration. The observations do not
 establish which environmental difference caused the earlier failures.
+
+## Queue and management checks on 26 December 2026 UTC
+
+These batches used the pinned Blood 0.0.22 x86-64 toolchain, Debian 13
+and a namespace with loopback as its only network interface. Each row
+identifies the source under test. The guests did not share build output.
+
+| Revision | Completed checks | Limits and failures |
+| --- | --- | --- |
+| `243b392` | All 708 tests executed uncached, with no failures, skips or refusals. Check, lint, the 693-file input scan and 256 VM parser cases passed. A separate [two-boot service test](../cli.md#install-a-linux-user-service) used User-Mode Linux. | The service test covered a lingering user account. |
+| `eb82a95` | Two [migration trials](qbittorrent-migration.md#first-and-last-piece-priority) with qBittorrent 5.1.4 verified legacy and SQLite backups and the user's local priority change. | An earlier guest at `25fb0ad` lost its WebUI connection. |
+| `b122cf3` | Both 32-endpoint PEX variants, three endgame runs, three private queue runs and the first tracked queue run passed. | The next two tracked runs missed the five-second shutdown deadline during private seed handoff. One still had a stop marker. The other had a stopped event and no marker, with the child still running. |
+| Tree `9353a92b4e9355c84844b14ddf7089d4ca575636` | Both 32-endpoint variants, all three private queues and the last of three tracked queue runs passed. | The first two tracked runs missed timing checks. Progress samples had gaps of 29.10 s and 8.82 s. These gaps do not identify the cause. |
+| `7946c52` | All 17 focused tests, the tracked queue, private queue, sharing and both [choked peer replacements](../protocol/peer-pool.md#rotation-and-shutdown-checks) passed. The private daemon uploaded 540,013 byte-checked bytes, rejected early peers and revoked access after a refresh failure and file replacement. | With three incomplete handshakes, cooperative stops took 435 ms and 996 ms. Separate Windows x64 trials took 460 ms and 521 ms. |
+| `fb80d0a` | All 20 focused tests, independent management and file-edge trials passed. TCP and uTP each transferred 1,048,595 bytes and exposed positive download rates. | The schedule trial failed. The second observation saw the entire download and all four uploads complete. Progress samples around the boundary were 23 seconds apart. The earlier setup attempts lost their guest or received no shell. |
+
+The failed batches exited nonzero. A passing rerun does not change
+those outcomes. Queue shutdown and rate limits retained their original
+deadlines and byte bounds.

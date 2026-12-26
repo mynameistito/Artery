@@ -54,3 +54,20 @@ On Windows NT 10.0.26300 with Blood 0.0.22 and synthetic peer ID
 `-ARPOOL-000000000001`, both direct and queued full-pool trials consumed all
 30 referrals. The source and both output images had SHA-256
 `c40afd116064f92a7957080dc5fce872650938f321f15a74bba08b0104f0db95`.
+
+## Rotation and shutdown checks
+
+At `7946c52` the ninth peer supplied the only payload byte after one
+bootstrap connection closed. Each of these trials used eight choked
+bootstrap peers advertising the wanted piece. Times run from the
+first advertisement to the replacement dial.
+
+| System with Blood 0.0.22 | Direct | Queued |
+| --- | ---: | ---: |
+| Windows 11 x64 | 60,079 ms | 60,018 ms |
+| Debian 13 x86-64, shared KVM guest | 60,030 ms | 60,030 ms |
+
+The Windows run also compared all 262,145 bytes in both 32-endpoint
+transfers. Both Linux 32-endpoint transfers passed at `c907ecf` and
+exercised every referral. Each trial ran on IPv4 loopback. These are
+synthetic peers under [controlled conditions](../compatibility/ssh-gift.md).
