@@ -30,6 +30,15 @@ Six interested peers check received payload against the source and record choke 
 
 The fixture starts a separate daemon for the Fast and active shutdown checks. The synthetic Fast peer checks the reserved bits, initial Have All, the echoed choked request tuple and the absence of duplicate responses to Cancel. It then stops the daemon while the peer holds an upload permit after receiving one verified block, verifies connection closure and accounts for the 4,096-byte block separately from the contention run.
 
+Use the opt-in full-capacity run with a fresh fixture directory to fill all eight candidate positions with four Fast and four base peers.
+
+```powershell
+$fullFixture = Join-Path ([System.IO.Path]::GetTempPath()) ("artery-choking-full-" + [guid]::NewGuid())
+./interop.exe adaptive-choking ./bt.exe ./arteryd.exe $fullFixture --full-capacity
+```
+
+All eight peers remain interested during contention. The fixture samples the four-permit ceiling, verifies a block on every socket and requires a peer to receive another verified block after a wire choke and unchoke. Initial choked requests use a separate offset. Fast peers must receive matching Reject Request frames and base peers must receive no response to those requests. A request in flight at a choke can be discarded for a base peer, while a Fast peer must receive its matching response. The fixture drains outstanding requests before stopping the daemon and checks that the persisted upload total equals the verified Piece payload.
+
 Two runs on Windows 11 x64 with Blood 0.0.22 (`#bf91a928`, store `#97d9c993`) and the bundled synthetic `-AC0001-` peers each verified and settled 569,344 bytes across six receivers. Each run observed nine unchokes, three chokes and a peak of four upload slots. The last receiver got its first block at 8,145 ms and 8,221 ms respectively. Both stalled sockets closed. After each restart with a lower ratio cap, the daemon refused a new seed handshake and preserved the settled total.
 
 On the same platform, a separate `bt get` process fetched the full 524,288-byte source from the adaptive listener. The two files had the same SHA-256 digest.
