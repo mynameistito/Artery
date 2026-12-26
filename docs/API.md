@@ -30,6 +30,7 @@ For [WebUI IDs](adr/0033-compatibility-hashes.md), `hash` is the 40-digit SHA-1 
 | --- | --- |
 | GET app/version, app/webapiVersion | Product identifier and protocol family |
 | GET app/preferences | Saved queue limits in `dl_limit` and `up_limit`, in bytes per second |
+| POST app/setPreferences | A single `json` field containing one [saved rate preference](adr/0086-webui-rate-preferences.md). For example, `json=%7B%22dl_limit%22%3A65536%7D` sets the queue download limit to 65,536 bytes per second |
 | GET transfer/downloadLimit, transfer/uploadLimit | Saved queue limits in bytes per second. The upload route returns decimal text |
 | GET transfer/info | Saved queue limits in `dl_rate_limit` and `up_rate_limit` and, when a sharing sample is available, session payload sent and current upload speed |
 | GET torrents/info | Optional `hashes` separated by pipes, `category`, `tag`, `filter`, `private`, `sort`, `reverse`, signed `offset`, `limit`, `includeFiles` and `includeTrackers` |
@@ -67,6 +68,12 @@ The [pinned qBittorrent controller](https://github.com/qbittorrent/qBittorrent/b
 Tag names retain their saved spelling. A tag disappears when its last visible torrent loses it or is removed. The [pinned qBittorrent endpoint](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1992-L1998) reads a session-wide registry that can also contain unassigned tags.
 
 The [sequential toggle](adr/0055-webui-sequential-download.md) updates the preference shown by `seq_dl`. The worker uses it on the next start or resume. Two successful toggles restore the previous mode. Read `seq_dl` after an uncertain response before deciding whether to toggle again.
+
+### Saved bandwidth preferences
+
+With `--compat --control`, send `app/setPreferences` an `application/x-www-form-urlencoded` body. The `json` value must be one object with exactly one key, `dl_limit` or `up_limit`. Use an integer from 32,768 through 1,099,511,627,776 bytes per second, or 0 or −1 to clear that limit. The server returns an empty HTTP 200 after saving. Read `app/preferences` to confirm both values. An upload change applies to live paced transfers. Downloads use the saved value on the next start or resume.
+
+Send separate requests to change both directions. Each saves one atomic file. Extra or repeated keys, quoted numbers, unsupported settings, additional documents and out-of-range rates return HTTP 400 before dispatch. The endpoint uses the same control permission and audit records as `transfer/setDownloadLimit` and `transfer/setUploadLimit`.
 
 ### WebUI sync labels
 
