@@ -1,0 +1,119 @@
+namespace artery
+
+test "queue share defaults patch both timers without writing unchanged settings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-defaults-patch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let initial = share_defaults(root)?
+        assert initial.generation == 0 && initial.seeding_time == -1 && initial.inactive_time == -1
+        for patch in [ShareDefaultsPatch {}, ShareDefaultsPatch { seeding_time: .Some(-2) },
+            ShareDefaultsPatch { seeding_time: .Some(10), inactive_time: .Some(525601) }] {
+            let rejected: Option<()> = try set_share_defaults(root, patch)
+            assert rejected.is_none()
+        }
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(-1) })?
+        assert !std.sys.Fs.exists(std.path.join(root, SHARE_DEFAULTS_RECORD))?
+        assert !std.sys.Fs.exists(std.path.join(root, SHARE_DEFAULTS_GUARD))?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(0), inactive_time: .Some(525600) })?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(0) })?
+        let first = share_defaults(root)?
+        assert first.generation == 1 && first.seeding_time == 0 && first.inactive_time == 525600
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(-1) })?
+        std.sys.write_text(pending_restore(root), "pending")?
+        let blocked: Option<()> = try set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(1) })
+        assert blocked.is_none()
+        let second = share_defaults(root)?
+        assert second.generation == 2 && second.seeding_time == 0 && second.inactive_time == -1
+    }
+}
+
+priv layer InterruptedShareDefaults(leaf: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let path = to.display_safe()
+        if path.ends_with(leaf) { fail std.sys.io(.WouldBlock, path) }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "queue share defaults recover both interrupted initialization steps and preserve committed settings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-defaults-interrupted")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let patch = ShareDefaultsPatch { seeding_time: .Some(30) }
+        provide { InterruptedShareDefaults(SHARE_DEFAULTS_GUARD) } {
+            let stopped: Option<()> = try set_share_defaults(root, patch)
+            assert stopped.is_none()
+        }
+        assert std.sys.Fs.exists(std.path.join(root, SHARE_DEFAULTS_RECORD))?
+        assert share_defaults(root)?.generation == 0
+        provide { InterruptedShareDefaults(SHARE_DEFAULTS_RECORD) } {
+            let stopped: Option<()> = try set_share_defaults(root, patch)
+            assert stopped.is_none()
+        }
+        assert std.sys.Fs.exists(std.path.join(root, SHARE_DEFAULTS_GUARD))?
+        assert share_defaults(root)?.generation == 0
+        set_share_defaults(root, patch)?
+        provide { InterruptedShareDefaults(SHARE_DEFAULTS_RECORD) } {
+            let stopped: Option<()> = try set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(-1) })
+            assert stopped.is_none()
+        }
+        let saved = share_defaults(root)?
+        assert saved.generation == 1 && saved.seeding_time == 30
+    }
+}
+
+test "queue share defaults refuse lost, damaged or unsafe history and never wrap generations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-defaults-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let path = std.path.join(root, SHARE_DEFAULTS_RECORD)
+        let guard = std.path.join(root, SHARE_DEFAULTS_GUARD)
+        let patch = ShareDefaultsPatch { inactive_time: .Some(5) }
+        let saved = ShareDefaults { generation: std.u64.MAX, inactive_time: 4 }
+        std.sys.Fs.write_atomic(path, std.json.encode(saved))?
+        let missing_guard: Option<ShareDefaults> = try share_defaults(root)
+        assert missing_guard.is_none()
+        std.sys.Fs.write_atomic(guard, "initialized\n")?
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(4) })?
+        let overflow: Option<()> = try set_share_defaults(root, patch)
+        assert overflow.is_none() && share_defaults(root)?.generation == std.u64.MAX
+        std.sys.Fs.write_atomic(guard, "damaged\n")?
+        let damaged_guard: Option<ShareDefaults> = try share_defaults(root)
+        assert damaged_guard.is_none()
+        std.sys.Fs.write_atomic(guard, "initialized\n")?
+        for malformed in ["{}", "truncated", std.json.encode(ShareDefaults { generation: 1, inactive_time: -2 })] {
+            std.sys.Fs.write_atomic(path, malformed)?
+            let read: Option<ShareDefaults> = try share_defaults(root)
+            let write: Option<()> = try set_share_defaults(root, patch)
+            assert read.is_none() && write.is_none()
+        }
+        std.sys.Fs.rename(path, std.path.join(root, "discarded-defaults"))?
+        let missing: Option<()> = try set_share_defaults(root, patch)
+        assert missing.is_none()
+        std.sys.Fs.make_dir_all(path)?
+        let unsafe: Option<ShareDefaults> = try share_defaults(root)
+        assert unsafe.is_none()
+    }
+}
+
+test "queue share defaults resolve inherited timers and validate configured and effective limits" {
+    let defaults = ShareDefaults { generation: 3, seeding_time: 6, inactive_time: 7 }
+    let inherited = resolve_share_limits(JobShareLimits { ratio_milli: 500, mode: "MatchAny" }, defaults)?
+    assert inherited.seeding_time == 6 && inherited.inactive_time == 7 && inherited.ratio_milli == 500
+    let explicit = resolve_share_limits(JobShareLimits { seeding_time: 0, inactive_time: -1, action: "Stop" }, defaults)?
+    assert explicit.seeding_time == 0 && explicit.inactive_time == -1 && explicit.action == "Stop"
+    let configured = JobShareLimits { ratio_milli: 500, mode: "MatchAll" }
+    let disabled = resolve_share_limits(configured, ShareDefaults {})?
+    assert disabled.seeding_time == -1 && disabled.inactive_time == -1
+    let incompatible: Option<JobShareLimits> = try resolve_share_limits(configured, defaults)
+    assert incompatible.is_none()
+    let invalid: Option<JobShareLimits> = try resolve_share_limits(JobShareLimits { inactive_time: -3 }, defaults)
+    assert invalid.is_none()
+}
