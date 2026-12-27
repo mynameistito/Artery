@@ -1,10 +1,21 @@
 namespace artery
 
 priv const PROXY_DEADLINE_NS: u64 = 5000000000
-priv const PROXY_PREFIX: str = "socks5="
+priv const SOCKS_PREFIX: str = "socks5="
+priv const CONNECT_PREFIX: str = "connect="
+
+@derive(Copy)
+priv struct ProxyListener {
+    address: std.sys.SocketAddr
+    http: bool
+}
+
+pub fn is_proxy_route(value: str) -> bool {
+    value.starts_with(SOCKS_PREFIX) || value.starts_with(CONNECT_PREFIX)
+}
 
 pub struct ProxyPeers {
-    priv listener: std.sys.SocketAddr
+    priv listener: ProxyListener
     priv peers: Vec<std.sys.SocketAddr>
 }
 
@@ -13,17 +24,19 @@ priv fn proxy_loopback(address: std.sys.SocketAddr) -> bool {
 }
 
 priv fn parse_proxy_peers(listener: str, peers: str) -> ProxyPeers fails { Invalid } {
-    let proxy = endpoint(listener)?
-    if !proxy_loopback(proxy) { fail Invalid {} }
+    let http = listener.starts_with("http://")
+    let address = if http { listener[7..].clone() } else { listener.clone() }
+    let proxy = endpoint(address)?
+    if !proxy_loopback(proxy) || (http && address != proxy.text()) { fail Invalid {} }
     let targets = endpoints(peers)?
     for target in targets {
         if !proxy_loopback(target) || target == proxy { fail Invalid {} }
     }
-    ProxyPeers { listener: proxy, peers: move targets }
+    ProxyPeers { listener: ProxyListener { address: proxy, http }, peers: move targets }
 }
 
 priv fn allowed_proxy_peers(route: ProxyPeers, filter: IpFilter) -> Vec<std.sys.SocketAddr> {
-    if !allowed_dial(filter, route.listener) { return [] }
+    if !allowed_dial(filter, route.listener.address) { return [] }
     allowed_peers(filter, route.peers)
 }
 
@@ -35,9 +48,13 @@ pub fn proxy_peers(listener: str, peers: str, filter: IpFilter) -> ProxyPeers fa
 }
 
 priv fn queued_proxy(value: str) -> Option<ProxyPeers> fails { Invalid } {
-    if !value.starts_with(PROXY_PREFIX) { return .None }
+    if !is_proxy_route(value) { return .None }
     let end = value.find(";") catch { std.NotFound { .. } => fail Invalid {} }
-    let listener = value[PROXY_PREFIX.len()..end].clone()
+    let http = value.starts_with(CONNECT_PREFIX)
+    let prefix = if http { CONNECT_PREFIX } else { SOCKS_PREFIX }
+    let address = value[prefix.len()..end].clone()
+    if address.starts_with("http://") { fail Invalid {} }
+    let listener = if http { "http://$address" } else { address.clone() }
     let peers = value[end + 1..value.len()].clone()
     .Some(parse_proxy_peers(listener, peers)?)
 }
@@ -60,13 +77,17 @@ priv fn proxy_request(peer: std.sys.SocketAddr) -> std.bytes.Bytes {
     request
 }
 
-priv fn proxy_connect(listener: std.sys.SocketAddr, peer: std.sys.SocketAddr, until: Option<u64> = .None) -> std.os.Fd needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+priv fn proxy_connect(listener: ProxyListener, peer: std.sys.SocketAddr, until: Option<u64> = .None) -> std.os.Fd needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
     let timeout = std.num.min(PROXY_DEADLINE_NS, proof_timeout(until, std.sys.Clock.now())?)
-    let fd = std.sys.Net.connect(listener, .Some(std.os.Timespec { sec: (timeout / 1000000000).to_i64(), nsec: (timeout % 1000000000).to_i64() }))?
+    let fd = std.sys.Net.connect(listener.address, .Some(std.os.Timespec { sec: (timeout / 1000000000).to_i64(), nsec: (timeout % 1000000000).to_i64() }))?
     errdefer std.sys.Net.close_quiet(move fd)
     let start = std.sys.Clock.now()
     let budget = std.num.min(PROXY_DEADLINE_NS, proof_timeout(until, start)?)
     std.sys.Net.set_nonblocking(fd, true)?
+    if listener.http {
+        http_peer_handshake(fd, peer, start, budget)?
+        return move fd
+    }
     let hello = std.bytes.Bytes.with_capacity(3)
     hello.push_bytes([5u8, 1, 0])
     send_peer_by(fd, hello, start, budget)?

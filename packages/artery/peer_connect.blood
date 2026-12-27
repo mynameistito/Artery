@@ -1,0 +1,79 @@
+namespace artery
+
+priv fn http_peer_request(peer: std.sys.SocketAddr) -> std.bytes.Bytes fails { Invalid } {
+    if peer.port() < 1024 || !proxy_loopback(peer) { fail Invalid {} }
+    let port = peer.port()
+    let authority = match peer {
+        .V4 { .. } => "127.0.0.1:$port"
+        .V6 { .. } => "[::1]:$port"
+    }
+    let request = std.bytes.Bytes.new()
+    request.push_str("CONNECT $authority HTTP/1.1\r\nHost: $authority\r\n\r\n")
+    request
+}
+
+priv fn http_peer_field_token(byte: u8) -> bool {
+    let punctuation: [u8] = b"!#$%&'*+-.^_`|~"
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+        (byte >= '0' && byte <= '9') ||
+        punctuation.find_byte(0, punctuation.len(), byte) < punctuation.len()
+}
+
+priv fn http_peer_text(bytes: [u8]) -> bool {
+    for byte in bytes {
+        if (byte < 32 && byte != 9) || byte == 127 { return false }
+    }
+    true
+}
+
+priv fn http_peer_response(header: [u8]) fails { Invalid } {
+    let end = header.find(0, header.len(), b"\r\n")
+    if end < 13 { fail Invalid {} }
+    let line = header[0..end]
+    if !line[0..9].eq(b"HTTP/1.0 ") && !line[0..9].eq(b"HTTP/1.1 ") { fail Invalid {} }
+    if line[9] != '2' || line[10] < '0' || line[10] > '9' || line[11] < '0' || line[11] > '9' || line[12] != ' ' || !http_peer_text(line[13..end]) { fail Invalid {} }
+    let start = end + 2
+    let fields: u64 = 0
+    while start < header.len() {
+        let next = header.find(start, header.len(), b"\r\n")
+        if next == header.len() { fail Invalid {} }
+        if next == start && next + 2 == header.len() { return }
+        fields += 1
+        let colon = header.find_byte(start, next, ':')
+        if fields > 32 || colon == start || colon == next { fail Invalid {} }
+        for byte in header[start..colon] {
+            if !http_peer_field_token(byte) { fail Invalid {} }
+        }
+        if !http_peer_text(header[colon + 1..next]) { fail Invalid {} }
+        start = next + 2
+    }
+    fail Invalid {}
+}
+
+priv fn http_peer_handshake(fd: std.os.Fd, peer: std.sys.SocketAddr, start: u64, budget: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    send_peer_by(fd, http_peer_request(peer)?, start, budget)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let header = std.bytes.Bytes.with_capacity(4096)
+    // The first byte after the empty line belongs to the tunnel.
+    while header.len() < 4096 {
+        let _ = remaining_time(start, budget)?
+        let received = std.sys.Net.recv_upto(fd, mut header, 1) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_time(start, budget)?))?
+                continue
+            }
+            _ => ?
+        }
+        if received == 0 { fail Invalid {} }
+        let size = header.len()
+        if size >= 4 && header.view_range(size - 4, size).eq(b"\r\n\r\n") {
+            http_peer_response(header.view_of())?
+            let _ = remaining_time(start, budget)?
+            return
+        }
+    }
+    fail Invalid {}
+}

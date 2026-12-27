@@ -2,7 +2,7 @@ namespace artery
 
 test "SOCKS5 accepts explicit numeric loopback peers and checks both address families" {
     let route = proxy_peers("1080", "[::1]:51378,51379", IpFilter.disabled())?
-    assert route.listener == std.sys.SocketAddr.localhost(1080)
+    assert !route.listener.http && route.listener.address == std.sys.SocketAddr.localhost(1080)
     assert route.peers.len() == 2
     let ipv6 = proxy_peers("[::1]:1080", "[::1]:51378,51379", parse_filter("127.0.0.1")?)?
     assert ipv6.peers.len() == 1 && ipv6.peers[0] == std.sys.SocketAddr.localhost_v6(51378)
@@ -30,7 +30,33 @@ test "SOCKS5 queue markers reject malformed routes and legacy direct parsing" {
     assert queued_proxy("51378")?.is_none()
 }
 
-test "SOCKS5 magnet admission checks the queue filter before dialing" {
+test "HTTP CONNECT accepts only explicit numeric loopback listeners and keeps the protocol on reload" {
+    let v6 = proxy_peers("http://[::1]:8080", "51378,[::1]:51379", parse_filter("127.0.0.1")?)?
+    assert v6.listener.http && v6.listener.address == std.sys.SocketAddr.localhost_v6(8080)
+    assert v6.peers.len() == 1 && v6.peers[0] == std.sys.SocketAddr.localhost_v6(51379)
+    let blocked: Option<ProxyPeers> = try proxy_peers("http://127.0.0.1:8888", "[::1]:51378", parse_filter("127.0.0.1")?)
+    assert blocked.is_none()
+    for listener in ["http://", "http://1080", "http://127.0.0.1:80", "http://[::1]:8080/", "http://localhost:8080",
+        "https://127.0.0.1:8080", "http://127.0.0.1:8080?q", "http://192.0.2.1:1080", "http://127.0.0.1:51378",
+        "http://example@127.0.0.1:8080", "http://[::ffff:127.0.0.1]:8080"] {
+        let invalid: Option<ProxyPeers> = try proxy_peers(listener, "51378", IpFilter.disabled())
+        assert invalid.is_none()
+    }
+    for record in ["connect=;51378", "connect=1080;51378", "connect=[::1]:1080;", "connect=127.0.0.1:8080;192.0.2.1:51378",
+        "connect=http://127.0.0.1:8080;51378", "socks5=http://127.0.0.1:8080;51378", "connect=[::1]:1080;51378;51379"] {
+        assert is_proxy_route(record)
+        let invalid: Option<Option<ProxyPeers>> = try queued_proxy(record)
+        assert invalid.is_none()
+    }
+    let value = "connect=[::1]:8080;51378"
+    let .Some(route) = queued_proxy(value)? else { fail Invalid {} }
+    assert route.listener.http && route.listener.address == v6.listener.address
+    assert route.peers.len() == 1 && route.peers[0] == std.sys.SocketAddr.localhost(51378)
+    let legacy: Option<Vec<std.sys.SocketAddr>> = try endpoints(value)
+    assert legacy.is_none()
+}
+
+test "SOCKS5 and HTTP CONNECT magnet admission check the queue filter before dialing" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("queue-proxy-magnet")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -40,73 +66,78 @@ test "SOCKS5 magnet admission checks the queue filter before dialing" {
         defer std.sys.Net.close_quiet(move proxy)
         std.sys.Net.set_nonblocking(proxy, true)?
         let listener = "${std.sys.Net.local_port(proxy)?}"
-        let route = proxy_peers(listener, "[::1]:51378", IpFilter.disabled())?
         let uri = "magnet:?xt=urn:btih:0000000000000000000000000000000000000000"
         let rules = dir.join("filter")?
         for address in ["::1", "127.0.0.1"] {
             std.sys.write_text(rules, "$address\n")?
             import_queue_filter(root, rules)?
-            let refused: Option<str> = try enqueue_proxy_magnet(root, uri, route)
-            assert refused.is_none()
-            assert !magnet_listener_connected(proxy)?
-            assert queue_list(root)?.is_empty()
+            for via in [listener.clone(), "http://127.0.0.1:$listener"] {
+                let route = proxy_peers(via, "[::1]:51378", IpFilter.disabled())?
+                let refused: Option<str> = try enqueue_proxy_magnet(root, uri, route)
+                assert refused.is_none()
+                assert !magnet_listener_connected(proxy)?
+                assert queue_list(root)?.is_empty()
+            }
         }
     }
 }
 
-test "SOCKS5 queue rejection never dials direct and does not register sharing" {
+test "SOCKS5 and HTTP CONNECT queue rejection never dials direct or registers sharing" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
-        let dir = std.r#test.TempDir.with_prefix("queue-proxy")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let root = dir.join("queue")?
-        queue_init(root)?
-        let source = dir.join("source")?
-        let meta = dir.join("torrent")?
-        std.sys.write_text(source, "trusted SOCKS5 queue fixture")?
-        create(source, meta)?
-        let target = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
-        defer std.sys.Net.close_quiet(move target)
-        let port = std.sys.Net.local_port(target)?
-        let id = enqueue_proxy(root, load(meta)?, "$port", "[::1]:1080")?
-        let path = folder(root, id)?
-        let job_path = std.path.join(path, "job.json")
-        let image = std.path.join(path, "payload")
-        let saved = job_at(path)?
-        let switch_to_udp: Option<()> = try set_queue_transport(root, id, "utp")
-        assert switch_to_udp.is_none() && queue_transport(root, id)? == "tcp"
-        let invalid = saved.clone()
-        invalid.transport = "utp"
-        std.sys.Fs.write_atomic(job_path, std.json.encode(invalid))?
-        let refused: Option<Job> = try job_at(path)
-        assert refused.is_none()
-        std.sys.Fs.write_atomic(job_path, std.json.encode(saved))?
-        let poller = std.sys.Poll.open()?
-        defer { let _ = try std.sys.Poll.close(mut poller) }
-        std.sys.Poll.register_fd(mut poller, target.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-        let events: Vec<std.sys.PollEvent> = []
-        let rules = dir.join("filter")?
-        std.sys.write_text(rules, "::1\n")?
-        import_queue_filter(root, rules)?
-        queue_tick(root)?
-        assert status(root, id)?.phase == "retrying" && status(root, id)?.bytes == 0
-        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
-        clear_queue_filter(root)?
-        let damaged = job_at(path)?
-        damaged.peers = "socks5=;$port"
-        std.sys.Fs.write_atomic(job_path, std.json.encode(damaged))?
-        control(root, id, "resume")?
-        queue_tick(root)?
-        assert status(root, id)?.phase == "error" && status(root, id)?.bytes == 0
-        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
-        saved.revision = job_at(path)?.revision
-        std.sys.Fs.write_atomic(job_path, std.json.encode(saved))?
-        std.sys.write_text(image, "trusted SOCKS5 queue fixture")?
-        control(root, id, "recheck")?
-        queue_tick(root)?
-        assert status(root, id)?.phase == "complete"
-        let schedule = queue_scheduler(root, 1)
-        restore_shares(root, mut schedule)?
-        assert schedule.shares.is_empty()
-        assert configured_peers(root, id)? == "socks5=[::1]:1080;$port"
+        for (listener, prefix) in [("[::1]:1080", "socks5="), ("http://[::1]:8080", "connect=")] {
+            let dir = std.r#test.TempDir.with_prefix("queue-proxy")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = dir.join("queue")?
+            queue_init(root)?
+            let source = dir.join("source")?
+            let meta = dir.join("torrent")?
+            std.sys.write_text(source, "trusted SOCKS5 queue fixture")?
+            create(source, meta)?
+            let target = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move target)
+            let port = std.sys.Net.local_port(target)?
+            let id = enqueue_proxy(root, load(meta)?, "$port", listener)?
+            let path = folder(root, id)?
+            let job_path = std.path.join(path, "job.json")
+            let image = std.path.join(path, "payload")
+            let saved = job_at(path)?
+            let switch_to_udp: Option<()> = try set_queue_transport(root, id, "utp")
+            assert switch_to_udp.is_none() && queue_transport(root, id)? == "tcp"
+            let invalid = saved.clone()
+            invalid.transport = "utp"
+            std.sys.Fs.write_atomic(job_path, std.json.encode(invalid))?
+            let refused: Option<Job> = try job_at(path)
+            assert refused.is_none()
+            std.sys.Fs.write_atomic(job_path, std.json.encode(saved))?
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            std.sys.Poll.register_fd(mut poller, target.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+            let events: Vec<std.sys.PollEvent> = []
+            let rules = dir.join("filter")?
+            std.sys.write_text(rules, "::1\n")?
+            import_queue_filter(root, rules)?
+            queue_tick(root)?
+            assert status(root, id)?.phase == "retrying" && status(root, id)?.bytes == 0
+            assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+            clear_queue_filter(root)?
+            let damaged = job_at(path)?
+            damaged.peers = "$prefix;$port"
+            std.sys.Fs.write_atomic(job_path, std.json.encode(damaged))?
+            control(root, id, "resume")?
+            queue_tick(root)?
+            assert status(root, id)?.phase == "error" && status(root, id)?.bytes == 0
+            assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+            saved.revision = job_at(path)?.revision
+            std.sys.Fs.write_atomic(job_path, std.json.encode(saved))?
+            std.sys.write_text(image, "trusted SOCKS5 queue fixture")?
+            control(root, id, "recheck")?
+            queue_tick(root)?
+            assert status(root, id)?.phase == "complete"
+            let schedule = queue_scheduler(root, 1)
+            restore_shares(root, mut schedule)?
+            assert schedule.shares.is_empty()
+            let address = listener.replace("http://", "")
+            assert configured_peers(root, id)? == "$prefix$address;$port"
+        }
     }
 }
