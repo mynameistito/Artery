@@ -16,9 +16,11 @@ priv layer QueueUtpWait(progress: view std.sync.Mutex<Progress>): UtpWait needs 
     }
 }
 
-priv fn utp_queue_piece(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, mut inventory: Availability, index: u64, received: std.sync.Atomic<u64>) needs { std.sys.Clock, std.sys.Fs, UtpWait } fails { Invalid, std.sys.IoError } {
+priv fn utp_queue_piece(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, mut inventory: Availability, index: u64, received: std.sync.Atomic<u64>, v2: bool) needs { std.sys.Clock, std.sys.Fs, UtpWait } fails { Invalid, std.sys.IoError } {
     errdefer { progress.with { mut state => release_rarest(mut state, index) } }
-    let piece = assembly(index, piece_size(t, index)?)
+    let size = piece_size(t, index)?
+    let wire_size = if v2 && t.merkle is .Some(tree) { tree.sizes[index] } else { size }
+    let piece = assembly(index, wire_size)
     for _ in 0..(128 + piece.received.len()) {
         let batch = requests(mut piece, 1)
         if !batch.is_empty() {
@@ -40,12 +42,13 @@ priv fn utp_queue_piece(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.s
         }
     }
     if piece.complete != piece.received.len() { fail Invalid {} }
+    piece.data.resize(size, 0)
     verify(t, index, piece.data)?
     let _ = UtpWait.until(std.sys.Clock.now(), std.u64.MAX)?
     progress.with { mut state => commit_download_piece(mut state, t, file, index, piece.data, received)? }
 }
 
-priv fn utp_queue_session(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, received: std.sync.Atomic<u64>) needs { std.sys.Clock, std.sys.Fs, UtpWait } fails { Invalid, std.sys.IoError } {
+priv fn utp_queue_session(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, received: std.sync.Atomic<u64>, v2: bool = false) needs { std.sys.Clock, std.sys.Fs, UtpWait } fails { Invalid, std.sys.IoError } {
     let inventory = Availability {}
     defer { progress.with { mut state => record_inventory(mut state, lane, inventory, false) } }
     utp_write(fd, peer, mut poll, mut s, packet(2, 1), false)?
@@ -65,7 +68,7 @@ priv fn utp_queue_session(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std
             return
         }
         if index is .Some(next) {
-            utp_queue_piece(fd, peer, mut poll, mut s, t, file, progress, lane, mut inventory, next, received)?
+            utp_queue_piece(fd, peer, mut poll, mut s, t, file, progress, lane, mut inventory, next, received, v2)?
             idle_frames = 0
             idle_until = std.sys.Clock.now() + UTP_DEADLINE
         } else {
@@ -84,7 +87,7 @@ priv fn utp_queue_session(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std
     }
 }
 
-priv fn utp_queue_worker(peer: std.sys.SocketAddr, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, received: std.sync.Atomic<u64>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
+priv fn utp_queue_worker(peer: std.sys.SocketAddr, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, received: std.sync.Atomic<u64>, identity: Option<UtpMagnetIdentity>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
     let fd = utp_bind(peer)?
     defer std.sys.Net.close_quiet(move fd)
     let poll = std.sys.Poll.open()?
@@ -94,8 +97,14 @@ priv fn utp_queue_worker(peer: std.sys.SocketAddr, t: Torrent, file: std.os.Fd, 
         let s = utp_connect(fd, peer, mut poll, utp_nonce()?)?
         utp_path_enable(mut s, peer)
         try {
-            utp_handshake(fd, peer, mut poll, mut s, t, true)?
-            utp_queue_session(fd, peer, mut poll, mut s, t, file, progress, lane, received)?
+            let v2 = if identity is .Some(key) {
+                let negotiated = utp_magnet_handshake(fd, peer, mut poll, mut s, key, true)?
+                key.v2_only || negotiated.v2
+            } else {
+                utp_handshake(fd, peer, mut poll, mut s, t, true)?
+                false
+            }
+            utp_queue_session(fd, peer, mut poll, mut s, t, file, progress, lane, received, v2)?
         } catch {
             std.sys.IoError { kind, path } => fail utp_abort_io(fd, peer, s, std.sys.IoError { kind, path })
             Invalid {} => {
@@ -106,12 +115,12 @@ priv fn utp_queue_worker(peer: std.sys.SocketAddr, t: Torrent, file: std.os.Fd, 
     }
 }
 
-priv fn utp_workers(peers: Vec<std.sys.SocketAddr>, lane: u64, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, received: std.sync.Atomic<u64>) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc } {
+priv fn utp_workers(peers: Vec<std.sys.SocketAddr>, lane: u64, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, received: std.sync.Atomic<u64>, identity: Option<UtpMagnetIdentity> = .None) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc } {
     if t.restricted { return }
     progress.with { mut state => init_rarity(mut state, peers.len()) }
     scope {
-        let child = fork { let _outcome: Option<()> = try utp_queue_worker(peers[lane], t, file, progress, lane, received) }
-        if lane + 1 < peers.len() { utp_workers(peers, lane + 1, t, file, progress, received) }
+        let child = fork { let _outcome: Option<()> = try utp_queue_worker(peers[lane], t, file, progress, lane, received, identity) }
+        if lane + 1 < peers.len() { utp_workers(peers, lane + 1, t, file, progress, received, identity) }
         let _ = std.tasks.Task.join_ok(move child)
     }
 }

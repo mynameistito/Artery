@@ -1,0 +1,284 @@
+namespace artery
+
+priv fn serve_v2_key_only(fd: std.os.Fd, t: Torrent, file: std.os.Fd) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let (peer, state) = utp_accept(fd, mut poll, 17, IpFilter.disabled(), std.sys.Clock.now() + UTP_DEADLINE)?
+    let other = utp_read_hello(fd, peer, mut poll, mut state)?
+    let key = hybrid_key(t)
+    if std.enc.hex_str(other.view_range(28, 48)) != key { fail Invalid {} }
+    let (hello, negotiated) = seed_response(t, other, peer_id()?, false)?
+    let budget = std.sync.Mutex.new(UploadBudget {})
+    defer { let _ = std.sync.Mutex.into_inner(move budget) }
+    let ticket = UploadTicket {}
+    let accepted = std.sync.Atomic.new(false)
+    let (sent, _) = utp_upload(fd, peer, mut poll, mut state, t, file, hello, negotiated, SharePolicy {}, budget, mut ticket, accepted)?
+    sent
+}
+
+test "uTP magnet payload retains the BTMH-only key for a hybrid torrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("utp-magnet-hybrid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let image = dir.join("image")?
+        let bytes = Vec.zeroed_u8(524289)
+        bytes[0] = 41
+        bytes[524288] = 23
+        std.sys.Fs.write(source, bytes)?
+        create_v2(source, meta, true)?
+        let t = load(meta)?
+        let file = std.sys.Fs.open(source, .Read)?
+        defer std.sys.close_quiet(move file)
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let targets = "${std.sys.Net.local_port(listener)?}"
+        let uri = "magnet:?xt=urn:btmh:1220${std.enc.hex_str(std.crypto.sha256(t.info))}"
+        scope {
+            let seed = fork {
+                provide { StandaloneUtpWait } {
+                    let meta_sent: Option<u64> = try serve_v2_key_only(listener, t, file)
+                    if meta_sent == .Some(0) {
+                        let data_sent: Option<u64> = try serve_v2_key_only(listener, t, file)
+                        data_sent == .Some(t.length)
+                    } else { false }
+                }
+            }
+            let received: Option<(Torrent, u64)> = try utp_magnet_swarm(uri, image, targets, IpFilter.disabled(), false)
+            assert std.tasks.Task.join_ok(move seed)
+            assert received is .Some((resolved, 0)) && resolved.hash == t.hash
+        }
+        assert std.sys.Fs.read(image)? == bytes
+    }
+}
+
+test "uTP magnet resume zeroes v2 gaps with every actual piece reusable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("utp-magnet-gaps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let image = dir.join("image")?
+        let files: Vec<FileEntry> = [
+            FileEntry { path: ["a"], offset: 0, length: 3, padding: false },
+            FileEntry { path: ["b"], offset: 0, length: 2, padding: false }
+        ]
+        let length = align_tree_v2(mut files)?
+        let t = {
+            let file = std.sys.Fs.open(source, .ReadWriteCreateNew)?
+            defer std.sys.close_quiet(move file)
+            std.sys.Fs.truncate(file, length)?
+            store(file, 0, "abc")?
+            store(file, TREE_V2_PIECE, "de")?
+            parse(encode_tree_v2(file, files)?)?
+        }
+        let bytes = std.sys.Fs.read(source)?
+        let damaged = bytes.clone()
+        damaged[3] = 99
+        damaged[TREE_V2_PIECE - 1] = 42
+        std.sys.Fs.write(image, damaged)?
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let targets = "${std.sys.Net.local_port(listener)?}"
+        let uri = "magnet:?xt=urn:btmh:1220${std.enc.hex_str(std.crypto.sha256(t.info))}"
+        scope {
+            let seed = fork { utp_seed_test(listener, t, source) ?? std.u64.MAX }
+            let received: Option<(Torrent, u64)> = try utp_magnet_swarm(uri, image, targets, IpFilter.disabled(), true)
+            assert std.tasks.Task.join_ok(move seed) == 0
+            assert received is .Some((resolved, reused)) && resolved.hash == t.hash && reused == 2
+        }
+        assert std.sys.Fs.read(image)? == bytes
+        assert std.sys.Fs.read(source)? == bytes
+    }
+}
+
+priv fn serve_utp_proof_subset(fd: std.os.Fd, t: Torrent, file: std.os.Fd, first: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let (peer, state) = utp_accept(fd, mut poll, 31, IpFilter.disabled(), std.sys.Clock.now() + UTP_DEADLINE)?
+    let other = utp_read_hello(fd, peer, mut poll, mut state)?
+    let (hello, _) = seed_response(t, other, peer_id()?, false)?
+    utp_write(fd, peer, mut poll, mut state, hello, false)?
+    if first {
+        let .Some(ext) = utp_frame(fd, peer, mut poll, mut state, t)? else { fail Invalid {} }
+        if !ext.view_range(0, 2).eq([20, 0]) { fail Invalid {} }
+        utp_write(fd, peer, mut poll, mut state, metadata_offer(t), false)?
+        let .Some(req) = utp_frame(fd, peer, mut poll, mut state, t)? else { fail Invalid {} }
+        if !req.view_range(0, 2).eq([20, 1]) { fail Invalid {} }
+        let info = extension_packet(1, "d8:msg_typei1e5:piecei0e10:total_sizei${t.info.len()}ee", t.info)
+        utp_write(fd, peer, mut poll, mut state, info, false)?
+    }
+    let plan = plan_layers(t.info)?
+    if plan.windows.len() != 2 { fail Invalid {} }
+    let index: u64 = if first { 0 } else { 1 }
+    let window = plan.windows[index]
+    let root = plan.result.view_range(window.root_at, window.root_at + 32)
+    let .Some(request) = utp_frame(fd, peer, mut poll, mut state, t)? else { fail Invalid {} }
+    if request.len() != HASH_HEADER || request.view_of()[0] != 21 || !request.view_range(1, 33).eq(root) { fail Invalid {} }
+    let cache = HashServing { read_budget: 0 }
+    utp_write(fd, peer, mut poll, mut state, layer_reply(t, file, request, mut cache)?, false)?
+    if first {
+        let .Some(missing) = utp_frame(fd, peer, mut poll, mut state, t)? else { fail Invalid {} }
+        utp_write(fd, peer, mut poll, mut state, hash_reject(missing)?, false)?
+    } else {
+        if utp_frame(fd, peer, mut poll, mut state, t)?.is_some() { fail Invalid {} }
+        utp_finish(fd, peer, mut poll, mut state)?
+    }
+}
+
+test "uTP magnet lookup combines complementary authenticated proof windows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("utp-magnet-windows")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let file = std.sys.Fs.open(source, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move file)
+        let files: Vec<FileEntry> = [
+            FileEntry { path: ["a"], offset: 0, length: TREE_V2_PIECE + 1, padding: false },
+            FileEntry { path: ["b"], offset: 0, length: TREE_V2_PIECE + 1, padding: false }
+        ]
+        std.sys.Fs.truncate(file, align_tree_v2(mut files)?)?
+        store(file, files[1].offset, "b")?
+        let t = parse(encode_tree_v2(file, files)?)?
+        let first = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move second)
+        let targets = "${std.sys.Net.local_port(first)?},${std.sys.Net.local_port(second)?}"
+        let uri = "magnet:?xt=urn:btmh:1220${std.enc.hex_str(std.crypto.sha256(t.info))}"
+        scope {
+            let a = fork {
+                provide { StandaloneUtpWait } {
+                    let served: Option<()> = try serve_utp_proof_subset(first, t, file, true)
+                    served.is_some()
+                }
+            }
+            let b = fork {
+                provide { StandaloneUtpWait } {
+                    let served: Option<()> = try serve_utp_proof_subset(second, t, file, false)
+                    served.is_some()
+                }
+            }
+            let resolved: Option<Torrent> = try utp_resolve_magnet(uri, targets, IpFilter.disabled())
+            let first_served = std.tasks.Task.join_ok(move a)
+            let second_served = std.tasks.Task.join_ok(move b)
+            assert first_served && second_served
+            assert resolved is .Some(result) && metainfo(result).view_of().eq(metainfo(t))
+        }
+    }
+}
+
+test "uTP magnet swarm retries corrupt v2 proofs and resumes verified pieces" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("utp-magnet-resume")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let image = dir.join("image")?
+        let bytes = Vec.zeroed_u8(524289)
+        for i in 0..bytes.len() { bytes[i] = (1 + i % 251).to_u8() }
+        std.sys.Fs.write(source, bytes)?
+        create_v2(source, meta, false)?
+        let t = load(meta)?
+        let file = std.sys.Fs.open(source, .Read)?
+        defer std.sys.close_quiet(move file)
+        let damaged = bytes.clone()
+        damaged[t.piece] = 0
+        std.sys.Fs.write(image, damaged)?
+        let first = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move second)
+        let targets = "${std.sys.Net.local_port(first)?},${std.sys.Net.local_port(second)?}"
+        let uri = "magnet:?xt=urn:btmh:1220${std.enc.hex_str(std.crypto.sha256(t.info))}"
+        scope {
+            let corrupt = fork {
+                provide { StandaloneUtpWait } {
+                    let served: Option<()> = try bad_utp_metadata(first, t, file, t.info, .Proof)
+                    served.is_some()
+                }
+            }
+            let seed = fork {
+                let metadata = utp_seed_test(second, t, source) ?? std.u64.MAX
+                if metadata == 0 { utp_seed_test(second, t, source) ?? std.u64.MAX }
+                else { std.u64.MAX }
+            }
+            let downloaded: Option<(Torrent, u64)> = try utp_magnet_swarm(uri, image, targets, IpFilter.disabled(), true)
+            let proof_sent = std.tasks.Task.join_ok(move corrupt)
+            let sent = std.tasks.Task.join_ok(move seed)
+            assert proof_sent && sent == piece_size(t, 1)?
+            assert downloaded is .Some((resolved, reused)) && identifier(resolved) == identifier(t) && reused == t.count - 1
+        }
+        assert std.sys.Fs.read(image)? == bytes
+    }
+}
+
+test "uTP magnet lookup budgets silent peers and rejects invalid routes before dialing" {
+    provide { std.sys.Host } {
+        let first = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move second)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        utp_setup(second, mut poll)?
+        let a = std.sys.SocketAddr.localhost(std.sys.Net.local_port(first)?)
+        let b = std.sys.SocketAddr.localhost(std.sys.Net.local_port(second)?)
+        let uri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+        let invalid: Option<Torrent> = try utp_resolve_magnet(uri, "${b.text()},example.org:51413", IpFilter.disabled())
+        assert invalid.is_none()
+        let blocked = parse_filter("127.0.0.1/32\n")?
+        let denied: Option<Torrent> = try utp_resolve_magnet(uri, b.text(), blocked)
+        assert denied.is_none()
+        let packet = std.bytes.Bytes.new()
+        assert utp_recv(second, mut poll, mut packet, std.sys.Clock.now() + 50000000)?.is_none()
+        let start = std.sys.Clock.now()
+        let timed_out: Option<Torrent> = try lookup_utp_magnet(uri, [a, b], 600000000)
+        let elapsed = std.sys.Clock.now() - start
+        assert timed_out.is_none() && elapsed >= 500000000 && elapsed < 2 * UTP_SECOND
+        assert utp_recv(second, mut poll, mut packet, std.sys.Clock.now() + 50000000)?.is_some()
+        assert utp_decode(packet)?.kind == UTP_SYN
+    }
+}
+
+test "uTP magnet swarm stops on authenticated private info before touching the image or second peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("utp-magnet-private")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let image = dir.join("image")?
+        std.sys.Fs.write(source, Vec.zeroed_u8(524289))?
+        create_v2(source, meta, false)?
+        let t = load(meta)?
+        let file = std.sys.Fs.open(source, .Read)?
+        defer std.sys.close_quiet(move file)
+        let info = t.info.clone()
+        info.resize(info.len() - 1, 0)
+        info.push_str("7:privatei1ee")
+        let uri = "magnet:?xt=urn:btmh:1220${std.enc.hex_str(std.crypto.sha256(info))}"
+        let first = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move second)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        utp_setup(second, mut poll)?
+        let targets = "${std.sys.Net.local_port(first)?},${std.sys.Net.local_port(second)?}"
+        scope {
+            let seed = fork {
+                provide { StandaloneUtpWait } {
+                    let served: Option<()> = try bad_utp_metadata(first, t, file, info, .Private)
+                    served.is_some()
+                }
+            }
+            let denied: Option<(Torrent, u64)> = try utp_magnet_swarm(uri, image, targets, IpFilter.disabled(), false)
+            assert std.tasks.Task.join_ok(move seed)
+            assert denied.is_none() && !std.sys.Fs.exists(image)?
+        }
+        let packet = std.bytes.Bytes.new()
+        assert utp_recv(second, mut poll, mut packet, std.sys.Clock.now() + 50000000)?.is_none()
+    }
+}
