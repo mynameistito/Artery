@@ -3,6 +3,9 @@ namespace artery
 @derive(Copy)
 pub enum FeedControl { PollingPaused(bool), StartPaused(bool) }
 
+@derive(Copy)
+priv enum ScopedFeedEdit { Control(FeedControl), Defaults(FeedJobDefaults) }
+
 pub struct FeedOverview {
     pub name: str
     pub revision: str
@@ -16,6 +19,7 @@ pub struct FeedOverview {
     pub selects_episodes: bool
     pub has_category: bool
     pub tag_count: u64
+    pub defaults: FeedJobDefaults
     subscription: FeedSubscription
 }
 
@@ -35,7 +39,7 @@ priv fn feed_overviews(state: FeedStore) -> Vec<FeedOverview> {
             limits_size: sub.size_bounds.min_bytes.is_some() || sub.size_bounds.max_bytes.is_some(),
             selects_episodes: !sub.episodes.is_empty(),
             has_category: !sub.labels.category.is_empty(), tag_count: sub.labels.tags.len(),
-            subscription: sub.clone()
+            subscription: sub.clone(), defaults: state.defaults[i]
         })
     }
     move rows
@@ -45,17 +49,44 @@ pub fn feed_overview(root: str) -> Vec<FeedOverview> needs { std.sys.Fs } fails 
     feed_overviews(read_feeds(root)?)
 }
 
-// Receipt updates may land during review. Take them from the locked store.
 pub fn apply_feed_control(root: str, observed: FeedOverview, control: FeedControl) -> Option<Vec<FeedOverview>> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    apply_scoped_feed_edit(root, observed, .Control(control))?
+}
+
+pub fn can_retry_feed_defaults(observed: FeedOverview, latest: FeedOverview) -> bool {
+    let before = std.num.parse_u64(observed.revision) ?? std.u64.MAX
+    let after = std.num.parse_u64(latest.revision) ?? 0
+    // A single revision increment can recreate a name. Newly added feeds
+    // always start with polling active and standard job defaults.
+    let defaults = latest.defaults
+    latest.name == observed.name && before < std.u64.MAX && after == before + 1 &&
+        std.json.encode(latest.subscription) == std.json.encode(observed.subscription) &&
+        (latest.paused || defaults.sequential || defaults.first_last || defaults.download != 0 || defaults.upload != 0)
+}
+
+pub fn apply_feed_defaults(root: str, observed: FeedOverview, defaults: FeedJobDefaults) -> Option<Vec<FeedOverview>> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_feed_defaults(defaults)?
+    apply_scoped_feed_edit(root, observed, .Defaults(defaults))?
+}
+
+// Receipt updates may land during review. Take them from the locked store.
+priv fn apply_scoped_feed_edit(root: str, observed: FeedOverview, edit: ScopedFeedEdit) -> Option<Vec<FeedOverview>> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let lock = lock_feeds(root)?
     defer std.sys.close_quiet(move lock)
     let state = read_feeds(root)?
     for i in 0..state.entries.len() {
         let entry = state.entries[i]
         if entry.subscription.name != observed.subscription.name { continue }
-        if "${state.revisions[i]}" != observed.revision || entry.paused != observed.paused ||
+        if "${state.revisions[i]}" != observed.revision || entry.paused != observed.paused || state.defaults[i] != observed.defaults ||
             std.json.encode(entry.subscription) != std.json.encode(observed.subscription) { return .None }
-        update_feed_control(mut state, i, control)?
+        match edit {
+            .Control(control) => update_feed_control(mut state, i, control)?,
+            .Defaults(defaults) => {
+                if state.defaults[i] == defaults { return .Some(feed_overviews(state)) }
+                state.defaults[i] = defaults
+                advance_feed_revision(mut state, i)?
+            }
+        }
         write_feeds(root, state)?
         return .Some(feed_overviews(state))
     }
