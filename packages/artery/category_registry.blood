@@ -1,0 +1,108 @@
+namespace artery
+
+@derive(Copy)
+pub struct LabelRegistryConflict {}
+
+priv const CATEGORY_REGISTRY_COUNT: u64 = 256
+priv const CATEGORY_REGISTRY_BYTES: u64 = 32768
+
+@derive(std.Json)
+priv struct CategoryRegistry {
+    categories: Vec<str> = []
+}
+
+priv fn category_registry_path(root: str) -> str {
+    std.path.join(root, "categories.json")
+}
+
+priv fn load_category_registry(root: str) -> CategoryRegistry needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let .Some(text) = read_label_registry(category_registry_path(root), CATEGORY_REGISTRY_BYTES)? else { return CategoryRegistry {} }
+    let saved = std.json.decode<CategoryRegistry>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if saved.categories.len() > CATEGORY_REGISTRY_COUNT || std.json.encode(saved) != text { fail Invalid {} }
+    let previous = ""
+    for name in saved.categories {
+        if !category_registry_name(name) || !(previous.cmp(name) is .Less) { fail Invalid {} }
+        previous = name.clone()
+    }
+    move saved
+}
+
+priv fn category_registry_name(name: str) -> bool {
+    label_ok(name) && !name.contains("/") && !name.contains("\\") && name != "." && name != ".."
+}
+
+pub fn explicit_categories(root: str) -> Vec<str> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let saved = load_category_registry(root)?
+    move saved.categories
+}
+
+pub fn create_explicit_category(root: str, name: str, save_path: str, before_save: () -> () fails E) needs { std.sys.Fs } fails { Invalid, LabelRegistryConflict, std.sys.IoError, E } {
+    if !save_path.is_empty() || !category_registry_name(name) { fail Invalid {} }
+    check_root(root)?
+    let lock = record_command_lock(root, "categories.json")?
+    defer std.sys.close_quiet(move lock)
+    let saved = load_category_registry(root)?
+    if saved.categories.contains(name) { fail LabelRegistryConflict {} }
+    reject_assigned_labels(root, [name.clone()], true)?
+    if saved.categories.len() >= CATEGORY_REGISTRY_COUNT { fail Invalid {} }
+    saved.categories.push(name.clone())
+    saved.categories.sort()
+    let text = std.json.encode(saved)
+    if text.len() > CATEGORY_REGISTRY_BYTES { fail Invalid {} }
+    before_save()?
+    std.sys.Fs.write_atomic(category_registry_path(root), text)?
+}
+
+pub fn remove_explicit_categories(root: str, names: str, before_save: () -> () fails E) needs { std.sys.Fs } fails { Invalid, LabelRegistryConflict, std.sys.IoError, E } {
+    if names.is_empty() || names.len() > 1039 { fail Invalid {} }
+    let requested: Vec<str> = []
+    for name in names.split("\n") {
+        if !label_ok(name) || requested.len() >= 16 || requested.contains(name) { fail Invalid {} }
+        requested.push(name.clone())
+    }
+    check_root(root)?
+    let lock = record_command_lock(root, "categories.json")?
+    defer std.sys.close_quiet(move lock)
+    let saved = load_category_registry(root)?
+    reject_assigned_labels(root, requested, true)?
+    let retained = CategoryRegistry {}
+    for name in saved.categories {
+        if !requested.contains(name) { retained.categories.push(name.clone()) }
+    }
+    before_save()?
+    if retained.categories.len() != saved.categories.len() {
+        std.sys.Fs.write_atomic(category_registry_path(root), std.json.encode(retained))?
+    }
+}
+
+priv fn reject_assigned_labels(root: str, names: Vec<str>, categories: bool) needs { std.sys.Fs } fails { Invalid, LabelRegistryConflict, std.sys.IoError } {
+    let catalog = public_catalog(root)?
+    let invalid = false
+    let read_error: Option<std.sys.IoError> = .None
+    for item in catalog.items {
+        if item.row.phase == "damaged" { continue }
+        let key = if item.v2.is_empty() { item.v1.clone() } else { item.v2[0..40].clone() }
+        if catalog.resolve(key) != .Some(item.row.id.clone()) { continue }
+        // A known assignment wins over an unrelated unreadable record in either order.
+        let saved = labels(root, item.row.id) catch {
+            Invalid {} => {
+                if read_error.is_none() { invalid = true }
+                continue
+            },
+            std.sys.IoError { kind, path } => {
+                if !invalid && read_error.is_none() { read_error = .Some(std.sys.io(kind, path)) }
+                continue
+            }
+        }
+        if categories {
+            if names.contains(saved.category) { fail LabelRegistryConflict {} }
+        } else {
+            for tag in saved.tags {
+                if names.contains(std.text.ascii_lower_str(tag)) { fail LabelRegistryConflict {} }
+            }
+        }
+    }
+    if invalid { fail Invalid {} }
+    if read_error is .Some(error) { fail std.sys.io(error.kind, error.path) }
+}
