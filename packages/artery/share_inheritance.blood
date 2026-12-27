@@ -21,15 +21,18 @@ priv fn binding_matches(job: Job, binding: JobTimerBinding) -> bool {
         job.share_category == binding.category && job.share_category_revision == binding.revision
 }
 
-priv fn timer_binding(root: str, job: Job, table: ShareTable) -> JobTimerBinding needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn timer_binding(root: str, job: Job, table: ShareTable, proposed: Option<(str, u64)> = .None) -> JobTimerBinding needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     if job.share_defaults_generation > table.defaults.generation { fail Invalid {} }
     // A retained category can only have come from an initialized timer table.
     if table.defaults.generation == 0 && job.share_category.is_some() { fail Invalid {} }
     if table.categories.is_empty() { return retain_category(job, table.defaults) }
-    let (value, revision) = load_label_revision(root, job.id)?
-    if category_rolled_back(job, value, revision) { fail Invalid {} }
-    let defaults = category_defaults(table, value.category)
-    JobTimerBinding { defaults, category: .Some(move value.category), revision }
+    let (category, revision) = if proposed is .Some(label) { label.clone() } else {
+        let (value, revision) = load_label_revision(root, job.id)?
+        if category_rolled_back(job, value, revision) { fail Invalid {} }
+        (move value.category, revision)
+    }
+    let defaults = category_defaults(table, category)
+    JobTimerBinding { defaults, category: .Some(move category), revision }
 }
 
 priv fn job_timer_binding(root: str, job: Job) -> JobTimerBinding needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -100,20 +103,43 @@ priv fn prepare_share_job(root: str, path: str) -> Job needs { std.sys.Fs } fail
 }
 
 priv fn save_share_policy(path: str, mut job: Job, limits: JobShareLimits, binding: JobTimerBinding, effective: JobShareLimits) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let write = prepare_share_write(path, job, limits, binding, effective)?
+    job = move write.job
+    publish_share_record(path, job.share_generation, write.initialize, write.text)?
+}
+
+priv struct SharePolicyWrite {
+    job: Job
+    initialize: bool
+    text: str
+}
+
+priv fn check_seed_history(path: str, job: Job, generation: u64, require_history: bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let guarded = seed_time_guarded(path)?
+    // Standalone legacy updates may record the restriction even when serving must stay disabled.
+    if guarded && !require_history { return }
+    let ledger = saved_seed_time(path)?
+    if job.seed_time_initialized {
+        let .Some(saved) = ledger else { fail Invalid {} }
+        if !guarded || saved.generation > job.share_generation { fail Invalid {} }
+    } else if guarded {
+        // A first initialization interrupted before publishing the command may be retried.
+        let .Some(saved) = ledger else { fail Invalid {} }
+        if saved.generation > generation || (saved.generation == generation && saved.seeded != 0) { fail Invalid {} }
+    } else if ledger is .Some(saved) {
+        if saved.seeded != 0 || saved.generation > generation { fail Invalid {} }
+    }
+}
+
+priv fn prepare_share_write(path: str, original: Job, limits: JobShareLimits, binding: JobTimerBinding, effective: JobShareLimits, group: bool = false) -> SharePolicyWrite needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let job = original.clone()
     if job.share_generation == std.u64.MAX { fail Invalid {} }
     let generation = job.share_generation + 1
-    let initialize = (effective.seeding_time >= 0 || effective.inactive_time >= 0) && !job.seed_time_initialized
-    if binding.defaults.generation != 0 && (initialize || job.seed_time_initialized) {
-        let guarded = seed_time_guarded(path)?
-        let ledger = saved_seed_time(path)?
-        if job.seed_time_initialized {
-            let .Some(saved) = ledger else { fail Invalid {} }
-            if !guarded || saved.generation > job.share_generation { fail Invalid {} }
-        } else if guarded {
-            // A first initialization interrupted before publishing the command may be retried.
-            let .Some(saved) = ledger else { fail Invalid {} }
-            if saved.generation > generation || (saved.generation == generation && saved.seeded != 0) { fail Invalid {} }
-        }
+    let timed = effective.seeding_time >= 0 || effective.inactive_time >= 0
+    let initialize = timed && !job.seed_time_initialized
+    let require_history = binding.defaults.generation != 0 || (group && timed)
+    if initialize || (require_history && job.seed_time_initialized) {
+        check_seed_history(path, job, generation, require_history)?
     }
     job.share_generation = generation
     job.share_defaults_generation = binding.defaults.generation
@@ -123,6 +149,14 @@ priv fn save_share_policy(path: str, mut job: Job, limits: JobShareLimits, bindi
     if initialize { job.seed_time_initialized = true }
     let text = std.json.encode(job)
     if text.len() > 65536 { fail Invalid {} }
+    SharePolicyWrite { job: move job, initialize, text: move text }
+}
+
+priv fn publish_share_write(path: str, write: SharePolicyWrite) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    publish_share_record(path, write.job.share_generation, write.initialize, write.text)?
+}
+
+priv fn publish_share_record(path: str, generation: u64, initialize: bool, text: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     if initialize { initialize_seed_time(path, generation)? }
     std.sys.Fs.write_atomic(std.path.join(path, "job.json"), text)?
 }
