@@ -192,3 +192,46 @@ successful run. Precreating each log on a replacement guest completed
 the two remaining trials. Every completed trial settled 4,096 bytes.
 These small, idle jobs exercise socket admission and shutdown. The
 measurements exclude large metainfo and four active piece caches.
+
+## Sixteen candidates
+
+On 27 December 2026 UTC, two more Debian 13 x86-64 KVM guests had
+the same CPU model, kernel, RAM and four available CPUs as the earlier
+Linux runs. Blood 0.0.22 built development binaries. The first guest
+ran tree `2f3bf5f3cf1b2fd7f7789fad4b22310465c5ed75` with sixteen
+separate jobs. Each trial admitted the queued seventeenth handshake
+after a connection closed and settled exactly 4,096 bytes. With four
+paced writers instead, each shutdown closed all sixteen sockets and
+settled 16,384 bytes without sending another block.
+
+| Run | Idle RSS KiB | Idle high water KiB | Idle stop ms | Paced stop ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 19,380 | 19,600 | 894 | 998 |
+| 2 | 13,140 | 13,424 | 887 | 981 |
+| 3 | 13,312 | 13,532 | 867 | 982 |
+
+The first guest also passed three full-capacity transfers, but the
+sampler missed the daemon at startup. On the second guest, tree
+`5ad1902b8bd6d88363b20c4c47a724f13280a1c2` printed the daemon PID
+when all sixteen peers were interested and four grants were active.
+Use that PID to sample the same process counters as above until exit.
+Each trial used a single job with eight Fast and eight ordinary peers.
+
+| Run | First RSS KiB | High water KiB | Samples | Verified and settled bytes | Recovered peers |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 14,680 | 24,748 | 266 | 544,768 | 3 |
+| 2 | 14,636 | 22,180 | 199 | 421,888 | 1 |
+| 3 | 14,488 | 22,276 | 211 | 454,656 | 2 |
+
+Idle and active samples peaked at 22 threads and 102 file descriptors.
+Every full-capacity test observed the optimistic handoff while three
+regular grants stayed active. All sixteen peers verified blocks and
+the wire count peaked at four grants. These shared-guest measurements
+describe the fixture's footprint. They exclude large torrents and WAN
+delays.
+
+On Windows 11 x64 the first tree passed all three modes. Two more
+runs used the PID-reporting fixture with the first tree's daemon and
+CLI. They settled 454,656 and 544,768 bytes under contention. Paced
+shutdown took 517 and 1,006 ms and admission shutdown took 332 and
+317 ms.

@@ -52,6 +52,23 @@ runs with clean shutdown and 1,680,021 bytes each. The shutdown deadline
 remained five seconds. The earlier failure lacked an exit code or a timeout
 diagnostic, so its cause remains unresolved.
 
+On 27 December 2026 UTC tree `d416e1665d3dc0f759cbb72546970ae96b2db7cf`
+passed both modes on a fresh Debian 13 x86-64 guest with eight available
+CPUs and 11,966 MiB RAM (shared KVM, AMD EPYC 9254, kernel 6.12.96).
+The daemon admitted up to sixteen candidates under the
+[revised limit](../adr/0145-adaptive-swarm-capacity.md). Four qBittorrent
+5.1.4 processes and one Transmission 4.1.1 process competed for four
+permits. Transmission's first sample had 81,920 bytes at 20,686 ms.
+All five writers negotiated Fast. The fixture observed writes from both
+clients concurrently and a permit handoff. All five 8,388,621-byte files
+matched, passed recheck and settled exactly. The trial took 125 seconds.
+
+The two single-receiver runs each settled 1,680,021 bytes and matched
+the [earlier digest](#wsl2-results). These trials used synthetic files
+and loopback alone. They cover five external clients. The
+[sixteen-peer trials](../protocol/adaptive-choking.md#sixteen-candidates)
+use Blood peers to check the individual grants.
+
 ## Fast negotiation by receiver
 
 At `6ab0aef`, [a disposable Debian 13 x86-64 guest](ssh-gift.md) ran

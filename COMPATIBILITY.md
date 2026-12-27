@@ -66,6 +66,17 @@ recovery. [The Linux record](docs/compatibility/ssh-gift.md#relocation-and-track
 distinguishes the ext4 and tmpfs relocation runs. Windows refuses payload
 relocation.
 
+## Public seed limits and adaptive TCP
+
+On 27 December 2026 UTC tree `5ad1902b8bd6d88363b20c4c47a724f13280a1c2`
+passed 903 tests on Windows 11 x64 (560 executed, 343 cached) and
+[Debian 13 x64](docs/compatibility/ssh-gift.md#sharing-and-queue-checks-on-27-december-2026-utc)
+(903 executed). Both passed check, lint and 256 VM parser cases without
+test failures, skips or refusals. The [capacity results](docs/protocol/adaptive-choking.md#sixteen-candidates)
+cover sixteen interested peers on one job and admission across sixteen
+jobs. [Independent receivers](docs/compatibility/adaptive-clients.md#independent-contention-result)
+exercised five competing jobs on Linux.
+
 ## Tooling
 
 Blood 0.0.22 rejects a local slice passed directly into a returning service call on both x86-64 hosts. The [minimal example and workaround](docs/compatibility/service-view.md) use an owned operation name.

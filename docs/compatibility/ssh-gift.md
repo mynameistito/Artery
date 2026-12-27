@@ -167,3 +167,20 @@ second guest checked HTTP tiers, recovery and abort, a delayed UDP reply
 across a real retry, both queue tracker transports, shutdown, schedule
 recovery and sharing. Each process trial used only loopback. These runs
 do not establish power-loss safety or coverage of XFS and Btrfs.
+
+## Sharing and queue checks on 27 December 2026 UTC
+
+On tree `d3e15d90415724e5cb65687e272d54397a449312` (`b529a7b`),
+a fresh Debian 13 x86-64 guest passed 900 tests, check, lint, 256 VM
+parser cases and development builds of the CLI, daemon and interop
+driver. Separate processes verified the public ratio cap across restart,
+tracker withdrawal and resumption, and the TCP and uTP read caches.
+Partial upload, adaptive choking, dual-stack DHT, DHT queue seeds and
+relocation of a 530,009-byte payload also passed.
+
+Tree `5ad1902b8bd6d88363b20c4c47a724f13280a1c2` passed all 903 tests
+on a fresh guest with no skips or refusals. Check, lint, 256 VM parser
+cases, the same three builds and the 802-file inventory scan passed.
+See the [sixteen-candidate measurements](../protocol/adaptive-choking.md#sixteen-candidates)
+and [independent client trials](adaptive-clients.md#independent-contention-result)
+for separate runs and the source trees used.
