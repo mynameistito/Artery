@@ -1,0 +1,122 @@
+namespace migrate
+
+priv fn saved_qbittorrent_schedule() -> str {
+    // 22:30:00.000 through 06:14:59.999, inclusive.
+    "[BitTorrent]\r\nSession\\BandwidthSchedulerEnabled=true\r\nSession\\AlternativeGlobalDLSpeedLimit=128\r\nSession\\AlternativeGlobalUPSpeedLimit=0\r\nSession\\UseAlternativeGlobalSpeedLimit=true\r\n[Preferences]\r\nScheduler\\days=Weekend\r\nScheduler\\start_time=@Variant(\\0\\0\\0\\xf\\x4\\xd3\\xf6@)\r\nScheduler\\end_time=@Variant(\\0\\0\\0\\xf\\x1WR\\x9f)\r\n"
+}
+
+test "qBittorrent saved schedule imports an exact UTC weekend and preserves a manual override on repeat" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("qbittorrent-schedule")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ini = temp.join("qBittorrent.conf")?
+        let queue = temp.join("queue")?
+        artery.queue_init(queue)?
+        artery.set_queue_rates(queue, artery.JobRates { download: 65536, upload: 98304 }) {}?
+        let config = saved_qbittorrent_schedule()
+        std.sys.write_text(ini, config)?
+        assert run(["ini-import-schedule", queue.clone(), ini.clone()])? == 2
+        assert artery.queue_schedule(queue)?.is_none()
+        let args: Vec<str> = ["ini-import-schedule", queue.clone(), ini.clone(), "--source-clock-is-utc"]
+        assert run(args)? == 0
+        let .Some(rule) = artery.queue_schedule(queue)? else { fail artery.Invalid {} }
+        assert rule.days == 96 && rule.start_minute == 1350 && rule.end_minute == 375
+        assert rule.rates.download == 131072 && rule.rates.upload == 0
+        let monday_end: i64 = 368100000000000
+        assert artery.queue_alternate_rates(queue, 0)?.is_none()
+        assert artery.queue_alternate_rates(queue, monday_end - 1)?.is_some()
+        assert artery.queue_alternate_rates(queue, monday_end)?.is_none()
+        assert artery.set_queue_speed_mode(queue, .Some(true), 0) {}?
+        let path = std.path.join(queue, "speed-schedule")
+        let manual = std.sys.Fs.read_text(path)?
+        assert run(args)? == 0
+        assert std.sys.Fs.read_text(path)? == manual
+        assert artery.queue_alternate_rates(queue, 0)?.is_some()
+        std.sys.write_text(ini, config.replace("Weekend", "Weekday"))?
+        assert run(args)? == 1
+        assert std.sys.Fs.read_text(path)? == manual
+        assert artery.download_limit(queue)? == 65536 && artery.upload_limit(queue)? == 98304
+    }
+}
+
+test "qBittorrent minute picker needs explicit exclusive end and UTC consent" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("qbittorrent-minute-picker")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ini = temp.join("qBittorrent.conf")?
+        let queue = temp.join("queue")?
+        artery.queue_init(queue)?
+        let original = saved_qbittorrent_schedule()
+        let whole = original.replace("\\x1WR\\x9f", "\\x1WR\\xa0")
+        let args: Vec<str> = ["ini-import-schedule", queue.clone(), ini.clone(), "--source-clock-is-utc", "--end-exclusive"]
+        for invalid in [original, whole.replace("\\xa0", "\\xa1"), whole.replace("\\x1WR\\xa0", "\\x4\\xd3\\xf6@")] {
+            std.sys.write_text(ini, invalid)?
+            assert run(args)? == 1
+            assert artery.queue_schedule(queue)?.is_none()
+        }
+        std.sys.write_text(ini, whole)?
+        assert run(["ini-import-schedule", queue.clone(), ini.clone(), "--end-exclusive"])? == 2
+        assert run(["ini-import-schedule", queue.clone(), ini.clone(), "--source-clock-is-utc"])? == 1
+        assert artery.queue_schedule(queue)?.is_none()
+        assert run(args)? == 0
+        let .Some(rule) = artery.queue_schedule(queue)? else { fail artery.Invalid {} }
+        assert rule.days == 96 && rule.start_minute == 1350 && rule.end_minute == 375
+        assert artery.queue_alternate_rates(queue, 368099999999999)?.is_some()
+        assert artery.queue_alternate_rates(queue, 368100000000000)?.is_none()
+        assert run(args)? == 0
+        assert std.sys.Fs.read_text(ini)? == whole
+    }
+}
+
+test "qBittorrent saved schedule rejects damaged or inexact records before any queue write" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("qbittorrent-schedule-invalid")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ini = temp.join("qBittorrent.conf")?
+        let queue = temp.join("queue")?
+        artery.queue_init(queue)?
+        artery.set_queue_rates(queue, artery.JobRates { download: 65536, upload: 98304 }) {}?
+        let config = saved_qbittorrent_schedule()
+        for malformed in [
+            config.replace("Enabled=true", "Enabled=false"),
+            config.replace("Scheduler\\days=Weekend\r\n", ""),
+            config.replace("Weekend", "2"),
+            config.replace("\\x4\\xd3\\xf6@", "\\x4\\xd3\\xf6\\x41"),
+            config.replace("\\x1WR\\x9f", "\\x4J\\xa2\\0"),
+            config.replace("\\x1WR\\x9f", "\\x5&[\\xff\\0"),
+            config.replace("\\xf\\x1WR", "\\xe\\x1WR"),
+            config.replace("Limit=128", "Limit=31"),
+            config.replace("Limit=128", "Limit=2097152"),
+            "$config[Preferences%2FScheduler]\n%U0064ays=Weekday\n",
+            "$config[General]\nBitTorrent/Session/%U+042andwidthSchedulerEnabled=false\n",
+            "$config[BitTorrent]\nSession\\alternativeGlobalDLSpeedLimit=256\n",
+            "$config[BitTorrent]\nSession\\AlternativeGlobalUPSpeedLimit=32\n",
+            "$config[Preferences]\nScheduler\\Enabled=false\n",
+            "$config[Malformed\n",
+        ] {
+            std.sys.write_text(ini, malformed)?
+            assert run(["ini-import-schedule", queue.clone(), ini.clone(), "--source-clock-is-utc"])? == 1
+            assert artery.queue_schedule(queue)?.is_none()
+            assert artery.download_limit(queue)? == 65536 && artery.upload_limit(queue)? == 98304
+            assert std.sys.Fs.read_text(ini)? == malformed
+        }
+    }
+}
+
+test "qBittorrent saved schedule maps named days and the exclusive midnight boundary" {
+    let config = saved_qbittorrent_schedule().replace("\\x1WR\\x9f", "\\x5&[\\xff")
+    for (name, mask) in [
+        ("EveryDay", 127u8), ("Weekday", 31u8), ("Weekend", 96u8), ("Monday", 1u8),
+        ("Tuesday", 2u8), ("Wednesday", 4u8), ("Thursday", 8u8), ("Friday", 16u8),
+        ("Saturday", 32u8), ("Sunday", 64u8),
+    ] {
+        let rule = read_qbittorrent_schedule(config.replace("Weekend", name))?
+        assert rule.days == mask && rule.start_minute == 1350 && rule.end_minute == 0
+    }
+    let full_day = config.replace("\\x4\\xd3\\xf6@", "\\0\\0\\0\\0")
+    assert (try read_qbittorrent_schedule(full_day)).is_err()
+    let daytime = saved_qbittorrent_schedule()
+        .replace("@Variant(\\0\\0\\0\\xf\\x4\\xd3\\xf6@)", "\"@Variant(\\0\\0\\0\\xf\\0,\\xdc`)\"")
+    let same_day = read_qbittorrent_schedule(daytime)?
+    assert same_day.start_minute == 49 && same_day.end_minute == 375
+}

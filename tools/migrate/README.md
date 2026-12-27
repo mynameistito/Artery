@@ -76,6 +76,35 @@ or ambiguous, neither limit changes. After the first paired write, use
 [compatible binaries](../../docs/protocol/bandwidth.md#saving-both-normal-rates)
 or restore the pre-import backup before downgrading.
 
+## Import a saved schedule from a UTC source
+
+Stop both clients and back up the queue. Use a private copy of the INI from
+a clean qBittorrent shutdown. Confirm from the source host's configuration
+that qBittorrent used UTC year-round, then run
+
+```sh
+./artery-migrate ini-import-schedule jobs offline/qBittorrent.conf --source-clock-is-utc
+./bt queue jobs schedule
+./bt queue jobs speed-mode
+```
+
+The source must explicitly enable scheduling and contain both alternate
+rates, the named day selector and both Qt QTime records. Rates must be
+0 (unlimited) or 32 through 2,097,151 KiB/s. The start must be on a
+minute boundary. By default the inclusive end must be at second 59.999. For
+example, a Friday window from 22:30:00.000 through 06:14:59.999 imports
+as Friday 22:30 through Saturday 06:15 UTC, with an exclusive end.
+For a schedule saved with the qBittorrent minute picker, append
+`--end-exclusive` after `--source-clock-is-utc`. This accepts only a
+whole-minute end such as 06:15:00.000. Artery switches back at 06:15,
+one millisecond earlier than qBittorrent's inclusive endpoint. For any
+other adjustment, use the operator-supplied `ini-schedule-utc` action below.
+
+An identical repeat succeeds and preserves any Artery manual mode override.
+A different existing schedule is refused. Normal rates and other queue
+settings are preserved. Disabled, missing, malformed or ambiguous source
+records are refused before publication. See [ADR 191](../../docs/adr/0191-import-explicit-qbittorrent-schedule.md).
+
 ## Import a static rate limit
 
 Copy the qBittorrent INI file into the private input directory and explicitly

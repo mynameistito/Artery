@@ -1,0 +1,148 @@
+namespace migrate
+
+priv const MILLIS_PER_MINUTE: u64 = 60000
+priv const MINUTES_PER_DAY: u64 = 1440
+
+priv fn schedule_value(source: str, key: str) -> str fails { artery.Invalid } {
+    let .Some(value) = read_ini_value(source, key, true, true)? else { fail artery.Invalid {} }
+    value
+}
+
+priv fn schedule_days(value: str) -> u8 fails { artery.Invalid } {
+    match value {
+        "EveryDay" => 127,
+        "Weekday" => 31,
+        "Weekend" => 96,
+        "Monday" => 1,
+        "Tuesday" => 2,
+        "Wednesday" => 4,
+        "Thursday" => 8,
+        "Friday" => 16,
+        "Saturday" => 32,
+        "Sunday" => 64,
+        _ => fail artery.Invalid {},
+    }
+}
+
+priv fn qt_time_millis(value: str) -> u64 fails { artery.Invalid } {
+    let text = value.clone()
+    if value.starts_with("\"") && value.ends_with("\"") && value.len() >= 2 {
+        text = value[1..value.len() - 1].clone()
+    } else if value.contains(",") || value.contains(";") || value.contains("=") {
+        fail artery.Invalid {}
+    }
+    if !text.starts_with("@Variant(") || !text.ends_with(")") || text.len() > 42 { fail artery.Invalid {} }
+    let end = text.len() - 1
+    let pos: u64 = 9
+    let header: u64 = 0
+    let millis: u64 = 0
+    for index in 0..8 {
+        let (byte, next) = qt_time_byte(text, pos, end)?
+        pos = next
+        if index < 4 { header = header * 256 + byte }
+        else { millis = millis * 256 + byte }
+    }
+    // Qt 4 QVariant type 15 is QTime. Its payload is a big-endian quint32.
+    if pos != end || header != 15 || millis >= MINUTES_PER_DAY * MILLIS_PER_MINUTE { fail artery.Invalid {} }
+    millis
+}
+
+priv fn qt_time_byte(text: str, pos: u64, end: u64) -> (u64, u64) fails { artery.Invalid } {
+    if pos >= end { fail artery.Invalid {} }
+    let byte = text.byte(pos)
+    if byte != 92 {
+        if byte < 32 || byte >= 127 || byte == 34 { fail artery.Invalid {} }
+        return (byte.to_u64(), pos + 1)
+    }
+    let next = pos + 1
+    if next >= end { fail artery.Invalid {} }
+    let escape = text.byte(next)
+    let cursor = next + 1
+    if escape == 'x' {
+        while cursor < end && ini_hex(text.byte(cursor)).is_some() { cursor += 1 }
+        if cursor == next + 1 || cursor > next + 3 { fail artery.Invalid {} }
+        let decoded: u64 = 0
+        for index in (next + 1)..cursor {
+            let .Some(digit) = ini_hex(text.byte(index)) else { fail artery.Invalid {} }
+            decoded = decoded * 16 + digit
+        }
+        return (decoded, cursor)
+    }
+    if escape == '0' && cursor < end && text.byte(cursor) >= '0' && text.byte(cursor) <= '7' { fail artery.Invalid {} }
+    let decoded: u64 = match escape {
+        '0' => 0,
+        'a' => 7,
+        'b' => 8,
+        't' => 9,
+        'n' => 10,
+        'v' => 11,
+        'f' => 12,
+        'r' => 13,
+        '"' => 34,
+        92 => 92,
+        _ => fail artery.Invalid {},
+    }
+    (decoded, cursor)
+}
+
+priv fn check_schedule_keys(text: str) fails { artery.Invalid } {
+    // Keep only the canonical percent syntax. Qt's numeric conversion also
+    // accepts signs and spaces, which could otherwise disguise an alias.
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with(";") || line.starts_with("#") { continue }
+        let key = if line.starts_with("[") {
+            let close = line.find("]") ?? line.len()
+            line[1..close].trim()
+        } else {
+            let eq = line.find("=") ?? line.len()
+            line[0..eq].trim()
+        }
+        if key.is_empty() { fail artery.Invalid {} }
+        let pos: u64 = 0
+        while pos < key.len() {
+            let byte = key.byte(pos)
+            pos += 1
+            if byte < 32 || byte >= 127 || byte == '"' || byte == ';' { fail artery.Invalid {} }
+            if byte != '%' { continue }
+            let digits: u64 = if pos < key.len() && key.byte(pos) == 'U' { pos += 1; 4 } else { 2 }
+            if key.len() - pos < digits { fail artery.Invalid {} }
+            for offset in 0..digits {
+                if ini_hex(key.byte(pos + offset)).is_none() { fail artery.Invalid {} }
+            }
+            pos += digits
+        }
+    }
+}
+
+priv fn read_qbittorrent_schedule(text: str, end_exclusive: bool = false) -> artery.SpeedSchedule fails { artery.Invalid } {
+    check_ini_records(text, true)?
+    check_schedule_keys(text)?
+    for legacy in [
+        "Preferences/Scheduler/Enabled",
+        "Preferences/Connection/GlobalDLLimitAlt",
+        "Preferences/Connection/GlobalUPLimitAlt",
+    ] {
+        if read_ini_value(text, legacy, true, true)?.is_some() { fail artery.Invalid {} }
+    }
+    if schedule_value(text, "BitTorrent/Session/BandwidthSchedulerEnabled")? != "true" { fail artery.Invalid {} }
+    let days = schedule_days(schedule_value(text, "Preferences/Scheduler/days")?)?
+    let start = qt_time_millis(schedule_value(text, "Preferences/Scheduler/start_time")?)?
+    let end = qt_time_millis(schedule_value(text, "Preferences/Scheduler/end_time")?)?
+    // QTime counts the named endpoint. Only the explicit picker mode drops that millisecond.
+    let advance: u64 = if end_exclusive { 0 } else { 1 }
+    if start % MILLIS_PER_MINUTE != 0 || (end + advance) % MILLIS_PER_MINUTE != 0 { fail artery.Invalid {} }
+    let start_minute = start / MILLIS_PER_MINUTE
+    let end_minute = ((end + advance) / MILLIS_PER_MINUTE) % MINUTES_PER_DAY
+    if start_minute == end_minute { fail artery.Invalid {} }
+    let download = ini_rate(schedule_value(text, "BitTorrent/Session/AlternativeGlobalDLSpeedLimit")?, true)?
+    let upload = ini_rate(schedule_value(text, "BitTorrent/Session/AlternativeGlobalUPSpeedLimit")?, true)?
+    artery.SpeedSchedule { days, start_minute, end_minute, rates: artery.JobRates { download, upload } }
+}
+
+priv fn import_qbittorrent_schedule(root: str, path: str, end_exclusive: bool) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let rule = read_qbittorrent_schedule(read_ini(root, path)?, end_exclusive)?
+    let current = artery.queue_schedule(root)?
+    if artery.same_schedule(current, .Some(rule)) { return }
+    if current.is_some() || !artery.replace_queue_schedule(root, .None, .Some(rule))? { fail artery.Invalid {} }
+}
