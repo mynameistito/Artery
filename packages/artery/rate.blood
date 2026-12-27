@@ -23,10 +23,22 @@ priv fn rate_file_present(path: str) -> bool needs { std.sys.Fs } fails { Invali
     true
 }
 
+priv fn read_rate_record(path: str, maximum: u64) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.len > maximum { fail Invalid {} }
+    let bytes = read_range(fd, 0, stat.len) catch {
+        Invalid {} => fail std.sys.io(.UnexpectedEof, path),
+        _ => ?
+    }
+    bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+}
+
 priv fn read_queue_rates(root: str) -> Option<JobRates> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let path = queue_rates_path(root)
     if !rate_file_present(path)? { return .None }
-    let text = read_record(path, 64)?
+    let text = read_rate_record(path, 64)?
     let rates = std.json.decode<JobRates>(text) catch { std.json.Bad { .. } => fail Invalid {} }
     if std.json.encode(rates) != text { fail Invalid {} }
     check_rates(rates)?
@@ -74,7 +86,7 @@ pub fn set_download_limit(root: str, value: str) needs { std.sys.Fs } fails { In
 priv fn legacy_download_limit(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let path = std.path.join(root, "download-limit")
     if !std.sys.Fs.exists(path)? { return 0 }
-    rate_limit(read_record(path)?)?
+    rate_limit(read_rate_record(path, 4096)?)?
 }
 
 pub fn download_limit(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -87,7 +99,7 @@ pub fn set_upload_limit(root: str, value: str) needs { std.sys.Fs } fails { Inva
 }
 
 priv fn legacy_upload_limit(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    let value = read_record(std.path.join(root, "upload-limit"), 16) catch {
+    let value = read_rate_record(std.path.join(root, "upload-limit"), 16) catch {
         std.sys.IoError { kind: .NotFound, .. } => return 0,
         _ => ?
     }
@@ -103,18 +115,34 @@ pub fn upload_limit(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.
 // The CLI and backups require both fields. The WebUI can omit a damaged legacy
 // upload cap. The desktop shows the two unavailable states independently.
 @derive(Copy)
-priv enum RateRead { Required, Preferences, Scheduled, Display }
+priv enum RateRead { Required, Preferences, Scheduled, Display, Compare }
+
+priv fn observe_pair(root: str, mode: RateRead) -> Option<(Option<u64>, Option<u64>)> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let pair = read_queue_rates(root) catch {
+        Invalid {} => if mode is .Compare { return .Some((.None, .None)) } else { fail Invalid {} },
+        _ => ?
+    }
+    if pair is .Some(rates) { .Some((.Some(rates.download), .Some(rates.upload))) } else { .None }
+}
 
 priv fn read_rate_fields(root: str, mode: RateRead) -> (Option<u64>, Option<u64>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     check_root(root)?
-    if read_queue_rates(root)? is .Some(rates) { return (.Some(rates.download), .Some(rates.upload)) }
+    if observe_pair(root, mode)? is .Some(rates) { return rates }
     let download: Option<u64> = if mode is .Scheduled { .None }
         else if mode is .Display { try legacy_download_limit(root) }
+        else if mode is .Compare { try { .Some(legacy_download_limit(root)?) } catch { Invalid {} => .None, _ => ? } }
         else { .Some(legacy_download_limit(root)?) }
-    let upload: Option<u64> = if mode is .Required { .Some(legacy_upload_limit(root)?) } else { try legacy_upload_limit(root) }
+    let upload: Option<u64> = if mode is .Required { .Some(legacy_upload_limit(root)?) }
+        else if mode is .Compare { try { .Some(legacy_upload_limit(root)?) } catch { Invalid {} => .None, _ => ? } }
+        else { try legacy_upload_limit(root) }
     // A first publish can race the legacy reads. Use the complete pair if present now.
-    if read_queue_rates(root)? is .Some(rates) { return (.Some(rates.download), .Some(rates.upload)) }
+    if observe_pair(root, mode)? is .Some(rates) { return rates }
     (download, upload)
+}
+
+// Use under the command lock. A read failure must never authorize repair.
+pub fn compare_queue_rate_snapshot(root: str) -> (Option<u64>, Option<u64>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    read_rate_fields(root, .Compare)?
 }
 
 pub fn checked_queue_rates(root: str) -> JobRates needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {

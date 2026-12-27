@@ -1,5 +1,188 @@
 namespace desktop
 
+priv layer UnreadableQueueRate(record: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == record { fail std.sys.io(.BrokenPipe, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv layer ShortLegacyRate: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, count: u64, mut result: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at == 1 && count == 4 { return 0 }
+        std.sys.Fs.read_at(fd, at, if at == 0 && count == 5 { 1 } else { count }, mut result)?
+    }
+    ..
+}
+
+test "desktop paired repair refuses short reads of either newly repaired legacy limit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-legacy-rate-short-read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for name in ["download-limit", "upload-limit"] {
+            let root = dir.join(name)?
+            artery.queue_init(root)?
+            let record = std.path.join(root, name)
+            std.sys.write_text(record, "broken")?
+            let s = State { screen: .Preferences, bandwidth_open: true, queue: QueueView { root: root.clone() } }
+            let cmds = ui.Cmds.new<Msg>()
+            queue_request(mut s, .Open)
+            finish_request(mut s, mut cmds)
+            assert s.queue.pair_reentry
+            update(mut s, .Limit("32768"), mut cmds)
+            update(mut s, .UploadLimit("32768"), mut cmds)
+            update(mut s, .SaveQueueRates, mut cmds)
+            let .Some(request) = std.mem.take(mut s.pending) else { fail artery.Invalid {} }
+            std.sys.write_text(record, "65536")?
+            let epoch = std.sync.Atomic.new<u64>(s.epoch)
+            let result = provide { ShortLegacyRate } { process(request, epoch) }
+            complete(mut s, move result, mut cmds)
+            assert s.queue.pair_note.starts_with("Could not confirm the paired save.")
+            assert !std.sys.Fs.exists(std.path.join(root, "normal-rates-v1"))?
+            assert std.sys.Fs.read_text(record)? == "65536"
+        }
+    }
+}
+
+test "desktop paired repair leaves a newer pair intact when the locked read fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-pair-read-error")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        std.sys.write_text(std.path.join(root, "normal-rates-v1"), "broken")?
+        let s = State { screen: .Preferences, bandwidth_open: true, queue: QueueView { root: root.clone() } }
+        let cmds = ui.Cmds.new<Msg>()
+        queue_request(mut s, .Open)
+        finish_request(mut s, mut cmds)
+        assert s.queue.saved_limit.is_none() && s.queue.upload_limit.is_none()
+        update(mut s, .Limit("32768"), mut cmds)
+        update(mut s, .UploadLimit("65536"), mut cmds)
+        update(mut s, .SaveQueueRates, mut cmds)
+        let .Some(request) = std.mem.take(mut s.pending) else { fail artery.Invalid {} }
+        artery.set_queue_rates(root, artery.JobRates { download: 131072, upload: 262144 }) {}?
+        let epoch = std.sync.Atomic.new<u64>(s.epoch)
+        let result = provide { UnreadableQueueRate(std.path.join(root, "normal-rates-v1")) } { process(request, epoch) }
+        complete(mut s, move result, mut cmds)
+        assert s.queue.pair_note.starts_with("Could not confirm the paired save.")
+        let saved = artery.checked_queue_rates(root)?
+        assert saved.download == 131072 && saved.upload == 262144
+    }
+}
+
+test "desktop paired queue limits validate both fields and retain edits made during a save" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-paired-preference")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        artery.set_download_limit(root, "32768")?
+        artery.set_upload_limit(root, "65536")?
+        let s = State { screen: .Preferences, bandwidth_open: true, queue: QueueView { root: root.clone() } }
+        let cmds = ui.Cmds.new<Msg>()
+        queue_request(mut s, .Open)
+        finish_request(mut s, mut cmds)
+        update(mut s, .Limit("32767"), mut cmds)
+        update(mut s, .SaveQueueRates, mut cmds)
+        assert s.pending.is_none() && s.queue.pair_note.contains("32768")
+        update(mut s, .Limit("131072"), mut cmds)
+        update(mut s, .UploadLimit("1099511627777"), mut cmds)
+        update(mut s, .SaveQueueRates, mut cmds)
+        assert s.pending.is_none() && !std.sys.Fs.exists(std.path.join(root, "normal-rates-v1"))?
+
+        update(mut s, .UploadLimit("0"), mut cmds)
+        update(mut s, .SaveQueueRates, mut cmds)
+        let save_epoch = s.epoch
+        update(mut s, .Limit("32768"), mut cmds)
+        update(mut s, .UploadLimit("65536"), mut cmds)
+        update(mut s, .SaveQueueRates, mut cmds)
+        assert s.epoch == save_epoch
+        finish_request(mut s, mut cmds)
+        let saved = artery.checked_queue_rates(root)?
+        assert saved.download == 131072 && saved.upload == 0
+        assert s.queue.limit_dirty && s.queue.limit == "32768" && s.queue.upload_draft == .Some("65536")
+        assert s.queue.pair_note.contains("still unsaved")
+        update(mut s, .SaveQueueRates, mut cmds)
+        finish_request(mut s, mut cmds)
+        let next = artery.checked_queue_rates(root)?
+        assert next.download == 32768 && next.upload == 65536
+        assert !s.queue.limit_dirty && s.queue.upload_draft.is_none()
+        assert s.queue.pair_note == "Both limits saved."
+        update(mut s, .UploadLimit("0"), mut cmds)
+        assert s.queue.pair_note.is_empty()
+        update(mut s, .SaveQueueRates, mut cmds)
+        finish_request(mut s, mut cmds)
+        assert s.queue.pair_note == "Both limits saved."
+        artery.set_download_limit(root, "65536")?
+        queue_request(mut s, .Refresh)
+        finish_request(mut s, mut cmds)
+        assert s.queue.pair_note.is_empty() && s.queue.pair_reentry
+    }
+}
+
+test "desktop paired repair requires fresh input after unreadable or changed saved limits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-paired-repair")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let record = std.path.join(root, "normal-rates-v1")
+        let s = State { screen: .Preferences, bandwidth_open: true, queue: QueueView { root: root.clone() } }
+        let cmds = ui.Cmds.new<Msg>()
+        queue_request(mut s, .Open)
+        finish_request(mut s, mut cmds)
+        update(mut s, .Limit("32768"), mut cmds)
+        update(mut s, .UploadLimit("65536"), mut cmds)
+        queue_request(mut s, .Refresh)
+        update(mut s, .SaveQueueRates, mut cmds)
+        assert s.deferred_limit_save == .Some(.QueueRates)
+        std.sys.write_text(record, "broken")?
+        finish_request(mut s, mut cmds)
+        assert s.pending.is_none() && s.queue.pair_reentry && std.sys.Fs.read_text(record)? == "broken"
+        assert s.queue.limit == "32768" && s.queue.upload_draft == .Some("65536")
+        update(mut s, .Limit("0"), mut cmds)
+        update(mut s, .SaveQueueRates, mut cmds)
+        assert s.pending.is_none() && std.sys.Fs.read_text(record)? == "broken"
+
+        update(mut s, .UploadLimit("65536"), mut cmds)
+        update(mut s, .SaveQueueRates, mut cmds)
+        artery.set_queue_rates(root, artery.JobRates { download: 131072, upload: 32768 }) {}?
+        finish_request(mut s, mut cmds)
+        finish_request(mut s, mut cmds)
+        let external = artery.checked_queue_rates(root)?
+        assert external.download == 131072 && external.upload == 32768
+        assert s.queue.pair_reentry && s.queue.limit == "0" && s.queue.upload_draft == .Some("65536")
+        update(mut s, .SaveQueueRates, mut cmds)
+        assert s.pending.is_none()
+
+        std.sys.write_text(record, "broken again")?
+        queue_request(mut s, .Refresh)
+        finish_request(mut s, mut cmds)
+        update(mut s, .Limit("0"), mut cmds)
+        update(mut s, .UploadLimit("65536"), mut cmds)
+        update(mut s, .SaveQueueRates, mut cmds)
+        finish_request(mut s, mut cmds)
+        let repaired = artery.checked_queue_rates(root)?
+        assert repaired.download == 0 && repaired.upload == 65536
+        assert !s.queue.pair_reentry
+
+        let other = dir.join("other")?
+        artery.queue_init(other)?
+        update(mut s, .Limit("32768"), mut cmds)
+        update(mut s, .SaveQueueRates, mut cmds)
+        let obsolete = s.epoch
+        cancel(mut s)
+        update(mut s, .Root(other), mut cmds)
+        update(mut s, .Open, mut cmds)
+        finish_request(mut s, mut cmds)
+        complete(mut s, Completion { epoch: obsolete, kind: .QueueRates,
+            outcome: .QueueRatesSaved(artery.JobRates { download: 32768, upload: 65536 }) }, mut cmds)
+        assert s.queue.saved_limit == .Some(0u64) && s.queue.upload_limit == .Some(0u64)
+        assert s.pending.is_none()
+    }
+}
+
 test "desktop preferences recover stale queue limits and keep pending edits" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("artery-preferences-refresh")?

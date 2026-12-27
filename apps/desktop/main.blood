@@ -12,7 +12,7 @@ priv enum Msg {
     Path(str), BrowseTorrent, TorrentPicked(PickerResult), File(str), Inspect, CancelInspect, Root(str), Search(str), Filter(str), Limit(str),
     OpenLabelFilter(LabelKind), CloseLabelFilter, ChooseLabelFilter(Option<str>), PageLabelFilter(bool),
     FindLabelFilter(str), PreviewLabelFilter(str),
-    Open, Create, Action(str), SaveLimit, UploadLimit(str), SaveUploadLimit, DetailsTab(DetailTab), CloseFiles(f32), SaveFiles, CycleRank(u64), Sort(Column), Select(str),
+    Open, Create, Action(str), SaveLimit, UploadLimit(str), SaveUploadLimit, SaveQueueRates, DetailsTab(DetailTab), CloseFiles(f32), SaveFiles, CycleRank(u64), Sort(Column), Select(str),
     JobDown(str), JobUp(str), SaveJobLimits, ResetJobLimits, JobTransport(str), JobSelection(str),
     ToggleFirstLastPriority,
     OpenSchedule, CloseSchedule, EditSchedule(ScheduleField, str), SaveSchedule, DisableSchedule, ResetSchedule,
@@ -88,10 +88,11 @@ priv fn can_save_queue_limit(s: State, saved: Option<u64>) -> bool {
 }
 
 priv fn queue_limit_save_pending(s: State) -> bool {
-    s.deferred_limit_save.is_some() || s.active_work == .Some(.Limit) || s.active_work == .Some(.UploadLimit)
+    s.deferred_limit_save.is_some() || s.active_work == .Some(.Limit) ||
+        s.active_work == .Some(.UploadLimit) || s.active_work == .Some(.QueueRates)
 }
 
-priv const LIMIT_SAVE_PENDING: str = "Saving a queue limit. Wait before making another change or leaving Preferences."
+priv const LIMIT_SAVE_PENDING: str = "Saving queue limits. Wait before saving again or leaving Preferences."
 
 priv fn submit(mut s: State, move request: Request) {
     s.deferred_limit_save = .None
@@ -129,6 +130,11 @@ priv fn save_queue_limit(mut s: State, kind: WorkKind) {
 
 priv fn finish_deferred_limit_save(mut s: State, refreshed: bool) {
     let .Some(kind) = std.mem.take(mut s.deferred_limit_save) else { return }
+    if kind == .QueueRates {
+        if refreshed { save_queue_rates(mut s) }
+        else { queue_pair_feedback(mut s, "Both limits are still unsaved. Wait for the queue to refresh.") }
+        return
+    }
     let saved = if kind == .Limit { s.queue.saved_limit } else { s.queue.upload_limit }
     if refreshed && can_save_queue_limit(s, saved) {
         save_queue_limit(mut s, kind)
@@ -144,6 +150,46 @@ priv fn finish_deferred_limit_save(mut s: State, refreshed: bool) {
     s.announcement = note.clone()
     if kind == .Limit { s.queue.limit_note = note }
     else { s.queue.upload_limit_note = note }
+}
+
+priv fn queue_pair_feedback(mut s: State, move note: str) {
+    s.announcement = note.clone()
+    s.queue.pair_note = move note
+}
+
+priv fn can_open_pair_save(s: State) -> bool {
+    s.screen == .Preferences && s.bandwidth_open && s.queue.opened && s.queue.read_error.is_empty() && !busy(s)
+}
+
+priv fn save_queue_rates(mut s: State) {
+    if !can_open_pair_save(s) { return }
+    if (s.queue.pair_reentry || s.queue.saved_limit.is_none() || s.queue.upload_limit.is_none()) &&
+        !(s.queue.pair_down_entered && s.queue.pair_up_entered) {
+        queue_pair_feedback(mut s, "Enter both limits again before saving.")
+        return
+    }
+    let rates: Option<artery.JobRates> = try parse_queue_rate_drafts(s.queue)
+    let .Some(pair) = rates else {
+        queue_pair_feedback(mut s, "For both limits, enter 0 or 32768 through 1099511627776 without separators.")
+        return
+    }
+    if s.active_work == .Some(.Refresh) {
+        s.deferred_limit_save = .Some(.QueueRates)
+    } else {
+        submit(mut s, Request { epoch: 0, kind: .QueueRates, root: s.queue.root.clone(),
+            queue_rates: pair,
+            previous_down: s.queue.saved_limit, previous_up: s.queue.upload_limit })
+    }
+    s.announcement = LIMIT_SAVE_PENDING
+}
+
+priv fn parse_queue_rate_drafts(q: QueueView) -> artery.JobRates fails { artery.Invalid } {
+    let download = artery.rate_limit(q.limit)?
+    let upload = if q.upload_draft is .Some(value) { artery.rate_limit(value)? } else {
+        let .Some(saved) = q.upload_limit else { fail artery.Invalid {} }
+        saved
+    }
+    artery.JobRates { download, upload }
 }
 
 priv fn queue_request(mut s: State, kind: WorkKind) {
@@ -205,6 +251,10 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
                     s.native_notice = .Some(if finished == 1 { .One } else { .Several })
                 }
                 s.native_notice_armed = true
+            }
+            if result.kind == .Refresh && s.screen == .Preferences && s.bandwidth_open &&
+                !s.schedule_open && s.queue.opened && saved_queue_rates_changed(s.queue, snapshot) {
+                s.announcement = "Saved queue limits changed. Enter both limits again to save them together."
             }
             apply_snapshot(mut s.queue, move snapshot)
             if s.queue.details.piece_sample.sampled_ns is .Some(sampled) {
@@ -276,6 +326,25 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
             s.queue.upload_limit_note = "Upload ceiling saved."
             s.announcement = s.queue.upload_limit_note.clone()
         }
+        .QueueRatesSaved(rates) => {
+            let down: Option<u64> = try artery.rate_limit(s.queue.limit)
+            s.queue.limit_dirty = down != .Some(rates.download)
+            if !s.queue.limit_dirty { s.queue.limit = "${rates.download}" }
+            if s.queue.upload_draft is .Some(value) {
+                let up: Option<u64> = try artery.rate_limit(value)
+                if up == .Some(rates.upload) { s.queue.upload_draft = .None }
+            }
+            s.queue.saved_limit = .Some(rates.download)
+            s.queue.upload_limit = .Some(rates.upload)
+            s.queue.pair_reentry = false
+            s.queue.pair_down_entered = false
+            s.queue.pair_up_entered = false
+            s.queue.limit_note = ""
+            s.queue.upload_limit_note = ""
+            if s.queue.limit_dirty || s.queue.upload_draft.is_some() {
+                queue_pair_feedback(mut s, "Saved the submitted limits. Your newer edits are still unsaved.")
+            } else { queue_pair_feedback(mut s, "Both limits saved.") }
+        }
         .ScheduleSaved(rule) => {
             s.queue.schedule = ScheduleEditor {
                 readable: true, saved: rule,
@@ -328,6 +397,11 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
                 s.announcement = note.clone()
                 s.queue.upload_limit_note = move note
             }
+            else if result.kind == .QueueRates {
+                require_pair_reentry(mut s.queue)
+                queue_pair_feedback(mut s, move note)
+                queue_request(mut s, .Refresh)
+            }
             else if result.kind == .Schedule {
                 s.queue.schedule.readable = false
                 s.announcement = note.clone()
@@ -341,7 +415,12 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
                 queue_request(mut s, .Refresh)
             }
             else if result.kind == .Refresh || result.kind == .Open {
+                if result.kind == .Refresh && s.screen == .Preferences && s.bandwidth_open &&
+                    !s.schedule_open && s.queue.opened && s.queue.read_error.is_empty() {
+                    s.announcement = "Could not refresh queue limits. Wait for the queue to refresh, then enter both limits again."
+                }
                 s.queue.read_error = move note
+                require_pair_reentry(mut s.queue)
                 s.queue.details.piece_sample = PieceSample {}
                 s.queue.details.adaptive = .None
             }
@@ -512,6 +591,8 @@ priv fn complete_with_focus(mut s: State, move result: Completion, now: u64, foc
             cmds.focus(download.child("limit"))
         } else if focused == upload.child("save-limit") && !can_save_queue_limit(s, s.queue.upload_limit) {
             cmds.focus(upload.child("limit"))
+        } else if focused == queue_bandwidth_key().child("save-both") && !can_open_pair_save(s) && s.active_work != .Some(.Refresh) {
+            cmds.focus(download.child("limit"))
         } else if focused == queue_bandwidth_key().child("switch-speed-mode") && !can_switch_speed_mode(s) {
             cmds.focus(queue_bandwidth_key().child("schedule"))
         }
@@ -584,7 +665,8 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         s.announcement = "Saving the queue schedule."
         return
     }
-    if queue_limit_save_pending(s) && !(msg is .Pump || msg is .DetailDeadline || msg is .WorkReady(_, _, _)) {
+    let editing_pair = s.active_work == .Some(.QueueRates) && (msg is .Limit(_) || msg is .UploadLimit(_))
+    if queue_limit_save_pending(s) && !editing_pair && !(msg is .Pump || msg is .DetailDeadline || msg is .WorkReady(_, _, _)) {
         s.announcement = LIMIT_SAVE_PENDING
         return
     }
@@ -713,14 +795,19 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ChooseLabelFilter(value) => choose_label_filter(mut s.queue, move value, mut cmds)
         .PageLabelFilter(next) => page_label_filter(mut s.queue, next, mut cmds)
         .Limit(value) => {
-            if !busy(s) {
+            if (!busy(s) || editing_pair) && value.len() <= 32 {
                 let rate: Option<u64> = try artery.rate_limit(value)
-                s.queue.limit_dirty = rate.is_none() || rate != s.queue.saved_limit
+                s.queue.pair_note = ""
+                s.queue.pair_down_entered = s.queue.read_error.is_empty()
+                s.queue.limit_dirty = editing_pair || rate.is_none() || rate != s.queue.saved_limit
                 s.queue.limit = if !s.queue.limit_dirty && rate is .Some(saved) { "$saved" } else { move value }
                 s.queue.limit_note = ""
             }
         }
-        .Open => queue_request(mut s, .Open)
+        .Open => {
+            if !busy(s) && s.queue.opened { require_pair_reentry(mut s.queue) }
+            queue_request(mut s, .Open)
+        }
         .Create => queue_request(mut s, .Create)
         .IntakeMode(mode) => {
             if !busy(s) {
@@ -794,13 +881,16 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .SaveLimit => save_queue_limit(mut s, .Limit)
         .UploadLimit(value) => {
-            if !busy(s) && s.queue.opened && value.len() <= 32 {
+            if (!busy(s) || editing_pair) && s.queue.opened && value.len() <= 32 {
                 let rate: Option<u64> = try artery.rate_limit(value)
-                s.queue.upload_draft = if rate.is_some() && rate == s.queue.upload_limit { .None } else { .Some(move value) }
+                s.queue.pair_note = ""
+                s.queue.pair_up_entered = s.queue.read_error.is_empty()
+                s.queue.upload_draft = if !editing_pair && rate.is_some() && rate == s.queue.upload_limit { .None } else { .Some(move value) }
                 s.queue.upload_limit_note = ""
             }
         }
         .SaveUploadLimit => save_queue_limit(mut s, .UploadLimit)
+        .SaveQueueRates => save_queue_rates(mut s)
         .OpenSchedule => {
             if s.screen == .Preferences && s.bandwidth_open && s.queue.opened {
                 s.schedule_open = true
