@@ -1,4 +1,9 @@
-# qBittorrent embedded tracker on Linux
+# Independent tracker trials on Linux
+
+The [opentracker trial](#opentracker-on-linux) covers HTTP and UDP.
+The embedded tracker trial below covers qBittorrent's HTTP service.
+
+## qBittorrent embedded tracker on Linux
 
 On Ubuntu 26.04.1 LTS x86_64 under WSL2
 (`6.18.58.1-microsoft-standard-WSL2`), independent Artery processes
@@ -225,3 +230,65 @@ test -z "$(ss -H -ltn 'sport = :53128')"
 echo 'Tracker exited 0 and released port 53128.'
 # PID 1 exits after the check and reaps the paused daemon via namespace teardown.
 ```
+
+## opentracker on Linux
+
+On 27 December 2026 UTC, two shared Debian 13 x86-64 KVM guests
+(Linux 6.12.96, AMD EPYC 9254, eight vCPUs and 8 GiB each) ran Blood
+0.0.22 with compiler `bf91a928` and store `97d9c993`. The public CLI
+trial used tree `44451f37e548d26063716d8dd71b04a1e7570eb1`. The
+private daemon trial used `b3212cc5998a6d8517b87f0e5145e122b1506631`.
+
+Both trials used the Debian trixie amd64 packages below, verified
+before extraction. The tracker ran without privileges. Each process
+used its own temporary home and XDG directories.
+
+| Package | SHA-256 |
+| --- | --- |
+| [opentracker 0.0~git20240622.c854b3d-2](https://deb.debian.org/debian/pool/main/o/opentracker/opentracker_0.0~git20240622.c854b3d-2_amd64.deb) | `d2f1879227c820fbbc63952687bb78b6819635c76cc502541e153b941077fe8c` |
+| [libowfat0t64 0.32-5](https://deb.debian.org/debian/pool/main/libo/libowfat/libowfat0t64_0.32-5_amd64.deb) | `a1c0dfee4f50d70174a9b10f567cb85e1e700c007b43eaa32df3a40ee3597448` |
+
+### Reproduction
+
+1. Use the isolated loopback namespace and profile helper above. For
+   each scheme create a v1 torrent for 540,013 copies of byte `Z` with
+   one tracker, `http://127.0.0.1:53128/announce` or
+   `udp://127.0.0.1:53128/announce`. Use distinct names `http.bin` and
+   `udp.bin`. Put each approved URL on its own line in a separate file.
+   For the private trial add `--private` at creation.
+2. Write the two lowercase v1 info hashes from `bt inspect` to
+   `allowlist`, one per line. Run
+   `opentracker -i 127.0.0.1 -p 53128 -P 53128 -w allowlist`.
+   Verify ownership of both sockets on IPv4-mapped loopback.
+3. Start one CLI seed per trial on port 53130 for HTTP or 53131 for
+   UDP. Poll the tracker's HTTP scrape for a complete peer before
+   launching the downloader. For public transfers use `tracked-seed`
+   and `tracked`. For private transfers repeat the
+   `tracked-seed-private`, queue and `tracked-private-file` sequence
+   above using an absolute queue root. Wait for the first seed to
+   release its port before starting the final receiver.
+4. Compare each downloaded file with the source and run `bt recheck`.
+   Pause each daemon job, wait for closed tracker status, and run
+   `bt --queue "$root" daemon stop --wait`. Verify that the daemon
+   released port 53132. Terminate the fixture tracker and check that
+   both sockets closed.
+
+### Results
+
+Both public receivers and all four private copies (daemon and fresh
+CLI per transport) matched SHA-256
+`81bc6ff8b1070c46520c5ca4fa9475bba7c853083ab861dd6a7af62cf7ce5267`.
+Every CLI seed reported an acknowledged stop. For both private jobs,
+the first client exited before a fresh receiver connected to port
+53132. After pause the daemon reported one started, one completed,
+one stopped, one clean session, zero failures and phase `closed`.
+
+The private daemon sent HTTP counters of 0/0/540013, 0/540013/0 and
+540013/540013/0 (uploaded/downloaded/left). The 83-byte completed reply
+contained an interval of 1871 and a minimum interval of 935. It omitted
+both peer lists for `numwant=0`. [ADR 0177](../adr/0177-opentracker-terminal-replies.md)
+covers this case. The UDP trace showed a 16-byte connect exchange before
+each 98-byte announce and replies of 32, 20 and 20 bytes in event order.
+Both daemon stops succeeded and the tracker released TCP and UDP port
+53128 after SIGTERM. This covers IPv4 v1 handoff between Artery peers.
+Periodic refresh and IPv6 remain untested with this tracker.

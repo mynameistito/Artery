@@ -32,7 +32,7 @@ priv fn append_v6(mut peers: Vec<std.sys.SocketAddr>, bytes: [u8], local: bool, 
     }
 }
 
-priv fn tracker_body(body: [u8], local: bool, queue_pool: bool = false) -> artery.TrackerReply fails { artery.Invalid } {
+priv fn tracker_body(body: [u8], local: bool, queue_pool: bool = false, terminal_ack: bool = false) -> artery.TrackerReply fails { artery.Invalid } {
     if body.len() > 65536 { fail artery.Invalid {} }
     artery.validate(body)?
     if artery.field(body, "failure reason")?.is_some() { fail artery.Invalid {} }
@@ -43,7 +43,12 @@ priv fn tracker_body(body: [u8], local: bool, queue_pool: bool = false) -> arter
     let limit: u64 = if queue_pool { 1364 } else { 8 }
     let v4 = artery.field(body, "peers")?
     let v6 = artery.field(body, "peers6")?
-    if v4.is_none() && v6.is_none() { fail artery.Invalid {} }
+    if v4.is_none() && v6.is_none() && !terminal_ack { fail artery.Invalid {} }
+    if terminal_ack {
+        for name in ["complete", "downloaded", "incomplete"] {
+            if artery.field(body, name)?.is_some() { let _ = artery.natural(body, name)? }
+        }
+    }
     if v4 is .Some(span) {
         if body[span.start] == 108 {
             for peer in artery.tracker_dictionary_peers(body[span.start..span.end])? { tracker_peer(mut peers, peer, local, limit) }
@@ -63,15 +68,18 @@ priv fn tracker_separator(base: str) -> str fails { artery.Invalid } {
     artery.tracker_separator(base)?
 }
 
-priv fn announce_url(base: str, hash: [u8], id: [u8], port: u16, key: u32, event: artery.TrackerEvent, stats: artery.TrackerStats) -> str fails { artery.Invalid } {
+priv fn announce_numwant(event: artery.TrackerEvent, stats: artery.TrackerStats) -> u64 {
+    if event == .Completed || event == .Stopped { return 0 }
+    if stats.queue_pool && stats.left != 0 { 32 } else { 8 }
+}
+
+priv fn announce_url(base: str, hash: [u8], id: [u8], port: u16, key: u32, event: artery.TrackerEvent, stats: artery.TrackerStats, want: u64) -> str fails { artery.Invalid } {
     if hash.len() != 20 || id.len() != 20 || port < 1024 { fail artery.Invalid {} }
     let separator = tracker_separator(base)?
     let url = "$base${separator}info_hash="
     std.enc.push_percent_bytes(mut url, hash, .Component)
     url.push("&peer_id=")
     std.enc.push_percent_bytes(mut url, id, .Component)
-    let discovering = event == .Started || event == .Regular
-    let want: u64 = if !discovering { 0 } else if stats.queue_pool && stats.left != 0 { 32 } else { 8 }
     url.push("&port=$port&uploaded=${stats.uploaded}&downloaded=${stats.downloaded}&left=${stats.left}&compact=1&numwant=$want&key=$key")
     match event {
         .Regular => {}
@@ -100,7 +108,7 @@ priv fn tracker_timeout_ms(timeout_ms: u64, deadline_ns: u64, now_ns: u64) -> u6
     std.num.min(timeout_ms, remaining_ms)
 }
 
-priv fn fetch_announce(target: str, local: bool, pooled: bool, timeout: u64, deadline: u64) -> artery.TrackerReply needs { http.Client, std.sys.Clock } fails { artery.Invalid } {
+priv fn fetch_announce(target: str, local: bool, pooled: bool, timeout: u64, deadline: u64, terminal_ack: bool = false) -> artery.TrackerReply needs { http.Client, std.sys.Clock } fails { artery.Invalid } {
     let req = http.ClientRequest.get(target).with_max_response_bytes(65536)
     if std.tasks.scope_cancelled() { fail artery.Invalid {} }
     let total_ms = tracker_timeout_ms(timeout, deadline, std.sys.Clock.now())?
@@ -109,17 +117,19 @@ priv fn fetch_announce(target: str, local: bool, pooled: bool, timeout: u64, dea
     if reply.status != 200 { fail artery.Invalid {} }
     // The client enforces the I/O deadline. Keep an acknowledgement that
     // arrived before cancellation so a retiring session can send Stopped.
-    tracker_body(reply.body, local, pooled)?
+    tracker_body(reply.body, local, pooled, terminal_ack)?
 }
 
 pub layer Client(announce_timeout: u64): artery.TrackerHttp needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     fn announce(url: str, hash: [u8], id: [u8], port: u16, key: u32, event: artery.TrackerEvent, stats: artery.TrackerStats) -> artery.TrackerReply fails { artery.Invalid } {
-        let target = announce_url(url, hash, id, port, key, event, stats)?
+        let want = announce_numwant(event, stats)
+        let target = announce_url(url, hash, id, port, key, event, stats, want)?
         let local = trusted_loopback(url)
-        let timeout: u64 = if event == .Completed || event == .Stopped { 3000 } else { announce_timeout }
+        let terminal = event == .Completed || event == .Stopped
+        let timeout: u64 = if terminal { 3000 } else { announce_timeout }
         provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: local }) } {
             let pooled = stats.queue_pool && stats.left != 0 && (event == .Started || event == .Regular)
-            fetch_announce(target, local, pooled, timeout, stats.deadline_ns)?
+            fetch_announce(target, local, pooled, timeout, stats.deadline_ns, terminal && want == 0)?
         }
     }
 }
