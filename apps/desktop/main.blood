@@ -18,6 +18,7 @@ priv enum Msg {
     OpenSchedule, CloseSchedule, EditSchedule(ScheduleField, str), SaveSchedule, DisableSchedule, ResetSchedule,
     SwitchSpeedMode,
     DisplayName(str, u64, str), SaveDisplayName(str, u64),
+    OpenShareRatio(ShareView, bool), EditShareRatio(ShareView, str), SaveShareRatio(ShareView, str),
     IntakeMode(IntakeKind), IntakePath(str), MagnetUri(str), PeerMode(PeerSource), PeerList(str), Bootstrap(str), LocalInterface(str),
     IntakePaused(bool),
     AuthorSource(str), AuthorOutput(str), AuthorName(str), AuthorTrackerPath(str), AuthorPrivate(bool),
@@ -63,6 +64,7 @@ priv struct State {
     file: str = ""
     inspection: Inspection = Inspection { status: "Choose a local torrent to inspect." }
     epoch: u64 = 0
+    share_view_generation: u64 = 0
     active_work: Option<WorkKind> = .None
     pending: Option<Request> = .None
     deferred_limit_save: Option<WorkKind> = .None
@@ -191,6 +193,7 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
     }
     match move result.outcome {
         .Queue(snapshot, note) => {
+            s.share_view_generation += 1
             let finished = observe_completions(mut s.queue, snapshot, result.kind == .Refresh)
             if finished > 0 && s.prefs.notify {
                 let message = if finished == 1 { "A transfer finished." } else { "$finished transfers finished." }
@@ -222,10 +225,12 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
         }
         .Inspect(report) => s.inspection = move report
         .Files(details) => {
+            s.share_view_generation += 1
             s.queue.details = move details
             if s.screen == .Transfers { cmds.focus(ui.key("app").child("details").child("heading").child("back")) }
         }
         .Options(options, note) => {
+            s.share_view_generation += 1
             s.queue.details.options = move options
             if result.kind == .FirstLastPriority { s.announcement = note.clone() }
             s.queue.details.option_note = move note
@@ -244,6 +249,16 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
             s.queue.note = "Display name saved."
             s.announcement = s.queue.note.clone()
             queue_request(mut s, .Refresh)
+        }
+        .ShareRatio(share, saved) => {
+            let editor_current = current_share_editor(s, result.share_editor)
+            s.share_view_generation += 1
+            s.queue.details.options.share = move share
+            s.queue.details.share_draft = .None
+            if editor_current {
+                share_feedback(mut s, if saved { "Share ratio saved." }
+                    else { "The transfer or its share policy changed. Review the saved ratio and enter your edit again." })
+            }
         }
         .History(page) => apply_history(mut s.history, move page, history_row(s.prefs))
         .Saved(note) => {
@@ -298,6 +313,11 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
             else if result.kind == .FirstLastPriority {
                 s.announcement = note.clone()
                 s.queue.details.option_note = move note
+            }
+            else if result.kind == .ShareRatio {
+                if current_share_editor(s, result.share_editor) {
+                    share_feedback(mut s, note)
+                }
             }
             else if result.kind == .History { s.history.error = move note }
             else if result.kind == .Limit {
@@ -359,6 +379,7 @@ priv fn navigate(mut s: State, screen: Screen, mut cmds: ui.Cmds<Msg>) {
     if s.screen == screen { return }
     if workflow_screen(s.screen) && busy(s) { return }
     if workflow_screen(screen) && (busy(s) || (screen == .AddTransfer && !s.queue.opened)) { return }
+    s.share_view_generation += 1
     s.picker_requested = false
     s.picker_note = ""
     let previous = s.screen
@@ -477,7 +498,11 @@ priv fn complete_with_focus(mut s: State, move result: Completion, now: u64, foc
     let details_focused = !s.queue.details.id.is_empty() && !focused.is_none() &&
         focused != nav.child("transfers") && focused != nav.child("inspector") &&
         focused != nav.child("activity") && focused != nav.child("preferences")
+    // Disabling Save can clear focus. A later Tab or click takes precedence.
+    let restore_share = focused.is_none() && result.kind == .ShareRatio &&
+        result.epoch == s.epoch && current_share_editor(s, result.share_editor)
     complete_at(mut s, move result, now, mut cmds)
+    if restore_share { focus_share_completion(s, mut cmds) }
     if s.schedule_open && s.screen == .Preferences {
         repair_schedule_focus(s, focused, mut cmds)
     } else if s.bandwidth_open && s.screen == .Preferences && s.queue.opened && !queue_limit_save_pending(s) {
@@ -835,8 +860,15 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .SaveDisplayName(id, revision) => save_display_name(mut s, id, revision)
+        .OpenShareRatio(view, open) => change_share_view(mut s, view, open, mut cmds)
+        .EditShareRatio(view, value) => edit_share(mut s, view, value)
+        .SaveShareRatio(view, value) => save_share(mut s, view, value)
         .DetailsTab(tab) => {
             if s.queue.details.tab == tab { return }
+            s.share_view_generation += 1
+            s.queue.details.share_open = false
+            s.queue.details.share_draft = .None
+            s.queue.details.share_note = ""
             s.queue.details.name_draft = .None
             s.queue.details.name_note = ""
             s.queue.details.tab = tab
@@ -861,7 +893,8 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         // This timer only wakes the window. Its scene clock can lag the host clock.
         .DetailDeadline => {}
         .CloseFiles(space) => {
-            if s.active_work is .Some(kind) && (kind == .Priorities || kind == .JobRates || kind == .Selection || kind == .Transport || kind == .FirstLastPriority) {
+            s.share_view_generation += 1
+            if s.active_work is .Some(kind) && (kind == .Priorities || kind == .JobRates || kind == .Selection || kind == .Transport || kind == .FirstLastPriority || kind == .ShareRatio) {
                 cancel(mut s)
                 schedule_refresh(s, mut cmds)
             }

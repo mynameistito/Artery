@@ -65,6 +65,15 @@ files and their locations intact.
 
 Open **Options** for per-torrent download and upload caps. Enter bytes per second, using 0 for unlimited or 32768 through 1099511627776. **Save limits** writes edited directions only. External changes to untouched fields survive. **Discard edits** restores the latest saved values. A shared limit or speed schedule may impose a lower rate.
 
+For a public transfer, choose **Options** → **Edit share ratio**.
+Enter `inherit` to use the daemon limit, `0` to stop uploads and seed
+publication, or a [ratio](protocol/bandwidth.md#public-job-share-limits)
+up to `1000` with at most three decimal places. A lower daemon limit
+still applies. **Save share ratio** checks that the job and its saved
+policy still match the original edit. Reopen the editor after a
+conflicting change. **Back to job options** discards an unsaved edit
+and returns focus to **Edit share ratio**.
+
 Choose **Rarest first** or **Sequential** to change the order for the next start or resume. Switching download transport wakes the worker. **uTP** works with direct peers and queued DHT discovery. Tracker, proxy, local discovery and peer exchange jobs display **TCP only**. Leaving details discards pending limit edits. The details view closes if a refresh confirms that the job has left the public queue.
 
 In **Options**, use **Toggle first and last piece priority** to prioritize the edges of selected files. Tab to the button and press Enter or Space. The saved setting applies on the next start or resume and works with either piece order.
@@ -138,6 +147,11 @@ The same run checks the Pieces tab with 400,000 in-memory pieces. It checks sema
 The Files fixture checks focus on entry, Tab to **Files**, Down into the priority list and past padding, and page jumps through padding at both ends. It checks the file path, priority and unsaved state in the semantic tree after a keyboard edit. Escape returns focus to the transfer row without saving. When a refresh removes the open transfer, the checker verifies that focus moves to transfer search.
 
 The public transfer **Options** fixture runs at 760 × 580 and 1120 × 780 logical points at 100%, 150% and 200% effective scale. It checks visible focus and control bounds during Tab and Shift+Tab navigation, including the download and upload limit fields, piece order, first and last piece priority, and transport. It reads the saved limit, piece order, edge priority and transport back from an isolated queue. The edge priority button exposes its On or Off value in Blood’s semantic tree. The 150% runs use window zoom and the 200% runs use a 2× backing surface.
+
+At each size and scale the fixture also opens the share editor, changes
+the ratio by keyboard, verifies the saved value of `1.025` and returns
+to job options. It checks that Tab skips controls during a save and that
+a completed save preserves focus when the user has moved elsewhere.
 
 All four headless configurations passed on Windows x64 with Blood 0.0.22 (`#bf91a928`, store `#97d9c993`).
 
