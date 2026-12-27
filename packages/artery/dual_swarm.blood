@@ -1,0 +1,98 @@
+namespace artery
+
+priv struct DualPeerPlan {
+    priv tcp: Vec<std.sys.SocketAddr>
+    priv utp: Vec<std.sys.SocketAddr>
+}
+
+priv fn dual_peer_plan(tcp: str, utp: str, filter: IpFilter) -> DualPeerPlan fails { Invalid } {
+    if tcp.ends_with(",") || utp.ends_with(",") { fail Invalid {} }
+    let tcp_peers = endpoints(tcp)?
+    let utp_peers = endpoints(utp)?
+    if tcp_peers.len() + utp_peers.len() > 8 { fail Invalid {} }
+    let allowed_tcp = allowed_peers(filter, tcp_peers)
+    let allowed_utp = allowed_peers(filter, utp_peers)
+    if allowed_tcp.is_empty() && allowed_utp.is_empty() { fail Invalid {} }
+    DualPeerPlan { tcp: move allowed_tcp, utp: move allowed_utp }
+}
+
+pub fn dual_swarm(t: Torrent, path: str, tcp: str, utp: str, filter: IpFilter, resume: bool) -> u64 needs { std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if t.restricted { fail Invalid {} }
+    let peers = dual_peer_plan(tcp, utp, filter)?
+    let file = std.sys.Fs.open(path, if resume { .ReadWriteNoFollow } else { .ReadWriteCreateNew })?
+    defer std.sys.close_quiet(move file)
+    let state = if resume { inspect_utp_image(t, file)? } else { empty_progress(t) }
+    let reused = state.verified
+    let progress = std.sync.Mutex.new(move state)
+    defer { let _ = std.sync.Mutex.into_inner(move progress) }
+    run_dual_swarm(peers, t, file, progress, std.sync.Atomic.new(std.u64.MAX))?
+    std.sys.Fs.sync(file, .Stable)?
+    if t.hashes.is_empty() && t.files.len() > 1 { verify_move_bytes(t, file)? }
+    else { recheck(t, file)? }
+    reused
+}
+
+priv fn run_dual_swarm(peers: DualPeerPlan, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, received: std.sync.Atomic<u64>) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let tcp_count = peers.tcp.len()
+    let width = tcp_count + peers.utp.len()
+    if t.restricted || width == 0 || width > 8 { fail Invalid {} }
+    let complete = progress.with { mut state =>
+        check_storage(state)?
+        if state.stopping || state.pieces.len() != t.count { fail Invalid {} }
+        if selected_ready(state) { true }
+        else {
+            init_rarity(mut state, width)
+            false
+        }
+    }
+    if complete { return }
+    let active = std.sync.Atomic.new(width)
+    let finished = scope {
+        let tasks = Vec.with_capacity(width)
+        for lane in 0..width {
+            let child = fork {
+                defer { let _ = active.fetch_sub(1, .AcqRel) }
+                let _outcome: Option<()> = try {
+                    if lane < tcp_count { worker(peers.tcp, lane, t, file, progress, .None, received)? }
+                    else { utp_queue_worker(peers.utp[lane - tcp_count], t, file, progress, lane, received, .None)? }
+                }
+            }
+            tasks.push(move child)
+        }
+        let finished = wait_dual_swarm(progress, active)
+        for child in move tasks {
+            std.tasks.Task.join_ok(move child)
+        }
+        finished && !std.tasks.scope_token().is_cancelled()
+    }
+    progress.with { mut state =>
+        check_storage(state)?
+        if !finished || !selected_ready(state) { fail Invalid {} }
+    }
+}
+
+priv fn wait_dual_swarm(progress: std.sync.Mutex<Progress>, active: std.sync.Atomic<u64>) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let linger: Option<u64> = .None
+    let cancelled = false
+    while active.load(.Acquire) != 0 {
+        let (complete, stopping) = progress.with { mut state => (state.rarity.remaining == 0, state.stopping) }
+        if stopping { break }
+        if complete {
+            let now = std.sys.Clock.now()
+            // Allow uTP FIN retransmissions and TCP cancellation replies before stopping idle lanes.
+            if linger.is_none() { linger = .Some(now + 2 * UTP_SECOND) }
+            if linger is .Some(deadline) && now >= deadline { break }
+        }
+        std.tasks.sleep(std.time.millis(50)) catch {
+            std.tasks.Cancelled {} => {
+                cancelled = true
+                break
+            }
+        }
+    }
+    progress.with { mut state =>
+        let finished = !cancelled && !state.stopping && state.rarity.remaining == 0
+        if active.load(.Acquire) != 0 { state.stopping = true }
+        finished
+    }
+}

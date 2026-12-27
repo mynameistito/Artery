@@ -1,0 +1,177 @@
+namespace artery
+
+test "dual swarm validates both explicit lists before filtering" {
+    let open = IpFilter.disabled()
+    let block_v4 = parse_filter("127.0.0.1/32\n")?
+    let block_v6 = parse_filter("::1/128\n")?
+    let all_blocked = parse_filter("127.0.0.1/32\n::1/128\n")?
+    let shared = dual_peer_plan("51473", "127.0.0.1:51473", open)?
+    assert shared.tcp == shared.utp
+    let eight = dual_peer_plan("51473,51474,51475,51476", "51473,51474,51475,51476", open)?
+    assert eight.tcp.len() + eight.utp.len() == 8
+    let udp_only = dual_peer_plan("51473", "[::1]:51473", block_v4)?
+    assert udp_only.tcp.is_empty() && udp_only.utp.len() == 1
+    let tcp_only = dual_peer_plan("51473", "[::1]:51473", block_v6)?
+    assert tcp_only.tcp.len() == 1 && tcp_only.utp.is_empty()
+    let denied: Option<DualPeerPlan> = try dual_peer_plan("51473", "[::1]:51473", all_blocked)
+    assert denied.is_none()
+    let over: Option<DualPeerPlan> = try dual_peer_plan("[::1]:51473", "51473,51474,51475,51476,51477,51478,51479,51480", block_v4)
+    assert over.is_none()
+    for invalid in ["", "51473,", ",51473", "51473,,51474", "51473,127.0.0.1:51473", "localhost:51473", "1023", "[::1]:65536"] {
+        let tcp: Option<DualPeerPlan> = try dual_peer_plan(invalid, "[::1]:51474", block_v4)
+        let utp: Option<DualPeerPlan> = try dual_peer_plan("[::1]:51474", invalid, block_v4)
+        assert tcp.is_none() && utp.is_none()
+    }
+}
+
+test "dual swarm refuses private and invalid routes before creating an image" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("dual-swarm-routes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let path = dir.join("image")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let t = load(meta)?
+        let open = IpFilter.disabled()
+        let denied = parse_filter("127.0.0.1/32\n")?
+        let invalid: Option<u64> = try dual_swarm(t, path, "51473", "51474,", open, false)
+        assert invalid.is_none()
+        let blocked: Option<u64> = try dual_swarm(t, path, "51473", "51474", denied, false)
+        assert blocked.is_none()
+        t.restricted = true
+        let restricted: Option<u64> = try dual_swarm(t, path, "51473", "51474", open, false)
+        assert restricted.is_none()
+        let image = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        std.sys.Fs.close(move image)?
+    }
+}
+
+test "dual swarm protects an existing image and checks v2 gaps on resume" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("dual-swarm-image")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("image")?
+        let files: Vec<FileEntry> = [
+            FileEntry { path: ["a"], offset: 0, length: 3, padding: false },
+            FileEntry { path: ["b"], offset: 0, length: 2, padding: false }
+        ]
+        let length = align_tree_v2(mut files)?
+        let t = {
+            let image = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+            defer std.sys.close_quiet(move image)
+            std.sys.Fs.truncate(image, length)?
+            store(image, 0, "abc")?
+            store(image, TREE_V2_PIECE, "de")?
+            let torrent = parse(encode_tree_v2(image, files)?)?
+            store(image, TREE_V2_PIECE - 1, "x")?
+            move torrent
+        }
+        let original = std.sys.Fs.read(path)?
+        let filter = parse_filter("127.0.0.1/32\n")?
+        let fresh: Option<u64> = try dual_swarm(t, path, "51473", "[::1]:51473", filter, false)
+        assert fresh.is_none()
+        let dirty: Option<u64> = try dual_swarm(t, path, "51473", "[::1]:51473", filter, true)
+        assert dirty.is_none()
+        assert std.sys.Fs.read(path)? == original
+        {
+            let image = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move image)
+            store(image, TREE_V2_PIECE - 1, [0u8])?
+        }
+        assert dual_swarm(t, path, "51473", "[::1]:51473", filter, true)? == t.count
+    }
+}
+
+test "dual swarm keeps an unchoked alternate for a TCP flight until the claim returns" {
+    let state = Progress { pieces: [2, 0, 0], order: [1] }
+    init_rarity(mut state, 2)
+    let alternate = Availability { ready: true, known: true, bits: [64] }
+    let all = Availability { ready: true, known: true, bits: [224] }
+    record_inventory(mut state, 0, all, true)
+    record_inventory(mut state, 1, alternate, true)
+    assert claim_rarest(mut state, all, 0) == .Some(1)
+    state.rarity.flights[0] = FlightPiece { index: 1, serial: 3 }
+    assert claim_rarest(mut state, alternate, 1).is_none()
+    assert utp_recovery_source(state, alternate)
+    assert !utp_recovery_source(state, Availability { known: true, bits: [64] })
+    assert !utp_recovery_source(state, Availability { ready: true, known: true, bits: [32] })
+    state.rarity.flights[0].serial = 0
+    release_rarest(mut state, 1)
+    assert !utp_recovery_source(state, alternate)
+    assert claim_rarest(mut state, alternate, 1) == .Some(1)
+    complete_rarest(mut state, 1, 16384)
+    assert state.rarity.remaining == 0 && selected_ready(state) && state.pieces[2] == 0
+}
+
+test "dual swarm completes from TCP and joins a silent uTP lane" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("dual-swarm-idle")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let path = dir.join("image")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let t = load(meta)?
+        let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move tcp)
+        let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp)
+        let tcp_port = std.sys.Net.local_port(tcp)?
+        let udp_port = std.sys.Net.local_port(udp)?
+        scope {
+            let seed = fork {
+                let served: Option<()> = try seed_once(tcp, source, t)
+                served.is_some()
+            }
+            let start = std.sys.Clock.now()
+            let result: Option<u64> = try dual_swarm(t, path, "$tcp_port", "$udp_port", IpFilter.disabled(), false)
+            assert std.sys.Clock.now() - start < UTP_DEADLINE
+            assert std.tasks.Task.join_ok(move seed)
+            assert result == .Some(0)
+        }
+        assert std.sys.Fs.read(path)?.view_of().eq("abc")
+    }
+}
+
+test "dual swarm resumes verified pieces and repairs a corrupt piece through uTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("dual-swarm-resume")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let path = dir.join("image")?
+        let bytes: Vec<u8> = []
+        for i in 0..270013u64 { bytes.push((i % 251).to_u8()) }
+        std.sys.Fs.write(source, bytes)?
+        create(source, meta)?
+        let t = load(meta)?
+        assert t.count > 1
+        let damaged = bytes.clone()
+        damaged[t.piece] = 255
+        std.sys.Fs.write(path, damaged)?
+        let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move tcp)
+        let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp)
+        let tcp_port = std.sys.Net.local_port(tcp)?
+        let udp_port = std.sys.Net.local_port(udp)?
+        scope {
+            let closed = fork {
+                try {
+                    let socket = std.sys.Net.accept(tcp)?
+                    std.sys.Net.close_quiet(move socket)
+                    true
+                } catch { std.sys.IoError { .. } => false }
+            }
+            let seed = fork { utp_seed_test(udp, t, source) ?? 0 }
+            let result: Option<u64> = try dual_swarm(t, path, "$tcp_port", "$udp_port", IpFilter.disabled(), true)
+            assert std.tasks.Task.join_ok(move closed)
+            assert std.tasks.Task.join_ok(move seed) == piece_size(t, 1)?
+            assert result == .Some(t.count - 1)
+        }
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}

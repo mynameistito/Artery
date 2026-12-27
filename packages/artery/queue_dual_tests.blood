@@ -1,0 +1,103 @@
+namespace artery
+
+priv fn dual_admission_denied(root: str, t: Torrent, tcp: str, utp: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = enqueue_dual(root, t, tcp, utp)?
+        false
+    } catch { Invalid {} => true, _ => ? }
+}
+
+test "queue dual parser preserves transport order and rejects invalid routes" {
+    assert queued_dual("51370")?.is_none()
+    let .Some((tcp, utp)) = queued_dual("dual=51370,[::1]:51371|51372,51373,51374,51375,51376,51377")? else { fail Invalid {} }
+    assert tcp == endpoints("51370,[::1]:51371")?
+    assert utp == endpoints("51372,51373,51374,51375,51376,51377")?
+    for route in ["dual=", "dual=51370", "dual=|51371", "dual=51370|", "dual=51370|51371|",
+        "dual=51370,|51371", "dual=51370|,51371", "dual=51370|51371,",
+        "dual=51370|127.0.0.1:51370", "dual=51370,51370|51371", "dual=51370|51371,51371",
+        "dual=51370|51371,51372,51373,51374,51375,51376,51377,51378",
+        "dual=localhost:51370|51371", "dual=51370|80", "dual=0.0.0.0:51370|51371",
+        "dual=51370|[ff02::1]:51371", "dual=dht=51370|51371", "dual=51370|pex=51371",
+        "dual=local=127.0.0.1|51371", "dual=socks5=51370;51371|51372"] {
+        assert (try queued_dual(route)).is_err()
+    }
+}
+
+test "queue dual rejects mismatched saved transport and incompatible flags" {
+    let job = Job { id: "test", peers: "dual=51370|51371", action: "resume", revision: 1, transport: "dual" }
+    check_job_transport(job, "dual")?
+    assert (try check_job_transport(job, "tcp")).is_err()
+    assert (try check_job_transport(job, "utp")).is_err()
+    job.utp_v2 = true
+    assert (try check_job_transport(job, "dual")).is_err()
+    job.utp_v2 = false
+    job.tracker_approvals = .Some(TrackerApprovals { tiers: [] })
+    assert (try check_job_transport(job, "dual")).is_err()
+    job.tracker_approvals = .None
+    job.private_tracker = .Some("http://127.0.0.1:51372/announce")
+    assert (try check_job_transport(job, "dual")).is_err()
+    job.private_tracker = .None
+    job.web_approvals = .Some([])
+    assert (try check_job_transport(job, "dual")).is_err()
+    job.web_approvals = .None
+    job.peers = "51370"
+    assert (try check_job_transport(job, "dual")).is_err()
+}
+
+test "queue dual admission enforces both lists and persists the paired route" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queue-dual-admission")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let deny = dir.join("deny")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let t = load(meta)?
+        queue_init(root)?
+        let id = identifier(t)
+        let path = std.path.join(root, id)
+        t.restricted = true
+        assert dual_admission_denied(root, t, "51370", "51371")?
+        t.restricted = false
+        std.sys.write_text(deny, "127.0.0.1/32\n")?
+        import_queue_filter(root, deny)?
+        assert dual_admission_denied(root, t, "51370", "[::1]:51371")?
+        assert dual_admission_denied(root, t, "[::1]:51370", "51371")?
+        assert dual_admission_denied(root, t, "[::1]:51370|", "[::1]:51371")?
+        assert !std.sys.Fs.exists(path)?
+
+        assert enqueue_dual(root, t, "[::1]:51370", "[::1]:51371")? == id
+        let route = "dual=[::1]:51370|[::1]:51371"
+        assert queue_transport(root, id)? == "dual"
+        assert configured_peers(root, id)? == route
+        assert job_at(path)?.revision == 1
+        let tcp_edit: Option<()> = try set_queue_transport(root, id, "tcp")
+        let utp_edit: Option<()> = try set_queue_transport(root, id, "utp")
+        let peer_edit: Option<()> = try replace_queue_peers(root, id, "[::1]:51372")
+        assert tcp_edit.is_none() && utp_edit.is_none() && peer_edit.is_none()
+        assert job_at(path)?.revision == 1 && configured_peers(root, id)? == route
+
+        control(root, id, "remove")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "removed"
+        let converted: Option<str> = try enqueue_utp(root, t, "[::1]:51373")
+        assert converted.is_none()
+        assert enqueue_dual(root, t, "[::1]:51374", "[::1]:51375")? == id
+        assert job_at(path)?.revision == 3
+        assert configured_peers(root, id)? == "dual=[::1]:51374|[::1]:51375"
+
+        let other_root = dir.join("ordinary")?
+        queue_init(other_root)?
+        assert enqueue(other_root, t, "[::1]:51376")? == id
+        let dual_edit: Option<()> = try set_queue_transport(other_root, id, "dual")
+        let dual_peers: Option<()> = try replace_queue_peers(other_root, id, route)
+        assert dual_edit.is_none() && dual_peers.is_none()
+        control(other_root, id, "remove")?
+        queue_tick(other_root)?
+        assert dual_admission_denied(other_root, t, "[::1]:51374", "[::1]:51375")?
+        let ordinary = job_at(folder(other_root, id)?)?
+        assert ordinary.transport == "tcp" && ordinary.peers == "[::1]:51376" && ordinary.action == "remove"
+    }
+}

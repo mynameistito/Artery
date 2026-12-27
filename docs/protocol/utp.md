@@ -20,6 +20,26 @@ seed waits up to 12 seconds for a new connection ID from that same IP
 address and port. It checks the filter and handshake again. The original
 command still exits when the first session ends.
 
+## Download from both transports
+
+```powershell
+bt dual-get sample.torrent new.bin 51378 51379
+bt dual-resume sample.torrent partial.bin 51378 51379
+bt queue jobs add-dual sample.torrent 51378 51379
+```
+
+Supply a public torrent file, then a comma-separated TCP list and a
+comma-separated uTP list. Each list needs at least one endpoint. The two
+lists can contain at most eight entries together. [Both transports](../adr/0229-concurrent-tcp-utp.md)
+share one piece picker, so a peer on either transport can supply missing
+pieces. A peer is contacted only over its listed transport. A standalone
+IP filter can exclude an entire list if another destination is allowed.
+
+[Queued transfers](../adr/0230-queued-dual-transfers.md) require distinct
+endpoints across both lists and reject blocked destinations at admission.
+Pause, recheck and restart keep the same lists. Transport switching and
+single-list peer edits are unavailable for these jobs.
+
 ## Verified coverage
 
 - Blood 0.0.22 on Windows 11 Pro x64. Separate Artery processes transferred 700,013 bytes in three pieces for v1, v2 and hybrid torrents. v1 and hybrid used IPv4 loopback, and v2 used IPv6 loopback. Both processes exited successfully for each transfer. Direct byte comparisons and `bt recheck` passed.
