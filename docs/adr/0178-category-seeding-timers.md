@@ -17,6 +17,12 @@ ordinary edit only selects an existing policy. When category rules exist,
 remote category changes require permission to edit job share limits in
 addition to the usual label grant. Tag edits preserve the category.
 
+Check both the label and the timer table under the command lock. A connected
+MCP client with the label grant alone forwards `v1.label_without_share_limits`
+so the daemon enforces the narrower grant even with a full control key.
+Keep the ordinary `label` audit event. Older daemons can reject the restricted
+method. Never retry such a rejection with the unrestricted method.
+
 ## Persistence and transition
 
 Keep at most 64 distinct validated category names in ascending order and
@@ -29,7 +35,9 @@ under the command lock. Replaying identical settings leaves it unchanged.
 Stop older daemons and upgrade every writer before enabling the feature.
 
 Persist a category revision together with the label data. Only a category
-change advances it. A missing legacy revision starts at zero. Prepare an
+change advances it. A missing legacy revision starts at zero. Keep the last bound
+category and revision as a rollback floor while both job timers are explicit
+or there are no rules. Neither case requires reading labels to seed. Prepare an
 inheriting job against the current queue generation and category binding
 under the command lock. Rebinding advances its sharing generation while
 preserving its download revision and accrued durations. Reject stale

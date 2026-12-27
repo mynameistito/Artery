@@ -39,25 +39,36 @@ pub fn labels(root: str, id: str) -> Labels needs { std.sys.Fs } fails { Invalid
 }
 
 priv fn load_label_revision(root: str, id: str) -> (Labels, u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let .Some(record) = read_label_record(root, id)? else { fail Invalid {} }
+    (move record.labels, record.revision)
+}
+
+// Only damaged content is recoverable. An unsafe file or an I/O failure is not.
+priv fn read_label_record(root: str, id: str) -> Option<CategoryLabelRecord> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let path = std.path.join(folder(root, id)?, "labels.json")
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return (Labels {}, 0),
+        std.sys.IoError { kind: .NotFound, .. } => return .Some(CategoryLabelRecord { labels: Labels {}, revision: 0 }),
         _ => ?
     }
     defer std.sys.close_quiet(move fd)
     let stat = std.sys.Fs.stat_fd(fd)?
-    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > LABEL_RECORD_MAX { fail Invalid {} }
+    if !(stat.kind is .File) || stat.nlink != 1 { fail Invalid {} }
+    if stat.len > LABEL_RECORD_MAX { return .None }
     let data = read_range(fd, 0, stat.len)?
-    let text = data.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+    let text = data.to_str() catch { std.Malformed { .. } => return .None }
+    try decode_label_record(text)
+}
+
+priv fn decode_label_record(text: str) -> CategoryLabelRecord fails { Invalid } {
     let legacy: Option<Labels> = try std.json.decode<Labels>(text)
-    if legacy is .Some(value) && std.json.encode(value) == text {
+    if legacy is .Some(value) && std.json.encode(value) == text.trim() {
         validate_labels(value)?
-        return (move value, 0)
+        return CategoryLabelRecord { labels: move value, revision: 0 }
     }
     let record = std.json.decode<CategoryLabelRecord>(text) catch { std.json.Bad { .. } => fail Invalid {} }
     if record.revision == 0 || std.json.encode(record) != text { fail Invalid {} }
     validate_labels(record.labels)?
-    (record.labels.clone(), record.revision)
+    move record
 }
 
 pub struct LabelInput {
@@ -66,6 +77,14 @@ pub struct LabelInput {
 }
 
 pub fn set_labels(root: str, id: str, input: LabelInput) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    set_labels_before_save(root, id, input, .None) { () }?
+}
+
+pub fn set_managed_labels(root: str, id: str, input: LabelInput, can_set_share_limits: bool, before_save: () -> () fails E) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+    set_labels_before_save(root, id, input, .Some(can_set_share_limits), before_save)?
+}
+
+priv fn set_labels_before_save(root: str, id: str, input: LabelInput, share_permission: Option<bool>, before_save: () -> () fails E) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
     let category = input.category
     let csv = input.tags
     check_root(root)?
@@ -76,7 +95,9 @@ pub fn set_labels(root: str, id: str, input: LabelInput) needs { std.sys.Fs } fa
     if !csv.is_empty() {
         for tag in csv.split(",") { value.tags.push(tag.trim().clone()) }
     }
-    save_labels(root, id, value)?
+    let write = plan_labels(root, id, value, true, share_permission)?
+    before_save()?
+    publish_labels(root, id, write)?
 }
 
 @derive(Copy)
@@ -88,14 +109,18 @@ pub enum LabelEdit {
 }
 
 pub fn edit_labels(root: str, id: str, edit: LabelEdit, text: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    edit_labels_before_save(root, id, edit, text) { _ => () }?
+    edit_labels_before_save(root, id, edit, text, .None) { _ => () }?
+}
+
+pub fn edit_managed_labels(root: str, id: str, edit: LabelEdit, text: str, can_set_share_limits: bool, before_save: (str) -> () fails E) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+    edit_labels_before_save(root, id, edit, text, .Some(can_set_share_limits), before_save)?
 }
 
 pub fn replace_public_tags(root: str, key: str, text: str, audit: (str) -> () fails E) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
-    edit_labels_before_save(root, key, .ReplaceTags, text, audit)?
+    edit_labels_before_save(root, key, .ReplaceTags, text, .None, audit)?
 }
 
-priv fn edit_labels_before_save(root: str, key: str, edit: LabelEdit, text: str, before_save: (str) -> () fails E) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+priv fn edit_labels_before_save(root: str, key: str, edit: LabelEdit, text: str, share_permission: Option<bool>, before_save: (str) -> () fails E) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
     check_root(root)?
     let commands = command_lock(root)?
     defer std.sys.close_quiet(move commands)
@@ -135,21 +160,56 @@ priv fn edit_labels_before_save(root: str, key: str, edit: LabelEdit, text: str,
             value.tags = move retained
         }
     }
+    let write = plan_labels(root, id, value, edit is .Category, share_permission)?
     before_save(id)?
-    save_labels(root, id, value)?
+    publish_labels(root, id, write)?
 }
 
-// Callers hold the command lock through publication and the wake hint.
-priv fn save_labels(root: str, id: str, value: Labels) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+// A bound job is a durable floor even after a missing or damaged label file.
+// An explicit edit or restore may repair it. A tag write cannot select a policy.
+priv fn category_rolled_back(job: Job, value: Labels, revision: u64) -> bool {
+    if revision < job.share_category_revision { return true }
+    if job.share_category is .Some(previous) && revision == job.share_category_revision {
+        return previous != value.category
+    }
+    false
+}
+
+priv struct LabelWrite {
+    data: str
+    changed: bool
+}
+
+priv fn plan_labels(root: str, id: str, value: Labels, repair: bool, share_permission: Option<bool> = .None) -> LabelWrite needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     validate_labels(value)?
-    let (previous, revision) = load_label_revision(root, id)?
-    let changed = previous.category != value.category
-    if changed && revision == std.u64.MAX { fail Invalid {} }
-    let next = if changed { revision + 1 } else { revision }
+    let job = job_at(folder(root, id)?)?
+    if job.id != id { fail Invalid {} }
+    let saved = read_label_record(root, id)?
+    let next = job.share_category_revision
+    let changed = true
+    if saved is .Some(previous) {
+        let stale = category_rolled_back(job, previous.labels, previous.revision)
+        if stale && !repair { fail Invalid {} }
+        changed = stale || previous.labels.category != value.category
+        next = std.num.max(next, previous.revision)
+    } else if !repair { fail Invalid {} }
+    if changed {
+        if next == std.u64.MAX { fail Invalid {} }
+        if share_permission is .Some(allowed) {
+            let table = share_table(root)?
+            if !allowed && !table.categories.is_empty() { fail Invalid {} }
+        }
+        next += 1
+    }
     let data = if next == 0 { std.json.encode(value) } else {
         std.json.encode(CategoryLabelRecord { labels: value.clone(), revision: next })
     }
     if data.len() > LABEL_RECORD_MAX { fail Invalid {} }
-    std.sys.Fs.write_atomic(std.path.join(folder(root, id)?, "labels.json"), data)?
-    if changed { wake_job(root, id) }
+    LabelWrite { data: move data, changed }
+}
+
+// Callers hold the command lock from preflight through publication and the wake hint.
+priv fn publish_labels(root: str, id: str, write: LabelWrite) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    std.sys.Fs.write_atomic(std.path.join(folder(root, id)?, "labels.json"), write.data)?
+    if write.changed { wake_job(root, id) }
 }

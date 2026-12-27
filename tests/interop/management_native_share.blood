@@ -81,17 +81,23 @@ priv fn native_share_mcp_reply(reply: str, allowed: bool, expected: artery.JobSh
     if seen != 4 { fail artery.Invalid {} }
 }
 
-priv fn native_share_mcp(program: str, move args: Vec<str>, log: str, key: str, id: str, params: str,
-    allowed: bool, expected: artery.JobShareLimits) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv fn open_management_client(program: str, move args: Vec<str>, log: str) -> std.sys.IoChild needs { std.sys.Host } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.args = move args
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .File { path: log.clone() }, stderr: .Inherit,
         own_group: true, reset_sigpipe: true
     })?
-    defer std.sys.IoChild.abort(move child)
+    errdefer std.sys.IoChild.abort(move child)
     child.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")?
     child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?
+    move child
+}
+
+priv fn native_share_mcp(program: str, move args: Vec<str>, log: str, key: str, id: str, params: str,
+    allowed: bool, expected: artery.JobShareLimits) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let child = open_management_client(program, move args, log)?
+    defer std.sys.IoChild.abort(move child)
     child.write_all("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")?
     child.write_all("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"set_job_share_limits\",\"arguments\":$params}}\n")?
     child.write_all("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"job_share_limits\",\"arguments\":{\"id\":\"$id\"}}}\n")?
@@ -186,4 +192,76 @@ priv fn management_native_share(bt: str, daemon: str, program: str, dir: str, ke
     let cli = storage_command(bt, ["queue", root.clone(), "share-limit", id.clone()])?
     verify_timed_share_limit_cli(cli, replacement)?
     std.sys.Stdio.write_out("Native RPC, connected MCP and WebUI agreed on the saved job share policy across daemon restart. Two authorized writes were audited.\n")?
+    stage = "enforce the connected label grant under category rules"
+    connected_label_grants(program, daemon, fixture, root, id, key, key_path)?
+}
+
+priv fn connected_label_edit(program: str, move args: Vec<str>, log: str, key: str, id: str, category: str,
+    tag: str, granted: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let child = open_management_client(program, move args, log)?
+    defer std.sys.IoChild.abort(move child)
+    let params = "{\"id\":\"$id\",\"category\":\"$category\",\"tags\":\"$tag\"}"
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"label\",\"arguments\":$params}}\n")?
+    child.close_stdin()
+    if !(child.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let reply = private_read_text(log)?
+    if reply.contains(key) { fail artery.Invalid {} }
+    let seen = 0u64
+    try {
+        for line in reply.split("\n") {
+            if line.trim().is_empty() { continue }
+            let view = std.json.Cursor.new(line)
+            seen += 1
+            if view.field("jsonrpc")?.as_str()? != "2.0" || view.field("id")?.as_u64()? != seen { fail artery.Invalid {} }
+            if seen == 1 {
+                if view.field("result")?.field("protocolVersion")?.as_str()? != "2025-06-18" { fail artery.Invalid {} }
+            } else if !granted {
+                native_share_denied(view)?
+            } else {
+                let content = view.field("result")?.field("content")?.index(0)?
+                let expected = artery.Labels { category: category.clone(), tags: [tag.clone()] }
+                if view.get_field("error")?.is_some() || content.field("type")?.as_str()? != "text"
+                    || content.field("text")?.as_str()? != std.json.encode(expected) { fail artery.Invalid {} }
+            }
+        }
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+    if seen != 2 { fail artery.Invalid {} }
+}
+
+priv fn connected_label_grants(program: str, daemon: str, fixture: str, root: str, id: str, key: str, key_path: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    artery.set_category_share_defaults(root, artery.CategoryShareDefaults { category: "Stop", seeding_time: 0 })?
+    let audit = std.path.join(root, "audit")
+    let before = std.sys.Fs.list(audit)?.len()
+    let port = storage_port()?
+    let args: Vec<str> = ["queue", root.clone(), "1", "--api", "$port", key_path.clone(), "--control"]
+    let worker = storage_child(daemon, move args, "$fixture/label-daemon.log")?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(port)?
+    storage_phase(root, id, "paused")?
+    let limited: Vec<str> = ["mcp", "--connect", "$port", key_path.clone(), "--allow", "label"]
+    connected_label_edit(program, limited.clone(), "$fixture/label-denied.log", key, id, "Stop", "denied", false)?
+    let untouched = artery.labels(root, id)?
+    if !untouched.category.is_empty() || !untouched.tags.is_empty() || std.sys.Fs.list(audit)?.len() != before { fail artery.Invalid {} }
+    connected_label_edit(program, move limited, "$fixture/label-only.log", key, id, "", "tag-only", true)?
+    let tagged = artery.labels(root, id)?
+    if !tagged.category.is_empty() || tagged.tags != ["tag-only"] { fail artery.Invalid {} }
+    let both: Vec<str> = ["mcp", "--connect", "$port", key_path.clone(), "--allow", "label,set_job_share_limits"]
+    connected_label_edit(program, move both, "$fixture/label-granted.log", key, id, "Stop", "granted", true)?
+    private_stop(mut worker, root)?
+    let saved = artery.labels(root, id)?
+    if saved.category != "Stop" || saved.tags != ["granted"] { fail artery.Invalid {} }
+    let entries = std.sys.Fs.list(audit)?
+    if entries.len() != before + 2 { fail artery.Invalid {} }
+    let writes = 0u64
+    for entry in entries {
+        let text = private_read_text(std.path.join(audit, entry.name))?
+        if text.contains(key) || text.contains("tag-only") || text.contains("denied") || text.contains("granted") { fail artery.Invalid {} }
+        try {
+            let doc = std.json.Cursor.new(text)
+            if doc.field("request")?.as_str()? == "label" && doc.field("id")?.as_str()? == id { writes += 1 }
+        } catch { std.json.Bad { .. } => fail artery.Invalid {} }
+    }
+    if writes != 2 { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("Connected MCP preserved tag edits and required both grants for timed categories. Two label writes were audited.\n")?
 }
