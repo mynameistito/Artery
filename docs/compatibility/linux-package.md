@@ -1,5 +1,39 @@
 # Linux x64 controlled package verification
 
+## Clean builds at different checkout paths
+
+On 27 December 2026 UTC two fresh [ssh.gift guests](ssh-gift.md) built
+`671721226b339a872a4e782b36dac235d6b771f7` from the public repository.
+One checkout used `/work/src` and the other used `/work/clean-artery-build`.
+Each KVM guest reported eight virtual CPUs, AMD EPYC 9254, 11,966 MiB of
+RAM and Debian 13 x86-64. The guests may share a physical host.
+
+Both built the distribution tool, CLI, daemon, management server and
+migration tool in release mode using `BLOOD_CPU=generic`, six jobs and
+five threads. Both used Blood 0.0.22 (`22a8a91f`, standard store
+`97d9c993`), Clang 19.1.7, GNU ld 2.44 and glibc 2.41. The builder
+identifier was `debian13-clang19-generic-x86_64`.
+
+Each run staged and verified the package, installed it using
+`install-archive --controlled-test` with the expected archive digest,
+then ran `verify-stage` on the installed directory. All 16 SHA-256
+digests matched across the two runs, covering the 14 staged files,
+archive and checksum sidecar. The second archive was transferred out
+of the guest and its size and digest checked again.
+
+| Output | SHA-256 |
+| --- | --- |
+| Unsigned tar, 22,288,896 bytes | `808224c5d57409938051bb56b1c1fb59132678cf4a5ada5a3e82e0c15f18a1fd` |
+| CycloneDX SBOM | `d6e8b0d91848a5f84f9752ba0daec035e5fa572314027b9b0159aba7aa7268bd` |
+| Provenance | `b059cd42dec479f553f4ac16a11f7178b8595b3ff356bbf84c074f2ed048161d` |
+| Package lock | `fb8afbd6100399496716f5c0d6d4183a263b685891042fe2004a4d648fa5e3fd` |
+
+The complete sessions took 216 and 504 seconds including provisioning
+and, for the latter, retrieval. A separate SSH connection ended during
+retrieval and is excluded. These are controlled builds for testing.
+Independent physical hosts, different toolchains, signatures and
+redistribution review remain open.
+
 ## Separate disposable builds on Debian 13
 
 On 26 December 2026 UTC two [disposable guests](ssh-gift.md) built
