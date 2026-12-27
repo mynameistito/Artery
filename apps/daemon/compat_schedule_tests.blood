@@ -1,0 +1,76 @@
+namespace daemon
+
+test "WebUI schedule validates merged UTC rules before audit and preserves an override on retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("web-schedule")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let audit = std.path.join(root, "audit")
+        let path = std.path.join(root, "speed-schedule")
+        let key = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let headers = "Host: 127.0.0.1:47809\r\nAuthorization: Bearer $key\r\n"
+        let form = "${headers}Content-Type: application/x-www-form-urlencoded\r\n"
+        let action = "/api/v2/app/setPreferences"
+        let install = "json={\"scheduler_enabled\":true,\"scheduler_days\":2,\"schedule_from_hour\":22,\"schedule_from_min\":30,\"schedule_to_hour\":6,\"schedule_to_min\":15,\"alt_dl_limit\":131072,\"alt_up_limit\":196608}"
+        let disable = "json={\"scheduler_enabled\":false}"
+        let server = admin.Server { root: root.clone(), api: true, listener: true }
+        let denied = Policy { port: 47809, key: key.clone(), server: server.clone(), compat: true }
+        provide { Gateway(move denied) } {
+            assert http.call(.Post, action, form, install).status == 403
+        }
+        server.control = true
+        let config = Policy { port: 47809, key, server: move server, compat: true }
+        provide { Gateway(move config) } {
+            assert http.call(.Post, action, form, "json={\"scheduler_enabled\":true}").status == 400
+            assert http.call(.Post, action, form, "json={\"alt_dl_limit\":32768}").status == 400
+            assert !std.sys.Fs.exists(audit)? && !std.sys.Fs.exists(path)?
+            assert http.call(.Post, action, form, install).status == 200
+            let expected = artery.SpeedSchedule { days: 96, start_minute: 1350, end_minute: 375,
+                rates: artery.JobRates { download: 131072, upload: 196608 } }
+            assert artery.same_schedule(artery.queue_schedule(root)?, .Some(expected))
+            let before = std.sys.Fs.read(path)?
+            for invalid in ["{\"scheduler_days\":10}", "{\"scheduler_days\":-1}", "{\"scheduler_enabled\":1}",
+                "{\"scheduler_enabled\":false,\"alt_up_limit\":0}", "{\"schedule_to_min\":15}",
+                "{\"schedule_from_hour\":0}", "{\"schedule_from_hour\":24,\"schedule_from_min\":0}",
+                "{\"schedule_to_hour\":0,\"schedule_to_min\":60}", "{\"schedule_from_hour\":6,\"schedule_from_min\":15}",
+                "{\"alt_up_limit\":32767}", "{\"alt_dl_limit\":-2}", "{\"alt_up_limit\":0,\"\\u0061lt_up_limit\":0}",
+                "{\"scheduler_days\":1,\"dl_limit\":0}", "{\"alt_up_limit\":0,\"max_seeding_time_enabled\":false}"] {
+                assert http.call(.Post, action, form, "json=$invalid").status == 400
+            }
+            {
+                let lock = std.sys.Fs.open(std.path.join(root, "audit.lock"), .ReadWriteCreateNoFollow)?
+                defer std.sys.close_quiet(move lock)
+                std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+                assert http.call(.Post, action, form, disable).status == 409
+            }
+            assert std.sys.Fs.list(audit)?.len() == 1 && std.sys.Fs.read(path)? == before
+            let _ = artery.set_queue_speed_mode(root, .Some(true), 0) {}?
+            let manual = std.sys.Fs.read(path)?
+            assert manual != before && http.call(.Post, action, form, install).status == 200
+            assert std.sys.Fs.read(path)? == manual
+            assert http.call(.Post, action, form, "json={\"alt_dl_limit\":-1,\"schedule_to_hour\":7,\"schedule_to_min\":0}").status == 200
+            assert artery.queue_alternate_rates(root, 0)?.is_none()
+            let saved = http.call(.Get, "/api/v2/app/preferences", headers)
+            let row = std.json.Cursor.new(saved.body.as_bytes())
+            assert row.field("scheduler_enabled")?.as_bool()? && row.field("scheduler_days")?.as_u64()? == 2
+            assert row.field("schedule_to_hour")?.as_u64()? == 7 && row.field("schedule_to_min")?.as_u64()? == 0
+            assert row.field("alt_dl_limit")?.as_u64()? == 0 && row.field("alt_up_limit")?.as_u64()? == 196608
+            assert http.call(.Post, action, form, disable).status == 200
+            assert artery.queue_schedule(root)?.is_none() && std.sys.Fs.list(audit)?.len() == 4
+        }
+    }
+}
+
+test "WebUI schedule day codes round trip and omit unrepresentable combinations" {
+    let masks: Vec<u8> = [127, 31, 96, 1, 2, 4, 8, 16, 32, 64]
+    for day in 0..masks.len() {
+        let patch = preference_patch("{\"scheduler_days\":$day}")?
+        let .Schedule(edit) = patch else { fail artery.Invalid {} }
+        assert edit.days == .Some(masks[day])
+        let rule = artery.SpeedSchedule { days: masks[day], start_minute: 1, end_minute: 2, rates: artery.JobRates {} }
+        assert scheduler_fields(.Some(rule)).contains("\"scheduler_days\":$day,")
+    }
+    let odd = artery.SpeedSchedule { days: 5, start_minute: 1, end_minute: 2, rates: artery.JobRates {} }
+    assert !scheduler_fields(.Some(odd)).contains("scheduler_days")
+}
