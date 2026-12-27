@@ -65,6 +65,14 @@ Read the configured policy as JSON, or set a decimal ratio from 0 through 1000 w
 
 Supply both timers to replace the full policy. For each timer use `-2` to inherit the [queue default](API.md#saved-seeding-timers), `-1` to disable it or an integer from `0` to `525600` minutes. Zero stops immediately when it satisfies the selected mode. `Default` and `MatchAny` stop when either enabled timer expires. `MatchAll` waits for every enabled timer and requires `inherit` for the ratio when a timer is enabled. The full command restores the default stop action and uses `Default` if the mode is omitted. See [timer accounting](protocol/bandwidth.md#seeding-and-inactivity-timers).
 
+## Category seeding timers
+
+```text
+bt queue ROOT category-timers [CATEGORY SEED_MINUTES IDLE_MINUTES]
+```
+
+With no operands, list the saved rules as JSON in ascending category order. Supply all three operands to replace the rule for that exact, case-sensitive category and print the updated list. Each timer accepts `-2` or `inherit` to continue through slash-separated ancestors to the queue default, `-1` to disable it, `0` for immediate expiry, or up to `525600` whole minutes. Inheriting both timers removes the rule.
+
 ## Queue picker preferences
 
 ```text

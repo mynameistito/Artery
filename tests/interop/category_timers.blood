@@ -1,0 +1,130 @@
+namespace interop
+
+priv fn category_timers_read(bt: str, root: str, expected: Vec<artery.CategoryShareDefaults>)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let output = storage_command(bt, ["queue", root.clone(), "category-timers"])?
+    if output.trim() != std.json.encode(expected) {
+        fail sharing_failure("Unexpected canonical category timer list: $output")
+    }
+}
+
+priv fn category_timers_edit(bt: str, root: str, rule: artery.CategoryShareDefaults)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let _ = storage_command(bt, ["queue", root.clone(), "category-timers", rule.category.clone(), "${rule.seeding_time}", "${rule.inactive_time}"])?
+}
+
+priv fn category_timers_bad_edit(bt: str, root: str, seed: str, idle: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let cmd = std.sys.command(bt)
+    cmd.args = ["queue", root.clone(), "category-timers", "Media", seed.clone(), idle.clone()]
+    std.sys.timeout(mut cmd, 10000000000)
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 2 } || result.status is .Code { code: 3 }) || !result.stdout.trim().is_empty() {
+        fail sharing_failure("Invalid category timer edit returned ${child_observation(.Some(result.status))}: ${result.stdout}")
+    }
+}
+
+priv fn category_timers_label(bt: str, root: str, id: str, category: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let _ = storage_command(bt, ["queue", root.clone(), "label", id.clone(), category.clone(), "fixture"])?
+    if artery.labels(root, id)?.category != category {
+        fail sharing_failure("Category edit did not persist $category")
+    }
+}
+
+priv fn category_timers_fixture(bt: str, daemon: str, dir: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "canonical rule edits"
+    errdefer { std.sys.Stdio.eprintln("category-timers failed during $stage") }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "queue")
+    artery.queue_init(root)?
+    category_timers_read(bt, root, [])?
+    let parent = artery.CategoryShareDefaults { category: "Media", seeding_time: 0 }
+    let child = artery.CategoryShareDefaults { category: "Media/Weekly", inactive_time: -1 }
+    category_timers_edit(bt, root, child)?
+    category_timers_edit(bt, root, artery.CategoryShareDefaults { category: "Media", inactive_time: 0 })?
+    category_timers_edit(bt, root, parent)?
+    category_timers_read(bt, root, [parent.clone(), child.clone()])?
+    let defaults = artery.share_defaults(root)?
+    category_timers_bad_edit(bt, root, "-3", "-2")?
+    category_timers_bad_edit(bt, root, "-2", "525601")?
+    category_timers_read(bt, root, [parent.clone(), child.clone()])?
+    if artery.share_defaults(root)?.generation != defaults.generation {
+        fail sharing_failure("A rejected category timer edit advanced the queue generation")
+    }
+
+    stage = "download the timed payload and adopt the control"
+    let source = std.path.join(dir, "target.bin")
+    let meta = std.path.join(dir, "target.torrent")
+    let data = Vec.zeroed_u8(32768)
+    for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let control_source = std.path.join(dir, "control.bin")
+    let control_meta = std.path.join(dir, "control.torrent")
+    let control_data = Vec.zeroed_u8(4097)
+    for i in 0..control_data.len() { control_data[i] = (255 - i % 251).to_u8() }
+    std.sys.Fs.write(control_source, control_data)?
+    artery.create(control_source, control_meta)?
+    let origin_port = storage_port()?
+    let origin = storage_seed(bt, source, meta, origin_port, std.path.join(dir, "origin.log"))?
+    defer std.sys.IoChild.abort(move origin)
+    let id = artery.enqueue(root, artery.load(meta)?, "$origin_port")?
+    let control = schedule_fixture_seed(bt, root, control_meta, control_source, origin_port)?
+    seed_time_policy(bt, root, id, -2, -2, "Default")?
+    seed_time_policy(bt, root, control, -2, -2, "Default")?
+    category_timers_label(bt, root, id, "MediaArchive/Weekly")?
+    category_timers_label(bt, root, control, "media/Weekly/Issue")?
+
+    let port = storage_port()?
+    {
+        let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "8000"], std.path.join(dir, "first-daemon.log"))?
+        defer std.sys.IoChild.abort(move service)
+        private_wait_listener(port)?
+        storage_phase(root, id, "complete")?
+        storage_phase(root, control, "complete")?
+        let revision = artery.status(root, id)?.revision
+        share_limit_download(bt, meta, dir, port, "prefix-control", "get", data, true)?
+
+        stage = "rebind a live seed to the inherited zero-minute timer"
+        category_timers_label(bt, root, id, "Media/Weekly/Issue")?
+        share_limit_download(bt, meta, dir, port, "ancestor-refused", "get", data, false)?
+        share_limit_download(bt, control_meta, dir, port, "case-control", "get", control_data, true)?
+        seed_time_complete(root, id, revision, data.len())?
+        category_timers_label(bt, root, id, "MediaArchive/Weekly")?
+        share_limit_download(bt, meta, dir, port, "reassigned-copy", "get", data, true)?
+        seed_time_complete(root, id, revision, data.len())?
+        if artery.share_defaults(root)?.generation != defaults.generation {
+            fail sharing_failure("Category reassignment advanced the queue settings generation")
+        }
+
+        stage = "pause with the inherited rule in effect"
+        category_timers_label(bt, root, id, "Media/Weekly/Issue")?
+        let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+        storage_phase(root, id, "paused")?
+        private_stop(mut service, root)?
+    }
+
+    stage = "restart paused and resume with the saved rule"
+    let resumed = storage_port()?
+    let restart = storage_child(daemon, ["queue", root.clone(), "1", "$resumed", "8000"], std.path.join(dir, "second-daemon.log"))?
+    defer std.sys.IoChild.abort(move restart)
+    private_wait_listener(resumed)?
+    storage_phase(root, id, "paused")?
+    share_limit_download(bt, control_meta, dir, resumed, "restart-control", "get", control_data, true)?
+    category_timers_label(bt, root, id, "MediaArchive/Weekly")?
+    share_limit_download(bt, meta, dir, resumed, "paused-refused", "get", data, false)?
+    category_timers_label(bt, root, id, "Media/Weekly/Issue")?
+    category_timers_read(bt, root, [parent.clone(), child.clone()])?
+    let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
+    storage_phase(root, id, "complete")?
+    share_limit_download(bt, meta, dir, resumed, "resumed-refused", "get", data, false)?
+
+    stage = "delete the ancestor rule and download exact bytes"
+    category_timers_edit(bt, root, artery.CategoryShareDefaults { category: "Media" })?
+    category_timers_read(bt, root, [child])?
+    share_limit_download(bt, meta, dir, resumed, "rule-deleted-copy", "get", data, true)?
+    private_stop(mut restart, root)?
+    std.sys.Stdio.write_out("category-timers: verified canonical edits, live category inheritance, paused restart and byte-exact transfers\n")?
+}
