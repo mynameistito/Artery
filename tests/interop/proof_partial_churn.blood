@@ -1,0 +1,121 @@
+namespace interop
+
+priv fn proof_partial_packet(fd: std.os.Fd, id: u8, body: [u8], start: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let packet = std.bytes.Bytes.new()
+    if body.len() > 16_464 { fail artery.Invalid {} }
+    packet.push_u32_be((1 + body.len()).to_u32())
+    packet.push_byte(id)
+    packet.push_bytes(body)
+    fixture_send_by(fd, packet, start)?
+}
+
+priv fn proof_partial_session(fd: std.os.Fd, info: [u8], departing: bool, start: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let hello = endgame_read(fd, 68, start)?
+    let hash = std.crypto.sha256(info)
+    if !hello.view_range(0, 20).eq(b"\x13BitTorrent protocol") || !hello.view_range(28, 48).eq(hash[0..20]) { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(hello.view_range(0, 20))
+    reply.push_bytes([0, 0, 0, 0, 0, 16, 0, 0])
+    reply.push_bytes(hash[0..20])
+    reply.push_str(if departing { "-ARTEST-PartialDrop0" } else { "-ARTEST-PartialSeen0" })
+    fixture_send_by(fd, reply, start)?
+}
+
+priv fn proof_partial_departing(fd: std.os.Fd, info: [u8], target: str, start: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    proof_partial_session(fd, info, true, start)?
+    let greeting = partial_frame_by(fd, 128, start)?
+    if greeting.len() < 2 || !greeting.view_range(0, 2).eq([20, 0]) { fail artery.Invalid {} }
+    let extension = std.bytes.Bytes.new()
+    extension.push_byte(0)
+    extension.push_str("d1:md11:ut_metadatai1ee13:metadata_sizei${info.len()}ee")
+    proof_partial_packet(fd, 20, extension, start)?
+    if !partial_frame_by(fd, 128, start)?.view_of().eq(b"\x14\x01d8:msg_typei0e5:piecei0ee") { fail artery.Invalid {} }
+    let block = std.bytes.Bytes.new()
+    block.push_byte(1)
+    block.push_str("d8:msg_typei1e5:piecei0e10:total_sizei${info.len()}ee")
+    block.push_bytes(info)
+    proof_partial_packet(fd, 20, block, start)?
+    let head = partial_request_by(fd, 0, 512, start)?
+    let node = partial_hex(PARTIAL_NODE)?
+    for _ in 0..512u64 { head.push_bytes(node) }
+    head.push_bytes(partial_hex(PARTIAL_TAIL)?)
+    proof_partial_packet(fd, 22, head, start)?
+    let tail = partial_request_by(fd, 512, 2, start)?
+    if std.sys.Fs.exists(target)? { fail artery.Invalid {} }
+    let frame = proof_churn_tail_frame(tail, false)?
+    // Header, request echo and one hash. The caller immediately closes the socket.
+    frame.resize(4 + 49 + 32, 0)
+    fixture_send_by(fd, frame, start)?
+}
+
+priv fn proof_partial_witness(fd: std.os.Fd, info: [u8], target: str, start: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    proof_partial_session(fd, info, false, start)?
+    let tail = partial_request_by(fd, 512, 2, start)?
+    if std.sys.Fs.exists(target)? { fail artery.Invalid {} }
+    proof_partial_packet(fd, 23, tail, start)?
+}
+
+priv fn proof_partial_accept(listener: std.os.Fd, start: u64) -> std.os.Fd needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let elapsed = std.sys.Clock.now() - start
+    if elapsed >= 10_000_000_000 || std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000_000 - elapsed))? == 0 { fail artery.Invalid {} }
+    std.sys.Net.accept(listener)?
+}
+
+priv fn partial_client_proof_churn(bt: str, directory: str, port: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let remote = partial_loopback_port(bt, port)?
+    check_isolation()?
+    std.sys.Fs.create_dir_mode(directory, 448)?
+    let withheld = std.path.join(directory, "withheld")
+    std.sys.Fs.create_dir_mode(withheld, 448)?
+    proof_partial_attempt(bt, withheld, .None)?
+    proof_partial_attempt(bt, directory, .Some(remote))?
+}
+
+priv fn proof_partial_attempt(bt: str, directory: str, remote: Option<u64>) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let (info, expected) = partial_metainfo()?
+    let target = std.path.join(directory, "resolved.torrent")
+    let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move first)
+    let witness = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move witness)
+    let initial = "${std.sys.Net.local_port(first)?},${std.sys.Net.local_port(witness)?}"
+    let peers = match remote {
+        .None => initial,
+        .Some(port) => "$initial,127.0.0.1:$port",
+    }
+    let cmd = std.sys.command(bt)
+    cmd.args = ["resolve", "magnet:?xt=urn:btmh:1220${std.enc.hex_str(std.crypto.sha256(info))}", target.clone(), peers]
+    std.sys.timeout(mut cmd, 25_000_000_000)
+    let start = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: std.path.join(directory, "resolver.log") }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move child)
+    {
+        let fd = proof_partial_accept(first, start)?
+        defer std.sys.Net.close_quiet(move fd)
+        proof_partial_departing(fd, info, target, start)?
+    }
+    {
+        let fd = proof_partial_accept(witness, start)?
+        defer std.sys.Net.close_quiet(move fd)
+        proof_partial_witness(fd, info, target, start)?
+    }
+    let status = child.wait_within(15_000_000_000)?
+    if remote.is_none() {
+        if !(status is .Some(.Code { code: 3 })) || std.sys.Fs.exists(target)? { fail artery.Invalid {} }
+        return
+    }
+    if !(status is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let file = std.sys.Fs.open(target, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file)?
+    if !(stat.kind is .File) || stat.len != expected.len() || !artery.read_range(file, 0, expected.len())?.view_of().eq(expected) { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("partial-proof-churn,withheld-no-output,retained,0,512,recovered-tail,512,exact-metainfo\n")?
+}
