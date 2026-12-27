@@ -19,6 +19,8 @@ Before `blood pkg fetch`, the job builds `tools/distribution/quality.blood` in a
 
 When approving a change, review the diff first. Confirm that package sources, commit and content hashes, capabilities and FFI match the intended boundary. Confirm full commit pins and least-privilege permissions for workflow changes. Stage the reviewed text, compute its digest from the staged blob and update the corresponding `Approval` entry in `tools/distribution/quality.blood`. Add or remove an entry when adding or removing a guarded file. The scanner normalizes CRLF to LF, so give Git blobs LF line endings when refreshing a pin.
 
+The desktop manifest at `f95a5f7ea628421d2f875755d9cb480db21631dc1fe4221644619c9c3a64fa0e` adds the local `admin` package for audited queue moves. The lockfile, FFI grants and UI callbacks are unchanged.
+
 The approved workflow digest for the public sharing gates is `1ee1a26f869a5889a15a316e89ccc600ccf4bd3151d6802271c4402c3f22eb0a`.
 
 The Artery manifest permits `SetFileInformationByHandle` for the [Windows queue reservation boundary](../adr/0056-windows-queue-reservation.md). It uses allocation and EOF information classes on an existing writable payload handle.

@@ -1,0 +1,72 @@
+namespace desktop
+
+@derive(Copy, Eq)
+priv struct QueueOrderIdentity {
+    root: std.sys.FileId
+    marker: std.sys.FileId
+}
+
+priv struct DownloadOrder {
+    identity: Option<QueueOrderIdentity> = .None
+    ranks: Option<std.BTreeMap<str, u64>> = .None
+}
+
+priv fn queue_order_identity(root: str) -> QueueOrderIdentity needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let directory = std.sys.Fs.lstat(root)?
+    let marker = std.sys.Fs.lstat(std.path.join(root, "artery.queue"))?
+    if !(directory.kind is .Dir) || !(marker.kind is .File) || marker.nlink != 1 { fail artery.Invalid {} }
+    let .Some(root_id) = directory.file_id() else { fail artery.Invalid {} }
+    let .Some(marker_id) = marker.file_id() else { fail artery.Invalid {} }
+    QueueOrderIdentity { root: root_id, marker: marker_id }
+}
+
+priv fn download_rank(order: DownloadOrder, id: str) -> Option<u64> {
+    let .Some(ranks) = order.ranks else { return .None }
+    ranks.get_cloned(id)
+}
+
+priv fn can_move_download(s: State, id: str, direction: artery.DownloadMove) -> bool {
+    let q = s.queue
+    if busy(s) || !q.opened || !q.read_error.is_empty() || q.order.identity.is_none() ||
+        s.screen != .Transfers || !q.details.id.is_empty() || !q.editing.is_empty() ||
+        !q.confirm.is_empty() || q.label_picker.kind.is_some() || q.selecting || q.row_actions != id ||
+        !visible_job(q, id) { return false }
+    let .Some(ranks) = q.order.ranks else { return false }
+    let .Some(rank) = ranks.get_cloned(id) else { return false }
+    match direction {
+        .Top | .Up => rank > 1
+        .Down | .Bottom => rank < ranks.len()
+    }
+}
+
+priv fn move_download_order(r: Request, epoch: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { artery.Invalid, std.sys.IoError, Superseded } {
+    current(epoch, r.epoch)?
+    artery.check_root(r.root)?
+    if r.order_identity != .Some(queue_order_identity(r.root)?) { fail artery.Invalid {} }
+    // Check the canonical key before passing it to the alias-aware admin API.
+    let catalog = artery.public_catalog(r.root)?
+    if catalog.resolve(r.id) != .Some(r.id.clone()) { fail artery.Invalid {} }
+    current(epoch, r.epoch)?
+    if r.order_identity != .Some(queue_order_identity(r.root)?) { fail artery.Invalid {} }
+    admin.move_download(r.root, r.id, r.order_move)?
+}
+
+priv fn process_download_move(r: Request, epoch: std.sync.Atomic<u64>) -> Completion needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let outcome = try {
+        move_download_order(r, epoch)?
+        read_moved_order(r, epoch)
+    } catch {
+        Superseded {} => .Cancelled
+        artery.Invalid {} => .Error("Could not move this transfer. Refresh and check that it is still in the download queue.")
+        std.sys.IoError { kind, .. } => .Error("Could not save download priority. ${kind.message()}")
+    }
+    Completion { epoch: r.epoch, kind: .DownloadOrder, outcome: move outcome }
+}
+
+priv fn read_moved_order(r: Request, epoch: std.sync.Atomic<u64>) -> Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let refreshed: Option<Snapshot> = try read_queue(r, epoch)
+    if refreshed is .Some(snapshot) && snapshot.order.identity == r.order_identity {
+        return .Queue(move snapshot, "Download priority saved.")
+    }
+    .Error("Download priority was saved. Refresh to read the current queue.")
+}

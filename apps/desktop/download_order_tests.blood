@@ -1,0 +1,117 @@
+namespace desktop
+
+priv fn order_job(root: str, dir: view std.r#test.TempDir, name: str) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let source = dir.join(name)?
+    let metadata = dir.join("$name.torrent")?
+    std.sys.write_text(source, name)?
+    artery.create(source, metadata)?
+    artery.enqueue_with_picker(root, artery.load(metadata)?, "51720", artery.QueuePickerOptions {}, true)?
+}
+
+test "desktop download priority moves persist through the audited worker and retain selection" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        for name in ["one", "two", "three"] { let _ = order_job(root, dir, name)? }
+        let s = State { queue: QueueView { root: root.clone(), show_graph: false } }
+        let epoch = std.sync.Atomic.new<u64>(0)
+        apply_snapshot(mut s.queue, read_queue(Request { epoch: 0, kind: .Open, root: root.clone() }, epoch)?)
+        let target = s.queue.jobs[1].id.clone()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Select(target.clone()), mut cmds)
+        for direction in [artery.DownloadMove.Up, .Bottom, .Top, .Down] {
+            update(mut s, .OpenRowActions(target.clone()), mut cmds)
+            update(mut s, .MoveDownload(target.clone(), direction, 150.0), mut cmds)
+            let .Some(request) = std.mem.take(mut s.pending) else { fail artery.Invalid {} }
+            assert request.kind == .DownloadOrder && request.id == target
+            epoch.store(request.epoch, .Release)
+            complete(mut s, process_download_move(request, epoch), mut cmds)
+            let priority: u64 = match direction { .Up | .Top => 1, .Bottom => 3, .Down => 2 }
+            assert download_rank(s.queue.order, target) == .Some(priority)
+            assert s.queue.active == target && s.announcement == "Download priority saved."
+        }
+        let audit = std.path.join(root, "audit")
+        let records = std.sys.Fs.list(audit)?
+        assert records.len() == 4
+        for entry in records {
+            let record = std.sys.Fs.read_text(std.path.join(audit, entry.name))?
+            assert record.contains(target)
+        }
+        assert artery.download_priorities(root, artery.public_catalog(root)?)?.get_cloned(target) == .Some(2)
+        std.sys.Fs.rename(audit, dir.join("saved-audit")?)?
+        std.sys.write_text(audit, "Unavailable audit directory")?
+        update(mut s, .OpenRowActions(target.clone()), mut cmds)
+        update(mut s, .MoveDownload(target.clone(), .Bottom, 150.0), mut cmds)
+        let .Some(blocked) = std.mem.take(mut s.pending) else { fail artery.Invalid {} }
+        epoch.store(blocked.epoch, .Release)
+        complete(mut s, process_download_move(blocked, epoch), mut cmds)
+        assert s.announcement.contains("Could not")
+        assert artery.download_priorities(root, artery.public_catalog(root)?)?.get_cloned(target) == .Some(2)
+    }
+}
+
+test "desktop download priority refuses a replaced queue and hides a corrupt order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-stale-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let id = order_job(root, dir, "same")?
+        let identity = queue_order_identity(root)?
+        std.sys.Fs.rename(root, dir.join("old-queue")?)?
+        artery.queue_init(root)?
+        let meta = artery.load(dir.join("same.torrent")?)?
+        assert artery.enqueue(root, meta, "51720")? == id
+        let epoch = std.sync.Atomic.new<u64>(0)
+        let result = process_download_move(Request {
+            epoch: 0, kind: .DownloadOrder, root: root.clone(), id: id.clone(),
+            order_identity: .Some(identity), order_move: .Top
+        }, epoch)
+        assert result.outcome is .Error(_)
+        assert !std.sys.Fs.exists(std.path.join(root, "audit"))?
+        let path = std.path.join(root, "download-order.json")
+        assert !std.sys.Fs.exists(path)?
+        std.sys.write_text(path, "[")?
+        let s = State { queue: QueueView { root: root.clone() } }
+        apply_snapshot(mut s.queue, read_queue(Request { epoch: 0, kind: .Open, root: root.clone() }, epoch)?)
+        assert s.queue.jobs.len() == 1 && download_rank(s.queue.order, id).is_none()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .OpenRowActions(id.clone()), mut cmds)
+        update(mut s, .MoveDownload(id.clone(), .Top, 150.0), mut cmds)
+        assert s.pending.is_none()
+    }
+}
+
+test "desktop download priority controls fit and activate by keyboard offscreen" {
+    provide { std.sys.MemFs } {
+        artery.queue_init("queue")?
+        let s = action_fixture()
+        s.queue.order.identity = .Some(queue_order_identity("queue")?)
+        let ranks: std.BTreeMap<str, u64> = std.BTreeMap.new()
+        ranks.insert("100", 1)
+        ranks.insert("101", 2)
+        ranks.insert("102", 3)
+        s.queue.order.ranks = .Some(move ranks)
+        let scene = ui.Scene.new<Msg>(660.0, 580.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(s, mut shell, text, draw)
+        scene.input_with(mut s, .Focus { id: row_key("101") }, draw, test_update)
+        scene.input_with(mut s, .Key { key: .F { n: 10 }, mods: ui.Mods { shift: true } }, draw, test_update)
+        let _ = scene.step_with(s, mut shell, text, draw)
+        let buttons = row_panel_key().child("buttons")
+        assert scene.focused() == buttons.child("details")
+        for _ in 0..4 { scene.input_with(mut s, .Key { key: .Tab }, draw, test_update) }
+        assert scene.focused() == buttons.child("Top")
+        for key in ["Top", "Up", "Down", "Bottom"] {
+            let .Some(rect) = scene.rect_of(buttons.child(key)) else { fail artery.Invalid {} }
+            assert rect.w > 0.0 && rect.h > 0.0 && rect.x + rect.w < 660.0 && rect.y + rect.h < 580.0
+        }
+        scene.input_with(mut s, .Key { key: .Enter }, draw, test_update)
+        let _ = scene.step_with(s, mut shell, text, draw)
+        assert s.pending is .Some(request) && request.id == "101" && request.order_move is .Top
+        assert scene.focused() == row_actions_key("101")
+    }
+}
