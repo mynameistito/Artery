@@ -1,13 +1,5 @@
 namespace desktop
 
-priv fn order_job(root: str, dir: view std.r#test.TempDir, name: str) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
-    let source = dir.join(name)?
-    let metadata = dir.join("$name.torrent")?
-    std.sys.write_text(source, name)?
-    artery.create(source, metadata)?
-    artery.enqueue_with_picker(root, artery.load(metadata)?, "51720", artery.QueuePickerOptions {}, true)?
-}
-
 test "desktop download priority moves persist through the audited worker and retain selection" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("desktop-order")?
@@ -113,5 +105,63 @@ test "desktop download priority controls fit and activate by keyboard offscreen"
         let _ = scene.step_with(s, mut shell, text, draw)
         assert s.pending is .Some(request) && request.id == "101" && request.order_move is .Top
         assert scene.focused() == row_actions_key("101")
+    }
+}
+
+test "desktop download priority moves only the explicit group and rejects an ineligible member" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-selected-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        for name in ["one", "two", "three", "four", "five"] { let _ = order_job(root, dir, name)? }
+        let s = State { queue: QueueView { root: root.clone() } }
+        let epoch = std.sync.Atomic.new<u64>(0)
+        apply_snapshot(mut s.queue, read_queue(Request { epoch: 0, kind: .Open, root: root.clone() }, epoch)?)
+        let ids: Vec<str> = []
+        for row in s.queue.jobs { ids.push(row.id.clone()) }
+        ids.sort()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Select(ids[2].clone()), mut cmds)
+        update(mut s, .MoveSelectedDownloads(.Top), mut cmds)
+        assert s.pending.is_none()
+        update(mut s, .SelectMode, mut cmds)
+        update(mut s, .Select(ids[3].clone()), mut cmds)
+        update(mut s, .Select(ids[1].clone()), mut cmds)
+        for direction in [artery.DownloadMove.Up, .Down, .Bottom, .Top] {
+            update(mut s, .MoveSelectedDownloads(direction), mut cmds)
+            let .Some(request) = std.mem.take(mut s.pending) else { fail artery.Invalid {} }
+            assert request.ids.len() == 2 && request.id.is_empty()
+            epoch.store(request.epoch, .Release)
+            complete(mut s, process_download_move(request, epoch), mut cmds)
+            let positions: (u64, u64) = match direction {
+                .Up => (1, 3)
+                .Down => (2, 4)
+                .Bottom => (4, 5)
+                .Top => (1, 2)
+            }
+            let (first, second) = positions
+            let ranks = artery.download_priorities(root, artery.public_catalog(root)?)?
+            assert ranks.get_cloned(ids[1]) == .Some(first) && ranks.get_cloned(ids[3]) == .Some(second)
+            assert s.queue.selecting && s.queue.selected.len() == 2
+        }
+        let path = std.path.join(root, "download-order.json")
+        let saved = std.sys.Fs.read_text(path)?
+        let audit = std.path.join(root, "audit")
+        assert std.sys.Fs.list(audit)?.len() == 4
+        let rejected = process_download_move(Request {
+            epoch: epoch.load(.Acquire), kind: .DownloadOrder, root: root.clone(),
+            ids: [ids[1].clone(), "missing"], order_identity: s.queue.order.identity, order_move: .Bottom
+        }, epoch)
+        assert rejected.outcome is .Error(_)
+        assert std.sys.Fs.read_text(path)? == saved && std.sys.Fs.list(audit)?.len() == 4
+        let .Some(ranks) = s.queue.order.ranks else { fail artery.Invalid {} }
+        let blocked = ranks.clone()
+        let _ = blocked.remove(ids[3])
+        s.queue.order.ranks = .Some(move blocked)
+        update(mut s, .MoveSelectedDownloads(.Bottom), mut cmds)
+        assert s.pending.is_none() && s.announcement.contains("only incomplete public downloads")
+        update(mut s, .Search("no matching transfers"), mut cmds)
+        assert s.queue.selected.len() == 0
     }
 }
