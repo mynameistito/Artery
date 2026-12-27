@@ -26,6 +26,22 @@ On 26 December 2026 the [isolated Debian 13 guest](ssh-gift.md) ran this case at
 
 On 26 December 2026 the [isolated Debian 13 guest](ssh-gift.md) ran all three trials with qBittorrent-nox 5.1.4 and libtorrent 2.0.12. Each trial compared and rechecked two 1,680,021-byte files. The SHA-256 of every receiver copy was `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`.
 
+### Concurrent private handoffs
+
+On 27 December 2026 UTC, two independent loopback namespaces on one
+shared ssh.gift KVM guest ran `private-handoff` twice and
+`private-transmission-handoff` four times. qBittorrent 5.1.4 with
+libtorrent 2.0.12 completed six v1, v2-only and hybrid cases. Transmission
+CLI 4.1.1 completed four v1 cases. All ten recipients verified 1,680,021
+bytes with SHA-256 `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`.
+Each case used a separate queue and fresh profiles. The clients did
+not share a swarm.
+
+The guest ran Debian 13 x86-64 on eight virtual CPUs reporting AMD EPYC
+9254 and 11,966 MiB of memory. Blood 0.0.22 built tree
+`1d7c4def4973db3992bc2b243b8d7016ab231904` with `--dev`.
+The 488-second session included setup and builds.
+
 ### Split run on disposable guests
 
 On 26 December 2026 UTC, three separate [isolated Linux guests](ssh-gift.md#independent-peers) verified source tree `54363719b21c9fc6a098376074379e0af01bfdbb` before the case selectors landed in `1a9fc4a`. Each guest had four available CPUs and 8 GiB of configured memory. The fixtures used local routes to two documentation addresses on loopback, a fresh profile per client and no external interfaces. All three sessions exited successfully.
