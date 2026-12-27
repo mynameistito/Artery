@@ -4,7 +4,7 @@
 
 Use `bt queue ROOT upload-limit 131072` to cap uploads across active peers at 128 KiB/s. With a queue selected, `bt config upload-limit 131072` does the same thing. Omit the number to read the saved ceiling. Setting it to `0` clears only this ceiling. The daemon still applies its normal or scheduled rate and each job's own limit. For example, a 64 KiB/s night schedule stays in effect under a 128 KiB/s ceiling.
 
-The listener loads the ceiling at startup and checks for changes on demand every 500 ms across all upload workers. A previously authorized block can finish. If the saved record becomes malformed or unreadable, the next check blocks new grants until a later check succeeds. Set a valid value to repair it. Standalone seed commands use their own limits.
+The listener loads the ceiling at startup and checks for changes on demand every 500 ms across all upload workers. A previously authorized block can finish. If the saved record becomes malformed or unreadable, the next check blocks new grants until a later check succeeds. For a damaged single ceiling set a valid value. For a damaged pair follow [the repair procedure](#saving-both-normal-rates). Standalone seed commands use their own limits.
 
 `bt queue ROOT schedule` shows the alternative schedule, and `bt queue ROOT schedule off` disables it. To opt in, use `bt queue ROOT schedule DAYS START END DOWN UP`. Use `daily` or a comma-separated list of `mon,tue,wed,thu,fri,sat,sun`, and give times as `HH:MM` in UTC. For example, `bt queue jobs schedule sat,sun 22:00 06:00 262144 131072` selects the alternative rates on weekend nights. The start is inclusive and the end is exclusive. An overnight window belongs to the day on which it starts. Equal start and end times are invalid.
 
@@ -21,6 +21,27 @@ Downloads divide the selected queue cap across configured slots and apply the jo
 The normal download cap loads when an attempt starts. A sharing daemon loads each job's upload limits when it first starts sharing that job. Active downloads and uploads check the saved schedule on demand, caching it for up to 500 ms. TCP can have eight outstanding requests per lane at an unlimited rate. Under a cap it waits for existing requests to drain and then keeps one outstanding. Queue uTP keeps one outstanding throughout.
 
 A damaged schedule blocks new payload grants. A download that needs data enters `retrying`. The scheduler checks every 500 ms without spending a peer retry or repeatedly scanning files. Save a valid schedule or disable it with `bt queue ROOT schedule off`. The queue can resume without restarting the daemon. [Settings backups](settings-backup.md) from version 3 onward include the schedule and job limits. Version 5 adds the queue upload ceiling.
+
+## Saving both normal rates
+
+Use `bt config rates 131072 65536 --queue ABSOLUTE_PATH` or the
+[authenticated WebUI](../API.md#saved-bandwidth-preferences) to set both
+limits together. The first paired write or [restore of a version 5 or 6
+backup](settings-backup.md#compatibility-after-updating-rates) moves these
+settings to one record, `normal-rates-v1`. **Use only current clients and
+daemons after migration.** The old files can contain stale limits.
+
+Before migration, each single-direction command still updates its own file.
+After migration the same commands preserve the other value in the pair.
+A malformed pair blocks new grants in both directions, including in
+alternate mode, by the next demand-driven 500 ms check. Previously granted
+blocks can finish. A running scheduler waits for repair without spending a
+peer retry. A sharing daemon needs a readable ceiling at startup.
+
+If the regular file becomes corrupt, supply **both** values again. Read
+`bt config show --queue ABSOLUTE_PATH` to confirm the saved limits,
+especially after an I/O error. The rename can succeed before the final
+directory sync fails. See [ADR 0148](../adr/0148-paired-queue-rates.md).
 
 ## Public job share limits
 

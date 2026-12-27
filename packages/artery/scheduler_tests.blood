@@ -65,3 +65,39 @@ test "queue rejects unbounded concurrency and cooperatively stops all lanes" {
         assert !running(root)?
     }
 }
+
+test "queue pair policy waits preserve the peer budget and resume the same revision after repair" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, DisabledQueueTracker, CompletionPlatform.Unavailable } {
+        let dir = std.r#test.TempDir.with_prefix("queue-pair-policy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"needs download")?, "51420")?
+        let path = folder(root, id)?
+        let job = job_at(path)?
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let filter = parse_filter("127.0.0.0/8")?
+        provide { std.sys.Clock.Test } {
+            // Seed a real peer failure without using a socket.
+            process_job(root, id, schedule, filter)?
+            let initial = schedule.with { mut s => s.retries.get_cloned(id) }
+            assert initial is .Some(saved) && saved.attempt == 1
+            std.sys.Clock.Test.advance(std.time.millis(2000))
+            std.sys.write_text(queue_rates_path(root), "broken")?
+            for _ in 0..4u64 {
+                process_job(root, id, schedule, filter)?
+                let record = status_at(path, id)?
+                assert record.phase == "retrying" && record.revision == job.revision
+                let retry = schedule.with { mut s => s.retries.get_cloned(id) }
+                assert retry is .Some(saved) && saved.attempt == 1 && saved.waiting_for_schedule
+                std.sys.Clock.Test.advance(std.time.millis(500))
+            }
+            set_queue_rates(root, JobRates {}) {}?
+            process_job(root, id, schedule, filter)?
+            let retry = schedule.with { mut s => s.retries.get_cloned(id) }
+            assert retry is .Some(saved) && saved.attempt == 2 && !saved.waiting_for_schedule
+            assert status_at(path, id)?.revision == job.revision
+        }
+    }
+}

@@ -30,7 +30,7 @@ priv fn schedule_refused_block(port: u16, hash: [u8]) needs { std.sys.Host } fai
         _ => ?
     }
     if received != 0 {
-        std.sys.Stdio.eprintln("Damaged schedule allowed a reply to a payload request")
+        std.sys.Stdio.eprintln("Damaged bandwidth policy allowed a reply to a payload request")
         fail artery.Invalid {}
     }
 }
@@ -47,6 +47,12 @@ priv fn schedule_charge_clear(root: str, id: str) -> bool needs { std.sys.Fs } f
 }
 
 priv fn schedule_recovery(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    schedule_recovery_case(bt, daemon, std.path.join(dir, "schedule"), false)?
+    schedule_recovery_case(bt, daemon, std.path.join(dir, "normal-rates"), true)?
+}
+
+priv fn schedule_recovery_case(bt: str, daemon: str, dir: str, paired: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let stage = "preparing queues"
     errdefer { std.sys.Stdio.eprintln("Schedule recovery failed while $stage") }
     std.sys.Fs.create_dir_mode(dir, 448)?
@@ -65,29 +71,52 @@ priv fn schedule_recovery(bt: str, daemon: str, dir: str) needs { std.sys.Host }
     artery.create(share, share_meta)?
     artery.queue_init(root)?
     artery.queue_init(origin)?
-    let (origin_port, port) = {
+    let (origin_port, port, api) = {
         let held = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
         defer std.sys.Net.close_quiet(move held)
-        (std.sys.Net.local_port(held)?, storage_port()?)
+        let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move second)
+        (std.sys.Net.local_port(held)?, std.sys.Net.local_port(second)?, storage_port()?)
     }
     let source_id = schedule_fixture_seed(bt, origin, source_meta, source, origin_port)?
     let share_id = schedule_fixture_seed(bt, root, share_meta, share, port)?
-    let download_id = artery.enqueue(root, artery.load(source_meta)?, "$origin_port")?
+    let initial_download = if paired { "" } else { artery.enqueue(root, artery.load(source_meta)?, "$origin_port")? }
     // The initial queued snapshot has revision zero until revision one is dispatched.
     let download_revision: u64 = 1
-    std.sys.write_text(std.path.join(root, "speed-schedule"), "{invalid")?
+    let args: Vec<str> = ["queue", root.clone(), "2", "$port"]
+    let key = if paired {
+        let key_path = std.path.join(dir, "fixture.api-key")
+        let _ = storage_command(bt, ["keygen", key_path.clone()])?
+        for arg in ["--api", "$api", key_path.clone(), "--compat", "--control"] { args.push(arg.clone()) }
+        private_read_text(key_path)?
+    } else {
+        std.sys.write_text(std.path.join(root, "speed-schedule"), "{invalid")?
+        ""
+    }
 
     let upstream = storage_child(daemon, ["queue", origin.clone(), "1", "$origin_port"], std.path.join(dir, "origin.log"))?
     defer std.sys.IoChild.abort(move upstream)
     stage = "reading origin startup"
     wait_queue_started(origin, 0)?
-    stage = "starting the damaged queue"
-    let service = storage_child(daemon, ["queue", root.clone(), "2", "$port"], std.path.join(dir, "daemon.log"))?
+    stage = "starting the queue"
+    let service = storage_child(daemon, move args, std.path.join(dir, "daemon.log"))?
     defer std.sys.IoChild.abort(move service)
-    stage = "reading damaged queue startup"
+    stage = "reading queue startup"
     wait_queue_started(root, 0)?
     stage = "waiting for the adopted file"
     storage_phase(root, share_id, "complete")?
+    let pair_path = std.path.join(root, "normal-rates-v1")
+    let download_id = if paired {
+        stage = "publishing and corrupting the live normal rates"
+        storage_phase(origin, source_id, "complete")?
+        private_wait_listener(api)?
+        let _ = compat_exchange(api, key, "setPreferences", "json={\"dl_limit\":0,\"up_limit\":0}", 200, "app", true)?
+        if !(std.sys.Fs.lstat(pair_path)?.kind is .File) { fail artery.Invalid {} }
+        std.sys.Fs.write_atomic(pair_path, "{invalid")?
+        // Let a cached valid policy expire before asking for more payload.
+        std.sys.Clock.sleep(std.time.millis(600))
+        artery.enqueue(root, artery.load(source_meta)?, "$origin_port")?
+    } else { initial_download }
     let torrent = artery.load(share_meta)?
     for _ in 0..2u64 {
         stage = "checking the blocked payload request"
@@ -97,13 +126,29 @@ priv fn schedule_recovery(bt: str, daemon: str, dir: str) needs { std.sys.Host }
         let waiting = artery.status(root, download_id)?
         if !schedule_download_waiting(waiting) || waiting.revision > download_revision ||
             !schedule_charge_clear(root, share_id)? || !schedule_charge_clear(origin, source_id)? {
-            std.sys.Stdio.eprintln("Damaged schedule: phase=${waiting.phase}, verified bytes=${waiting.bytes}")
+            std.sys.Stdio.eprintln("Damaged bandwidth policy: phase=${waiting.phase}, verified bytes=${waiting.bytes}")
             fail artery.Invalid {}
         }
     }
 
-    stage = "repairing the schedule"
-    artery.set_queue_schedule(root, .None)?
+    if paired {
+        stage = "checking that policy waits outlast the peer retry budget"
+        storage_phase(root, download_id, "retrying", download_revision)?
+        // A peer failure retries after 2, 8 and 32 seconds before becoming terminal.
+        for _ in 0..46u64 {
+            std.sys.Clock.sleep(std.time.millis(1000))
+            let waiting = artery.status(root, download_id)?
+            if waiting.phase != "retrying" || waiting.revision != download_revision || !waiting.attempt.is_empty() ||
+                !schedule_download_waiting(waiting) || !schedule_charge_clear(origin, source_id)? ||
+                !schedule_charge_clear(root, share_id)? { fail artery.Invalid {} }
+        }
+        stage = "repairing the normal rates over WebUI"
+        let _ = compat_exchange(api, key, "setPreferences", "json={\"dl_limit\":524288,\"up_limit\":262144}", 200, "app", true)?
+        if artery.download_limit(root)? != 524288 || artery.upload_limit(root)? != 262144 { fail artery.Invalid {} }
+    } else {
+        stage = "repairing the schedule"
+        artery.set_queue_schedule(root, .None)?
+    }
     stage = "checking the repaired download"
     storage_phase(root, download_id, "complete", download_revision)?
     let done = artery.status(root, download_id)?
@@ -122,5 +167,9 @@ priv fn schedule_recovery(bt: str, daemon: str, dir: str) needs { std.sys.Host }
     if artery.uploaded(root, share_id)? != data.len() || artery.uploaded(origin, source_id)? != data.len() {
         fail artery.Invalid {}
     }
-    std.sys.Stdio.write_out("The daemon answered two peer handshakes while the schedule was damaged and charged no payload. A schedule-only repair restored two byte-exact ${data.len()}-byte transfers.\n")?
+    if paired {
+        std.sys.Stdio.write_out("Malformed normal rates blocked grants beyond the peer retry window. Authenticated paired repair restored two byte-exact ${data.len()}-byte transfers at download revision $download_revision.\n")?
+    } else {
+        std.sys.Stdio.write_out("The daemon answered two peer handshakes while the schedule was damaged and charged no payload. A schedule-only repair restored two byte-exact ${data.len()}-byte transfers.\n")?
+    }
 }

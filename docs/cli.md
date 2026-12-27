@@ -28,6 +28,7 @@ bt --queue /home/operator/private/jobs status FULL_JOB_ID --json
 | `config [show]` | Show the selected queue, its saved download and upload limits and its storage policy. |
 | `config limit [BYTES_PER_SECOND]` | Read or set the download limit. Use `0` for unlimited or `32768` through `1099511627776`. The value applies on start or resume. |
 | `config upload-limit [BYTES_PER_SECOND]` | Read or set the [queue upload ceiling](protocol/bandwidth.md). Active peers pick up the change. Use `0` to clear it or `32768` through `1099511627776`. The JSON field is `uploadLimit`. |
+| `config rates DOWN UP` | [Set or repair both limits together](protocol/bandwidth.md#saving-both-normal-rates) in bytes per second. Each accepts `0` or `32768` through `1099511627776`. Use current clients and daemons after this change. |
 | `config speed-mode [normal\|alternate\|toggle]` | Read or change the effective queue speed mode. |
 | `config storage [sparse\|reserve MAX_IMAGE_BYTES]` | Read or set the storage policy. Stop the runner before setting it. A zero image limit uses the metainfo ceiling. See [queue storage](protocol/storage.md) for supported filesystems and reservation requirements. |
 

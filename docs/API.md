@@ -32,7 +32,7 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | --- | --- |
 | GET app/version, app/webapiVersion | Product identifier and protocol family |
 | GET app/preferences | Saved queue limits in `dl_limit` and `up_limit`, in bytes per second |
-| POST app/setPreferences | A single `json` field containing one [saved rate preference](adr/0086-webui-rate-preferences.md). For example, `json=%7B%22dl_limit%22%3A65536%7D` sets the queue download limit to 65,536 bytes per second |
+| POST app/setPreferences | One `json` form field containing `dl_limit`, `up_limit` or both. See [saved bandwidth preferences](#saved-bandwidth-preferences). |
 | GET transfer/downloadLimit, transfer/uploadLimit | No parameters. Returns the saved queue limit as decimal text in bytes per second |
 | GET transfer/speedLimitsMode | [Effective speed mode](protocol/webui-speed-mode.md) at the time of the request. Plain text `1` for alternate limits, `0` for normal limits |
 | POST transfer/setSpeedLimitsMode | `mode=0` selects normal limits. `mode=1` selects the saved alternate limits. Manual selection expires at the next UTC schedule transition |
@@ -103,9 +103,18 @@ The native CLI and desktop share the same validation.
 
 ### Saved bandwidth preferences
 
-With `--compat --control`, send `app/setPreferences` an `application/x-www-form-urlencoded` body. The `json` value must be one object with exactly one key, `dl_limit` or `up_limit`. Use an integer from 32,768 through 1,099,511,627,776 bytes per second, or 0 or −1 to clear that limit. The server returns an empty HTTP 200 after saving. Read `app/preferences` to confirm both values. An upload change applies to live paced transfers. Downloads use the saved value on the next start or resume.
+With `--compat --control`, send `app/setPreferences` an `application/x-www-form-urlencoded` body. The single `json` field holds an object with `dl_limit`, `up_limit` or both, in either order. Use integers from 32,768 through 1,099,511,627,776 bytes per second, or 0 or −1 to clear a limit. For example, this body sets 128 KiB/s down and 64 KiB/s up.
 
-Send separate requests to change both directions. Each saves one atomic file. Extra or repeated keys, quoted numbers, unsupported settings, additional documents and out-of-range rates return HTTP 400 before dispatch. The endpoint uses the same control permission and audit records as `transfer/setDownloadLimit` and `transfer/setUploadLimit`.
+```text
+json=%7B%22dl_limit%22%3A131072%2C%22up_limit%22%3A65536%7D
+```
+
+A one-key request leaves the other direction alone. Both keys together produce one authorized `set_queue_rates` audit entry and one [atomic rate record](protocol/bandwidth.md#saving-both-normal-rates). An empty object, unknown or repeated keys, quoted numbers, additional documents or invalid rates return HTTP 400 before either limit changes. The server returns an empty HTTP 200 on success. Read `app/preferences` to confirm both values. An upload change applies to live paced transfers. Downloads use the saved value on the next start or resume.
+
+A damaged paired record makes `transfer/info` and `sync/maindata` fail
+even during an alternate window. Both directions need a valid pair before
+new grants can resume. With separate legacy records, an unreadable upload
+ceiling still omits just `up_rate_limit`.
 
 ### WebUI sync labels
 

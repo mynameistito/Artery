@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Set both queue limits in one [WebUI request](docs/API.md#saved-bandwidth-preferences) or with `bt config rates DOWN UP`. A paired update or a restore from settings version 5 or 6 [migrates the queue](docs/protocol/settings-backup.md#compatibility-after-updating-rates). Use current clients after migration.
+
 - [Adaptive TCP seeding](docs/protocol/adaptive-choking.md) now admits sixteen candidates across public jobs. It keeps four upload permits and starts each wait when a peer becomes interested or releases its permit.
 
 - Inspect current [TCP and uTP upload activity](docs/protocol/adaptive-diagnostics.md#attached-senders) in the CLI, authenticated API or MCP. The totals include senders waiting for rate credit and their combined payload rate.

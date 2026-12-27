@@ -1,5 +1,49 @@
 namespace artery
 
+priv layer RefuseRestoreJournalRemoval(journal: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path == journal { fail std.sys.io(.WouldBlock, path) }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+test "queue settings restore retries after paired rates were already published" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("restore-pair-replay")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        set_download_limit(root, "65536")?
+        set_upload_limit(root, "131072")?
+        let source = dir.join("settings.json")?
+        backup_queue(root, source)?
+        let saved = std.sys.Fs.read_text(source)?
+        set_download_limit(root, "32768")?
+        set_upload_limit(root, "32768")?
+        let journal = pending_restore(root)
+        provide { RefuseRestoreJournalRemoval(journal.clone()) } {
+            let interrupted = try {
+                restore_queue(root, source)?
+                false
+            } catch { std.sys.IoError { kind: .WouldBlock, path } => path == journal, _ => ? }
+            assert interrupted
+        }
+        assert std.sys.Fs.read_text(journal)? == saved
+        let obstacle = std.path.join(root, "upload-limit")
+        std.sys.Fs.remove(obstacle)?
+        std.sys.Fs.create_dir_mode(obstacle, 448)?
+        let other = dir.join("other.json")?
+        std.sys.write_text(other, saved.replace("\"upload_limit\":131072", "\"upload_limit\":32768"))?
+        let mismatch: Option<()> = try restore_queue(root, other)
+        assert mismatch.is_none() && std.sys.Fs.read_text(journal)? == saved
+        assert download_limit(root)? == 65536 && upload_limit(root)? == 131072
+        restore_queue(root, source)?
+        assert !std.sys.Fs.exists(journal)?
+        assert download_limit(root)? == 65536 && upload_limit(root)? == 131072
+    }
+}
+
 priv fn backup_test_job(root: str, base: str, name: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let image = std.path.join(base, "$name.image")
     let torrent = std.path.join(base, "$name.torrent")
@@ -67,6 +111,10 @@ test "queue settings backup restores saved caps schedule and storage alongside e
         assert labels(root, id)?.category == "Audio" && labels(root, id)?.tags[0] == "live"
         assert priorities(root, id)? == "2" && download_limit(root)? == 65536
         assert upload_limit(root)? == 131072
+        let paired = dir.join("paired.json")?
+        backup_queue(root, paired)?
+        let saved_pair = std.sys.Fs.read_text(paired)?
+        assert saved_pair.contains("\"download_limit\":65536") && saved_pair.contains("\"upload_limit\":131072")
         assert selection(root, id)? == "sequential"
         assert first_last_piece_priority(root, id)? && !first_last_piece_priority(root, other)?
         assert std.json.encode(job_rates(root, id)?) == std.json.encode(rates)
@@ -76,11 +124,24 @@ test "queue settings backup restores saved caps schedule and storage alongside e
             .replace(",\"first_last_piece_priority\":true", "").replace(",\"first_last_piece_priority\":false", "")
         let previous = dir.join("v5.json")?
         std.sys.write_text(previous, v5)?
-        set_upload_limit(root, "32768")?
-        restore_queue(root, previous)?
-        assert upload_limit(root)? == 131072
-        assert first_last_piece_priority(root, id)? && !first_last_piece_priority(root, other)?
         let v4 = v5.replace("\"version\":5", "\"version\":4").replace("\"upload_limit\":131072,", "")
+        let old = dir.join("v4.json")?
+        std.sys.write_text(old, v4)?
+        set_labels(root, id, LabelInput { category: "Before", tags: "" })?
+        set_queue_budget(root, "0")?
+        std.sys.write_text(queue_rates_path(root), "damaged")?
+        let refused = try {
+            restore_queue(root, old)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert refused && !std.sys.Fs.exists(pending_restore(root))?
+        assert labels(root, id)?.category == "Before" && payload_budget(root)? == 0
+        assert std.sys.Fs.read_text(queue_rates_path(root))? == "damaged"
+        restore_queue(root, previous)?
+        assert !std.sys.Fs.exists(pending_restore(root))?
+        assert download_limit(root)? == 65536 && upload_limit(root)? == 131072
+        assert labels(root, id)?.category == "Audio" && payload_budget(root)? == 4294967297
+        assert first_last_piece_priority(root, id)? && !first_last_piece_priority(root, other)?
         // Replay a journal written by the previous version after an interruption.
         set_upload_limit(root, "32768")?
         set_queue_budget(root, "0")?
@@ -256,10 +317,12 @@ test "an interrupted settings restore blocks queue writers until the same backup
         set_storage_policy(root, "reserve", "1000")?
         set_queue_budget(root, "11111")?
         let obstacle = std.path.join(root, "upload-limit")
+        set_download_limit(root, "32768")?
         std.sys.Fs.remove(obstacle)?
         std.sys.Fs.create_dir_mode(obstacle, 448)?
         let interrupted: Option<()> = try restore_queue(root, source)
         assert interrupted.is_none() && std.sys.Fs.read_text(pending_restore(root))? == saved
+        assert download_limit(root)? == 32768 && !std.sys.Fs.exists(queue_rates_path(root))?
         assert labels(root, id)?.category == ""
         assert first_last_piece_priority(root, id)?
         let toggle: Option<()> = try toggle_public_first_last_piece_priority(root, id)
@@ -268,6 +331,8 @@ test "an interrupted settings restore blocks queue writers until the same backup
         assert revise.is_none()
         let change_limit: Option<()> = try set_upload_limit(root, "32768")
         assert change_limit.is_none()
+        let change_pair: Option<()> = try set_queue_rates(root, JobRates {}) {}
+        assert change_pair.is_none()
         let blocked = try {
             let lease = acquire_queue(root)?
             release_queue(move lease)
@@ -287,6 +352,7 @@ test "an interrupted settings restore blocks queue writers until the same backup
         assert !std.sys.Fs.exists(pending_restore(root))?
         assert queue_schedule(root)?.is_none() && download_limit(root)? == 0
         assert upload_limit(root)? == 65536
+        assert std.sys.Fs.exists(queue_rates_path(root))?
         assert first_last_piece_priority(root, id)?
         assert job_rates(root, id)?.download == 0 && job_rates(root, id)?.upload == 0
         assert queue_storage(root)?.allocation == "sparse" && queue_storage(root)?.max_image_bytes == 0

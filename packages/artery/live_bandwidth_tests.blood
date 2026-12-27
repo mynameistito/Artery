@@ -5,6 +5,64 @@ priv fn live_test_rule(rates: JobRates) -> SpeedSchedule needs { std.sys.Clock }
     SpeedSchedule { days: 127, start_minute: (time.minute + 1439) % 1440, end_minute: (time.minute + 1) % 1440, rates }
 }
 
+priv layer RefuseQueuePairOpen(pair: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == pair { fail std.sys.io(.NotFound, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "live bandwidth blocks warm alternate grants when the queue pair cannot be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, OrdinaryUpload } {
+        let root = "/queue"
+        queue_init(root)?
+        set_download_limit(root, "65536")?
+        set_upload_limit(root, "65536")?
+        set_queue_rates(root, JobRates { download: 131072, upload: 262144 }) {}?
+        set_queue_schedule(root, .Some(live_test_rule(JobRates { download: 65536, upload: 32768 })))?
+        let state = Progress { pieces: [], limit: download_limit(root)?, bandwidth: DownloadRate { root: root.clone() } }
+        let policy = SharePolicy { root: root.clone() }
+        let pool = UploadBudget { jobs: [UploadRate {}] }
+        assert active_download_rate(mut state, 0)? == 65536
+        assert queue_upload_rate(mut pool, policy, 0)? == 32768
+        let budget = std.sync.Mutex.new(move pool)
+        defer { let _ = std.sync.Mutex.into_inner(move budget) }
+        let pair = queue_rates_path(root)
+        provide { RefuseQueuePairOpen(pair.clone()) } {
+            assert (std.sys.Fs.lstat(pair)?).kind is .File
+            let (download, upload) = queue_rate_snapshot(root)
+            assert download.is_none() && upload.is_none()
+            assert active_download_rate(mut state, RATE_REFRESH - 1)? == 65536
+            std.sys.Clock.Test.advance(std.time.millis(500))
+            let denied_upload = try {
+                pace_upload(budget, policy, 16384)?
+                false
+            } catch { std.sys.IoError { kind: .NotFound, path } => path == pair, _ => ? }
+            let denied_download = try {
+                let _ = active_download_rate(mut state, RATE_REFRESH)?
+                false
+            } catch { std.sys.IoError { kind: .NotFound, path } => path == pair, _ => ? }
+            assert denied_upload && denied_download
+        }
+        let other = Progress { pieces: [], limit: download_limit(root)?, bandwidth: DownloadRate { root: root.clone() } }
+        std.sys.write_text(pair, "damaged")?
+        let malformed = try {
+            let _ = active_download_rate(mut other, 2 * RATE_REFRESH)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert malformed
+        set_queue_rates(root, JobRates { download: 262144, upload: 262144 }) {}?
+        let denied: Option<u64> = try active_download_rate(mut state, 3 * RATE_REFRESH)
+        assert denied.is_none() && download_policy_blocked(state.bandwidth)
+        set_queue_schedule(root, .None)?
+        let stale: Option<u64> = try active_download_rate(mut other, 4 * RATE_REFRESH)
+        assert stale.is_none() && download_policy_blocked(other.bandwidth)
+        let resumed = Progress { pieces: [], limit: download_limit(root)?, bandwidth: DownloadRate { root: root.clone() } }
+        assert active_download_rate(mut resumed, 4 * RATE_REFRESH)? == 262144
+    }
+}
+
 test "live bandwidth startup blocks grants until the saved policy can be read" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         let root = "/queue"
