@@ -1,0 +1,96 @@
+namespace artery
+
+priv fn peer_edit_refused(root: str, id: str, peers: str) -> bool needs { std.sys.Fs } {
+    let result: Option<()> = try replace_queue_peers(root, id, peers)
+    result.is_none()
+}
+
+priv fn peer_edit_fixture(dir: std.r#test.TempDir) -> (str, str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let root = dir.join("queue")?
+    let source = dir.join("source")?
+    let meta = dir.join("source.torrent")?
+    std.sys.write_text(source, "abc")?
+    create(source, meta)?
+    queue_init(root)?
+    let id = enqueue_with_picker(root, load(meta)?, "51401", QueuePickerOptions { first_last: true }, true)?
+    (root, id)
+}
+
+test "explicit peer edit preserves paused uTP state and publishes one wake hint" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("peer-edit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (root, id) = peer_edit_fixture(dir)?
+        set_queue_transport(root, id, "utp")?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        let metadata = std.path.join(path, "meta.torrent")
+        let snapshot = std.path.join(path, "status.json")
+        let original_metadata = std.sys.Fs.stat(metadata)?
+        let original_status = std.sys.Fs.read_text(snapshot)?
+        std.sys.write_text(payload, "ab")?
+        std.sys.write_text(std.path.join(root, "daemon.lock"), "")?
+        let original = job_at(path)?
+        replace_queue_peers(root, id, "51402,[::1]:51403")?
+        let current = job_at(path)?
+        assert configured_peers(root, id)? == "51402,[::1]:51403"
+        assert current.revision == original.revision + 1
+        assert current.action == "pause" && queue_transport(root, id)? == "utp"
+        assert std.sys.Fs.read_text(payload)? == "ab"
+        assert std.sys.Fs.stat(metadata)? == original_metadata
+        assert std.sys.Fs.read_text(snapshot)? == original_status
+        assert std.sys.Fs.read_text(std.path.join(path, "first-last-piece-priority"))? == "1"
+        assert read_wakes(root)?.jobs == [id.clone()]
+        replace_queue_peers(root, id, "127.0.0.1:51402,[::1]:51403")?
+        assert job_at(path)?.revision == current.revision
+        assert configured_peers(root, id)? == "51402,[::1]:51403"
+        assert read_wakes(root)?.serial == 1
+    }
+}
+
+test "explicit peer edit refuses bad inputs, filtered endpoints and unsupported saved state" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("peer-refuse")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (root, id) = peer_edit_fixture(dir)?
+        let path = folder(root, id)?
+        let job_file = std.path.join(path, "job.json")
+        let snapshot = std.path.join(path, "status.json")
+        let original = std.sys.Fs.read_text(job_file)?
+        for peers in ["", "51402,", "0.0.0.0:51402", "[::]:51402", "239.0.0.1:51402", "[ff02::1]:51402", "peer.example:51402", "80", "51402,127.0.0.1:51402", "51402,51403,51404,51405,51406,51407,51408,51409,51410"] {
+            assert peer_edit_refused(root, id, peers)
+        }
+        assert peer_edit_refused(root, "../", "51402")
+        assert peer_edit_refused(root, "0000000000000000000000000000000000000000", "51402")
+        std.sys.write_text(queue_filter_path(root), "::1/128\n")?
+        assert peer_edit_refused(root, id, "51402,[::1]:51403")
+        let lock = command_lock(root)?
+        let blocked: Option<()> = try replace_queue_peers(root, id, "51402")
+        std.sys.Fs.close(move lock)?
+        assert blocked.is_none()
+        assert std.sys.Fs.read_text(job_file)? == original
+        let job = job_at(path)?
+        for route in ["", "dht=127.0.0.1:51401", "local=127.0.0.1", "pex=51401", "socks5=127.0.0.1:51401;51402"] {
+            job.peers = route.clone()
+            let saved = std.json.encode(job)
+            std.sys.Fs.write_atomic(job_file, saved)?
+            assert peer_edit_refused(root, id, "51402")
+            assert std.sys.Fs.read_text(job_file)? == saved
+        }
+        std.sys.Fs.write_atomic(job_file, original)?
+        let record = snapshot_at(path, id)?
+        std.sys.Fs.write_atomic(snapshot, "{")?
+        assert peer_edit_refused(root, id, "51402")
+        assert std.sys.Fs.read_text(job_file)? == original
+        publish(path, record)?
+        let eight = "51402,51403,51404,51405,51406,51407,51408,51409"
+        replace_queue_peers(root, id, eight)?
+        assert configured_peers(root, id)? == eight && queue_transport(root, id)? == "tcp"
+        record.phase = "complete"
+        publish(path, record)?
+        assert peer_edit_refused(root, id, "51402")
+        control(root, id, "remove")?
+        assert peer_edit_refused(root, id, "51402")
+        assert configured_peers(root, id)? == eight
+    }
+}

@@ -36,14 +36,84 @@ priv fn swarm_partial_daemon(daemon: str, root: str, log: str, t: artery.Torrent
     (move service, move fd, port)
 }
 
-priv fn swarm_utp_trial(bt: str, daemon: str, t: artery.Torrent, root: str, meta: str, source: str, data: [u8], resume: bool)
+priv fn swarm_queue_paused(bt: str, daemon: str, root: str, input: str, peers: str, id: str, magnet: bool)
     needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
-    let mode = if resume { "utp-resume" } else { "utp-get" }
+    if magnet {
+        let reply = storage_command(bt, ["--queue", root.clone(), "add-utp", input.clone(), peers.clone(), "--json"])?
+        if reply.trim() != "{\"id\":\"$id\",\"accepted\":true}" { fail artery.Invalid {} }
+    } else {
+        // The initial endpoint is replaced while paused, before any worker can dial.
+        let reply = storage_command(bt, ["queue", root.clone(), "add-utp", input.clone(), "51378"])?
+        if reply.trim() != id { fail artery.Invalid {} }
+    }
+    let original = if magnet { peers.clone() } else { "51378" }
+    if artery.queue_transport(root, id)? != "utp" || artery.configured_peers(root, id)? != original { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+    let paused = storage_child(daemon, ["queue", root.clone()], std.path.join(root, "before.log"))?
+    defer std.sys.IoChild.abort(move paused)
+    storage_phase(root, id, "paused")?
+    private_stop(mut paused, root)?
+    if !magnet {
+        let reply = storage_command(bt, ["--queue", root.clone(), "replace-peers", id.clone(), peers.clone(), "--json"])?
+        if reply.trim() != "{\"id\":\"$id\",\"accepted\":true}" { fail artery.Invalid {} }
+        if artery.status(root, id)?.phase != "paused" { fail artery.Invalid {} }
+    }
+    if artery.queue_transport(root, id)? != "utp" || artery.configured_peers(root, id)? != peers { fail artery.Invalid {} }
+}
+
+priv fn swarm_queue_resume(bt: str, daemon: str, root: str, id: str) -> str
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
+    let active = storage_child(daemon, ["queue", root.clone()], std.path.join(root, "after.log"))?
+    defer std.sys.IoChild.abort(move active)
+    storage_phase(root, id, "complete")?
+    private_stop(mut active, root)?
+    if artery.queue_transport(root, id)? != "utp" { fail artery.Invalid {} }
+    std.path.join(std.path.join(root, id), "payload")
+}
+
+priv fn swarm_retain_first(daemon: str, root: str, t: artery.Torrent, data: [u8], peers: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let id = artery.enqueue(root, t, peers)?
+    let path = std.path.join(std.path.join(root, id), "payload")
+    let image = Vec.zeroed_u8(t.length)
+    for i in 0..t.piece { image[i] = data[i] }
+    std.sys.Fs.write(path, image)?
+    artery.control(root, id, "remove")?
+    let removing = storage_child(daemon, ["queue", root.clone()], std.path.join(root, "remove.log"))?
+    defer std.sys.IoChild.abort(move removing)
+    storage_phase(root, id, "removed", 2)?
+    private_stop(mut removing, root)?
+}
+
+priv fn swarm_fetch(bt: str, daemon: str, mode: str, root: str, input: str, peers: str, t: artery.Torrent, data: [u8], output: str, queued: bool, magnet: bool) -> str
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if queued {
+        artery.queue_init(root)?
+        if magnet { swarm_retain_first(daemon, root, t, data, "51378")? }
+        let id = artery.identifier(t)
+        swarm_queue_paused(bt, daemon, root, input, peers, id, magnet)?
+        return swarm_queue_resume(bt, daemon, root, id)?
+    }
+    let result = storage_command(bt, [mode.clone(), input.clone(), output.clone(), peers.clone()])?
+    if magnet && mode == "utp-resume" && !result.contains("(1 pieces reused)") { fail artery.Invalid {} }
+    output.clone()
+}
+
+priv fn swarm_metadata_only(mut seed: std.sys.IoChild, log: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let _ = source_ready(log, "Sent 0 payload bytes")?
+}
+
+priv fn swarm_utp_trial(bt: str, daemon: str, t: artery.Torrent, root: str, meta: str, source: str, data: [u8], resume: bool, magnet: bool = false, queued: bool = false)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let mode = if queued { "add-utp" } else if resume { "utp-resume" } else { "utp-get" }
+    let label = if magnet { "$mode-magnet" } else { mode.clone() }
     let stage = "starting the middle-piece peer"
-    errdefer { std.sys.Stdio.eprintln("$mode with complementary peers failed while $stage") }
-    let mid = std.path.join(root, "$mode-mid")
-    let edge = std.path.join(root, "$mode-edge")
-    let output = std.path.join(root, "$mode.bin")
+    errdefer { std.sys.Stdio.eprintln("$label with complementary peers failed while $stage") }
+    let mid = std.path.join(root, "$label-mid")
+    let edge = std.path.join(root, "$label-edge")
+    let output = std.path.join(root, "$label.bin")
     if resume {
         // Keep only the first piece valid. The middle is corrupt and the tail absent.
         let damaged = std.bytes.Bytes.new()
@@ -51,26 +121,79 @@ priv fn swarm_utp_trial(bt: str, daemon: str, t: artery.Torrent, root: str, meta
         damaged.push_bytes(Vec.zeroed_u8(t.piece))
         std.sys.Fs.write(output, std.bytes.Bytes.into_vec(move damaged))?
     }
-    let (a, first, p) = swarm_partial_daemon(daemon, mid, std.path.join(root, "$mode-mid.log"), t, data, true)?
+    let (a, first, p) = swarm_partial_daemon(daemon, mid, std.path.join(root, "$label-mid.log"), t, data, true)?
     defer std.sys.IoChild.abort(move a)
     defer std.sys.Net.close_quiet(move first)
     stage = "starting the edge-piece peer"
-    let (b, second, q) = swarm_partial_daemon(daemon, edge, std.path.join(root, "$mode-edge.log"), t, data, false)?
+    let (b, second, q) = swarm_partial_daemon(daemon, edge, std.path.join(root, "$label-edge.log"), t, data, false)?
     defer std.sys.IoChild.abort(move b)
     defer std.sys.Net.close_quiet(move second)
-    stage = "downloading from both partial seeds"
-    let _ = storage_command(bt, [mode.clone(), meta.clone(), output.clone(), "127.0.0.1:$p,127.0.0.1:$q"])?
+    let peers = "127.0.0.1:$p,127.0.0.1:$q"
+    let receiver = std.path.join(root, "$label-receiver")
+    if magnet {
+        // Partial sharing has no metadata grant. A one-session peer supplies only the info dictionary.
+        let uri = "magnet:?xt=urn:btih:${artery.identifier(t)}"
+        if !resume && !queued {
+            stage = "falling back from an unavailable metadata extension"
+            let resolved = std.path.join(root, "resolved.torrent")
+            let log = std.path.join(root, "resolve.log")
+            let (seed, port) = utp_metadata_seed(bt, meta, source, log)?
+            defer std.sys.IoChild.abort(move seed)
+            let _ = storage_command(bt, ["utp-resolve", uri.clone(), resolved.clone(), "$p,$port"])?
+            swarm_metadata_only(mut seed, log)?
+            if !artery.load(resolved)?.info.view_of().eq(t.info) { fail artery.Invalid {} }
+        }
+        stage = "resolving metadata and downloading both subsets"
+        let log = std.path.join(root, "$label-metadata.log")
+        let (seed, port) = utp_metadata_seed(bt, meta, source, log)?
+        defer std.sys.IoChild.abort(move seed)
+        output = swarm_fetch(bt, daemon, mode, receiver, uri, "$port,$peers", t, data, output, queued, true)?
+        swarm_metadata_only(mut seed, log)?
+    } else {
+        stage = "downloading from both partial seeds"
+        output = swarm_fetch(bt, daemon, mode, receiver, meta, peers, t, data, output, queued, false)?
+    }
     stage = "settling both upload ledgers"
     private_stop(mut a, mid)?
     private_stop(mut b, edge)?
     let id = artery.identifier(t)
     partial_upload_charge(mid, id, t.piece)?
-    let edges = if resume { 1 } else { t.piece + 1 }
+    let edges = if resume || (queued && magnet) { 1 } else { t.piece + 1 }
     partial_upload_charge(edge, id, edges)?
     stage = "checking bytes and piece hashes"
     source_matches(source, output)?
     let _ = storage_command(bt, ["recheck", meta.clone(), move output])?
-    std.sys.Stdio.write_out("$mode matched ${t.length} bytes. The two uTP seeds sent ${t.piece} and $edges bytes.\n")?
+    std.sys.Stdio.write_out("$label matched ${t.length} bytes. The two uTP seeds sent ${t.piece} and $edges bytes.\n")?
+}
+
+priv fn swarm_hybrid_queue(bt: str, daemon: str, root: str, source: str, data: [u8])
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let meta = std.path.join(root, "hybrid.torrent")
+    artery.create_v2(source, meta, true)?
+    let t = artery.load(meta)?
+    let .Some(tree) = t.merkle else { fail artery.Invalid {} }
+    let uri = "magnet:?xt=urn:btmh:1220${tree.digest}"
+    let queue = std.path.join(root, "hybrid-queue")
+    artery.queue_init(queue)?
+    swarm_retain_first(daemon, queue, t, data, "51378")?
+    let id = artery.identifier(t)
+    let metadata_log = std.path.join(root, "hybrid-metadata.log")
+    let (metadata, port) = utp_metadata_seed(bt, meta, source, metadata_log)?
+    defer std.sys.IoChild.abort(move metadata)
+    swarm_queue_paused(bt, daemon, queue, uri, "$port", id, true)?
+    swarm_metadata_only(mut metadata, metadata_log)?
+    // The restarted daemon uses a new source port. Give it a fresh one-shot listener.
+    let log = std.path.join(root, "hybrid-seed.log")
+    let seed = storage_child(bt, ["utp-seed", meta.clone(), source.clone(), "$port"], log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(log, "Listening for uTP")?
+    let output = swarm_queue_resume(bt, daemon, queue, id)?
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let sent = t.length - t.piece
+    let _ = source_ready(log, "Sent $sent payload bytes")?
+    source_matches(source, output)?
+    let _ = storage_command(bt, ["recheck", meta, output])?
+    std.sys.Stdio.write_out("BTMH-only hybrid re-admission retained ${t.piece} bytes across restart and retrieved $sent over uTP.\n")?
 }
 
 priv fn swarm_utp_fixture(bt: str, daemon: str, root: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
@@ -86,4 +209,9 @@ priv fn swarm_utp_fixture(bt: str, daemon: str, root: str) needs { std.sys.Host 
     if t.count != 3 || t.piece != piece || t.length != data.len() { fail artery.Invalid {} }
     swarm_utp_trial(bt, daemon, t, root, meta, source, data, false)?
     swarm_utp_trial(bt, daemon, t, root, meta, source, data, true)?
+    swarm_utp_trial(bt, daemon, t, root, meta, source, data, false, true)?
+    swarm_utp_trial(bt, daemon, t, root, meta, source, data, true, true)?
+    swarm_utp_trial(bt, daemon, t, root, meta, source, data, false, false, true)?
+    swarm_utp_trial(bt, daemon, t, root, meta, source, data, false, true, true)?
+    swarm_hybrid_queue(bt, daemon, root, source, data)?
 }
