@@ -1,0 +1,60 @@
+namespace artery
+
+priv layer DisabledQueueWeb: QueueWebHttp {
+    fn read(_base: str, _addresses: Vec<str>, _url: str, _start: u64, _size: u64, _total: u64) -> Vec<u8> fails { Invalid } {
+        fail Invalid {}
+    }
+}
+
+priv fn web_attempt_allowed(attempt: QueuePeerAttempt, progress: std.sync.Mutex<Progress>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if (progress.with { p => p.stopping }) { return false }
+    let stopped: Option<bool> = try interrupted(attempt.root, attempt.path, attempt.revision)
+    if stopped ?? true { return false }
+    !download_schedule_blocked(attempt.root, progress)
+}
+
+// A single piece can span many URLs. Check authority before every request,
+// including after waiting for the queue's download budget.
+priv layer QueueWebRange(route: SavedWebMirror, attempt: QueuePeerAttempt, progress: std.sync.Mutex<Progress>): WebRange needs { QueueWebHttp, std.sys.Fs, std.sys.Clock } {
+    fn read(url: str, start: u64, size: u64, total: u64) -> Vec<u8> fails { Invalid } {
+        if size == 0 || size > MAX_PACED_BYTES || start >= total || size > total - start { fail Invalid {} }
+        if !web_attempt_allowed(attempt, progress) { fail Invalid {} }
+        pace_download(progress, 0, size) catch { _ => fail Invalid {} }
+        if !web_attempt_allowed(attempt, progress) { fail Invalid {} }
+        QueueWebHttp.read(route.url, route.addresses, url, start, size, total)?
+    }
+}
+
+priv fn queue_web_worker(attempt: QueuePeerAttempt, mirrors: Vec<QueuedWebSeed>, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, received: std.sync.Atomic<u64>) needs { QueueWebHttp, std.sys.Fs, std.sys.Clock } {
+    let web = web_inventory(t.count)
+    progress.with { mut state =>
+        init_rarity(mut state, 1)
+        record_inventory(mut state, 0, web, true)
+    }
+    defer { progress.with { mut state => record_inventory(mut state, 0, web, false) } }
+    let current: u64 = 0
+    while current < mirrors.len() && web_attempt_allowed(attempt, progress) {
+        let piece = progress.with { mut state => claim_rarest(mut state, web, 0) }
+        let .Some(index) = piece else { return }
+        let stored = false
+        defer {
+            if !stored { progress.with { mut state => release_rarest(mut state, index) } }
+        }
+        // Keep the same claim across mirrors. A local storage failure ends the
+        // attempt, even if another mirror could serve the same piece.
+        while current < mirrors.len() {
+            let mirror = mirrors[current]
+            let candidate: Option<std.bytes.Bytes> = provide { QueueWebRange(mirror.route, attempt, progress) } {
+                try bounded_web_piece(mirror.seed, t, index, MAX_PACED_BYTES)
+            }
+            if !web_attempt_allowed(attempt, progress) { return }
+            let .Some(bytes) = candidate else { current += 1; continue }
+            stored = progress.with { mut state =>
+                let committed: Option<()> = try commit_download_piece(mut state, t, file, index, bytes, received)
+                committed.is_some()
+            }
+            if !stored { return }
+            break
+        }
+    }
+}

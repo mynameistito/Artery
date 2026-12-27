@@ -1,0 +1,112 @@
+namespace artery
+
+priv layer QueueTestResolver: QueueWebResolver {
+    fn resolve(base: str) -> Vec<str> fails { Invalid } {
+        if base == "https://absent.test/data" || base == "https://ignored.test/hidden" { fail Invalid {} }
+        if base == "https://second.test/data" { return ["8.8.8.8"] }
+        ["1.1.1.1"]
+    }
+}
+
+priv fn web_admission_refused(root: str, source: str, approvals: Vec<str>) -> bool needs { std.sys.Fs, QueueWebResolver } fails { std.sys.IoError } {
+    let _ = enqueue_web_seeds(root, source, approvals) catch { Invalid {} => return true, _ => ? }
+    false
+}
+
+test "queued web admission persists only approved mirrors in approval order and clears them on direct readmission" {
+    provide { std.sys.Host, QueueTestResolver } {
+        let temp = std.r#test.TempDir.with_prefix("queued-web-order")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("jobs")?
+        queue_init(root)?
+        let source = temp.join("source.torrent")?
+        let a = "https://first.test/data"
+        let b = "https://second.test/data"
+        let unapproved = "https://ignored.test/hidden"
+        let meta = web_seed_meta("l${a.len()}:${a}${unapproved.len()}:${unapproved}${b.len()}:${b}e")
+        std.sys.Fs.write_atomic(source, meta)?
+        let approvals: Vec<str> = [b.clone(), "https://absent.test/data", a.clone()]
+        let id = enqueue_web_seeds(root, source, approvals)?
+        assert id == identifier(parse(meta)?)
+        assert web_admission_refused(root, source, approvals)?
+        let replacement: Option<()> = try replace_queue_trackers(root, id, ["https://tracker.test/announce"])
+        assert replacement.is_none()
+        let transport: Option<()> = try set_queue_transport(root, id, "utp")
+        assert transport.is_none()
+        std.sys.Fs.remove(source)?
+        let path = folder(root, id)?
+        let job = job_at(path)?
+        assert job.peers.is_empty() && job.transport == "tcp"
+        let t = load_queue_torrent(path, job)?
+        let mirrors = queued_web_mirrors(job, t)?
+        assert mirrors.len() == 2 && mirrors[0].route.url == b && mirrors[1].route.url == a
+        assert mirrors[0].route.addresses == ["8.8.8.8"] && mirrors[1].route.addresses == ["1.1.1.1"]
+        assert queue_web_seed_origins(root, id)?.contains("https://first.test")
+        assert !queue_web_seed_origins(root, id)?.contains(a)
+        control(root, id, "remove")?
+        let record = status_at(path, id)?
+        record.phase = "removed"
+        record.revision = job_at(path)?.revision
+        publish(path, record)?
+        assert enqueue(root, t, "51401")? == id
+        let direct = job_at(path)?
+        assert direct.peers == "51401" && queued_web_mirrors(direct, t)?.is_empty()
+    }
+}
+
+test "queued web admission refuses invalid approval lists, private metadata and queue IP filters" {
+    provide { std.sys.Host, QueueTestResolver } {
+        let temp = std.r#test.TempDir.with_prefix("queued-web-refusal")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("jobs")?
+        queue_init(root)?
+        let source = temp.join("source.torrent")?
+        let url = "https://mirror.test/data"
+        let meta = web_seed_meta("${url.len()}:$url")
+        std.sys.Fs.write_atomic(source, meta)?
+        let long = "https://mirror.test/"
+        for _ in 0..WEB_SEED_URL_LIMIT { long.push("x") }
+        let many: Vec<str> = []
+        for i in 0..9u64 { many.push("https://mirror.test/$i") }
+        let invalid: Vec<Vec<str>> = [[], [url.clone(), url.clone()], ["http:///data"], ["http://user@mirror.test/data"], [long], many]
+        for bad in invalid {
+            assert web_admission_refused(root, source, bad)?
+        }
+        std.sys.Fs.write_atomic(queue_filter_path(root), "127.0.0.1/32\n")?
+        assert web_admission_refused(root, source, [url.clone()])?
+        assert !std.sys.Fs.exists(std.path.join(root, identifier(parse(meta)?)))?
+        clear_queue_filter(root)?
+        std.sys.Fs.write_atomic(source, meta.replace("56789e8:url-list", "567897:privatei1ee8:url-list"))?
+        assert web_admission_refused(root, source, [url.clone()])?
+    }
+}
+
+test "queued web admission rejects corrupt durable route combinations" {
+    let bare = r#"{"id":"x","peers":"","action":"resume","revision":1"#
+    let url = r#"[{"url":"https://mirror.test/data","addresses":["1.1.1.1"]}]"#
+    let t = parse(web_seed_meta("0:"))?
+    let legacy = read_job("${bare}}")?
+    assert queued_web_mirrors(legacy, t)?.is_empty()
+    let duplicate = r#","web_approvals":null,"web_approvals":null}"#
+    let duplicate_job: Option<Job> = try read_job("${bare}${duplicate}")
+    assert duplicate_job.is_none()
+    let route = ",\"web_approvals\":${url}"
+    let utp = r#","transport":"utp"}"#
+    let tracker = r#","tracker_approvals":{"tiers":[]}}"#
+    let private_route = r#","private_tracker":"http://tracker.test/announce"}"#
+    let peers = r#","peers":"51401"}"#
+    for suffix in [
+        r#","web_approvals":[]}"#,
+        r#","web_approvals":[{"url":"https://mirror.test/data","addresses":["1.1.1.1"]},{"url":"https://mirror.test/data","addresses":["8.8.8.8"]}]}"#,
+        r#","web_approvals":[{"url":"http:///data","addresses":["1.1.1.1"]}]}"#,
+        r#","web_approvals":[{"url":"https://mirror.test/data","addresses":[]}]}"#,
+        "${route}${utp}",
+        "${route}${tracker}",
+        "${route}${private_route}",
+    ] {
+        let job = read_job("${bare}${suffix}")?
+        assert (try queued_web_mirrors(job, t)).is_err()
+    }
+    let with_peers = bare.replace(r#""peers":"","#, "")
+    assert (try queued_web_mirrors(read_job("${with_peers}${route}${peers}")?, t)).is_err()
+}

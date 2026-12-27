@@ -99,7 +99,7 @@ priv fn verify_relocated_job(root: str, path: str, job: Job, t: Torrent, moved: 
     record.phase = "complete"
 }
 
-priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, received: std.sync.Atomic<u64>) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, CompletionPlatform } fails { ScheduleBlocked, Invalid, std.sys.IoError } {
+priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, received: std.sync.Atomic<u64>) needs { TrackerHttp, QueueWebHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, CompletionPlatform } fails { ScheduleBlocked, Invalid, std.sys.IoError } {
     if job.id != record.id { fail Invalid {} }
     record.revision = job.revision
     if job.action == "pause" || job.action == "remove" {
@@ -112,6 +112,7 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
         return verify_relocated_job(root, path, job, t, moved, mut record, schedule)?
     }
     let tracked = queue_tracker_policy(job, t)?
+    let mirrors = queued_web_mirrors(job, t)?
     let route = queued_proxy(job.peers)?
     let discovery = queued_dht(job.peers)?
     let exchange = queued_pex(job.peers)?
@@ -120,10 +121,10 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
         (allowed_proxy_peers(proxied, filter), .Some(proxied.listener))
     } else if exchange is .Some(bootstrap) {
         (allowed_peers(filter, bootstrap), .None)
-    } else if tracked.is_some() || discovery.is_some() || local.is_some() {
+    } else if !mirrors.is_empty() || tracked.is_some() || discovery.is_some() || local.is_some() {
         ([], .None)
     } else { (allowed_peers(filter, endpoints(job.peers)?), .None) }
-    let routed = tracked.is_some() || route.is_some() || discovery.is_some() || exchange.is_some() || local.is_some()
+    let routed = !mirrors.is_empty() || tracked.is_some() || route.is_some() || discovery.is_some() || exchange.is_some() || local.is_some()
     let candidate = !peers.is_empty() && schedule.with { s =>
         partial_active(s, record.id) && partial_worker(job, t, routed, !s.adaptive_sharing)
     }
@@ -202,7 +203,10 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
     }
     if tracked is .Some(approvals) {
         if approvals.tiers.is_empty() { record.phase = "tracker-cleared"; return }
-    } else if peers.is_empty() { record.phase = "unavailable"; return }
+    } else if peers.is_empty() && (mirrors.is_empty() || !filter.ranges.is_empty()) {
+        record.phase = "unavailable"
+        return
+    }
     let policy = queue_storage(root)?
     if !storage_allowed(policy, t.length) { record.phase = "storage-limit"; return }
     defer { schedule.with { mut s => let _ = s.payload_promises.remove(job.id) } }
@@ -240,7 +244,7 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
         else { record.phase = "error" }
     } else {
         // A worker may verify the first piece before the monitor gets a turn.
-        let cursor: Option<SampleCursor> = try sample_cursor(root, peers, progress)
+        let cursor: Option<SampleCursor> = if mirrors.is_empty() { try sample_cursor(root, peers, progress) } else { .None }
         let advertised: Option<u64> = if partial { .Some(publish_partial(schedule, record, progress, done)) } else { .None }
         scope {
             let task = fork {
@@ -248,10 +252,12 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
                     if partial { finish_partial(schedule, job.id, job.revision, attempt_id, done) }
                     else { done.store(true, .Release) }
                 }
-                if job.transport == "utp" {
+                let attempt = QueuePeerAttempt { root: root.clone(), path: path.clone(), revision: job.revision }
+                if !mirrors.is_empty() {
+                    queue_web_worker(attempt, mirrors, t, file, progress, received)
+                } else if job.transport == "utp" {
                     utp_workers(peers, 0, t, file, progress, received)
                 } else {
-                    let attempt = QueuePeerAttempt { root: root.clone(), path: path.clone(), revision: job.revision }
                     provide { QueuePeerPoll(attempt, !identity.is_empty()), QueuePeerDial(attempt) } {
                         if identity.is_empty() { let _ = workers(peers, 0, t, file, progress, proxy, received) }
                         else { queue_pex_workers(peers, t, file, progress, filter, identity, received) }
@@ -261,6 +267,8 @@ priv fn run_job(root: str, path: str, job: Job, mut record: Status, slots: u64, 
             let outcome: Option<()> = try monitor(root, path, mut record, progress, done, move cursor, schedule, advertised)
             if partial { finish_partial(schedule, job.id, job.revision, attempt_id, done) }
             progress.with { mut p => p.stopping = true }
+            // A paused range may still be waiting for the first byte.
+            if !mirrors.is_empty() && !done.load(.Acquire) { std.tasks.scope_token().cancel() }
             let _ = std.tasks.Task.join_ok(move task)
             if outcome.is_none() { record.phase = "error" }
         }
@@ -322,7 +330,7 @@ priv fn tick_with_completion(root: str) needs { std.sys.Clock, std.tasks.Tasks, 
     let filter = queue_filter(root)?
     let schedule = std.sync.Mutex.new(queue_scheduler(root, 1))
     defer { let _ = std.sync.Mutex.into_inner(move schedule) }
-    provide { DisabledQueueTracker } { scan_jobs(root, schedule, filter)? }
+    provide { DisabledQueueTracker, DisabledQueueWeb } { scan_jobs(root, schedule, filter)? }
 }
 
 pub fn run_queue(root: str) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Invalid, std.sys.IoError } {
@@ -382,6 +390,10 @@ pub layer InterfaceAddresses.Unavailable: InterfaceAddresses {
 }
 
 pub fn run_locked_with_local(lease: QueueLease, slots: u64, sharing: Sharing) needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress, CompletionPlatform, LocalMembership, InterfaceAddresses } fails { Invalid, std.sys.IoError } {
+    provide { DisabledQueueWeb } { run_locked_with_web(lease, slots, sharing)? }
+}
+
+pub fn run_locked_with_web(lease: QueueLease, slots: u64, sharing: Sharing) needs { TrackerHttp, QueueWebHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress, CompletionPlatform, LocalMembership, InterfaceAddresses } fails { Invalid, std.sys.IoError } {
     let root = lease.root
     if sharing.adaptive && (sharing.port == 0 || sharing.utp || sharing.private_seed.is_some()) { fail Invalid {} }
     if sharing.share_verified && ((!sharing.adaptive && !sharing.utp) || sharing.private_seed.is_some()) { fail Invalid {} }
@@ -442,7 +454,7 @@ pub fn run_locked_with_local(lease: QueueLease, slots: u64, sharing: Sharing) ne
     note_event(root, schedule, QueueEvent { phase: "stopped" })
 }
 
-priv fn run_sharing(root: str, schedule: std.sync.Mutex<Scheduler>, slots: u64, filter: IpFilter, sharing: Sharing, listener: std.os.Fd, pending: std.sync.Mutex<Option<std.os.Fd>>, received: std.sync.Atomic<u64>) -> bool needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress, CompletionPlatform, InterfaceAddresses } {
+priv fn run_sharing(root: str, schedule: std.sync.Mutex<Scheduler>, slots: u64, filter: IpFilter, sharing: Sharing, listener: std.os.Fd, pending: std.sync.Mutex<Option<std.os.Fd>>, received: std.sync.Atomic<u64>) -> bool needs { TrackerHttp, QueueWebHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress, CompletionPlatform, InterfaceAddresses } {
     note_event(root, schedule, QueueEvent { phase: "started" })
     let ceiling: Option<u64> = try upload_limit(root)
     let .Some(initial_limit) = ceiling else { return false }

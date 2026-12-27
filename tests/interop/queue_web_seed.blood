@@ -1,0 +1,82 @@
+namespace interop
+
+priv fn pause_queue_web_seed(bt: str, root: str, id: str, healthy: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(healthy)?
+    let fd = std.sys.Net.accept(healthy)?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = std.text.ascii_lower_str(read_request(fd)?)
+    let last = 2 * AUTO_WEB_PIECE - 1
+    if !request.starts_with("get /data http/1.1\r\n") ||
+        !request.contains("\r\nrange: bytes=${AUTO_WEB_PIECE}-$last\r\n") { fail artery.Invalid {} }
+    // Hold the range open until the queue has acknowledged the pause.
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+    storage_phase(root, id, "paused")?
+}
+
+priv fn queue_web_seed(bt: str, daemon: str, root: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    let queue = std.path.join(root, "queue")
+    let torrent = std.path.join(root, "source.torrent")
+    let approval = std.path.join(root, "mirrors.txt")
+    let addr = std.sys.SocketAddr.localhost(0)
+    let options = std.sys.ListenOptions { backlog: 4 }
+    let ignored = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move ignored)
+    let healthy = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move healthy)
+    let corrupt = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move corrupt)
+    let ignored_url = auto_web_url(ignored)?
+    let healthy_url = auto_web_url(healthy)?
+    let corrupt_url = auto_web_url(corrupt)?
+    let payload = std.bytes.Bytes.with_capacity(AUTO_WEB_LENGTH)
+    for i in 0..AUTO_WEB_LENGTH { payload.push_byte((1 + i % 251).to_u8()) }
+    std.sys.Fs.write_atomic(torrent, auto_web_metainfo(payload, [ignored_url.clone(), healthy_url.clone(), corrupt_url.clone()]))?
+    std.sys.Fs.write_atomic(approval, "$corrupt_url\n$healthy_url\n")?
+    let meta = artery.load(torrent)?
+    let id = artery.identifier(meta)
+    let _ = storage_command(bt, ["queue", queue.clone(), "init"])?
+    let added = storage_command(bt, ["queue", queue.clone(), "add-webseed", torrent.clone(), approval.clone()])?
+    if added.trim() != id { fail artery.Invalid {} }
+    std.sys.Fs.write_atomic(approval, "$ignored_url\n")?
+    std.sys.Fs.remove(torrent)?
+
+    {
+        let runner = storage_child(daemon, ["queue", queue.clone(), "1"], std.path.join(root, "first.log"))?
+        defer std.sys.IoChild.abort(move runner)
+        auto_web_reply(corrupt, payload, 0, .WrongHash)?
+        auto_web_reply(healthy, payload, 0, .Good)?
+        pause_queue_web_seed(bt, queue, id, healthy)?
+        private_stop(mut runner, queue)?
+    }
+    require_quiet(ignored)?
+    require_quiet(corrupt)?
+    require_quiet(healthy)?
+
+    let revision = artery.status(queue, id)?.revision
+    let _ = storage_command(bt, ["queue", queue.clone(), "recheck", id.clone()])?
+    let runner = storage_child(daemon, ["queue", queue.clone(), "1"], std.path.join(root, "restart.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    storage_phase(queue, id, "incomplete", revision + 1)?
+    let partial = artery.status(queue, id)?
+    if partial.verified != 1 || partial.bytes != AUTO_WEB_PIECE { fail artery.Invalid {} }
+    require_quiet(ignored)?
+    require_quiet(corrupt)?
+    require_quiet(healthy)?
+
+    let _ = storage_command(bt, ["queue", queue.clone(), "resume", id.clone()])?
+    auto_web_reply(corrupt, payload, 1, .WrongHash)?
+    auto_web_reply(healthy, payload, 1, .Good)?
+    auto_web_reply(healthy, payload, 2, .Good)?
+    storage_phase(queue, id, "complete", partial.revision + 1)?
+    let complete = artery.status(queue, id)?
+    let _ = storage_command(bt, ["queue", queue.clone(), "recheck", id.clone()])?
+    storage_phase(queue, id, "complete", complete.revision + 1)?
+    private_stop(mut runner, queue)?
+    require_quiet(ignored)?
+    require_quiet(corrupt)?
+    require_quiet(healthy)?
+    let image = std.path.join(std.path.join(queue, id), "payload")
+    if !payload.view_of().eq(std.sys.Fs.read(image)?) { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("Queued web seeds recovered one verified piece after restart and finished ${AUTO_WEB_LENGTH} byte-identical bytes using only approved mirrors.\n")?
+}
