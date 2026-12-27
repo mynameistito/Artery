@@ -259,10 +259,20 @@ priv fn utp_write_block(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.s
     ticket.sent = ticket.attempted
 }
 
-priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, negotiated: Negotiated, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, mut ticket: UploadTicket, accepted: view std.sync.Atomic<bool>) -> (u64, bool) needs { std.sys.Clock, std.sys.Fs, UtpWait } fails { Invalid, std.sys.IoError } {
-    let bitmap = packet(5, 1 + (t.count + 7) / 8)
-    for _ in 0..(t.count / 8) { bitmap.push_byte(255) }
-    if t.count % 8 != 0 { bitmap.push_byte(255u8 << (8 - t.count % 8).to_u8()) }
+priv fn utp_share_bitfield(count: u64, partial: Option<PartialShare>) -> std.bytes.Bytes fails { Invalid } {
+    let bitmap = choke_availability(count, false, partial)?
+    if partial is .Some(snapshot) {
+        let verified: u64 = 0
+        for byte in snapshot.bits { verified += byte.popcount().to_u64() }
+        if verified == count { fail Invalid {} }
+    }
+    move bitmap
+}
+
+priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, hello: [u8], negotiated: Negotiated, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, mut ticket: UploadTicket, accepted: view std.sync.Atomic<bool>, partial: Option<PartialShare> = .None) -> (u64, bool) needs { std.sys.Clock, std.sys.Fs, UtpWait } fails { Invalid, std.sys.IoError } {
+    // Refuse an empty or complete partial snapshot before identifying the torrent.
+    let bitmap = utp_share_bitfield(t.count, partial)?
+    utp_write(fd, peer, mut poll, mut s, hello, false)?
     utp_write(fd, peer, mut poll, mut s, bitmap, false)?
     let remote: u8 = 0
     let sent_metadata = false
@@ -313,10 +323,15 @@ priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Po
             if size == 0 || size > 16384 || start >= actual || start + size > end { fail Invalid {} }
             if m[0] == 8 { continue }
             if !interested || ticket.sent + size > upload_cap { fail Invalid {} }
-            upload_piece(mut cache, file, t, index)?
             let reply = packet(7, 9 + size)
             reply.push_bytes(m[1..9])
-            reply.push_bytes(cache.current.bytes.view_range(start, std.num.min(actual, start + size)))
+            if partial is .Some(snapshot) {
+                let bytes = read_partial_piece(snapshot, t, file, index)?
+                reply.push_bytes(bytes.view_range(start, start + size))
+            } else {
+                upload_piece(mut cache, file, t, index)?
+                reply.push_bytes(cache.current.bytes.view_range(start, std.num.min(actual, start + size)))
+            }
             reply.resize(13 + size, 0)
             if !reserve_upload(budget, policy, mut ticket, size)? { fail Invalid {} }
             provide { UtpUploadPacing } { pace_upload(budget, policy, size)? }
@@ -371,12 +386,11 @@ priv fn utp_serve_session(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std
         provide { NativeUtpWait } {
             let other = utp_read_hello(fd, peer, mut poll, mut s)?
             let (hello, negotiated) = seed_response(t, other, peer_id()?, false)?
-            utp_write(fd, peer, mut poll, mut s, hello, false)?
             let budget = std.sync.Mutex.new(UploadBudget {})
             defer { let _ = std.sync.Mutex.into_inner(move budget) }
             let ticket = UploadTicket {}
             let accepted = std.sync.Atomic.new(false)
-            utp_upload(fd, peer, mut poll, mut s, t, file, negotiated, SharePolicy {}, budget, mut ticket, accepted)?
+            utp_upload(fd, peer, mut poll, mut s, t, file, hello, negotiated, SharePolicy {}, budget, mut ticket, accepted)?
         }
     } catch {
         std.sys.IoError { kind, path } => fail utp_abort_io(fd, peer, s, std.sys.IoError { kind, path })
