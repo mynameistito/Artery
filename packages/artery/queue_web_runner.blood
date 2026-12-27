@@ -15,27 +15,49 @@ priv fn web_attempt_allowed(attempt: QueuePeerAttempt, progress: std.sync.Mutex<
 
 // A single piece can span many URLs. Check authority before every request,
 // including after waiting for the queue's download budget.
-priv layer QueueWebRange(route: SavedWebMirror, attempt: QueuePeerAttempt, progress: std.sync.Mutex<Progress>): WebRange needs { QueueWebHttp, std.sys.Fs, std.sys.Clock } {
+priv layer QueueWebRange(route: SavedWebMirror, attempt: QueuePeerAttempt, progress: std.sync.Mutex<Progress>, lane: u64): WebRange needs { QueueWebHttp, std.sys.Fs, std.sys.Clock } {
     fn read(url: str, start: u64, size: u64, total: u64) -> Vec<u8> fails { Invalid } {
         if size == 0 || size > MAX_PACED_BYTES || start >= total || size > total - start { fail Invalid {} }
         if !web_attempt_allowed(attempt, progress) { fail Invalid {} }
-        pace_download(progress, 0, size) catch { _ => fail Invalid {} }
+        pace_download(progress, lane, size) catch { _ => fail Invalid {} }
         if !web_attempt_allowed(attempt, progress) { fail Invalid {} }
         QueueWebHttp.read(route.url, route.addresses, url, start, size, total)?
     }
 }
 
-priv fn queue_web_worker(attempt: QueuePeerAttempt, mirrors: Vec<QueuedWebSeed>, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, received: std.sync.Atomic<u64>) needs { QueueWebHttp, std.sys.Fs, std.sys.Clock } {
+priv fn queue_mixed_workers(attempt: QueuePeerAttempt, peers: Vec<std.sys.SocketAddr>, mirrors: Vec<QueuedWebSeed>, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, received: std.sync.Atomic<u64>) needs { QueueWebHttp, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    let lane = peers.len()
+    progress.with { mut state => init_rarity(mut state, lane + 1) }
+    scope {
+        let tcp = fork {
+            provide { QueuePeerPoll(attempt, false), QueuePeerDial(attempt) } {
+                let _ = workers(peers, 0, t, file, progress, .None, received)
+            }
+        }
+        queue_web_worker(attempt, mirrors, t, file, progress, received, lane)
+        let _ = std.tasks.Task.join_ok(move tcp)
+    }
+}
+
+priv fn queue_web_worker(attempt: QueuePeerAttempt, mirrors: Vec<QueuedWebSeed>, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, received: std.sync.Atomic<u64>, lane: u64 = 0) needs { QueueWebHttp, std.sys.Fs, std.sys.Clock } {
     let web = web_inventory(t.count)
     progress.with { mut state =>
-        init_rarity(mut state, 1)
-        record_inventory(mut state, 0, web, true)
+        init_rarity(mut state, lane + 1)
+        record_inventory(mut state, lane, web, true)
     }
-    defer { progress.with { mut state => record_inventory(mut state, 0, web, false) } }
+    defer { progress.with { mut state => record_inventory(mut state, lane, web, false) } }
     let current: u64 = 0
     while current < mirrors.len() && web_attempt_allowed(attempt, progress) {
-        let piece = progress.with { mut state => claim_rarest(mut state, web, 0) }
-        let .Some(index) = piece else { return }
+        let (piece, waiting) = progress.with { mut state =>
+            let piece = claim_rarest(mut state, web, lane)
+            (piece, !state.stopping && state.rarity.in_flight != 0)
+        }
+        let .Some(index) = piece else {
+            // A TCP failure can return the last outstanding piece to the picker.
+            if !waiting { return }
+            std.sys.Clock.sleep(std.time.millis(25))
+            continue
+        }
         let stored = false
         defer {
             if !stored { progress.with { mut state => release_rarest(mut state, index) } }
@@ -44,7 +66,7 @@ priv fn queue_web_worker(attempt: QueuePeerAttempt, mirrors: Vec<QueuedWebSeed>,
         // attempt, even if another mirror could serve the same piece.
         while current < mirrors.len() {
             let mirror = mirrors[current]
-            let candidate: Option<std.bytes.Bytes> = provide { QueueWebRange(mirror.route, attempt, progress) } {
+            let candidate: Option<std.bytes.Bytes> = provide { QueueWebRange(mirror.route, attempt, progress, lane) } {
                 try bounded_web_piece(mirror.seed, t, index, MAX_PACED_BYTES)
             }
             if !web_attempt_allowed(attempt, progress) { return }

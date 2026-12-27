@@ -1,0 +1,82 @@
+namespace interop
+
+priv fn queue_mixed_case(bt: str, daemon: str, interop: str, root: str, mode: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    make_mixed_fixture(root)?
+    let web_log = std.path.join(root, "web.log")
+    let tcp_log = std.path.join(root, "tcp.log")
+    let web = storage_child(interop, ["mixed-web", "web", mode.clone(), root.clone()], web_log)?
+    defer std.sys.IoChild.abort(move web)
+    let tcp = storage_child(interop, ["mixed-web", "tcp", mode.clone(), root.clone()], tcp_log)?
+    defer std.sys.IoChild.abort(move tcp)
+    let web_port = source_ready(std.path.join(root, "web.port"), "")?
+    let tcp_port = source_ready(std.path.join(root, "tcp.port"), "")?
+    let mirror = "http://127.0.0.1:$web_port/data"
+    let peer = "127.0.0.1:$tcp_port"
+
+    let ignored = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move ignored)
+    let ignored_url = auto_web_url(ignored)?
+    let meta = std.sys.Fs.read(std.path.join(root, "sample.torrent"))?
+    let enriched = std.bytes.Bytes.new()
+    enriched.push_bytes(meta.view_range(0, meta.len() - 1))
+    enriched.push_str("8:url-listl${ignored_url.len()}:${ignored_url}${mirror.len()}:$mirror")
+    enriched.push_str("ee")
+    let torrent = std.path.join(root, "source.torrent")
+    let approval = std.path.join(root, "mirrors.txt")
+    std.sys.Fs.write_atomic(torrent, enriched)?
+    std.sys.Fs.write_atomic(approval, "$mirror\n")?
+    let queue = std.path.join(root, "queue")
+    let id = artery.identifier(artery.load(torrent)?)
+    let _ = storage_command(bt, ["queue", queue.clone(), "init"])?
+    let filter = std.path.join(root, "filter.cidr")
+    std.sys.Fs.write_atomic(filter, "2001:db8::/32\n")?
+    let _ = storage_command(bt, ["queue", queue.clone(), "filter-import", filter.clone()])?
+    if mode == "mixed" {
+        let result = storage_command(bt, ["--queue", queue.clone(), "add-mixed", torrent.clone(), peer.clone(), approval.clone(), "--json"])?
+        if result.trim() != "{\"id\":\"$id\",\"accepted\":true}" { fail artery.Invalid {} }
+    } else {
+        let added = storage_command(bt, ["queue", queue.clone(), "add-mixed", torrent.clone(), peer.clone(), approval.clone()])?
+        if added.trim() != id { fail artery.Invalid {} }
+    }
+    // The daemon must use the saved approval, even if the original file changes.
+    std.sys.Fs.write_atomic(approval, "$ignored_url\n")?
+    std.sys.Fs.remove(torrent)?
+
+    let runner = storage_child(daemon, ["queue", queue.clone()], std.path.join(root, "daemon.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    storage_phase(queue, id, "complete")?
+    if !(web.wait_within(5000000000)? is .Some(.Code { code: 0 })) ||
+        !(tcp.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    private_stop(mut runner, queue)?
+    require_quiet(ignored)?
+
+    let web_report = std.sys.Fs.read_text(web_log) catch { std.Malformed { .. } => fail artery.Invalid {}, _ => ? }
+    let tcp_report = std.sys.Fs.read_text(tcp_log) catch { std.Malformed { .. } => fail artery.Invalid {}, _ => ? }
+    if mode == "bad-web" {
+        if !web_report.contains("for piece 0 ($mode)") { fail artery.Invalid {} }
+        for index in 0..4u64 {
+            if !tcp_report.contains("for piece $index ($mode)") { fail artery.Invalid {} }
+        }
+    } else {
+        for index in [0u64, 2, 3] {
+            if !web_report.contains("for piece $index ($mode)") { fail artery.Invalid {} }
+        }
+        let web_recovered = web_report.contains("for piece 1 ($mode)")
+        if web_recovered != (mode == "bad-tcp") { fail artery.Invalid {} }
+    }
+    if !tcp_report.contains("TCP served block 0 with 16384 bytes for piece 1 ($mode)") ||
+        !tcp_report.contains("TCP served block 16384 with 16384 bytes for piece 1 ($mode)") { fail artery.Invalid {} }
+    source_matches(std.path.join(std.path.join(queue, id), "payload"), std.path.join(root, "payload"))?
+    std.sys.Stdio.write_out("Queued mixed transfer ($mode) completed with exact payload bytes.\n")?
+}
+
+priv fn queue_mixed_fixture(bt: str, daemon: str, root: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let interop = std.sys.Process.self_path()?
+    std.sys.Fs.create_dir_mode(root, 448)?
+    for mode in ["mixed", "bad-tcp", "bad-web"] {
+        queue_mixed_case(bt, daemon, interop, std.path.join(root, mode), mode)?
+    }
+    queue_mixed_restart(bt, daemon, std.path.join(root, "mixed-restart"))?
+}

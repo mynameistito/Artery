@@ -20,7 +20,29 @@ bt --ip-filter peers.filter webseed sample.torrent copy.bin http://127.0.0.1:513
 bt --ip-filter peers.filter webseed-auto sample.torrent copy.bin approved.txt
 ```
 
-With a [filter](filtering.md), Artery validates each mirror’s full DNS answer before dropping blocked addresses. It reuses the remaining numeric addresses for all ranges from that mirror, keeping the original hostname for HTTP and TLS. DNS lookup itself is outside the filter. If no address remains, `webseed` refuses before creating the file, `webseed-auto` tries the next approved mirror and `mixed-get` continues with the allowed TCP peers. [Queued web seeds](../adr/0202-queued-web-seeds.md) still require a queue without an IP filter.
+With a [filter](filtering.md), Artery validates each mirror’s full DNS answer before dropping blocked addresses. It reuses the remaining numeric addresses for all ranges from that mirror, keeping the original hostname for HTTP and TLS. DNS lookup itself is outside the filter. If no address remains, `webseed` refuses before creating the file, `webseed-auto` tries the next approved mirror and `mixed-get` continues with the allowed TCP peers. The queue checks each mirror as a unit.
+
+## Queued transfers
+
+```powershell
+bt queue jobs add-mixed sample.torrent 51378,51379 approved.txt
+```
+
+Use a new public torrent and one to seven TCP peers. List up to eight
+exact embedded mirror URLs in the approval file, one per line. Use
+`add-webseed` without a peer list for a web-only job. Both commands
+support `--queue ROOT` and `--json` in the operator CLI.
+
+[Mixed jobs](../adr/0231-queued-web-and-tcp.md) share one picker and one
+rate budget. A failed range or piece hash lets the next approved mirror
+try that piece. TCP can recover it when the mirrors run out. The web
+worker can also take over a piece that a TCP peer failed to deliver.
+
+Admission checks every peer and every resolved mirror address against
+the queue filter. After a filter change, Artery skips blocked peers
+and any mirror with a blocked address. It can finish with either
+source alone. [Refresh the saved mirror addresses](../adr/0223-renew-web-seed-approvals.md)
+while paused. Restarting preserves both the pins and the TCP list.
 
 ## Loopback fixture
 

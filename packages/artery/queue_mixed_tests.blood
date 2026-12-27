@@ -1,0 +1,57 @@
+namespace artery
+
+test "queued mixed admission saves only approved TCP peers and intact mirror pins" {
+    provide { std.sys.Host, QueueTestResolver } {
+        let temp = std.r#test.TempDir.with_prefix("queued-mixed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("jobs")?
+        queue_init(root)?
+        let source = temp.join("source.torrent")?
+        let url = "https://first.test/data"
+        let meta = web_seed_meta("${url.len()}:$url")
+        std.sys.Fs.write_atomic(source, meta)?
+        let peers = "127.0.0.1:51401,[::1]:51402"
+        std.sys.Fs.write_atomic(queue_filter_path(root), "::1/128\n")?
+        let blocked_peer: Option<str> = try enqueue_mixed(root, source, peers, [url.clone()])
+        assert blocked_peer.is_none()
+        std.sys.Fs.write_atomic(queue_filter_path(root), "1.1.1.1/32\n")?
+        let blocked_pin: Option<str> = try enqueue_mixed(root, source, peers, [url.clone()])
+        assert blocked_pin.is_none()
+        std.sys.Fs.write_atomic(queue_filter_path(root), "8.8.8.8/32\n")?
+        let id = enqueue_mixed(root, source, peers, [url.clone()])?
+        let path = folder(root, id)?
+        let job = job_at(path)?
+        assert job.peers == "mixed=$peers" && job.transport == "tcp"
+        let duplicate: Option<str> = try enqueue_mixed(root, source, peers, [url.clone()])
+        assert duplicate.is_none()
+        let peer_edit: Option<()> = try replace_queue_peers(root, id, "51403")
+        let transport_edit: Option<()> = try set_queue_transport(root, id, "utp")
+        assert peer_edit.is_none() && transport_edit.is_none()
+        settle_web_pause(root, id)?
+        provide { RefreshedQueueWebDns } {
+            replace_queue_web_seeds(root, id, source, [url.clone()])?
+        }
+        let renewed = job_at(path)?
+        assert renewed.peers == job.peers && renewed.action == "pause"
+        let mirrors = queued_web_mirrors(renewed, load_queue_torrent(path, renewed)?)?
+        assert mirrors[0].route.addresses == ["8.8.4.4"]
+        mirrors[0].route.addresses.push("1.1.1.1")
+        let allowed = allowed_web_mirrors(queue_filter(root)?, mirrors)?
+        assert allowed.len() == 1 && allowed[0].route.addresses == ["8.8.4.4", "1.1.1.1"]
+        assert allowed_web_mirrors(parse_filter("1.1.1.1/32")?, mirrors)?.is_empty()
+    }
+}
+
+test "queued mixed route rejects malformed endpoints and missing approvals" {
+    assert queued_mixed("51401")?.is_none()
+    let .Some(peers) = queued_mixed("mixed=51401,[::1]:51402")? else { assert false; return }
+    assert peers.len() == 2
+    for route in ["mixed=", "mixed=51401,", "mixed=51401,127.0.0.1:51401",
+        "mixed=tracker.test:51401", "mixed=0.0.0.0:51401", "mixed=dht=51401",
+        "mixed=51401,51402,51403,51404,51405,51406,51407,51408"] {
+        let rejected: Option<Option<Vec<std.sys.SocketAddr>>> = try queued_mixed(route)
+        assert rejected.is_none()
+    }
+    let job = Job { id: "x", peers: "mixed=51401", action: "resume", revision: 1 }
+    assert (try check_job_transport(job, "tcp")).is_err()
+}

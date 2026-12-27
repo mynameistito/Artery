@@ -59,7 +59,7 @@ Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a di
 
 For [mirror failover](docs/adr/0188-approved-web-seed-failover.md), run `bt webseed-auto TORRENT NEW_IMAGE APPROVAL_FILE`. List up to eight exact URLs, one per line. Artery uses only matching embedded URLs in approval order and retries a failed piece on the next mirror.
 
-For a resumable [web seed job](docs/adr/0202-queued-web-seeds.md), use `bt queue ROOT add-webseed TORRENT APPROVAL_FILE`. The queue saves the approved mirrors and their resolved addresses when you add the torrent. It can restart without either input file. To [change mirrors or refresh pinned addresses](docs/adr/0223-renew-web-seed-approvals.md), pause the job, wait for `paused`, then run `bt queue ROOT webseeds-replace ID TORRENT APPROVAL_FILE` and resume separately. Use the same torrent identity and a fresh list of exact approved URLs. A queue IP filter blocks web seed transfers.
+For a resumable [web seed job](docs/adr/0202-queued-web-seeds.md), use `bt queue ROOT add-webseed TORRENT APPROVAL_FILE`. The queue saves the approved mirrors and their resolved addresses when you add the torrent. It can restart without either input file. To [change mirrors or refresh pinned addresses](docs/adr/0223-renew-web-seed-approvals.md), pause the job, wait for `paused`, then run `bt queue ROOT webseeds-replace ID TORRENT APPROVAL_FILE` and resume separately. Use the same torrent identity and a fresh list of exact approved URLs. Use `bt queue ROOT add-mixed TORRENT TCP_PEERS APPROVAL_FILE` to [download from TCP peers and web seeds together](docs/protocol/web-seeds.md#queued-transfers). The queue IP filter applies to both sources.
 
 ## DHT discovery
 

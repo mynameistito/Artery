@@ -1,0 +1,173 @@
+namespace interop
+
+priv fn restart_web_index(fd: std.os.Fd, t: artery.Torrent) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let request = std.text.ascii_lower_str(read_request(fd)?)
+    if !request.starts_with("get /data http/1.1\r\n") { fail artery.Invalid {} }
+    for index in 0..t.count {
+        let start = index * t.piece
+        let last = start + artery.piece_size(t, index)? - 1
+        if request.contains("\r\nrange: bytes=$start-$last\r\n") { return index }
+    }
+    fail artery.Invalid {}
+}
+
+priv fn restart_web_header(fd: std.os.Fd, t: artery.Torrent, index: u64)
+    needs { std.sys.Net } fails { artery.Invalid, std.sys.IoError } {
+    let start = index * t.piece
+    let size = artery.piece_size(t, index)?
+    let last = start + size - 1
+    std.sys.Net.send(fd, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes $start-$last/${t.length}\r\nContent-Length: $size\r\nConnection: close\r\n\r\n")?
+}
+
+priv fn restart_web_piece(fd: std.os.Fd, t: artery.Torrent, payload: Vec<u8>, index: u64)
+    needs { std.sys.Net } fails { artery.Invalid, std.sys.IoError } {
+    restart_web_header(fd, t, index)?
+    let start = index * t.piece
+    std.sys.Net.send(fd, payload.view_range(start, start + artery.piece_size(t, index)?))?
+}
+
+priv fn restart_tcp_block(fd: std.os.Fd, t: artery.Torrent, index: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let hello = endgame_read(fd, 68, std.sys.Clock.now())?
+    if hello.view_of()[0] != 19 || !hello.view_range(1, 20).eq(b"BitTorrent protocol") ||
+        !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(hello.view_range(0, 20))
+    reply.push_u64_be(0)
+    reply.push_bytes(t.hash)
+    reply.push_str("-MR0001-FIXTURE00000")
+    fixture_send(fd, reply)?
+    if !endgame_frame(fd)?.view_of().eq([2]) { fail artery.Invalid {} }
+    fixture_send(fd, [0, 0, 0, 2, 5, 128u8 >> index.to_u8(), 0, 0, 0, 1, 1])?
+
+    let request = endgame_frame(fd)?
+    if request.len() != 13 || request.view_of()[0] != 6 ||
+        std.bytes.load_u32_be(request, 1).to_u64() != index ||
+        std.bytes.load_u32_be(request, 5) != 0 ||
+        std.bytes.load_u32_be(request, 9) != 16384 { fail artery.Invalid {} }
+    // Supply one wrong block and leave the rest of this two-block piece pending.
+    let corrupt = std.bytes.Bytes.with_capacity(16384)
+    for _ in 0..16384u64 { corrupt.push_byte(255) }
+    endgame_piece(fd, request, corrupt)?
+    let pending = endgame_frame(fd)?
+    if pending.len() != 13 || pending.view_of()[0] != 6 ||
+        std.bytes.load_u32_be(pending, 1).to_u64() != index ||
+        std.bytes.load_u32_be(pending, 5) != 16384 ||
+        std.bytes.load_u32_be(pending, 9) != 16384 { fail artery.Invalid {} }
+}
+
+priv fn restart_mixed_pause(bt: str, queue: str, id: str, web: std.os.Fd, tcp: std.os.Fd,
+    t: artery.Torrent, payload: Vec<u8>) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let peer = mixed_accept(tcp)?
+    defer std.sys.Net.close_quiet(move peer)
+    let (saved, tcp_index) = {
+        let first = mixed_accept(web)?
+        defer std.sys.Net.close_quiet(move first)
+        let index = restart_web_index(first, t)?
+        let tcp_index: u64 = if index == 1 { 2 } else { 1 }
+        restart_tcp_block(peer, t, tcp_index)?
+        restart_web_piece(first, t, payload, index)?
+        (index, tcp_index)
+    }
+    let held = mixed_accept(web)?
+    defer std.sys.Net.close_quiet(move held)
+    let pending = restart_web_index(held, t)?
+    if pending == saved || pending == tcp_index { fail artery.Invalid {} }
+    restart_web_header(held, t, pending)?
+    std.sys.Net.send(held, [255])?
+    let size = artery.piece_size(t, saved)?
+    let before = for _ in 0..300u64 {
+        let row = artery.status(queue, id)?
+        if row.phase != "downloading" || row.verified > 1 { fail artery.Invalid {} }
+        if row.verified == 1 && row.bytes == size { break row }
+        std.sys.Clock.sleep(std.time.millis(10))
+    } else { fail std.sys.io(.TimedOut, "mixed queue verified progress") }
+    let _ = storage_command(bt, ["queue", queue.clone(), "pause", id.clone()])?
+    storage_phase(queue, id, "paused", before.revision + 1)?
+    saved
+}
+
+priv fn restart_mixed_saved(queue: str, id: str, t: artery.Torrent, payload: Vec<u8>, saved: u64)
+    needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let row = artery.status(queue, id)?
+    let size = artery.piece_size(t, saved)?
+    if row.phase != "paused" || row.verified != 1 || row.bytes != size { fail artery.Invalid {} }
+    let image = std.sys.Fs.read(std.path.join(std.path.join(queue, id), "payload"))?
+    let start = saved * t.piece
+    let end = start + size
+    if image.len() < end || image.len() > t.length ||
+        !image.view_range(start, end).eq(payload.view_range(start, end)) { fail artery.Invalid {} }
+    for index in 0..image.len() {
+        if (index < start || index >= end) && image.view_of()[index] != 0 { fail artery.Invalid {} }
+    }
+}
+
+priv fn queue_mixed_restart(bt: str, daemon: str, root: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    make_mixed_fixture(root)?
+    let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move tcp)
+    let web = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move web)
+    let peer = "[::1]:${std.sys.Net.local_port(tcp)?}"
+    let mirror = auto_web_url(web)?
+    let payload = std.sys.Fs.read(std.path.join(root, "payload"))?
+    let meta = std.sys.Fs.read(std.path.join(root, "sample.torrent"))?
+    let enriched = std.bytes.Bytes.new()
+    enriched.push_bytes(meta.view_range(0, meta.len() - 1))
+    enriched.push_str("8:url-listl${mirror.len()}:${mirror}ee")
+    let torrent = std.path.join(root, "source.torrent")
+    let approval = std.path.join(root, "mirrors.txt")
+    std.sys.Fs.write_atomic(torrent, enriched)?
+    std.sys.Fs.write_atomic(approval, "$mirror\n")?
+    let t = artery.load(torrent)?
+    let id = artery.identifier(t)
+    let queue = std.path.join(root, "queue")
+    let _ = storage_command(bt, ["queue", queue.clone(), "init"])?
+    let added = storage_command(bt, ["queue", queue.clone(), "add-mixed", torrent.clone(), peer, approval.clone()])?
+    if added.trim() != id { fail artery.Invalid {} }
+    std.sys.Fs.remove(torrent)?
+    std.sys.Fs.remove(approval)?
+
+    let saved = {
+        let first = storage_child(daemon, ["queue", queue.clone()], std.path.join(root, "first.log"))?
+        defer std.sys.IoChild.abort(move first)
+        let index = restart_mixed_pause(bt, queue, id, web, tcp, t, payload)?
+        private_stop(mut first, queue)?
+        index
+    }
+    restart_mixed_saved(queue, id, t, payload, saved)?
+    require_quiet(tcp)?
+    require_quiet(web)?
+    let filter = std.path.join(root, "filter.cidr")
+    std.sys.Fs.write_atomic(filter, "::1/128\n")?
+    let _ = storage_command(bt, ["queue", queue.clone(), "filter-import", filter])?
+
+    let cursor = artery.queue_events(queue, 0)?.cursor
+    let second = storage_child(daemon, ["queue", queue.clone()], std.path.join(root, "restart.log"))?
+    defer std.sys.IoChild.abort(move second)
+    wait_queue_started(queue, cursor)?
+    restart_mixed_saved(queue, id, t, payload, saved)?
+    require_quiet(web)?
+    let _ = storage_command(bt, ["queue", queue.clone(), "resume", id.clone()])?
+    let seen: Vec<u64> = [saved]
+    for _ in 1..t.count {
+        let fd = mixed_accept(web)?
+        defer std.sys.Net.close_quiet(move fd)
+        let index = restart_web_index(fd, t)?
+        if seen.contains(index) { fail artery.Invalid {} }
+        seen.push(index)
+        restart_web_piece(fd, t, payload, index)?
+        require_quiet(tcp)?
+    }
+    storage_phase(queue, id, "complete")?
+    let complete = artery.status(queue, id)?
+    if complete.verified != t.count || complete.bytes != t.length { fail artery.Invalid {} }
+    private_stop(mut second, queue)?
+    require_quiet(tcp)?
+    require_quiet(web)?
+    source_matches(std.path.join(std.path.join(queue, id), "payload"), std.path.join(root, "payload"))?
+    std.sys.Stdio.write_out("Queued mixed pause preserved one verified piece and restarted through the allowed HTTP source.\n")?
+}

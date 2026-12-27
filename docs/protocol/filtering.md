@@ -1,6 +1,6 @@
 # IP filtering
 
-Artery can deny peer and [standalone web seed](web-seeds.md#filtered-downloads) connections by numeric IP address. The filter is opt-in. A loaded list adds denials to the existing torrent privacy and peer discovery rules. It grants no new network access.
+Artery can deny peer and [web seed](web-seeds.md#filtered-downloads) connections by numeric IP address. The filter is opt-in. A loaded list adds denials to the existing torrent privacy and peer discovery rules. It grants no new network access.
 
 ## Rule files
 
@@ -48,7 +48,7 @@ Filter import and removal require the runner lease. Stop the runner before chang
 
 ## Interface and protocol scope
 
-The filter also checks peer addresses in `utp-get`, `utp-resume`, `utp-resolve`, `utp-seed`, `pex-seed`, `dht-fetch`, `tracked-seed` and `tracked-seed-private`. [SOCKS5 downloads](peer-proxy.md) check both the listener and destinations. An installed queue filter disables queued web seeds. These controls do not filter tracker requests, name resolution, management traffic or all UDP discovery.
+The filter also checks peer addresses in `utp-get`, `utp-resume`, `utp-resolve`, `utp-seed`, `pex-seed`, `dht-fetch`, `tracked-seed` and `tracked-seed-private`. [SOCKS5 downloads](peer-proxy.md) check both the listener and destinations. The queue checks [saved web seed addresses](web-seeds.md#queued-transfers) before use. These controls do not filter tracker requests, name resolution, management traffic or all UDP discovery.
 
 Use [interface selection](interface-binding.md) before `--ip-filter` to bind the process to a particular interface and address. Artery does not change host routes or firewall rules and provides no system-wide kill switch.
 
