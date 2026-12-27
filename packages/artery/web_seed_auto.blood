@@ -1,0 +1,88 @@
+namespace artery
+
+pub struct ApprovedWebSeed {
+    pub url: str
+    pub seed: WebSeed
+}
+
+pub struct ApprovedWebSeeds {
+    pub torrent: Torrent
+    pub mirrors: Vec<ApprovedWebSeed>
+}
+
+priv fn web_approvals(text: str) -> Vec<str> fails { Invalid } {
+    let urls: Vec<str> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let line = text[start..end]
+        let url = if end < text.len() && line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        if url.is_empty() || url.len() > WEB_SEED_URL_LIMIT || urls.len() >= 8 || urls.contains(url) { fail Invalid {} }
+        if !(url.starts_with("http://") || url.starts_with("https://")) ||
+            url.contains("@") || url.contains("?") || url.contains("#") || url.contains("\\") { fail Invalid {} }
+        for i in 0..url.len() {
+            if url.byte(i) <= 32 || url.byte(i) == 127 { fail Invalid {} }
+        }
+        urls.push(move url)
+        start = end + 1
+    }
+    if urls.is_empty() { fail Invalid {} }
+    move urls
+}
+
+pub fn read_web_approvals(path: str) -> Vec<str> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > 16400 { fail Invalid {} }
+    let data = read_range(fd, 0, stat.len)?
+    if std.sys.Fs.size(fd)? != stat.len { fail Invalid {} }
+    let text = data.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+    web_approvals(text)?
+}
+
+priv fn select_web_seeds(data: [u8], torrent: Torrent, approvals: Vec<str>) -> Vec<ApprovedWebSeed> fails { Invalid } {
+    if torrent.restricted { fail Invalid {} }
+    let .Some(span) = field(data, "url-list")? else { fail Invalid {} }
+    let value = data[span.start..span.end]
+    let list = value[0] == 108
+    let cursor: u64 = if list { 1 } else { 0 }
+    let end = if list { value.len() - 1 } else { value.len() }
+    let matches = std.BTreeSet.new()
+    let count: u64 = 0
+    while cursor < end {
+        if count == WEB_SEED_COUNT { fail Invalid {} }
+        count += 1
+        let item = blob(value, mut cursor)?
+        if item.end - item.start > WEB_SEED_URL_LIMIT { continue }
+        let url = value[item.start..item.end]
+        for approved in approvals {
+            if url.eq(approved) { let _ = matches.insert(approved.clone()) }
+        }
+    }
+    let mirrors: Vec<ApprovedWebSeed> = []
+    for url in approvals {
+        if matches.contains(url) {
+            let seed = web_seed(torrent, url) catch { Invalid {} => continue }
+            mirrors.push(ApprovedWebSeed { url: url.clone(), seed: move seed })
+        }
+    }
+    if mirrors.is_empty() { fail Invalid {} }
+    move mirrors
+}
+
+pub fn load_approved_web_seeds(path: str, approvals: Vec<str>) -> ApprovedWebSeeds needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let data = read_metadata(path)?
+    let torrent = parse(data)?
+    let mirrors = select_web_seeds(data, torrent, approvals)?
+    ApprovedWebSeeds { torrent: move torrent, mirrors: move mirrors }
+}
+
+// Return the first unfinished piece on mirror failure. Storage failures escape.
+pub fn store_web_pieces(seed: WebSeed, torrent: Torrent, fd: std.os.Fd, start: u64) -> u64 needs { WebRange, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    for index in start..torrent.count {
+        let bytes = web_piece(seed, torrent, index) catch { Invalid {} => return index }
+        store(fd, index * torrent.piece, bytes)?
+    }
+    torrent.count
+}

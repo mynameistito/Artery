@@ -1,0 +1,9 @@
+# 0188. Approved web-seed failover
+
+`bt webseed-auto TORRENT NEW_IMAGE APPROVAL_FILE` selects BEP 19 mirrors for a public torrent. Read metainfo once and intersect its raw top-level `url-list` string or list with the operator's exact approvals. Try matching URLs in approval file order. The approval file must be a singly linked regular UTF-8 file with one URL per line, LF or CRLF endings and an optional final newline. Allow up to eight distinct URLs, 2,048 bytes each, within 16,400 bytes. Inspect up to 128 metainfo entries. Refuse an empty intersection, private torrents and malformed approval files before creating the image.
+
+Accept HTTP and HTTPS without credentials, query or fragment. Reject malformed approval URLs and skip exact matches incompatible with the torrent layout. Require at least one usable mirror before creating the image. BEP 19 filename and multi-file path expansion is limited to percent-encoded path components on the approved authority. The existing explicit canonical IPv4 loopback exception applies independently to each base at an unprivileged port and only for `/data` or `/`. Use literal lookup for these bases and the HTTP client's public address policy for other bases. Neither metadata nor redirects grant permission to connect elsewhere.
+
+Request ranges for one piece at a time and use existing range validation, padding synthesis and piece verification. On HTTP, range or verification failure, retire that mirror for the run and retry the entire piece at the next approved mirror. Store and sync verified pieces separately from HTTP failure handling. A failure can leave a partial image. Only report completion after rechecking the image. Output omits mirror URLs.
+
+The existing controlled-testing limits and HTTP transport assumptions apply. [BEP 19](https://github.com/bittorrent/bittorrent.org/blob/7b7b41f46d57ff1d1cb1e24ed6e9bacfbf958c06/beps/bep_0019.rst)

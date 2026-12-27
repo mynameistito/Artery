@@ -1,0 +1,119 @@
+namespace artery
+
+priv fn mirror_test_metadata(urls: str, restricted: bool = false) -> std.bytes.Bytes {
+    let info = std.bytes.Bytes.new()
+    info.push_str("d4:infod5:filesld6:lengthi2e4:pathl1:aee")
+    info.push_str("d4:attr1:p6:lengthi1e4:pathl4:.pad1:1ee")
+    info.push_str("d6:lengthi4e4:pathl1:b1:ceee4:name1:x12:piece lengthi5e6:pieces40:")
+    info.push_bytes(std.crypto.sha1([97, 98, 0, 99, 100]))
+    info.push_bytes(std.crypto.sha1([101, 102]))
+    if restricted { info.push_str("7:privatei1e") }
+    info.push_str("e8:url-list${urls}e")
+    info
+}
+
+test "approved web seeds require exact raw URLs in operator order" {
+    let data = mirror_test_metadata("l18:https://one.test/a17:https://two.test/17:https://one.test/e")
+    let torrent = parse(data)?
+    let urls = web_approvals("https://two.test/\r\nhttps://one.test/\nhttps://unused.test/\n")?
+    let mirrors = select_web_seeds(data, torrent, urls)?
+    assert mirrors.len() == 2
+    assert mirrors[0].url == "https://two.test/"
+    assert mirrors[1].url == "https://one.test/"
+    assert (try select_web_seeds(data, torrent, ["https://ONE.test/"])).is_err()
+    let usable = select_web_seeds(data, torrent, ["https://one.test/a", "https://two.test/"])?
+    assert usable.len() == 1
+    assert usable[0].url == "https://two.test/"
+    assert (try select_web_seeds(data, torrent, ["https://one.test/a"])).is_err()
+
+    let single = mirror_test_metadata("17:https://one.test/")
+    assert select_web_seeds(single, parse(single)?, ["https://one.test/"])?.len() == 1
+    let private_data = mirror_test_metadata("17:https://one.test/", true)
+    assert (try select_web_seeds(private_data, parse(private_data)?, ["https://one.test/"])).is_err()
+}
+
+test "approved web seeds reject hostile approval lines" {
+    for input in ["", "http://x/\n\n", "http://x/\r", " http://x/",
+        "http://x/\nhttp://x/", "http://user@x/", "http://x/?q", "http://x/#ref", "http://x/\\y",
+        "ftp://x/", "http://x/\nhttp://y/\nhttp://z/\nhttp://a/\nhttp://b/\nhttp://c/\nhttp://d/\nhttp://e/\nhttp://f/"] {
+        assert (try web_approvals(input)).is_err()
+    }
+}
+
+priv layer MirrorTestRange(second: bool, retry_first: bool): WebRange {
+    fn read(url: str, start: u64, size: u64, total: u64) -> Vec<u8> fails { Invalid } {
+        if second {
+            if retry_first && url == "https://two.test/x/a" && start == 0 && size == 2 && total == 2 { return [97, 98] }
+            if retry_first && url == "https://two.test/x/b/c" && start == 0 && size == 2 && total == 4 { return [99, 100] }
+            if url == "https://two.test/x/b/c" && start == 2 && size == 2 && total == 4 { return [101, 102] }
+            fail Invalid {}
+        }
+        if url == "https://one.test/x/a" && start == 0 && size == 2 && total == 2 { return [97, 98] }
+        if url == "https://one.test/x/b/c" && size == 2 && total == 4 {
+            if start == 0 && !retry_first { return [99, 100] }
+            if start == 2 { return [0, 0] }
+        }
+        fail Invalid {}
+    }
+}
+
+test "approved web seeds retry the full piece after a later file range fails" {
+    provide { std.sys.Host } {
+        let data = mirror_test_metadata("l17:https://one.test/17:https://two.test/e")
+        let torrent = parse(data)?
+        let mirrors = select_web_seeds(data, torrent, ["https://one.test/", "https://two.test/"])?
+        let dir = std.r#test.TempDir.with_prefix("webseed-auto")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("image")?
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move fd)
+        let next = provide { MirrorTestRange(false, true) } { store_web_pieces(mirrors[0].seed, torrent, fd, 0)? }
+        assert next == 0
+        assert std.sys.Fs.size(fd)? == 0
+        let complete = provide { MirrorTestRange(true, true) } { store_web_pieces(mirrors[1].seed, torrent, fd, next)? }
+        assert complete == torrent.count
+        recheck(torrent, fd)?
+    }
+}
+
+test "approved web seeds propagate storage failures from verified pieces" {
+    provide { std.sys.Host, MirrorTestRange(false, false) } {
+        let data = mirror_test_metadata("17:https://one.test/")
+        let torrent = parse(data)?
+        let mirrors = select_web_seeds(data, torrent, ["https://one.test/"])?
+        let dir = std.r#test.TempDir.with_prefix("webseed-auto")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("image")?
+        std.sys.Fs.write_atomic(path, "")?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.close_quiet(move fd)
+        let storage_failed = try {
+            let _ = store_web_pieces(mirrors[0].seed, torrent, fd, 0)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            Invalid {} => false,
+        }
+        assert storage_failed
+    }
+}
+
+test "approved web seeds retry a rejected piece and preserve verified multi-file padding" {
+    provide { std.sys.Host } {
+        let data = mirror_test_metadata("l17:https://one.test/17:https://two.test/e")
+        let torrent = parse(data)?
+        let mirrors = select_web_seeds(data, torrent, ["https://one.test/", "https://two.test/"])?
+        let dir = std.r#test.TempDir.with_prefix("webseed-auto")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("image")?
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move fd)
+        let next = provide { MirrorTestRange(false, false) } { store_web_pieces(mirrors[0].seed, torrent, fd, 0)? }
+        assert next == 1
+        assert std.sys.Fs.read(path)? == [97, 98, 0, 99, 100]
+        let complete = provide { MirrorTestRange(true, false) } { store_web_pieces(mirrors[1].seed, torrent, fd, next)? }
+        assert complete == torrent.count
+        recheck(torrent, fd)?
+        assert std.sys.Fs.read(path)? == [97, 98, 0, 99, 100, 101, 102]
+    }
+}
