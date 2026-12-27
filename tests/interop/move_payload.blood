@@ -22,15 +22,99 @@ priv fn move_wait_seed(port: u16, hash: [u8]) needs { std.sys.Net, std.sys.Clock
     fail std.sys.io(.TimedOut, "relocated seed handshake")
 }
 
-priv fn move_payload_refused(bt: str, root: str, id: str, target: str) needs { std.sys.Process, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+priv fn move_payload_refused(bt: str, root: str, id: str, target: str, across: bool = false) needs { std.sys.Process, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
     let cmd = std.sys.command(bt)
     cmd.args = ["queue", root.clone(), "move-payload", id.clone(), target.clone()]
+    if across { cmd.args.push("--copy-across") }
     std.sys.timeout(mut cmd, 10000000000)
     let result = std.sys.Process.run_status(cmd)?
     if !(result.status is .Code { code } && (code == 3 || code == 4)) {
         std.sys.Stdio.eprintln(result.stderr)
         fail artery.Invalid {}
     }
+}
+
+@derive(std.Json)
+priv struct MoveCopyReport {
+    id: str
+    moved: bool
+}
+
+priv fn move_copy_trial(bt: str, root: str, id: str, dir: str, payload: str, source: str, before: std.sys.Stat) -> str needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let job = std.path.join(root, id)
+    let mount = "$dir-other"
+    let target = std.path.join(mount, "relocated.bin")
+    let intent = std.path.join(job, "payload-copy.json")
+    let stage_record = std.path.join(job, "payload-copy-stage.json")
+    let location = std.path.join(job, "payload-location.json")
+    let receipt = std.path.join(job, "payload-moved")
+    let stage = std.path.join(mount, ".artery-copy-$id")
+
+    let bind_target = std.path.join("$dir-bind", "forbidden.bin")
+    move_payload_refused(bt, root, id, bind_target, true)?
+    if !std.sys.Fs.list("$dir-bind")?.is_empty() { fail artery.Invalid {} }
+
+    // A final-name conflict must leave no intent or stage behind.
+    std.sys.write_text(target, "occupied")?
+    let occupied = std.sys.Fs.lstat(target)?
+    move_payload_refused(bt, root, id, target, true)?
+    move_payload_identity(target, occupied)?
+    if private_read_text(target)? != "occupied" || std.sys.Fs.list(mount)?.len() != 1 ||
+        std.sys.Fs.exists(intent)? || std.sys.Fs.exists(stage_record)? ||
+        std.sys.Fs.exists(location)? || std.sys.Fs.exists(receipt)? { fail artery.Invalid {} }
+    move_payload_identity(payload, before)?
+    source_matches(payload, source)?
+    std.sys.Fs.remove(target)?
+
+    // Exhaust the bounded stage names. No slot is owned by the move.
+    std.sys.write_text(stage, "occupied")?
+    let first = std.sys.Fs.lstat(stage)?
+    for slot in 1..64u64 { std.sys.write_text("$stage-$slot", "occupied-$slot")? }
+    move_payload_refused(bt, root, id, target, true)?
+    if std.sys.Fs.list(mount)?.len() != 64 || std.sys.Fs.exists(target)? ||
+        std.sys.Fs.exists(intent)? || std.sys.Fs.exists(stage_record)? ||
+        std.sys.Fs.exists(location)? || std.sys.Fs.exists(receipt)? { fail artery.Invalid {} }
+    move_payload_identity(payload, before)?
+    source_matches(payload, source)?
+    for slot in 1..64u64 {
+        if private_read_text("$stage-$slot")? != "occupied-$slot" { fail artery.Invalid {} }
+        std.sys.Fs.remove("$stage-$slot")?
+    }
+    // Keep the first name occupied across publication and receipt recovery.
+
+    let report = storage_command(bt, ["queue", root.clone(), "move-payload", id.clone(), target.clone(), "--copy-across", "--json"])?
+    let moved = std.json.decode<MoveCopyReport>(report) catch { std.json.Bad { .. } => fail artery.Invalid {} }
+    let published = std.sys.Fs.lstat(target)?
+    if moved.id != id || !moved.moved || !(published.kind is .File) || published.nlink != 1 ||
+        published.dev == before.dev || published.len != before.len || std.sys.Fs.exists(payload)? ||
+        std.sys.Fs.list(mount)?.len() != 2 { fail artery.Invalid {} }
+    move_payload_identity(stage, first)?
+    if private_read_text(stage)? != "occupied" { fail artery.Invalid {} }
+    source_matches(target, source)?
+
+    // Recreate the post-unlink, pre-receipt state with no process running.
+    // A foreign file at the old name must prevent resealing or removal.
+    let seal = private_read_text(receipt)?
+    std.sys.Fs.remove(receipt)?
+    std.sys.write_text(payload, "foreign source")?
+    let foreign = std.sys.Fs.lstat(payload)?
+    move_payload_refused(bt, root, id, target, true)?
+    move_payload_identity(payload, foreign)?
+    move_payload_identity(target, published)?
+    if private_read_text(payload)? != "foreign source" || std.sys.Fs.exists(receipt)? {
+        fail artery.Invalid {}
+    }
+    std.sys.Fs.remove(payload)?
+
+    let _ = storage_command(bt, ["queue", root.clone(), "move-payload", id.clone(), target.clone(), "--copy-across"])?
+    if private_read_text(receipt)? != seal || std.sys.Fs.exists(payload)? ||
+        std.sys.Fs.list(mount)?.len() != 2 || private_read_text(stage)? != "occupied" { fail artery.Invalid {} }
+    move_payload_identity(stage, first)?
+    std.sys.Fs.remove(stage)?
+    move_payload_identity(target, published)?
+    source_matches(target, source)?
+    std.sys.Stdio.write_out("Copied across devices without overwriting conflicts and recovered a missing move receipt.\n")?
+    move target
 }
 
 priv fn move_payload_identity(path: str, before: std.sys.Stat) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
@@ -130,7 +214,8 @@ priv fn move_payload_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Hos
     source_matches(payload, source)?
     std.sys.Fs.remove(target)?
 
-    if std.sys.Env.var("ARTERY_MOVE_MOUNT_TRIAL") == .Some("1") {
+    let across = std.sys.Env.var("ARTERY_MOVE_MOUNT_TRIAL") == .Some("1")
+    if across {
         stage = "checking cross-mount refusals"
         let job = std.path.join(root, id)
         for suffix in ["-other", "-bind"] {
@@ -149,12 +234,19 @@ priv fn move_payload_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Hos
         std.sys.Stdio.write_out("Refused a different device and a separate mount of the same device with both move records absent.\n")?
     }
 
+    let relocated = if across {
+        stage = "copying across mounts and recovering the receipt"
+        move_copy_trial(bt, root, id, dir, payload, source, before)?
+    } else { target.clone() }
+    let moved_stamp = if across { std.sys.Fs.lstat(relocated)? } else { before }
     stage = "moving the payload offline and repeating the move"
     for _ in 0..2u64 {
-        let _ = storage_command(bt, ["queue", root.clone(), "move-payload", id.clone(), target.clone()])?
+        let args: Vec<str> = ["queue", root.clone(), "move-payload", id.clone(), relocated.clone()]
+        if across { args.push("--copy-across") }
+        let _ = storage_command(bt, move args)?
         if std.sys.Fs.exists(payload)? { fail artery.Invalid {} }
-        move_payload_identity(target, before)?
-        source_matches(target, source)?
+        move_payload_identity(relocated, moved_stamp)?
+        source_matches(relocated, source)?
         let current = artery.status(root, id)?
         if current.phase != "complete" || current.revision != original.revision || current.bytes != size { fail artery.Invalid {} }
     }
@@ -173,7 +265,7 @@ priv fn move_payload_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Hos
     let copy = std.path.join(dir, "received.bin")
     move_client_get(bt, meta, copy, port, std.path.join(dir, "get.log"))?
     source_matches(copy, source)?
-    move_payload_identity(target, before)?
+    move_payload_identity(relocated, moved_stamp)?
     if std.sys.Fs.exists(payload)? { fail artery.Invalid {} }
 
     stage = "verifying retained budget after removal"
@@ -181,13 +273,13 @@ priv fn move_payload_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Hos
     storage_phase(root, id, "removed")?
     private_stop(mut restarted, root)?
     move_payload_budget(bt, root, size)?
-    move_payload_identity(target, before)?
-    source_matches(target, source)?
+    move_payload_identity(relocated, moved_stamp)?
+    source_matches(relocated, source)?
     if std.sys.Fs.exists(payload)? { fail artery.Invalid {} }
     stage = "checking admission at the one-byte budget boundary"
     move_budget_boundary(bt, daemon, dir, root, size)?
-    move_payload_identity(target, before)?
-    source_matches(target, source)?
+    move_payload_identity(relocated, moved_stamp)?
+    source_matches(relocated, source)?
     std.sys.Stdio.write_out("Moved and rechecked $size bytes, seeded an exact copy, and verified the retained queue charge after removal.\n")?
     stage = "checking multi-file images"
     move_multifile_fixture(bt, daemon, dir)?

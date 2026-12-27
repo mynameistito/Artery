@@ -1,0 +1,209 @@
+namespace artery
+
+priv fn copy_test_torrent() -> Torrent fails { Invalid } {
+    let metadata = std.bytes.Bytes.new()
+    metadata.push_str("d4:infod6:lengthi3e4:name5:image12:piece lengthi4e6:pieces20:")
+    metadata.push_bytes(std.crypto.sha1("abc"))
+    metadata.push_str("ee")
+    parse(metadata)?
+}
+
+test "payload copy admits a complete single extent and rejects padding and multiple files" {
+    let torrent = copy_test_torrent()?
+    assert copyable_image(torrent)
+    assert !copyable_image(relocation_v1_fixture()?)
+    torrent.files.push(FileEntry { path: ["image"], offset: 0, length: 3, padding: false })
+    assert copyable_image(torrent)
+    torrent.files[0].padding = true
+    assert !copyable_image(torrent)
+    assert !copy_target("/private/.artery-copy-reserved")
+    assert copy_target("/private/image")
+}
+
+test "payload copy rewrites an interrupted short stage across chunk boundaries" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("copy-chunks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let input = std.sys.Fs.open(dir.join("input")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move input)
+        let output = std.sys.Fs.open(dir.join("stage")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move output)
+        std.sys.Fs.truncate(input, 65539)?
+        store(input, 65535, "abcd")?
+        store(output, 0, "incomplete")?
+        transfer_copy_bytes(input, output, 65539)?
+        let first = read_range(output, 0, 10)?
+        let boundary = read_range(output, 65535, 4)?
+        assert first.view_range(0, 10).eq(std.bytes.Bytes.zeroed(10))
+        assert boundary.view_range(0, 4).eq("abcd")
+        assert std.sys.Fs.size(output)? == 65539
+        let short: Option<()> = try transfer_copy_bytes(input, output, 65540)
+        assert short.is_none()
+        assert std.sys.Fs.size(output)? == 65539
+    }
+}
+
+test "payload copy journal associates both devices and the verified stage with one job" {
+    let id = "0123456789abcdef0123456789abcdef01234567"
+    let intent = PayloadCopyIntent {
+        id: id.clone(), revision: 1, target: "/private/image", source_dev: 2, source_dir: 3,
+        source_inode: 4, source_modified: 5, source_changed: 6, dest_dev: 7, dest_dir: 3, length: 10,
+    }
+    let entry = PayloadLocation {
+        version: 2, id: id.clone(), revision: 1, target: "/private/image", dev: 7, source: 3,
+        destination: 3, inode: 8, length: 10, modified: 9,
+    }
+    assert copy_location_matches(intent, decode_location(std.json.encode(entry), id)?)
+    entry.dev = 2
+    assert !copy_location_matches(intent, entry)
+    entry.dev = 7
+    entry.version = 1
+    assert (try decode_location(std.json.encode(entry), id)).is_err()
+}
+
+test "offline payload copy refuses a same-device destination before journaling" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("copy-same-device")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("files")?
+        let target = std.path.join(output, "image")
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        let id = complete_fixture(root, dir.join("source")?, dir.join("meta.torrent")?, "abcdef")?
+        tick_with_completion(root)?
+        let path = folder(root, id)?
+        let original = std.path.join(path, "payload")
+        assert status(root, id)?.phase == "complete"
+        let moved: Option<()> = try move_payload_across(root, id, target)
+        assert moved.is_none()
+        assert std.sys.Fs.read_text(original)? == "abcdef"
+        assert !std.sys.Fs.exists(target)?
+        assert payload_copy_intent(path)?.is_none()
+        assert payload_move(path)?.is_none()
+    }
+}
+
+priv layer StopCopyPublish(after: bool): CompletionPlatform needs { CompletionPlatform } {
+    fn publish(dir: std.os.DirFd, stage: str, leaf: str, inode: u64) fails { std.os.Errno } {
+        if after { CompletionPlatform.publish(dir, stage, leaf, inode)? }
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    ..
+}
+
+priv layer StopCopyAtFile(path: str): CompletionPlatform needs { CompletionPlatform, std.sys.Fs } {
+    fn move_barrier(dir: std.os.DirFd) fails { std.os.Errno } {
+        let exists: Option<bool> = try std.sys.Fs.exists(path)
+        if exists == .Some(true) { fail std.os.Errno { code: std.os.EIO } }
+        CompletionPlatform.move_barrier(dir)?
+    }
+    ..
+}
+
+priv layer CopyDiskFull: CompletionPlatform needs { CompletionPlatform } {
+    fn free(_dir: std.os.DirFd) -> u64 fails { std.os.Errno } { 0 }
+    ..
+}
+
+priv layer StopCopyAfterUnlink(payload: str, target: str): CompletionPlatform needs { CompletionPlatform, std.sys.Fs } {
+    fn move_barrier(dir: std.os.DirFd) fails { std.os.Errno } {
+        let source: Option<bool> = try std.sys.Fs.exists(payload)
+        let destination: Option<bool> = try std.sys.Fs.exists(target)
+        if source == .Some(false) && destination == .Some(true) { fail std.os.Errno { code: std.os.EIO } }
+        CompletionPlatform.move_barrier(dir)?
+    }
+    ..
+}
+
+priv fn cleanup_copy_fixture(path: str) needs { std.sys.Fs } {
+    let _: Option<()> = try std.sys.Fs.remove_tree(path)
+}
+
+test "offline payload copy recovers before publish with two copies and after unlink" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !std.os.linux() || !completion_supported() { return }
+        let temp = std.r#test.TempDir.with_prefix("cross-mount-copy")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let from = export_dir(temp.path())?
+        defer std.os.DirFd.close_quiet(move from)
+        let other: Option<std.os.DirFd> = try export_dir("/dev/shm")
+        let .Some(shm) = move other else { return }
+        defer std.os.DirFd.close_quiet(move shm)
+        if !local_move_volume(from.linux_fs_magic()?) || !local_move_volume(shm.linux_fs_magic()?) ||
+            std.sys.stat_dev(export_dir_stat(from)?) == std.sys.stat_dev(export_dir_stat(shm)?) { return }
+        let name = std.path.file_name(temp.path()) ?? ""
+        if !safe_component(name) { fail Invalid {} }
+        let output = std.path.join("/dev/shm", name)
+        create_export_dir(shm, name)?
+        defer cleanup_copy_fixture(output)
+        let root = temp.join("queue")?
+        queue_init(root)?
+        let id = complete_fixture(root, temp.join("source")?, temp.join("meta.torrent")?, "abcdef")?
+        tick_with_completion(root)?
+        let path = folder(root, id)?
+        let original = std.path.join(path, "payload")
+        let target = std.path.join(output, "image")
+        let orphan = std.path.join(output, copy_stage_name(id, 0))
+        let stage = std.path.join(output, copy_stage_name(id, 1))
+        let stage_record = std.path.join(path, COPY_STAGE)
+        provide { StopCopyAtFile(orphan.clone()) } {
+            let interrupted: Option<()> = try move_payload_across(root, id, target)
+            assert interrupted.is_none()
+        }
+        assert std.sys.Fs.exists(orphan)? && !std.sys.Fs.exists(stage_record)?
+        std.sys.write_text(orphan, "preserve")?
+        let blocked: Option<()> = try move_payload_across(root, id, target)
+        assert blocked.is_none()
+        cancel_payload_move(root, id)?
+        assert std.sys.Fs.read_text(orphan)? == "preserve"
+        provide { StopCopyAtFile(stage_record.clone()) } {
+            let interrupted: Option<()> = try move_payload_across(root, id, target)
+            assert interrupted.is_none()
+        }
+        assert std.sys.Fs.exists(stage_record)?
+        {
+            let partial = std.sys.Fs.open(stage, .ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move partial)
+            store(partial, 0, "ab")?
+        }
+        provide { CopyDiskFull } {
+            let interrupted: Option<()> = try move_payload_across(root, id, target)
+            assert interrupted.is_none()
+        }
+        assert std.sys.Fs.read_text(stage)? == "ab" && !std.sys.Fs.exists(target)?
+        provide { StopCopyPublish(false) } {
+            let interrupted: Option<()> = try move_payload_across(root, id, target)
+            assert interrupted.is_none()
+        }
+        assert std.sys.Fs.read_text(stage)? == "abcdef" && !std.sys.Fs.exists(target)?
+        assert std.sys.Fs.read_text(original)? == "abcdef"
+        let readable: Option<std.sys.Stat> = try queue_payload_stamp(path)
+        assert readable.is_none()
+        set_queue_completion(root, output)?
+        let excluded: Option<()> = try move_payload_across(root, id, target)
+        assert excluded.is_none() && !std.sys.Fs.exists(target)?
+        set_queue_completion(root, "")?
+        cancel_payload_move(root, id)?
+        assert !std.sys.Fs.exists(stage)? && payload_copy_intent(path)?.is_none()
+        provide { StopCopyPublish(true) } {
+            let interrupted: Option<()> = try move_payload_across(root, id, target)
+            assert interrupted.is_none()
+        }
+        assert std.sys.Fs.read_text(target)? == "abcdef" && std.sys.Fs.read_text(original)? == "abcdef"
+        set_queue_completion(root, output)?
+        let cancelled: Option<()> = try cancel_payload_move(root, id)
+        assert cancelled.is_none()
+        provide { StopCopyAfterUnlink(original.clone(), target.clone()) } {
+            let interrupted: Option<()> = try move_payload_across(root, id, target)
+            assert interrupted.is_none()
+        }
+        assert !std.sys.Fs.exists(original)?
+        let unsealed: Option<std.sys.Stat> = try queue_payload_stamp(path)
+        assert unsealed.is_none()
+        move_payload_across(root, id, target)?
+        assert queue_payload_stamp(path)? == std.sys.Fs.lstat(target)?
+        assert std.sys.Fs.read_text(target)? == "abcdef"
+        assert std.sys.Fs.read_text(orphan)? == "preserve"
+    }
+}

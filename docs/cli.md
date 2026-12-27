@@ -35,8 +35,10 @@ bt --queue /home/operator/private/jobs status FULL_JOB_ID --json
 Use `--json` for one JSON value on stdout. Errors go to stderr. A successful mutation records a request and the saved phase may lag until a runner applies it. List, status and stats omit configured peers and credentials. Keep credentials in private files. Supply public magnet links without credentials or private tracker tokens. Put `--` before a positional filename beginning with a dash, after all options.
 
 The [offline commands](protocol/storage.md#move-a-completed-payload-on-linux)
-`bt queue ROOT move-payload ID ABSOLUTE_FILE` and
+`bt queue ROOT move-payload ID ABSOLUTE_FILE [--copy-across]` and
 `bt queue ROOT cancel-move ID` require the explicit queue form on Linux.
+Use [`--copy-across`](protocol/storage.md#copy-a-completed-file-across-linux-filesystems)
+only for an unpadded single file on a different local device.
 The destination stays out of command output. Choose one new filename
 even for a contiguous multi-file job. To unpack the files into a directory
 tree, use [completion export](protocol/completion.md).

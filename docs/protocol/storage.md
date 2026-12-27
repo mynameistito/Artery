@@ -41,7 +41,8 @@ bt queue ROOT move-payload ID /srv/finished/example.bin
 
 Artery verifies all pieces and moves the backing file without replacing
 another entry. A multi-file job stays packed in **one file**. To create
-a directory tree or copy to another volume use [completion export](completion.md). The job keeps its ID, revision and settings. Restart the queue to
+a directory tree or copy a multi-file job to another volume, use
+[completion export](completion.md). The job keeps its ID, revision and settings. Restart the queue to
 seed the new file. A later `recheck` reads the moved file without
 allocating, redownloading or writing to it. A changed file or parent
 directory blocks access. The queue continues to count the file's logical
@@ -67,6 +68,32 @@ both paths are on the same device. If the kernel refuses the rename with
 `EXDEV`, Artery removes a new preparation only after confirming the original
 file, directories, absent target and unchanged journal. A previous pending
 move still requires its original target or explicit cancellation.
+
+## Copy a completed file across Linux filesystems
+
+For a completed public image containing one unpadded file, use a private
+directory on a different supported local device. Reserve enough free space
+for the whole file. Stop the queue and keep both mounts in place.
+
+```text
+bt queue ROOT move-payload ID /mnt/finished/example.bin --copy-across
+```
+
+The flag requires different device IDs. A bind mount of the same
+filesystem does not qualify. Artery copies to an exclusive staging file,
+syncs it, verifies each piece, then publishes without overwriting the
+target. It syncs the destination directory and verifies the original
+again before removing it. Keep the original queue and the destination
+private even after the move. The queue still charges the logical size.
+
+After an interruption, repeat the same command with the flag. Before
+publication you can run `bt queue ROOT cancel-move ID` instead if the
+original still verifies. Artery leaves unrecognized files untouched.
+Preserve both directories and the job records if recovery fails. In
+particular, keep `payload-copy.json`, `payload-copy-stage.json`,
+`payload-location.json` and `payload-moved` if present. Once the target
+has been published, finish the move by retrying. See [ADR 0174](../adr/0174-offline-cross-mount-payload-copy.md)
+for the identity and recovery rules.
 
 ## Adoption recovery
 
@@ -114,6 +141,18 @@ and bind an empty directory from the original mount to `storage-move-bind`.
 Confirm distinct mount IDs, give both paths to the unprivileged test user
 and set `ARTERY_MOVE_MOUNT_TRIAL=1`. The fixture checks both refusals, the
 original inode and bytes, the budget and the absence of relocation records.
+It then exercises the explicit cross-device command.
+
+On Debian 13 x86-64 (shared KVM, Linux 6.12.96, AMD EPYC 9254) the
+opt-in run refused an occupied target and 64 occupied staging names.
+With just the first staging name occupied, the copy to a separate tmpfs
+succeeded. A replacement source blocked recovery of a missing receipt.
+After the fixture removed the replacement, retry sealed the recorded
+destination and preserved the unrelated staging file. A fresh daemon
+seeded all 530,009 bytes to another Artery process. The fixture compared
+the bytes and checked the storage charge after removing the job.
+These trials cover interrupted operations. Power-loss behavior remains
+unverified.
 
 On Debian 13 x86-64 with Blood 0.0.22, the isolated move trial passed
 both mount checks. The Artery daemon seeded an exact 530,009-byte file
