@@ -60,6 +60,7 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | POST torrents/start, resume, stop, pause, recheck | hashes must name exactly one job |
 | POST torrents/delete | Requires one hashes value and explicit deleteFiles=false. Retains the entire job directory |
 | POST torrents/setCategory, addTags, removeTags | One hashes value, plus category or tags respectively |
+| POST torrents/setTags | Replace tags on one visible public job. Supply `hashes` and `tags` exactly once. Use `tags=` to clear. The decoded `tags` field is limited to 1,039 bytes before trimming. Supply up to 16 comma-separated names of at most 64 bytes each after trimming. Empty entries, trailing commas and ASCII case duplicates fail. The category is preserved. Requires `--control`. [ADR 0153](adr/0153-webui-tag-replacement.md) |
 | POST torrents/rename | One public `hash` and a UTF-8 display `name`. Requires `--control` and returns an empty 200 response on success |
 | POST torrents/filePrio | hash, pipe-separated id indices and priority. Values 0 and 1 are skip and normal. Both 6 and 7 map to high, reported as 6 |
 | POST torrents/toggleSequentialDownload | Exactly one visible `hashes` value. Flips saved piece order and returns an empty HTTP 200 |

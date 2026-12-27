@@ -1,0 +1,94 @@
+namespace daemon
+
+test "compatibility setTags replaces and clears public tags after audit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-set-tags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let id = listing_add(root, "Tagged", 1, "Library", "old", 0)?
+        let other = listing_add(root, "Other", 2, "", "shared", 0)?
+        let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let host = "Host: 127.0.0.1:47809\r\n"
+        let auth = "${host}X-API-Key: $key\r\n"
+        let media = "Content-Type: application/x-www-form-urlencoded\r\n"
+        let form = "$auth$media"
+        let endpoint = "/api/v2/torrents/setTags"
+        let body = "hashes=$id&tags=new%2C+shared"
+        for control in [false, true] {
+            let config = Policy { port: 47809, key: key.clone(), compat: true,
+                server: admin.Server { root: root.clone(), api: true, listener: true, control } }
+            provide { Gateway(move config) } {
+                let audit = std.path.join(root, "audit")
+                assert http.call(.Post, endpoint, "$host$media", body).status == 401
+                if !control {
+                    assert http.call(.Post, endpoint, form, body).status == 403
+                    assert !std.sys.Fs.exists(audit)?
+                } else {
+                    for bad in ["hashes=$id", "tags=", "hashes=$id&tags=&%74ags=new",
+                        "hashes=$id&hashes=$other&tags=", "hashes=$id&tags=&extra=", "hashes=all&tags=",
+                        "hashes=$id%7C$other&tags=", "hashes=$id&tags=new%2CNEW", "hashes=$id&tags=%2C", "hashes=$id&tags=new%2C"] {
+                        assert http.call(.Post, endpoint, form, bad).status == 400
+                    }
+                    assert http.call(.Post, "$endpoint?tags=wrong", form, body).status == 400
+                    assert artery.labels(root, id)?.tags[0] == "old"
+                    assert !std.sys.Fs.exists(audit)?
+                    let response = http.call(.Post, endpoint, form, body)
+                    assert response.status == 200 && response.body.is_empty()
+                    let info = http.call(.Get, "/api/v2/torrents/info?hashes=$id", auth)
+                    let row = std.json.Cursor.new(info.body.as_bytes()).index(0)?
+                    assert row.field("category")?.as_str()? == "Library"
+                    assert row.field("tags")?.as_str()? == "new, shared"
+                    let tags = http.call(.Get, "/api/v2/torrents/tags", auth)
+                    assert std.text.from_utf8_slice(tags.body.as_bytes())? == r#"["new","shared"]"#
+                    let sync = http.call(.Get, "/api/v2/sync/maindata", auth)
+                    let snapshot = std.json.Cursor.new(sync.body.as_bytes())
+                    let rid = snapshot.field("rid")?.as_u64()?
+                    assert snapshot.field("torrents")?.field(id)?.field("tags")?.as_str()? == "new, shared"
+                    {
+                        let lock = std.sys.Fs.open(std.path.join(root, "audit.lock"), .ReadWriteCreateNoFollow)?
+                        defer std.sys.close_quiet(move lock)
+                        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+                        assert http.call(.Post, endpoint, form, "hashes=$id&tags=").status == 409
+                        assert artery.labels(root, id)?.tags.len() == 2
+                    }
+                    let records = std.sys.Fs.list(audit)?
+                    assert records.len() == 1
+                    let entry = std.json.Cursor.new(std.sys.Fs.read_text(std.path.join(audit, records[0].name))?)
+                    assert entry.field("request")?.as_str()? == "set_tags" && entry.field("id")?.as_str()? == id
+                    assert http.call(.Post, endpoint, form, "hashes=$id&tags=").status == 200
+                    let changed = http.call(.Get, "/api/v2/sync/maindata?rid=$rid", auth)
+                    let cleared = std.json.Cursor.new(changed.body.as_bytes())
+                    assert cleared.field("rid")?.as_u64()? != rid
+                    assert cleared.field("tags")?.index(0)?.as_str()? == "shared"
+                    let torrent = cleared.field("torrents")?.field(id)?
+                    assert torrent.field("tags")?.as_str()? == "" && torrent.field("category")?.as_str()? == "Library"
+                    assert artery.labels(root, other)?.tags[0] == "shared"
+                    assert std.sys.Fs.list(audit)?.len() == 2
+                    let before = artery.public_catalog(root)?
+                    assert before.resolve(id) == .Some(id.clone())
+                    // A damaged job reserves its directory's short alias.
+                    let competing = std.path.join(root, "${id}000000000000000000000000")
+                    let competing_labels = std.path.join(competing, "labels.json")
+                    {
+                        let lock = std.sys.Fs.open(std.path.join(root, "commands.lock"), .ReadWriteCreateNoFollow)?
+                        defer std.sys.close_quiet(move lock)
+                        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+                        std.sys.Fs.create_dir_mode(competing, 448)?
+                        std.sys.write_text(std.path.join(competing, "job.json"), "{}")?
+                        std.sys.write_text(competing_labels, r#"{"category":"","tags":["reserved"]}"#)?
+                        assert http.call(.Post, endpoint, form, body).status == 409
+                    }
+                    assert artery.public_catalog(root)?.resolve(id).is_none()
+                    let labels_path = std.path.join(std.path.join(root, id), "labels.json")
+                    let saved = std.sys.Fs.read_text(labels_path)?
+                    let reserved = std.sys.Fs.read_text(competing_labels)?
+                    assert http.call(.Post, endpoint, form, body).status == 400
+                    assert std.sys.Fs.read_text(labels_path)? == saved
+                    assert std.sys.Fs.read_text(competing_labels)? == reserved
+                    assert std.sys.Fs.list(audit)?.len() == 2
+                }
+            }
+        }
+    }
+}
