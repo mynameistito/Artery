@@ -75,7 +75,29 @@ passed 903 tests on Windows 11 x64 (560 executed, 343 cached) and
 test failures, skips or refusals. The [capacity results](docs/protocol/adaptive-choking.md#sixteen-candidates)
 cover sixteen interested peers on one job and admission across sixteen
 jobs. [Independent receivers](docs/compatibility/adaptive-clients.md#independent-contention-result)
-exercised five competing jobs on Linux.
+exercised five competing jobs on Linux. Later trials exercised
+[eight](docs/compatibility/adaptive-clients.md#eight-qbittorrent-receivers)
+and [sixteen](docs/compatibility/adaptive-clients.md#sixteen-qbittorrent-receivers)
+qBittorrent jobs with four upload slots.
+
+On 27 December 2026 UTC, shared Debian 13 x86-64 KVM guests ran the
+following checks in isolated loopback namespaces. Each used Blood 0.0.22
+(`bf91a928`, store `97d9c993`) with all 15 locked dependencies verified.
+
+* Tree `32bba9c3954622a18d9f5e18d2c919297154cf12` passed the five- and
+  sixteen-job tracker trials, authenticated management, tracked and
+  private queue transfers, timer expiry, live share limits and tracker
+  withdrawal. Windows 11 x64 ran the management, tracked and private
+  queues, expiry, withdrawal and search fixtures on that tree.
+* Tree `ff151bdd86751f3f640a2e44ef3d38ac21af73f7` passed Windows check,
+  lint, 1,079 tests (1,032 executed, 47 cached) and 256 VM parser cases.
+* Tree `b3212cc5998a6d8517b87f0e5145e122b1506631` added a tracker retry
+  regression for guard and descriptor errors. Windows ran all ten focused
+  tracker deadline and retry tests, package check and scoped lint.
+  Linux ran all 1,080 tests, check, lint and 256 VM parser cases. The
+  [private opentracker handoffs](docs/compatibility/external-tracker.md#opentracker-on-linux)
+  passed over IPv4 HTTP and UDP. These suites reported no failures,
+  skips or refusals.
 
 ## Tooling
 
