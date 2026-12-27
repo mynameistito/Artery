@@ -3,12 +3,44 @@ namespace interop
 priv fn adaptive_check_outputs(bt: str, api: u16, key_path: str, root: str, id: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let counts = artery.AdaptiveUploadCounts { active: 1, interested: 1, granted: 1, optimistic: true }
     adaptive_wait_counts(root, id, counts)?
+    // Only the peer worker runs in parallel. Process belongs to the host thread.
+    adaptive_policy_outputs(bt, api, key_path, root, id, counts)?
+    adaptive_sender_outputs(bt, api, key_path, root, id) catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+    std.sys.Stdio.write_out("Observed one adaptive TCP sender through the CLI and authenticated RPC.\n")?
+}
+
+priv fn adaptive_policy_outputs(bt: str, api: u16, key_path: str, root: str, id: str, counts: artery.AdaptiveUploadCounts) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let encoded = std.json.encode(counts)
     let json = storage_command(bt, ["adaptive-uploads", id.clone(), "--queue", root.clone(), "--json"])?
     let human = storage_command(bt, ["adaptive-uploads", id.clone(), "--queue", root.clone()])?
     let rpc = storage_command(bt, ["rpc", "$api", key_path.clone(), "adaptive_uploads", "{\"id\":\"$id\"}"])?
     if json.trim() != encoded || !human.contains("1 active, 1 interested, 1 granted, optimistic permit: yes") ||
         !rpc.contains("\"result\":$encoded") { fail artery.Invalid {} }
+}
+
+priv fn check_sender_sample(value: std.json.Cursor) fails { artery.Invalid, std.json.Bad } {
+    let fields = value
+    let count: u64 = 0
+    while fields.next_field()?.is_some() { count += 1 }
+    if count != 4 { fail artery.Invalid {} }
+    let sample = artery.UploadDiagnostics { tcp: value.field("tcp")?.as_u64()?, utp: value.field("utp")?.as_u64()?,
+        waiting: value.field("waiting")?.as_u64()?, bytes_per_second: value.field("bytes_per_second")?.as_u64()? }
+    if sample.tcp != 1 || sample.utp != 0 || sample.waiting > 1 { fail artery.Invalid {} }
+}
+
+priv fn adaptive_sender_outputs(bt: str, api: u16, key_path: str, root: str, id: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError, std.json.Bad } {
+    let json = storage_command(bt, ["upload-diagnostics", id.clone(), "--queue", root.clone(), "--json"])?
+    let human = storage_command(bt, ["upload-diagnostics", id.clone(), "--queue", root.clone()])?
+    let rpc = storage_command(bt, ["rpc", "$api", key_path.clone(), "upload_diagnostics", "{\"id\":\"$id\"}"])?
+    // Each read can see a different pacing state and payload rate.
+    check_sender_sample(std.json.Cursor.new(json.trim()))?
+    check_sender_sample(std.json.Cursor.new(rpc).field("result")?)?
+    let line = human.trim()
+    if !line.starts_with("1 TCP, 0 uTP, 0 waiting, ") && !line.starts_with("1 TCP, 0 uTP, 1 waiting, ") { fail artery.Invalid {} }
+    let parts = line.split_once(" waiting, ") catch { std.NotFound { .. } => fail artery.Invalid {} }
+    if !parts.after.ends_with(" B/s") { fail artery.Invalid {} }
+    let rate: Option<u64> = try std.num.parse_u64(parts.after[0..parts.after.len() - 4])
+    if rate.is_none() { fail artery.Invalid {} }
 }
 
 priv fn adaptive_verify_block(fd: std.os.Fd, expected: [u8]) -> u64 needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
@@ -23,8 +55,8 @@ priv fn adaptive_keep_progress(fd: std.os.Fd, expected: [u8], done: std.sync.Ato
     let start = std.sys.Clock.now()
     let verified: u64 = 0
     while !done.load(.Acquire) {
-        // Allow the sample poll and three subprocess deadlines while keeping the permit productive.
-        if std.sys.Clock.now() - start >= 34000000000 { fail artery.Invalid {} }
+        // Allow the sample poll and six subprocess deadlines while keeping the permit productive.
+        if std.sys.Clock.now() - start >= 64000000000 { fail artery.Invalid {} }
         verified += adaptive_verify_block(fd, expected)?
         std.sys.Clock.sleep(std.time.millis(500))
     }
@@ -37,7 +69,8 @@ priv fn adaptive_wait_counts(root: str, id: str, expected: artery.AdaptiveUpload
         let sample = artery.adaptive_uploads(root, id)?
         if sample is .Some(counts) {
             if counts.active == expected.active && counts.interested == expected.interested &&
-                counts.granted == expected.granted && counts.optimistic == expected.optimistic { return }
+                counts.granted == expected.granted && counts.optimistic == expected.optimistic &&
+                (expected.granted == 0 || artery.upload_diagnostics(root, id)?.is_some()) { return }
         }
         if std.sys.Clock.now() - start >= 3000000000 {
             std.sys.Stdio.eprintln("Expected adaptive sample ${std.json.encode(expected)}, saw ${std.json.encode(sample)}")

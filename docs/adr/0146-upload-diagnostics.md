@@ -4,6 +4,9 @@ Expose one read-only `upload_diagnostics` query for a public queue job
 through the existing v1 and MCP dispatchers. Give the CLI a matching
 `upload-diagnostics` command with text and JSON output. Retain the
 existing sender rows and [adaptive policy counts](0097-adaptive-diagnostics.md).
+A v1 listener advertises this query with `uploadDiagnostics: true`.
+Connected MCP lists and dispatches the tool only with this flag.
+Missing and false flags allow older daemons to keep serving their tools.
 
 ## Observation
 

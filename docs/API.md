@@ -55,7 +55,7 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | GET sync/torrentPeers | hash and optional rid. Returns observed download peers, with progress only for known, full-selection inventories |
 | POST transfer/setDownloadLimit, transfer/setUploadLimit | One `limit` in bytes per second. Zero and −1 [clear the saved ceiling](adr/0091-webui-queue-rate-commands.md). Returns an empty body on success |
 | POST torrents/setDownloadLimit, torrents/setUploadLimit | Exactly one `hashes` value and a `limit`. Zero and −1 clear that direction |
-| POST torrents/setShareLimits | One public hash in `hashes`, plus `ratioLimit`, `seedingTimeLimit`, `inactiveSeedingTimeLimit`, `shareLimitAction` and `shareLimitsMode`. See [accepted values and readback](protocol/bandwidth.md#public-job-share-limits). Only the ratio can limit uploads. |
+| POST torrents/setShareLimits | One public hash in `hashes` plus `ratioLimit`, `seedingTimeLimit` and `inactiveSeedingTimeLimit`. Include both `shareLimitAction` and `shareLimitsMode` or omit both to restore defaults as in the qBittorrent 5.1.4 form. See [accepted values and readback](protocol/bandwidth.md#public-job-share-limits). Only the ratio can limit uploads. |
 | POST torrents/add | Supply one magnet in `urls`. Every exact topic must match the public torrent approved at startup. A hybrid accepts its complete v1 hash, complete v2 hash or both. Duplicate, conflicting and unsupported topics fail before audit or enqueue. Only the configured peers are used. Optional `sequentialDownload` and `firstLastPiecePrio` flags accept `true`, `false`, `1` or `0`. Optional `stopped` accepts case-insensitive `true` or `false`. Any of these flags requires a new job, and omitted flags default to false. `stopped=true` publishes a paused job that waits for an explicit start. Legacy `paused` and duplicate fields are rejected. |
 | POST torrents/start, resume, stop, pause, recheck | hashes must name exactly one job |
 | POST torrents/delete | Requires one hashes value and explicit deleteFiles=false. Retains the entire job directory |
@@ -167,6 +167,7 @@ Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.
 | uploaded | id | Persisted upload bytes as an integer. Defaults to zero for jobs without a saved counter |
 | uploads | id | Up to four sampled incoming connections with `transport` set to `tcp` or `utp`, or an empty array |
 | adaptive_uploads | id | [Adaptive TCP counts](protocol/adaptive-diagnostics.md) for an active public job, including interested candidates, granted permits and the optimistic permit flag. Returns `null` when no current sample is available |
+| upload_diagnostics | id | [Attached public senders](protocol/adaptive-diagnostics.md#attached-senders) as `tcp`, `utp`, `waiting` and `bytes_per_second`, or `null` when no current sample is available |
 | trackers | id | Redacted metadata tracker tiers and private flag |
 | tracker_status | id | For approved public tracker jobs, the revision, approval count and latest announce counters without addresses or URLs |
 | transport | id | Configured peer download transport |
@@ -217,6 +218,8 @@ The last two commands open a trusted local queue. This mode inherits the launchi
 Connected MCP discovers upload ceiling support through `uploadCeiling: true` in the daemon's `v1.server` response. Older v1 daemons omit the capability. Other tools remain available under the usual scope rules, and startup rejects an explicit `set_upload_limit` grant when the daemon lacks that capability.
 
 [Speed mode](adr/0141-native-speed-mode.md) uses `speedMode: true` for discovery. Connected MCP hides both speed mode tools if this flag is missing or false. The setter needs `--allow set_speed_mode` even on a local queue.
+
+The server advertises `uploadDiagnostics: true` for `upload_diagnostics`. Connected MCP requires this flag for both discovery and dispatch. Read access needs no additional write permission.
 
 ## Activity samples
 
