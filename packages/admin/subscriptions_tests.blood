@@ -1,0 +1,77 @@
+namespace admin
+
+test "subscription management redacts status and audits scoped native and local writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("subscription-management")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let sub = artery.FeedSubscription {
+            name: "operator-name", source: "https://example.test/private-source", peers: "127.0.0.1:51413",
+            title_contains: "private-title", title_excludes: "private-exclusion",
+            labels: artery.Labels { category: "private-category", tags: ["private-tag"] },
+            enclosures: ["https://example.test/private-enclosure"],
+            episodes: "S02E03", size_bounds: artery.FeedSizeBounds { min_bytes: .Some(8) }
+        }
+        artery.add_feed(root, sub)?
+        let receipt = std.text.repeat("f", 64)
+        {
+            let poll = artery.begin_feed_poll(root)?
+            defer artery.FeedPoll.close(move poll)
+            poll.record(0, artery.FeedMatch { enclosure: 0, key: receipt.clone() })?
+        }
+        let api = Server { root: root.clone(), api: true, listener: true }
+        let mcp = Server { root: root.clone(), initialized: true, ready: true, control: true }
+        let read = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"v1.subscriptions\"}"
+        let set = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"v1.set_subscription_polling\",\"params\":"
+        let args = "{\"name\":\"operator-name\",\"revision\":\"1\",\"paused\":true}"
+        let reply = network_request(api, read)
+        let rows = std.json.Cursor.new(reply).field("result")?.decode<Vec<SubscriptionStatus>>()?
+        assert rows.len() == 1 && rows[0].name == sub.name && rows[0].revision == "1"
+        assert !rows[0].paused && !rows[0].start_paused && rows[0].approved == 1 && rows[0].received == 1
+        assert rows[0].includes_title && rows[0].excludes_title && rows[0].limits_size && rows[0].selects_episodes
+        assert rows[0].has_category && rows[0].tag_count == 1
+        for secret in [sub.source.clone(), sub.peers.clone(), sub.title_contains.clone(), sub.title_excludes.clone(),
+            sub.labels.category.clone(), sub.labels.tags[0].clone(), sub.enclosures[0].clone(), sub.episodes.clone(), receipt] {
+            assert !reply.contains(secret)
+        }
+        assert network_request(api, "$set$args}").contains("-32602")
+        api.control = true
+        for invalid in [
+            "{\"name\":\"operator-name\",\"revision\":1,\"paused\":true}",
+            "{\"name\":\"operator-name\",\"revision\":\"01\",\"paused\":true}",
+            "{\"name\":\"operator-name\",\"revision\":\"18446744073709551616\",\"paused\":true}",
+            "{\"name\":\"operator-name\",\"revision\":\"1\",\"paused\":true,\"source\":\"unexpected\"}",
+            "{\"name\":\"operator-name\",\"revision\":\"1\",\"revision\":\"2\",\"paused\":true}",
+        ] {
+            assert network_request(api, "$set$invalid}").contains("-32602")
+        }
+        let local = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_subscription_start_paused\",\"arguments\":"
+        assert enabled_tools(mcp).contains("subscriptions") && !enabled_tools(mcp).contains("set_subscription_start_paused")
+        assert handle(mut mcp, "$local$args}}").contains("-32602")
+        let audit_path = std.path.join(root, "audit")
+        assert !std.sys.Fs.exists(audit_path)?
+        {
+            let locked = std.sys.Fs.open(std.path.join(root, "audit.lock"), .ReadWriteCreateNoFollow)?
+            defer std.sys.close_quiet(move locked)
+            std.sys.Fs.lock(locked, .ExclusiveNonBlocking)?
+            assert network_request(api, "$set$args}").contains("-32001")
+            assert network_request(api, read) == reply
+        }
+        let paused = network_request(api, "$set$args}")
+        assert paused.contains("\"paused\":true") && paused.contains("\"revision\":\"2\"")
+        assert network_request(api, "$set$args}").contains("-32602")
+        restrict_tools(mut mcp, "set_subscription_start_paused")?
+        assert enabled_tools(mcp).contains("set_subscription_start_paused") && !enabled_tools(mcp).contains("set_subscription_polling")
+        let next = args.replace("\"revision\":\"1\"", "\"revision\":\"2\"")
+        assert handle(mut mcp, "$local$next}}").contains("\\\"start_paused\\\":true")
+        assert network_request(api, read).contains("\"received\":1")
+        let records = std.sys.Fs.list(audit_path)?
+        assert records.len() == 2
+        for entry in records {
+            let record = std.sys.Fs.read_text(std.path.join(audit_path, entry.name))?
+            assert record.contains("\"id\":\"subscription\"") && record.contains("\"request\":\"set_subscription_")
+            assert !record.contains(sub.name) && !record.contains("revision") && !record.contains("private-")
+        }
+    }
+}

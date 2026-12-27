@@ -1,5 +1,80 @@
 namespace artery
 
+test "version five feed controls reject missing or mistyped pause flags" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-control-required-flags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        add_feed(root, test_subscription())?
+        let path = std.path.join(root, "feeds.json")
+        let valid = std.sys.Fs.read_text(path)?
+        for flag in ["\"paused\":false", "\"start_paused\":false"] {
+            for replacement in ["", flag.replace("false", "null"), flag.replace("false", "1")] {
+                let damaged = if replacement.is_empty() {
+                    valid.replace(",$flag", "")
+                } else { valid.replace(flag, replacement) }
+                assert damaged != valid
+                std.sys.Fs.write_atomic(path, damaged)?
+                let read: Option<Vec<FeedOverview>> = try feed_overview(root)
+                assert read.is_none()
+            }
+        }
+    }
+}
+
+test "feed controls migrate a capacity-sized legacy approval snapshot before auditing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-control-capacity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let state = FeedStore {}
+        let escaped = std.text.repeat("\"", 1450)
+        let receipt = std.text.repeat("b", 64)
+        for i in 0..FEED_LIMIT {
+            let sub = test_subscription()
+            sub.name = "feed-$i"
+            sub.source = "https://publisher.example/feed/$escaped"
+            sub.enclosures = []
+            for j in 0..4 { sub.enclosures.push("https://publisher.example/enclosure/$j/$escaped") }
+            state.entries.push(FeedState { subscription: move sub, receipts: [receipt.clone(), "", "", ""], paused: i == 0 })
+        }
+        let initial = encode_feed_approvals(state, 1)
+        assert initial.len() < FEED_STORE_BYTES
+        let remaining = FEED_STORE_BYTES - initial.len()
+        for i in 0..state.entries.len() {
+            for j in 0..4 {
+                let width = if remaining < 500 { remaining } else { 500 }
+                let pad = std.text.repeat("x", width)
+                let url = state.entries[i].subscription.enclosures[j]
+                state.entries[i].subscription.enclosures[j] = "$url$pad"
+                remaining -= pad.len()
+            }
+        }
+        assert remaining == 0
+        let legacy = encode_feed_approvals(state, 1)
+        assert legacy.len() == FEED_STORE_BYTES
+        let path = std.path.join(root, "feeds.json")
+        std.sys.Fs.write_atomic(path, legacy)?
+        let original = list_feeds(root)?
+        let marker = std.path.join(root, "audit-attempt")
+        let refused: Option<FeedOverview> = try apply_managed_feed_control(root, "feed-0", 0, .PollingPaused(false)) {
+            std.sys.Fs.write_atomic(marker, "called")?
+        }
+        assert refused.is_none() && !std.sys.Fs.exists(marker)?
+        assert std.sys.Fs.read_text(path)? == legacy
+        let changed = apply_managed_feed_control(root, "feed-0", 0, .StartPaused(true)) {
+            std.sys.Fs.write_atomic(marker, "called")?
+        }?
+        assert changed.approved == 4 && changed.received == 1 && changed.paused && changed.start_paused
+        assert std.sys.Fs.exists(marker)?
+        assert std.sys.Fs.read_text(path)?.len() > FEED_STORE_BYTES
+        original[0].subscription.start_paused = true
+        assert std.json.encode(list_feeds(root)?) == std.json.encode(original)
+    }
+}
+
 test "feed controls compare the observed settings and keep newer receipts" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("feed-controls")?
@@ -38,6 +113,41 @@ test "feed controls compare the observed settings and keep newer receipts" {
         assert list_feeds(root)?[0].paused
         remove_feed(root, sub.name)?
         assert apply_feed_control(root, rows[0], .PollingPaused(false))?.is_none()
+        add_feed(root, sub)?
+        set_feed_paused(root, sub.name, true)?
+        assert apply_feed_control(root, rows[0], .PollingPaused(false))?.is_none()
+    }
+}
+
+test "managed feed controls retain receipts and reject edits and same-name replacements" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("managed-feed-controls")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let sub = test_subscription()
+        add_feed(root, sub)?
+        {
+            let poll = begin_feed_poll(root)?
+            defer FeedPoll.close(move poll)
+            poll.record(0, FeedMatch { enclosure: 0, key: std.text.repeat("a", 64) })?
+        }
+        let changed = apply_managed_feed_control(root, sub.name, 1, .StartPaused(true)) {}?
+        assert changed.revision == "2" && changed.received == 1 && changed.start_paused && !changed.paused
+        set_feed_filters(root, sub.name, FeedTitleFilters { include: "changed" })?
+        let edited: Option<FeedOverview> = try apply_managed_feed_control(root, sub.name, 2, .PollingPaused(true)) {}
+        assert edited.is_none()
+        remove_feed(root, sub.name)?
+        assert list_feeds(root)?.is_empty()
+        add_feed(root, sub)?
+        assert feed_overview(root)?[0].revision == "4"
+        let replaced: Option<FeedOverview> = try apply_managed_feed_control(root, sub.name, 1, .PollingPaused(true)) {}
+        assert replaced.is_none()
+        let snapshot = read_feeds(root)?
+        snapshot.revision = std.u64.MAX
+        write_feeds(root, snapshot)?
+        let full: Option<FeedOverview> = try apply_managed_feed_control(root, sub.name, 4, .PollingPaused(true)) {}
+        assert full.is_none() && !list_feeds(root)?[0].paused
     }
 }
 

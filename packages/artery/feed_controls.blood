@@ -5,6 +5,7 @@ pub enum FeedControl { PollingPaused(bool), StartPaused(bool) }
 
 pub struct FeedOverview {
     pub name: str
+    pub revision: str
     pub paused: bool
     pub start_paused: bool
     pub received: u64
@@ -18,16 +19,17 @@ pub struct FeedOverview {
     subscription: FeedSubscription
 }
 
-priv fn feed_overviews(entries: Vec<FeedState>) -> Vec<FeedOverview> {
+priv fn feed_overviews(state: FeedStore) -> Vec<FeedOverview> {
     let rows: Vec<FeedOverview> = []
-    for entry in entries {
+    for i in 0..state.entries.len() {
+        let entry = state.entries[i]
         let sub = entry.subscription
         let received = 0u64
         for receipt in entry.receipts {
             if !receipt.is_empty() { received += 1 }
         }
         rows.push(FeedOverview {
-            name: sub.name.clone(), paused: entry.paused, start_paused: sub.start_paused,
+            name: sub.name.clone(), revision: "${state.revisions[i]}", paused: entry.paused, start_paused: sub.start_paused,
             received, approved: entry.receipts.len(),
             includes_title: !sub.title_contains.is_empty(), excludes_title: !sub.title_excludes.is_empty(),
             limits_size: sub.size_bounds.min_bytes.is_some() || sub.size_bounds.max_bytes.is_some(),
@@ -40,24 +42,53 @@ priv fn feed_overviews(entries: Vec<FeedState>) -> Vec<FeedOverview> {
 }
 
 pub fn feed_overview(root: str) -> Vec<FeedOverview> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    feed_overviews(list_feeds(root)?)
+    feed_overviews(read_feeds(root)?)
 }
 
 // Receipt updates may land during review. Take them from the locked store.
 pub fn apply_feed_control(root: str, observed: FeedOverview, control: FeedControl) -> Option<Vec<FeedOverview>> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let lock = lock_feeds(root)?
     defer std.sys.close_quiet(move lock)
-    let entries = list_feeds(root)?
-    for i in 0..entries.len() {
-        if entries[i].subscription.name != observed.subscription.name { continue }
-        if entries[i].paused != observed.paused ||
-            std.json.encode(entries[i].subscription) != std.json.encode(observed.subscription) { return .None }
-        match control {
-            .PollingPaused(paused) => entries[i].paused = paused
-            .StartPaused(paused) => entries[i].subscription.start_paused = paused
-        }
-        write_feeds(root, entries)?
-        return .Some(feed_overviews(entries))
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        let entry = state.entries[i]
+        if entry.subscription.name != observed.subscription.name { continue }
+        if "${state.revisions[i]}" != observed.revision || entry.paused != observed.paused ||
+            std.json.encode(entry.subscription) != std.json.encode(observed.subscription) { return .None }
+        update_feed_control(mut state, i, control)?
+        write_feeds(root, state)?
+        return .Some(feed_overviews(state))
     }
     .None
+}
+
+priv fn update_feed_control(mut state: FeedStore, i: u64, control: FeedControl) fails { Invalid } {
+    match control {
+        .PollingPaused(paused) => {
+            if state.entries[i].paused == paused { return }
+            state.entries[i].paused = paused
+        }
+        .StartPaused(paused) => {
+            if state.entries[i].subscription.start_paused == paused { return }
+            state.entries[i].subscription.start_paused = paused
+        }
+    }
+    advance_feed_revision(mut state, i)?
+}
+
+pub fn apply_managed_feed_control(root: str, name: str, revision: u64, control: FeedControl, before_save: () -> () fails E) -> FeedOverview needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        if state.entries[i].subscription.name != name { continue }
+        if state.revisions[i] != revision { fail Invalid {} }
+        let previous = state.revision
+        update_feed_control(mut state, i, control)?
+        let save: Option<str> = if state.revision != previous { .Some(encode_feeds(state)?) } else { .None }
+        before_save()?
+        if save is .Some(text) { save_feed_text(root, text)? }
+        return feed_overviews(state)[i].clone()
+    }
+    fail Invalid {}
 }
