@@ -6,6 +6,8 @@ pub const FEED_IMAGE_BYTES: u64 = 1073741824
 priv const FEED_STORE_BYTES: u64 = 131072
 // Two metadata keys, one u64 counter and up to eight u64 row revisions.
 priv const FEED_REVISION_BYTES: u64 = 256
+// The defaults key and at most eight rows of two booleans and two bounded rates.
+priv const FEED_DEFAULTS_BYTES: u64 = 896
 priv const FEED_LIMIT: u64 = 8
 priv const FEED_URL_BYTES: u64 = 2048
 
@@ -41,12 +43,41 @@ pub struct FeedState {
     pub paused: bool = false
 }
 
+@derive(std.Json, Copy, Eq)
+pub struct FeedJobDefaults {
+    pub sequential: bool
+    pub first_last: bool
+    pub download: u64
+    pub upload: u64
+}
+
+priv fn ordinary_feed_defaults() -> FeedJobDefaults {
+    FeedJobDefaults { sequential: false, first_last: false, download: 0, upload: 0 }
+}
+
+@derive(std.Json)
+pub struct FeedListing {
+    pub subscription: FeedSubscription
+    pub receipts: Vec<str>
+    pub paused: bool
+    pub defaults: FeedJobDefaults
+}
+
 @derive(std.Json)
 priv struct FeedStore {
     version: u64 = 1
     entries: Vec<FeedState> = []
     revision: u64 = 0
     revisions: Vec<u64> = []
+    defaults: Vec<FeedJobDefaults> = []
+}
+
+@derive(std.Json)
+priv struct RevisedFeedApprovalSnapshot {
+    version: u64
+    entries: Vec<FeedState>
+    revision: u64
+    revisions: Vec<u64>
 }
 
 @derive(std.Json)
@@ -158,6 +189,29 @@ pub fn list_feeds(root: str) -> Vec<FeedState> needs { std.sys.Fs } fails { Inva
     read_feeds(root)?.entries
 }
 
+pub fn list_feeds_with_defaults(root: str) -> Vec<FeedListing> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let store = read_feeds(root)?
+    let rows: Vec<FeedListing> = []
+    for i in 0..store.entries.len() {
+        let entry = store.entries[i]
+        rows.push(FeedListing {
+            subscription: entry.subscription.clone(), receipts: entry.receipts.clone(),
+            paused: entry.paused, defaults: store.defaults[i]
+        })
+    }
+    move rows
+}
+
+priv fn feed_store_limit(version: u64) -> u64 {
+    if version == 6 { return FEED_STORE_BYTES + FEED_REVISION_BYTES + FEED_DEFAULTS_BYTES }
+    if version == 5 { return FEED_STORE_BYTES + FEED_REVISION_BYTES }
+    FEED_STORE_BYTES
+}
+
+priv fn check_feed_defaults(defaults: FeedJobDefaults) fails { Invalid } {
+    check_rates(JobRates { download: defaults.download, upload: defaults.upload })?
+}
+
 priv fn read_feeds(root: str) -> FeedStore needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     check_root(root)?
     let path = std.path.join(root, "feeds.json")
@@ -165,17 +219,25 @@ priv fn read_feeds(root: str) -> FeedStore needs { std.sys.Fs } fails { Invalid,
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.close_quiet(move fd)
     let stat = std.sys.Fs.stat_fd(fd)?
-    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > FEED_STORE_BYTES + FEED_REVISION_BYTES { fail Invalid {} }
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > feed_store_limit(6) { fail Invalid {} }
     let bytes = read_range(fd, 0, stat.len)?
     let json = bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
     let store = std.json.decode<FeedStore>(json) catch { std.json.Bad { .. } => fail Invalid {} }
-    if store.version < 1 || store.version > 5 || store.entries.len() > FEED_LIMIT { fail Invalid {} }
-    if (store.version == 5) != (store.revision > 0) { fail Invalid {} }
+    if store.version < 1 || store.version > 6 || store.entries.len() > FEED_LIMIT || stat.len > feed_store_limit(store.version) { fail Invalid {} }
+    if (store.version >= 5) != (store.revision > 0) { fail Invalid {} }
+    if store.version < 6 {
+        if !store.defaults.is_empty() { fail Invalid {} }
+        for _ in store.entries { store.defaults.push(ordinary_feed_defaults()) }
+    } else {
+        if store.defaults.len() != store.entries.len() { fail Invalid {} }
+        require_feed_defaults(json)?
+        for defaults in store.defaults { check_feed_defaults(defaults)? }
+    }
     if store.version < 5 {
-        if stat.len > FEED_STORE_BYTES || !store.revisions.is_empty() { fail Invalid {} }
+        if !store.revisions.is_empty() { fail Invalid {} }
         for _ in store.entries { store.revisions.push(0) }
     } else if store.revisions.len() != store.entries.len() || encode_feed_approvals(store, 5).len() > FEED_STORE_BYTES { fail Invalid {} }
-    if store.version >= 3 { require_feed_fields(json, store.version == 5)? }
+    if store.version >= 3 { require_feed_fields(json, store.version >= 5)? }
     let names: Vec<str> = []
     let revisions: Vec<u64> = []
     let has_episodes = false
@@ -200,6 +262,20 @@ priv fn read_feeds(root: str) -> FeedStore needs { std.sys.Fs } fails { Invalid,
     }
     if store.version < 5 && (has_magnets != (store.version == 4) || (store.version < 4 && has_episodes != (store.version == 3))) { fail Invalid {} }
     move store
+}
+
+priv fn require_feed_defaults(json: str) fails { Invalid } {
+    try {
+        let rows = std.json.Cursor.new(json).field("defaults")?
+        while rows.next_elem()? is .Some(row) {
+            let _ = row.field("sequential")?.as_bool()?
+            let _ = row.field("first_last")?.as_bool()?
+            let _ = row.field("download")?.as_u64()?
+            let _ = row.field("upload")?.as_u64()?
+        }
+    } catch {
+        std.json.Bad { .. } => fail Invalid {}
+    }
 }
 
 priv fn require_feed_fields(json: str, revised: bool) fails { Invalid } {
@@ -231,13 +307,25 @@ priv fn encode_feeds(snapshot: FeedStore) -> str fails { Invalid } {
         if version < 2 && entry.subscription.start_paused { version = 2 }
     }
     if snapshot.revision > 0 { version = 5 }
+    for defaults in snapshot.defaults {
+        if defaults != ordinary_feed_defaults() {
+            version = 6
+            break
+        }
+    }
     let approvals = encode_feed_approvals(snapshot, version)
     if approvals.len() > FEED_STORE_BYTES { fail Invalid {} }
     if version < 5 { return move approvals }
-    let text = std.json.encode(FeedStore {
-        version, entries: snapshot.entries.clone(), revision: snapshot.revision, revisions: snapshot.revisions.clone()
-    })
-    if text.len() > FEED_STORE_BYTES + FEED_REVISION_BYTES { fail Invalid {} }
+    let text = if version == 6 {
+        let store = snapshot.clone()
+        store.version = version
+        std.json.encode(store)
+    } else {
+        std.json.encode(RevisedFeedApprovalSnapshot {
+            version, entries: snapshot.entries.clone(), revision: snapshot.revision, revisions: snapshot.revisions.clone()
+        })
+    }
+    if text.len() > feed_store_limit(version) { fail Invalid {} }
     move text
 }
 
@@ -270,6 +358,7 @@ pub fn add_feed(root: str, approval: FeedSubscription) needs { std.sys.Fs } fail
     let index = state.entries.len()
     state.entries.push(FeedState { subscription: move sub, receipts: move receipts })
     state.revisions.push(0)
+    state.defaults.push(ordinary_feed_defaults())
     advance_feed_revision(mut state, index)?
     write_feeds(root, state)?
 }
@@ -280,16 +369,34 @@ pub fn remove_feed(root: str, name: str) needs { std.sys.Fs } fails { Invalid, s
     let state = read_feeds(root)?
     let entries: Vec<FeedState> = []
     let revisions: Vec<u64> = []
+    let defaults: Vec<FeedJobDefaults> = []
     for i in 0..state.entries.len() {
         if state.entries[i].subscription.name != name {
             entries.push(state.entries[i].clone())
             revisions.push(state.revisions[i])
+            defaults.push(state.defaults[i])
         }
     }
     if entries.len() == state.entries.len() { fail Invalid {} }
     state.entries = move entries
     state.revisions = move revisions
+    state.defaults = move defaults
     write_feeds(root, state)?
+}
+
+pub fn set_feed_defaults(root: str, name: str, defaults: FeedJobDefaults) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_feed_defaults(defaults)?
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        if state.entries[i].subscription.name != name { continue }
+        if state.defaults[i] == defaults { return }
+        state.defaults[i] = defaults
+        advance_feed_revision(mut state, i)?
+        return write_feeds(root, state)?
+    }
+    fail Invalid {}
 }
 
 pub fn set_feed_paused(root: str, name: str, paused: bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -411,6 +518,11 @@ pub fn FeedPoll.entry(poll: FeedPoll, index: u64) -> FeedState fails { Invalid }
     poll.state.entries[index].clone()
 }
 
+pub fn FeedPoll.defaults(poll: FeedPoll, index: u64) -> FeedJobDefaults fails { Invalid } {
+    if index >= poll.state.entries.len() { fail Invalid {} }
+    poll.state.defaults[index]
+}
+
 pub struct FeedMatch {
     pub enclosure: u64
     pub key: str
@@ -461,10 +573,11 @@ pub fn feed_size_matches(t: Torrent, bounds: FeedSizeBounds) -> bool {
     total >= (bounds.min_bytes ?? 0) && total <= (bounds.max_bytes ?? std.u64.MAX)
 }
 
-pub fn enqueue_feed(root: str, t: Torrent, sub: FeedSubscription) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+pub fn enqueue_feed(root: str, t: Torrent, sub: FeedSubscription, defaults: FeedJobDefaults = ordinary_feed_defaults()) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     if t.restricted || t.length > FEED_IMAGE_BYTES || !feed_size_matches(t, sub.size_bounds) { fail Invalid {} }
     let _ = endpoints(sub.peers)?
     validate_labels(sub.labels)?
+    check_feed_defaults(defaults)?
     check_root(root)?
     let lock = command_lock(root)?
     defer std.sys.close_quiet(move lock)
@@ -476,7 +589,10 @@ pub fn enqueue_feed(root: str, t: Torrent, sub: FeedSubscription) -> bool needs 
     }
     if std.sys.Fs.list(root)?.len() >= 10000 { fail Invalid {} }
     let stage = unused_stage("$target.feed")?
-    insert_job(stage, t, id, sub.peers, ImportOptions { paused: true, labels: sub.labels.clone() })?
+    insert_job(stage, t, id, sub.peers, ImportOptions {
+        paused: true, labels: sub.labels.clone(), sequential: defaults.sequential, first_last: defaults.first_last,
+        rates: JobRates { download: defaults.download, upload: defaults.upload }
+    })?
     errdefer discard_staged_job(stage)
     if !sub.start_paused {
         let job = Job { id: id.clone(), peers: sub.peers.clone(), action: "resume", revision: 1 }

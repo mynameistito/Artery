@@ -65,7 +65,19 @@ state, approvals, receipts and existing jobs. `list` shows the subscription's
 `start_paused` flag. It defaults to false for new subscriptions and older
 stores. Resume a paused job with `bt queue ROOT resume ID`.
 
-New subscriptions and changes to saved rules or controls use [store version five](../adr/0208-subscription-management.md). Each entry records both pause flags and a revision. Older clients refuse the new store. Artery still reads versions one through four and keeps existing approvals and receipts. A store upgraded to version five stays there even after the last subscription is removed.
+Set [defaults for new jobs](../adr/0221-subscription-job-defaults.md)
+with `bt feeds ROOT defaults NAME rarest|sequential normal|first-last DOWNLOAD UPLOAD`.
+For example, `bt feeds jobs defaults local sequential first-last 524288 0`
+prioritizes file edges, requests pieces in sequence and caps downloads at
+512 KiB/s. Zero clears that direction's per-job limit. Use
+`rarest normal 0 0` to reset all four settings. Inspect `defaults` in
+`bt feeds ROOT list`. Existing jobs keep their own settings.
+
+New subscriptions and changes to saved rules or controls use [store version five](../adr/0208-subscription-management.md). Each entry records both pause flags and a revision.
+Active job defaults require store version six. Clearing the last active
+defaults returns to version five. Artery reads versions one through four
+with ordinary defaults and preserves approvals and receipts. Clients that
+cannot read the saved version refuse it.
 
 `bt feeds ./queue filter releases 'stable' --exclude-title 'preview'`
 replaces both title filters on the named subscription. Omit

@@ -1,5 +1,98 @@
 namespace artery
 
+test "feed job defaults upgrade legacy approvals and invalidate stale controls once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-defaults-legacy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let path = std.path.join(root, "feeds.json")
+        let sub = test_subscription()
+        let entry = FeedState { subscription: sub.clone(), receipts: [std.text.repeat("a", 64), ""], paused: true }
+        let legacy = encode_feed_approvals(FeedStore { entries: [entry.clone()] }, 1)
+        std.sys.Fs.write_atomic(path, legacy)?
+        let observed = feed_overview(root)?[0].clone()
+        assert list_feeds_with_defaults(root)?[0].defaults == ordinary_feed_defaults()
+        set_feed_defaults(root, sub.name, ordinary_feed_defaults())?
+        assert std.sys.Fs.read_text(path)? == legacy
+        let defaults = FeedJobDefaults { sequential: true, first_last: true, download: 32768, upload: 1099511627776 }
+        set_feed_defaults(root, sub.name, defaults)?
+        let saved = std.sys.Fs.read_text(path)?
+        assert saved.contains("\"version\":6")
+        assert std.json.encode(list_feeds(root)?[0]) == std.json.encode(entry)
+        assert list_feeds_with_defaults(root)?[0].defaults == defaults
+        assert apply_feed_control(root, observed, .PollingPaused(false))?.is_none()
+        let stale: Option<FeedOverview> = try apply_managed_feed_control(root, sub.name, 0, .StartPaused(true)) {}
+        assert stale.is_none()
+        let current = feed_overview(root)?[0].clone()
+        assert current.revision == "1"
+        set_feed_defaults(root, sub.name, defaults)?
+        assert std.sys.Fs.read_text(path)? == saved
+        assert apply_feed_control(root, current, .StartPaused(true))?.is_some()
+        assert list_feeds_with_defaults(root)?[0].defaults == defaults
+        set_feed_defaults(root, sub.name, ordinary_feed_defaults())?
+        assert std.sys.Fs.read_text(path)?.contains("\"version\":5")
+        assert feed_overview(root)?[0].revision == "3"
+    }
+}
+
+test "feed job defaults refuse damaged version six records" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-defaults-corruption")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let sub = test_subscription()
+        add_feed(root, sub)?
+        set_feed_defaults(root, sub.name, FeedJobDefaults { sequential: true, first_last: false, download: 32768, upload: 0 })?
+        let path = std.path.join(root, "feeds.json")
+        let saved = std.sys.Fs.read_text(path)?
+        let pad = std.text.repeat(" ", feed_store_limit(6))
+        for damaged in [
+            saved.replace("\"version\":6", "\"version\":5"),
+            saved.replace("\"defaults\":", "\"unknown\":"),
+            saved.replace("\"sequential\":true,", ""),
+            saved.replace("\"first_last\":false", "\"first_last\":null"),
+            saved.replace("\"download\":32768", "\"download\":32767"),
+            saved.replace("\"upload\":0", "\"upload\":1099511627777"),
+            saved.replace(",\"upload\":0", ""),
+            saved.replace("{\"sequential\":true,\"first_last\":false,\"download\":32768,\"upload\":0}", ""),
+            "$saved$pad",
+        ] {
+            assert damaged != saved
+            std.sys.Fs.write_atomic(path, damaged)?
+            let refused: Option<Vec<FeedState>> = try list_feeds(root)
+            assert refused.is_none()
+        }
+    }
+}
+
+test "feed job defaults are saved on first admission for running and paused jobs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-defaults-staged")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let sub = test_subscription()
+        let defaults = FeedJobDefaults { sequential: true, first_last: true, download: 32768, upload: 65536 }
+        let meta = "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee"
+        for name in ["x", "y"] {
+            sub.start_paused = name == "y"
+            let t = parse(meta.replace("name1:x", "name1:$name"))?
+            assert enqueue_feed(root, t, sub, defaults)?
+            let id = identifier(t)
+            let path = std.path.join(root, id)
+            let job = job_at(path)?
+            assert job.action == (if sub.start_paused { "pause" } else { "resume" })
+            assert !enqueue_feed(root, t, sub, ordinary_feed_defaults())?
+            assert std.sys.Fs.read_text(std.path.join(path, "selection"))? == "sequential"
+            assert std.sys.Fs.read_text(std.path.join(path, "first-last-piece-priority"))? == "1"
+            let rates = job_rates(root, id)?
+            assert rates.download == defaults.download && rates.upload == defaults.upload
+        }
+    }
+}
+
 test "feed magnets match the complete exact topic set in RSS and Atom enclosures" {
     let v1 = "0123456789abcdef0123456789abcdef01234567"
     let v2 = std.text.repeat("a", 64)
