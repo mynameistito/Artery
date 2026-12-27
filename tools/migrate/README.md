@@ -1,4 +1,4 @@
-# Migrate a qBittorrent SQLite backup
+# Migrate a qBittorrent backup
 
 Build the standalone importer from the Artery workspace with Blood 0.0.22.
 
@@ -170,3 +170,33 @@ scheduler enable flag and active rate mode are ignored by this command.
 Choose the UTC window yourself, including any day changes needed when
 crossing midnight. It stays fixed in UTC through local daylight-saving
 changes. [Decision and source references](../../docs/adr/0094-offline-qbittorrent-speed-schedule.md)
+
+## Import global seeding timer defaults
+
+Stop both clients, back up the Artery queue and put a private offline
+copy of the qBittorrent INI in a separate local directory. Keep the
+queue stopped until the command finishes. To replace both defaults, run
+
+```sh
+./artery-migrate ini-share-defaults jobs offline/qBittorrent.conf
+```
+
+In `[BitTorrent]`, the keys `Session\GlobalMaxSeedingMinutes` and
+`Session\GlobalMaxInactiveSeedingMinutes` must each appear once. Give
+each a canonical decimal value from 0 through 525600 minutes or `-1`
+to disable it. Zero is reached immediately. Keep comments on separate
+lines. The UTF-8 input must fit in 1 MiB.
+
+The command requires a disabled global ratio (`GlobalMaxRatio=-1`),
+first-limit-wins mode (`ShareLimitsMode=MatchAny`) and stop action
+(`ShareLimitAction=Stop`). Omitted policy keys use those defaults from
+the pinned qBittorrent revision. The explicit enum name `Default` is
+also supported for mode and action. A conflicting policy, duplicate or
+ambiguous key, missing timer or detected active Artery daemon refuses
+the import before updating either timer.
+
+Only jobs configured to inherit a timer use its new default. Artery
+withdraws public sharing when its timers expire and accounts for time
+under its own rules. The command leaves the source file untouched and
+imports only the two timer values.
+[Decision and source references](../../docs/adr/0173-offline-qbittorrent-share-defaults.md)

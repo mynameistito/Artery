@@ -83,6 +83,27 @@ launches qBittorrent and contacts its WebUI. The importer stays offline.
   loopback TCP. It checks the seeder's byte count, compares the received
   payload and runs another CLI recheck.
 
+## Import queue timer defaults
+
+On a disposable Debian 13 x86-64 guest with Blood 0.0.22, the migration
+driver set both timers through qBittorrent-nox 5.1.4 (libtorrent 2.0.12.0),
+confirmed them over the Web API and stopped the client before copying the
+backup. Both legacy and SQLite runs passed with and without an unresolved
+magnet. Each run used a separate loopback-only network namespace for
+the selected mode and fresh profiles for each storage format.
+
+The initial job import left the timers disabled at generation zero.
+Running `artery-migrate ini-share-defaults QUEUE BACKUP/qBittorrent.conf`
+twice left generation one with 37 minutes of seeding time and 13 minutes
+of inactivity. The alternate 131,072 bytes/s download cap and the upload
+setting stayed unchanged. The driver compared the backup files with their
+original digests. Each partial image retained 262,144 bytes, fetched seven
+bytes and passed full verification.
+
+See [the supported settings](../../tools/migrate/README.md#import-global-seeding-timer-defaults)
+and [ADR 0173](../adr/0173-offline-qbittorrent-share-defaults.md).
+The importer leaves elapsed time and torrent-specific policies alone.
+
 ## Original five-torrent results
 
 Two consecutive runs completed in separate namespaces. In each run, both
