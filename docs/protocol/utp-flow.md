@@ -182,6 +182,22 @@ kernel trials below. Every copy matched all 700,013 bytes and passed
 | 52119 | 28800 | 4 of 4 | 46023 | Piece 1, offset 0 |
 | 2727 | 35389 | 4 of 4 | 33903 | Piece 1, offset 0 |
 
+### Persistent IPv6 datagram loss
+
+Run `interop utp-persistent6 BT DAEMON NEW_DIRECTORY` with the fragment
+flag unset. The IPv6 relay on `::1` drops oversized datagrams, including
+a byte-identical retry. It checks the fresh handshake and the first
+replacement request, then verifies the replacement stays at base size.
+
+With Blood 0.0.22, both independent-process trials requested piece 1
+at offset zero on the new connection, compared all 700,013 bytes and
+passed `bt recheck`.
+
+| Platform | Initial ID | Interrupted sequence | New ID |
+| --- | ---: | ---: | ---: |
+| Windows x64 | 34236 | 46728 | 44894 |
+| Debian 13 x86-64, shared KVM | 53947 | 33277 | 24708 |
+
 These trials cover an Artery queue seed on loopback. WAN behavior,
 IPv6 fragment loss and recovery with independent seeds remain unverified.
 

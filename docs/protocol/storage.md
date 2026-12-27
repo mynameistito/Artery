@@ -27,8 +27,10 @@ The queue reports `storage-limit`, `storage-full` or `storage-unsupported` when 
 ## Move a completed payload on Linux
 
 Stop the queue. Choose a completed public job with a nonempty image.
-For a multi-file job, the files must fill that image in metadata order
-without gaps or explicit padding. Empty files are allowed. Create a
+For a multi-file job, Artery checks the file order and every byte of
+piece padding or v2 alignment space. Those bytes must be zero even
+when the torrent's piece hashes exclude them. Empty files are allowed.
+The whole backing image counts against the storage budget. Create a
 private destination directory on the same local mount, outside both
 the queue and its configured completion root. Supply a new absolute
 filename and the full job ID.
@@ -58,8 +60,9 @@ Use an operator-controlled local ext-family, XFS, Btrfs or tmpfs mount
 with no-replace rename and directory sync support. Keep a separate backup.
 A tmpfs file disappears with the mount. See
 [the relocation decision](../adr/0143-offline-payload-relocation.md)
-for the identity checks and [ADR 0149](../adr/0149-contiguous-payload-moves.md)
-for accepted layouts. Moving to a separate bind mount can fail even when
+for the identity checks, [ADR 0149](../adr/0149-contiguous-payload-moves.md)
+for contiguous layouts and [ADR 0160](../adr/0160-padded-payload-moves.md)
+for padding and alignment. Moving to a separate bind mount can fail even when
 both paths are on the same device. If the kernel refuses the rename with
 `EXDEV`, Artery removes a new preparation only after confirming the original
 file, directories, absent target and unchanged journal. A previous pending
@@ -101,9 +104,9 @@ mkdir -p "$PWD/storage-test-tmp"
 TMPDIR="$PWD/storage-test-tmp" blood test --timeout 30 -k 'fast resume'
 ```
 
-The move trial also checks contiguous public v1, v2 and hybrid images,
-including a nested empty file, and refuses an alignment gap and an explicit
-padding file. To test mount boundaries, use a disposable Linux mount and
+The move trial checks contiguous public v1, v2 and hybrid images,
+a nested empty file, a v2 alignment gap and explicit hybrid padding.
+To test mount boundaries, use a disposable Linux mount and
 network namespace with only loopback. Before starting the fixture, provide
 two empty private directories next to the requested output directory.
 For output `storage-move`, mount a fresh tmpfs at `storage-move-other`
@@ -111,6 +114,16 @@ and bind an empty directory from the original mount to `storage-move-bind`.
 Confirm distinct mount IDs, give both paths to the unprivileged test user
 and set `ARTERY_MOVE_MOUNT_TRIAL=1`. The fixture checks both refusals, the
 original inode and bytes, the budget and the absence of relocation records.
+
+On Debian 13 x86-64 with Blood 0.0.22, the isolated move trial passed
+both mount checks. The Artery daemon seeded an exact 530,009-byte file
+and all five multi-file images. The fixture compared the three exported
+files for each image. The aligned v2 image occupied 262,146 logical bytes
+and reported five payload bytes. The fixture changed one alignment byte
+and confirmed relocation failed even though piece verification succeeded.
+The padded hybrid counted all 524,288 bytes toward progress. These results
+cover the move fixture on shared virtual hardware. The separate qBittorrent
+Cancel experiment in the same guest failed.
 
 On WSL2 Linux 6.18.58.1 using ext4 and the Artery peer built from this checkout, four earlier trials killed the daemon at 1,048,576 of 33,554,439 bytes. The replacement seeder sent the remaining 32,505,863 bytes in each trial. After introducing the Fast picker, an assumption that all surviving pieces formed a prefix caused this test to fail. The fixture now counts reusable bytes by independent piece comparisons. Three subsequent rarest-first runs each retained 1,048,583 bytes including the seven-byte tail and required 32,505,856 bytes from the second seeder. All 33,554,439 bytes matched. The fixture compared the recovered image byte-for-byte. Restart after that checkpoint took 5 ms from daemon spawn to observed completion in all four trials. Manual recheck took 25–78 ms. A corrupted tag took 25–36 ms to reject and rebuild. A same-size edit with restored modification time took 56–62 ms to reject and rehash. Timings include polling and process startup and reflect local test data with a warm filesystem cache. The focused Blood test exercised a verified piece at offset 4,294,967,296 in a sparse image.
 
