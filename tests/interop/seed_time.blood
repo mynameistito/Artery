@@ -1,0 +1,167 @@
+namespace interop
+
+priv fn seed_time_policy(bt: str, root: str, id: str, seed: i64, idle: i64, mode: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let output = storage_command(bt, ["queue", root.clone(), "share-limit", id.clone(), "inherit", "$seed", "$idle", mode.clone()])?
+    let settings = std.json.decode<artery.JobShareLimits>(output) catch {
+        std.json.Bad { .. } => fail sharing_failure("Invalid seed-time CLI result: $output"),
+    }
+    let expected = artery.JobShareLimits { seeding_time: seed, inactive_time: idle, mode: mode.clone() }
+    if settings != expected {
+        fail sharing_failure("Unexpected seed-time CLI result: $output")
+    }
+}
+
+priv fn seed_time_complete(root: str, id: str, revision: u64, size: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let row = artery.status(root, id)?
+    if row.phase != "complete" || row.revision != revision || row.bytes != size {
+        fail sharing_failure("Seed-time sharing changed the completed job $id")
+    }
+}
+
+priv fn seed_time_idle() needs { std.sys.Clock, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let previous = start
+    let reported = false
+    loop {
+        let now = std.sys.Clock.now()
+        if now < previous { fail sharing_failure("Monotonic clock regressed during seed-time wait") }
+        if now - previous > 5000000000 { fail sharing_failure("Monotonic wait missed a seed-time observation by over five seconds") }
+        let elapsed = now - start
+        if elapsed >= 64000000000 { return }
+        if elapsed >= 30000000000 && !reported {
+            std.sys.Stdio.write_out("seed-time: 30 seconds without a peer probe\n")?
+            reported = true
+        }
+        previous = now
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+priv fn seed_time_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare four verified public jobs"
+    errdefer { std.sys.Stdio.eprintln("seed-time failed during $stage") }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "queue")
+    artery.queue_init(root)?
+    let source = std.path.join(dir, "timed.bin")
+    let meta = std.path.join(dir, "timed.torrent")
+    let control_source = std.path.join(dir, "control.bin")
+    let control_meta = std.path.join(dir, "control.torrent")
+    let dormant_source = std.path.join(dir, "dormant.bin")
+    let dormant_meta = std.path.join(dir, "dormant.torrent")
+    let intact_source = std.path.join(dir, "intact.bin")
+    let intact_meta = std.path.join(dir, "intact.torrent")
+    let data = Vec.zeroed_u8(32768)
+    for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+    let control_data = Vec.zeroed_u8(4097)
+    for i in 0..control_data.len() { control_data[i] = (255 - i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    std.sys.Fs.write(control_source, control_data)?
+    artery.create(source, meta)?
+    artery.create(control_source, control_meta)?
+    let idle_data = data.clone()
+    idle_data[0] = 255
+    std.sys.Fs.write(dormant_source, idle_data)?
+    artery.create(dormant_source, dormant_meta)?
+    let whole = Vec.zeroed_u8(530013)
+    for i in 0..whole.len() { whole[i] = (i % 239).to_u8() }
+    std.sys.Fs.write(intact_source, whole)?
+    artery.create(intact_source, intact_meta)?
+    if artery.load(intact_meta)?.count < 2 { fail sharing_failure("Expected at least two pieces") }
+    // Keep the saved download route separate from either daemon listener.
+    let route = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move route)
+    let route_port = std.sys.Net.local_port(route)?
+    let id = schedule_fixture_seed(bt, root, meta, source, route_port)?
+    let control = schedule_fixture_seed(bt, root, control_meta, control_source, route_port)?
+    stage = "prepare the unprobed and multi-piece seeds"
+    let dormant = schedule_fixture_seed(bt, root, dormant_meta, dormant_source, route_port)?
+    let intact = schedule_fixture_seed(bt, root, intact_meta, intact_source, route_port)?
+    let ledger = std.path.join(std.path.join(root, dormant), "seed-time-v1")
+    seed_time_policy(bt, root, dormant, -1, 1, "Default")?
+    let initial = std.sys.Fs.read(ledger)?
+    stage = "start with an immediate inactivity limit"
+    seed_time_policy(bt, root, id, -1, 0, "MatchAny")?
+    let port = storage_port()?
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "8000", "--utp-seeds"], std.path.join(dir, "first-daemon.log"))?
+    defer std.sys.IoChild.abort(move service)
+    private_wait_listener(port)?
+    storage_phase(root, id, "complete")?
+    storage_phase(root, control, "complete")?
+    storage_phase(root, dormant, "complete")?
+    storage_phase(root, intact, "complete")?
+    let revision = artery.status(root, id)?.revision
+    let dormant_revision = artery.status(root, dormant)?.revision
+    let intact_revision = artery.status(root, intact)?.revision
+    share_limit_download(bt, control_meta, dir, port, "control-at-zero", "get", control_data, true)?
+    share_limit_download(bt, meta, dir, port, "zero-refused", "get", data, false)?
+    seed_time_complete(root, id, revision, data.len())?
+    std.sys.Stdio.write_out("seed-time: zero refused while the control served\n")?
+
+    stage = "restore the same completion with a live CLI change"
+    seed_time_policy(bt, root, id, -1, -1, "Default")?
+    share_limit_download(bt, meta, dir, port, "live-restored", "get", data, true)?
+    seed_time_complete(root, id, revision, data.len())?
+
+    stage = "refuse a same-size replacement before offering any intact piece"
+    let payload = std.path.join(std.path.join(root, intact), "payload")
+    let damaged = whole.clone()
+    damaged[damaged.len() - 1] = 255
+    std.sys.Fs.write(payload, damaged)?
+    seed_time_policy(bt, root, intact, 1, -1, "Default")?
+    let untouched = std.path.join(std.path.join(root, intact), "seed-time-v1")
+    share_limit_download(bt, intact_meta, dir, port, "damaged-tcp", "get", whole, false)?
+    share_limit_download(bt, intact_meta, dir, port, "damaged-utp", "utp-get", whole, false)?
+    if !std.sys.Fs.read(untouched)?.view_of().eq(initial.view_of()) {
+        fail sharing_failure("Corrupt image started a seed clock")
+    }
+    partial_upload_charge(root, intact, 0)?
+    std.sys.Fs.write(payload, whole)?
+    share_limit_download(bt, intact_meta, dir, port, "intact-utp", "utp-get", whole, true)?
+    seed_time_complete(root, intact, intact_revision, whole.len())?
+    std.sys.Stdio.write_out("seed-time: damaged image refused on both transports, repaired uTP copy verified\n")?
+
+    stage = "wait for the daemon to reserve time without a peer"
+    let start = std.sys.Clock.now()
+    while std.sys.Fs.read(ledger)?.view_of().eq(initial.view_of()) {
+        if std.sys.Clock.now() - start >= 10000000000 { fail sharing_failure("No timer on an unprobed job") }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    stage = "let a one-minute seeding limit expire while idle"
+    seed_time_policy(bt, root, id, 1, -1, "Default")?
+    share_limit_download(bt, meta, dir, port, "finite-before-expiry", "get", data, true)?
+    std.sys.Stdio.write_out("seed-time: one-minute policy served, waiting for idle expiry\n")?
+    seed_time_idle()?
+    share_limit_download(bt, dormant_meta, dir, port, "unprobed-idle", "get", idle_data, false)?
+    share_limit_download(bt, dormant_meta, dir, port, "unprobed-utp", "utp-get", idle_data, false)?
+    seed_time_complete(root, dormant, dormant_revision, idle_data.len())?
+    partial_upload_charge(root, dormant, 0)?
+    share_limit_download(bt, meta, dir, port, "elapsed-refused", "get", data, false)?
+    share_limit_download(bt, control_meta, dir, port, "control-after-expiry", "get", control_data, true)?
+    seed_time_complete(root, id, revision, data.len())?
+    std.sys.Stdio.write_out("seed-time: live expiry withdrew the timed job\n")?
+
+    stage = "restart with the spent policy"
+    private_stop(mut service, root)?
+    let restart_port = storage_port()?
+    let restarted = storage_child(daemon, ["queue", root.clone(), "1", "$restart_port", "8000", "--utp-seeds"], std.path.join(dir, "second-daemon.log"))?
+    defer std.sys.IoChild.abort(move restarted)
+    private_wait_listener(restart_port)?
+    share_limit_download(bt, control_meta, dir, restart_port, "control-after-restart", "get", control_data, true)?
+    share_limit_download(bt, meta, dir, restart_port, "spent-after-restart", "get", data, false)?
+    seed_time_complete(root, id, revision, data.len())?
+
+    share_limit_download(bt, dormant_meta, dir, restart_port, "dormant-after-restart", "get", idle_data, false)?
+    seed_time_policy(bt, root, dormant, -1, -1, "Default")?
+    share_limit_download(bt, dormant_meta, dir, restart_port, "dormant-restored", "utp-get", idle_data, true)?
+    seed_time_complete(root, dormant, dormant_revision, idle_data.len())?
+
+    stage = "explicitly disable both timers after restart"
+    seed_time_policy(bt, root, id, -1, -1, "Default")?
+    share_limit_download(bt, meta, dir, restart_port, "restored-after-restart", "get", data, true)?
+    seed_time_complete(root, id, revision, data.len())?
+    private_stop(mut restarted, root)?
+    std.sys.Stdio.write_out("seed-time: spent policy survived restart and disabling restored byte-exact serving\n")?
+}

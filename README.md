@@ -145,6 +145,8 @@ To share completed queue jobs on loopback while downloading, run `arteryd queue 
 
 For a public job, `bt queue jobs share-limit ID 0.5` caps uploads at half the payload size. The command takes a decimal ratio. Use `0` to stop seeding without pausing a download, or `inherit` to remove the override. The daemon ceiling still applies. Omit the value to inspect the [saved policy](docs/protocol/bandwidth.md#public-job-share-limits).
 
+Use `bt queue jobs share-limit ID inherit 120 15 MatchAny` to stop sharing after two hours of eligible seeding or 15 minutes without sending a complete block. A job with a timer shares only its verified, completed image. Use `inherit -1 -1` to disable both timers and remove the job ratio override. Changing only the ratio preserves the timers.
+
 Append `--announce-seeds` before any API flags to keep up to four completed [public tracker jobs](docs/protocol/queue-trackers.md) registered. For example, `arteryd queue jobs 2 51381 1000 524288 --announce-seeds` advertises each verified seed until its ratio is reached, the job changes, or the daemon stops. `bt queue jobs tracker-status ID` reports the session phase and acknowledged events.
 
 Append `--dht-seeds BOOTSTRAP` with an explicit loopback TCP sharing bind to [publish completed public DHT jobs](docs/protocol/dht.md#publish-completed-queue-seeds) whose saved route selects that node. For example, `arteryd queue jobs 1 51381 --dht-seeds 51490` publishes eligible jobs routed to `127.0.0.1:51490`.

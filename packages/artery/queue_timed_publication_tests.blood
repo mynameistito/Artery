@@ -1,0 +1,93 @@
+namespace artery
+
+priv layer AdvancePublicationClock(advanced: std.sync.Atomic<bool>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        let now = std.sys.Clock.now()
+        if advanced.load(.Acquire) { return now + std.num.min(60000000000, std.u64.MAX - now) }
+        now
+    }
+    ..
+}
+
+priv layer ExpireDuringTrackerRequest(advanced: std.sync.Atomic<bool>, requests: std.sync.Atomic<u64>): TrackerHttp {
+    fn announce(_url: str, _hash: [u8], _id: [u8], _port: u16, _key: u32, _event: TrackerEvent, _stats: TrackerStats) -> TrackerReply fails { Invalid } {
+        let _ = requests.fetch_add(1, .Relaxed)
+        advanced.store(true, .Release)
+        fail Invalid {}
+    }
+}
+
+priv layer TimedSeedTracker(sent: std.sync.Atomic<u64>, stopped: std.sync.Atomic<u64>): TrackerHttp {
+    fn announce(_url: str, _hash: [u8], _id: [u8], _port: u16, _key: u32, event: TrackerEvent, stats: TrackerStats) -> TrackerReply fails { Invalid } {
+        if event == .Stopped {
+            assert stats.left == 0 && stats.uploaded == 3
+            let _ = stopped.fetch_add(1, .Relaxed)
+        } else {
+            let _ = sent.fetch_add(1, .Relaxed)
+        }
+        TrackerReply { interval: 90, peers: [] }
+    }
+}
+
+test "expired public seed skips tracker publication and reports settled totals at stop" {
+    let sent = std.sync.Atomic.new(0u64)
+    let stopped = std.sync.Atomic.new(0u64)
+    let advanced = std.sync.Atomic.new(false)
+    let requests = std.sync.Atomic.new(0u64)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        verify_seed_tracker_deadlines(sent, stopped, advanced, requests)?
+    }
+}
+
+priv fn verify_seed_tracker_deadlines(sent: std.sync.Atomic<u64>, stopped: std.sync.Atomic<u64>, advanced: std.sync.Atomic<bool>, requests: std.sync.Atomic<u64>) needs { std.sys.Env, std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("queue-timed-publication")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("queue")?
+    let source = dir.join("source")?
+    let meta = dir.join("meta")?
+    queue_init(root)?
+    std.sys.write_text(source, "timed tracker seed")?
+    let url = "http://127.0.0.1:41111/announce"
+    create_file(source, meta, AuthorOptions { format: .Hybrid, trackers: [url.clone()] })?
+    let id = enqueue_tracked(root, meta, [url.clone(), "http://127.0.0.1:41113/announce"])?
+    let path = folder(root, id)?
+    std.sys.write_text(std.path.join(path, "payload"), "timed tracker seed")?
+    queue_tick(root)?
+    let record = find_share(root, id)?
+    let state = queue_scheduler(root, 1)
+    state.sharing = true
+    state.seeds.slots.push(SeedSlot { id: id.clone() })
+    let schedule = std.sync.Mutex.new(move state)
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    let pool = std.sync.Mutex.new(UploadBudget {})
+    defer { let _ = std.sync.Mutex.into_inner(move pool) }
+    let sharing = share_binding("41112")?
+    let run = restore_seed(root, id, sharing, schedule, pool)?
+    provide { TimedSeedTracker(sent, stopped) } {
+        refresh_announcement(mut run.session, run.hash, false, run.stats, IpFilter.disabled(), schedule, .None, .Some(pool), id, std.u64.MAX)?
+        assert sent.load(.Relaxed) == 1 && run.session.report.started == 1
+        set_job_share_limits(root, id, JobShareLimits { seeding_time: 0 })?
+        assert job_at(path)?.share_generation == 1 && find_share(root, id)?.revision == record.revision
+        let restored: Option<SeedRun> = try restore_seed(root, id, sharing, schedule, pool)
+        assert restored.is_none()
+        // Model a completed download handing off its acknowledged session
+        // under the new policy. Generation and byte credit still match.
+        run.session.seed_generation = .Some(1)
+        run.session.tiers[0][0].next_regular = 0
+        run.session.due = 0
+        let refreshed: Option<()> = try refresh_announcement(mut run.session, run.hash, false, run.stats, IpFilter.disabled(), schedule, .None, .Some(pool), id, std.u64.MAX)
+        assert refreshed.is_none() && sent.load(.Relaxed) == 1
+        std.sys.write_text(std.path.join(path, "uploaded"), "3")?
+        std.sys.write_text(std.path.join(path, "upload-charge"), "3")?
+        maintain_seed(mut run, id, sharing, schedule, pool)?
+        assert sent.load(.Relaxed) == 1 && stopped.load(.Relaxed) == 1
+        assert find_share(root, id)?.revision == record.revision
+    }
+    set_job_share_limits(root, id, JobShareLimits { seeding_time: 1 })?
+    provide { AdvancePublicationClock(advanced), ExpireDuringTrackerRequest(advanced, requests) } {
+        let next = restore_seed(root, id, sharing, schedule, pool)?
+        assert next.session.tiers.len() == 2
+        let refreshed: Option<()> = try refresh_announcement(mut next.session, next.hash, false, next.stats, IpFilter.disabled(), schedule, .None, .Some(pool), id, std.u64.MAX)
+        assert refreshed.is_none() && requests.load(.Relaxed) == 1
+    }
+}

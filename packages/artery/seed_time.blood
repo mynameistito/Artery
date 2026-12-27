@@ -1,0 +1,259 @@
+namespace artery
+
+priv const SEED_MINUTE_NS: u64 = 60000000000
+priv const SEED_YEAR_NS: u64 = 31536000000000000
+priv const SEED_TIME_GUARD: str = "seed-time-guard-v1"
+
+// Only durations cross a restart. A reservation can survive a lost sender.
+@derive(Copy, std.Json, Eq)
+priv struct SeedTimeRecord {
+    generation: u64
+    seeded: u64
+    idle: u64
+}
+
+@derive(Eq)
+priv struct SeedClock {
+    stamp: Option<std.sys.Stat> = .None
+    revision: u64
+    seed_limit: u64
+    idle_limit: u64
+    all: bool
+    age: SeedTimeRecord
+    durable: SeedTimeRecord
+    observed: u64
+    renewal: u64
+    reserved_until: u64 = std.u64.MAX
+    failed: bool = false
+}
+
+priv fn seed_deadline(minutes: i64) -> u64 {
+    if minutes < 0 { return std.u64.MAX }
+    minutes.to_u64() * SEED_MINUTE_NS
+}
+
+priv fn seed_time_left(clock: SeedClock) -> u64 {
+    let seeded = clock.seed_limit - std.num.min(clock.seed_limit, clock.age.seeded)
+    let idle = clock.idle_limit - std.num.min(clock.idle_limit, clock.age.idle)
+    if clock.seed_limit == std.u64.MAX { return idle }
+    if clock.idle_limit == std.u64.MAX { return seeded }
+    if clock.all { std.num.max(seeded, idle) } else { std.num.min(seeded, idle) }
+}
+
+priv fn seed_projection(clock: SeedClock, delta: u64) -> SeedTimeRecord {
+    let age = clock.age
+    let charge = std.num.min(delta, seed_time_left(clock))
+    age.seeded += std.num.min(charge, SEED_YEAR_NS - age.seeded)
+    age.idle += std.num.min(charge, SEED_YEAR_NS - age.idle)
+    age
+}
+
+// Observe the old deadline before applying progress. In particular, a send
+// that finished after inactivity expiry must never reopen the generation.
+priv fn advance_seed_time(mut clock: SeedClock, now: u64, delivered: bool) -> bool {
+    if now < clock.observed { clock.failed = true }
+    if clock.failed { return false }
+    // The interval after a missed renewal has no upload authority.
+    let end = std.num.min(now, clock.reserved_until)
+    if end > clock.observed { clock.age = seed_projection(clock, end - clock.observed) }
+    clock.observed = now
+    if seed_time_left(clock) == 0 { return false }
+    if delivered && now < clock.reserved_until { clock.age.idle = 0 }
+    true
+}
+
+// A writer predating timers can rewrite a disabled job without its JSON
+// marker. Keep an independent marker that no job edit can erase.
+priv fn seed_time_guarded(path: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let name = std.path.join(path, SEED_TIME_GUARD)
+    let stamp = std.sys.Fs.lstat(name) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        _ => ?,
+    }
+    if !(stamp.kind is .File) || stamp.nlink != 1 || read_record(name, 32)? != "initialized\n" { fail Invalid {} }
+    true
+}
+
+priv fn initialize_seed_time(path: str, generation: u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if seed_time_guarded(path)? { return }
+    // A crash before the guard is published can leave only a zero ledger.
+    let prior = saved_seed_time(path)?
+    if prior is .Some(record) && (record.seeded != 0 || record.generation > generation) { fail Invalid {} }
+    write_seed_time(path, prior, SeedTimeRecord { generation, seeded: 0, idle: 0 })?
+    std.sys.Fs.write_atomic(std.path.join(path, SEED_TIME_GUARD), "initialized\n")?
+}
+
+priv fn saved_seed_time(path: str) -> Option<SeedTimeRecord> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let name = std.path.join(path, "seed-time-v1")
+    let stamp = std.sys.Fs.lstat(name) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => ?,
+    }
+    if !(stamp.kind is .File) || stamp.nlink != 1 { fail Invalid {} }
+    let text = read_record(name, 128)?
+    let saved = std.json.decode<SeedTimeRecord>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if saved.generation == 0 || saved.seeded > SEED_YEAR_NS || saved.idle > saved.seeded ||
+        text != std.json.encode(saved) { fail Invalid {} }
+    .Some(saved)
+}
+
+priv fn start_seed_clock(job: Job, previous: Option<SeedTimeRecord>, now: u64) -> SeedClock fails { Invalid } {
+    check_job_share_limits(job)?
+    let .Some(limits) = job.share_limits else { fail Invalid {} }
+    if !timed_share(job) || job.revision == 0 || job.private_tracker.is_some() { fail Invalid {} }
+    let .Some(age) = previous else { fail Invalid {} }
+    if age.generation == 0 || age.generation > job.share_generation || age.seeded > SEED_YEAR_NS || age.idle > age.seeded { fail Invalid {} }
+    age.generation = job.share_generation
+    SeedClock {
+        revision: job.revision, seed_limit: seed_deadline(limits.seeding_time),
+        idle_limit: seed_deadline(limits.inactive_time), all: limits.mode == "MatchAll",
+        age, durable: age, observed: now, renewal: now
+    }
+}
+
+priv const SEED_CLOCK_LIMIT: u64 = 10000
+priv const SEED_RENEW_NS: u64 = 45000000000
+
+// The daemon lease owns the ledger. Compare before overwriting it so that
+// a short read, removal or replacement cannot silently reset the allowance.
+priv fn write_seed_time(path: str, expected: Option<SeedTimeRecord>, next: SeedTimeRecord) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if saved_seed_time(path)? != expected { fail Invalid {} }
+    if expected == .Some(next) { return }
+    std.sys.Fs.write_atomic(std.path.join(path, "seed-time-v1"), std.json.encode(next))?
+}
+
+priv fn reserve_seed_time(path: str, mut clock: SeedClock, prior: Option<SeedTimeRecord>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if !seed_time_guarded(path)? { fail Invalid {} }
+    // A delivered block can move an idle deadline past the next renewal.
+    // Reserve the whole interval for both counters while still eligible.
+    let next = clock.age
+    if seed_time_left(clock) != 0 {
+        next.seeded += std.num.min(SEED_MINUTE_NS, SEED_YEAR_NS - next.seeded)
+        next.idle += std.num.min(SEED_MINUTE_NS, SEED_YEAR_NS - next.idle)
+    }
+    write_seed_time(path, prior, next)?
+    clock.durable = next
+    clock.reserved_until = clock.observed + std.num.min(SEED_MINUTE_NS, std.u64.MAX - clock.observed)
+    clock.renewal = clock.observed + std.num.min(SEED_RENEW_NS, std.u64.MAX - clock.observed)
+}
+
+// A durable write can outlast the policy or even its entire reservation.
+// Charge only the covered interval and never authorize a late send.
+priv fn seed_after_checkpoint(mut clock: SeedClock) -> bool needs { std.sys.Clock } {
+    let finished = std.sys.Clock.now()
+    advance_seed_time(mut clock, finished, false) && finished < clock.reserved_until
+}
+
+// Called under the upload mutex. Never sample the clock before taking it.
+priv fn seed_time_current(mut pool: UploadBudget, path: str, revision: u64, generation: Option<u64>, delivered: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if pool.seed_closed { return false }
+    let .Some(clock) = pool.seed_clocks.get_cloned(path) else { return false }
+    if clock.revision != revision || generation != .Some(clock.age.generation) || clock.failed { return false }
+    if seed_time_left(clock) == 0 { return false }
+    let now = std.sys.Clock.now()
+    let open = advance_seed_time(mut clock, now, delivered)
+    if !clock.failed && (!open || now >= clock.renewal) {
+        let prior = clock.durable
+        let saved: Option<()> = try reserve_seed_time(path, mut clock, .Some(prior))
+        if saved.is_none() { clock.failed = true }
+        else if open { open = seed_after_checkpoint(mut clock) }
+    }
+    let allowed = open && !clock.failed
+    pool.seed_clocks.insert(path.clone(), move clock)
+    allowed
+}
+
+priv fn freeze_seed_time(mut pool: UploadBudget, path: str, now: u64) -> bool needs { std.sys.Fs } {
+    let .Some(clock) = pool.seed_clocks.get_cloned(path) else { return true }
+    let _ = advance_seed_time(mut clock, now, false)
+    let guarded: Option<bool> = try seed_time_guarded(path)
+    if !clock.failed && (guarded ?? false) {
+        let saved: Option<()> = try write_seed_time(path, .Some(clock.durable), clock.age)
+        if saved.is_some() {
+            let _ = pool.seed_clocks.remove(path)
+            return true
+        }
+    }
+    clock.failed = true
+    pool.seed_clocks.insert(path.clone(), clock)
+    false
+}
+
+// The caller checked completion, image identity, transport and byte quota.
+// Recheck the command before switching generations, including after a pause.
+priv fn seed_time_allowed(mut pool: UploadBudget, path: str, job: Job, stamp: std.sys.Stat) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    if !timed_share(job) { return true }
+    if pool.seed_closed || pool.failed || pool.closing || job.private_tracker.is_some() || job.peers.starts_with(PROXY_PREFIX) ||
+        (job.action != "resume" && job.action != "recheck") { return false }
+    if queue_payload_stamp(path)? != stamp { return false }
+    if pool.seed_clocks.get_cloned(path) is .Some(clock) {
+        if clock.age.generation > job.share_generation || clock.revision > job.revision { return false }
+        if clock.revision == job.revision && clock.age.generation == job.share_generation {
+            if clock.stamp != .Some(stamp) {
+                let updated = clock
+                updated.stamp = .Some(stamp)
+                pool.seed_clocks.insert(path.clone(), updated)
+            }
+            return seed_time_current(mut pool, path, job.revision, .Some(job.share_generation), false)
+        }
+    }
+    let saved = job_at(path)?
+    if saved.id != job.id || saved.action != job.action || saved.revision != job.revision ||
+        saved.share_generation != job.share_generation || saved.share_limits != job.share_limits { return false }
+    if !freeze_seed_time(mut pool, path, std.sys.Clock.now()) || pool.seed_clocks.len() >= SEED_CLOCK_LIMIT { return false }
+    let previous = saved_seed_time(path)?
+    let clock = start_seed_clock(job, previous, std.sys.Clock.now())?
+    clock.stamp = .Some(stamp)
+    reserve_seed_time(path, mut clock, previous)?
+    let open = seed_after_checkpoint(mut clock)
+    pool.seed_clocks.insert(path.clone(), clock)
+    open
+}
+
+// The worker and both peer transports can reuse a full check only while
+// the job revision and the held descriptor's complete stamp still match.
+priv fn checked_timed_image(root: str, path: str, revision: u64, t: Torrent, file: std.os.Fd, pool: view std.sync.Mutex<UploadBudget>) -> std.sys.Stat needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let stamp = std.sys.Fs.stat_fd(file)?
+    if !(stamp.kind is .File) || stamp.nlink != 1 || stamp.len != t.length { fail Invalid {} }
+    let cached = pool.with { budget =>
+        if budget.seed_clocks.get_cloned(path) is .Some(clock) {
+            clock.revision == revision && !clock.failed && clock.stamp == .Some(stamp)
+        } else { false }
+    }
+    if !cached {
+        let progress = empty_progress(t)
+        if !inspect_image(root, path, revision, t, file, stamp, mut progress, false)? ||
+            progress.verified != t.count { fail Invalid {} }
+    }
+    if queue_payload_stamp(path)? != stamp || interrupted(root, path, revision)? { fail Invalid {} }
+    stamp
+}
+
+priv fn admit_seed_image(root: str, target: ShareTarget, file: std.os.Fd, pool: view std.sync.Mutex<UploadBudget>) -> UploadImage needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let image = upload_image(target.path, file)?
+    if !target.timed { return move image }
+    if target.partial.is_some() { fail Invalid {} }
+    let stamp = checked_timed_image(root, target.path, target.revision, target.torrent, file, pool)?
+    if image.stat != stamp { fail Invalid {} }
+    let allowed = pool.with { mut budget =>
+        let job = job_at(target.path)?
+        if job.id != target.id || job.revision != target.revision || target.share_generation != .Some(job.share_generation) ||
+            !timed_share(job) { false }
+        else { seed_time_allowed(mut budget, target.path, job, stamp)? }
+    }
+    if !allowed { fail Invalid {} }
+    move image
+}
+
+priv fn timed_seed_active(mut budget: UploadBudget, target: ShareTarget, stamp: std.sys.Stat) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(clock) = budget.seed_clocks.get_cloned(target.path) else { return false }
+    if clock.stamp != .Some(stamp) { return false }
+    seed_time_current(mut budget, target.path, target.revision, target.share_generation, false)
+}
+
+priv fn public_sent_block(mut pool: UploadBudget, policy: SharePolicy, size: u64) needs { std.sys.Fs, std.sys.Clock } {
+    sent_block(mut pool, policy.lane, size)
+    if policy.timed && size > 0 {
+        let _ = seed_time_current(mut pool, policy.path, policy.revision, policy.share_generation, true)
+    }
+}

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The CLI and WebUI API can [limit public seeding time and inactivity](docs/protocol/bandwidth.md#seeding-and-inactivity-timers). A timed job starts sharing only after verification and keeps elapsed time across restarts. The WebUI can sort by saved ratios, timers, actions and modes.
+
 - An explicit [uTP download](docs/protocol/utp-flow.md#persistent-ipv4-fragment-loss) can now reconnect once to the same peer after a large-packet path stalls. It keeps the pieces already verified and synced.
 
 - The WebUI compatibility API can replace or clear the tags on one public torrent while preserving its category. The audit log records the canonical job ID and omits tag values.

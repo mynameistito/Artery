@@ -70,7 +70,7 @@ priv fn publish_seed(mut s: Scheduler, id: str, torrent: Torrent, session: Queue
     false
 }
 
-priv fn restore_seed(root: str, id: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, pool: std.sync.Mutex<UploadBudget>) -> SeedRun needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { Invalid, std.sys.IoError } {
+priv fn restore_seed(root: str, id: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, pool: std.sync.Mutex<UploadBudget>) -> SeedRun needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let path = folder(root, id)?
     let record = find_share(root, id)?
     let job = job_at(path)?
@@ -98,11 +98,14 @@ priv fn restore_seed(root: str, id: str, sharing: Sharing, schedule: std.sync.Mu
     let identity = TrackerIdentity { port: sharing.port, key: std.bytes.load_u32_be(nonce, 0), bounded: true }
     let session = QueueTrackerSession {
         root: root.clone(), path: path.clone(), id: peer_id()?, identity, tiers: queue_tracker_choices(policy)?,
+        seed_stamp: .Some(stamp),
         seed_generation: if torrent.restricted { .None } else { .Some(job.share_generation) },
         uploaded_before: balance.delivered, report: QueueAnnounceStatus { revision: job.revision, port: sharing.port },
     }
-    let latest = job_at(path)?
-    if latest.id != id || !same_seed_approval(latest, session) { fail Invalid {} }
+    if torrent.restricted {
+        let latest = job_at(path)?
+        if latest.id != id || !same_seed_approval(latest, session) { fail Invalid {} }
+    } else if !pool.with({ mut budget => tracker_seed_time(mut budget, id, session)? }) { fail Invalid {} }
     if !schedule.with({ mut s => publish_seed(mut s, id, torrent, session) }) { fail Invalid {} }
     SeedRun { session: move session, hash: torrent.hash, stamp, size, stats: TrackerStats { left: 0 } }
 }
@@ -124,6 +127,17 @@ priv fn same_seed_approval(job: Job, session: QueueTrackerSession) -> bool {
         }
     }
     true
+}
+
+priv fn tracker_seed_time(mut budget: UploadBudget, id: str, session: QueueTrackerSession) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let path = session.path
+    if session.seed_generation.is_none() || budget.failed || budget.closing ||
+        std.sys.Fs.exists(std.path.join(session.root, "stop"))? { return false }
+    let job = job_at(path)?
+    if job.id != id || job.private_tracker.is_some() || !same_seed_approval(job, session) { return false }
+    if !timed_share(job) { return true }
+    let .Some(stamp) = session.seed_stamp else { return false }
+    seed_time_allowed(mut budget, path, job, stamp)?
 }
 
 priv fn update_seed_bytes(mut run: SeedRun, schedule: std.sync.Mutex<Scheduler>, id: str, restricted: bool, pool: std.sync.Mutex<UploadBudget>) -> SeedBalance needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -206,6 +220,7 @@ priv fn maintain_seed(mut run: SeedRun, id: str, sharing: Sharing, schedule: std
         if queue_payload_stamp(path)? != run.stamp { return }
         let balance = update_seed_bytes(mut run, schedule, id, restricted, pool)?
         if share_remaining(job, run.size, sharing.ratio_milli, balance.charged - balance.held)? == 0 { return }
+        if !restricted && !pool.with({ mut budget => tracker_seed_time(mut budget, id, run.session)? }) { return }
         if restricted && schedule.with({ mut s => private_quota_spent(s, id, path, run.size, sharing.ratio_milli)? }) { return }
         if std.sys.Clock.now() >= run.session.due && share_remaining(job, run.size, sharing.ratio_milli, balance.charged)? != 0 {
             // Revalidate the saved identity before each new disclosure.
@@ -282,7 +297,8 @@ priv fn run_with_announcements(root: str, schedule: std.sync.Mutex<Scheduler>, s
         let task = fork { seed_workers(root, sharing, schedule, workers, pool) }
         let ok = run_lanes(root, schedule, slots, filter, received)
         schedule.with { mut s => s.stopping = true }
+        let frozen = stop_seed_times(pool)
         let _ = std.tasks.Task.join_ok(move task)
-        ok
+        frozen && ok
     }
 }

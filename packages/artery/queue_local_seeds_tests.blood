@@ -65,6 +65,17 @@ priv layer LimitAtLocalSeedSend(root: str, id: str): LocalSeedSocket needs { std
     }
 }
 
+priv layer ExpireAtLocalSeedSend(advanced: std.sync.Atomic<bool>): LocalSeedSocket needs { std.sys.Net } {
+    let checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn open(address: std.sys.SocketAddr) -> std.os.Fd fails { Invalid, std.sys.IoError } {
+        std.sys.Net.socket(address.family(), .Datagram)?
+    }
+    fn identity(_fd: std.os.Fd, _address: std.sys.SocketAddr) -> Option<InterfaceStamp> fails { std.sys.IoError } {
+        if checks.fetch_add(1, .Relaxed) == 1 { advanced.store(true, .Release) }
+        .None
+    }
+}
+
 priv shareable service LocalSeedPackets {
     fn count() -> u64
     fn record()
@@ -119,12 +130,19 @@ test "local seed publication sends only a current verified share" {
         let settings = share_binding("127.0.0.1:51223", true)?
         let address = share_address(settings, IpFilter.disabled())?
         let stopping = std.sync.Atomic.new<bool>(false)
-        let ids = available_local_seeds(root, address, false, stopping)?
+        let ids = available_local_seeds(root, address, false, stopping, 0, budget)?
         assert ids.len() == 2 && ids.contains(id) && ids.contains(next_id)
         let slot = local_seed_deadline(std.sys.Clock.now(), 150000000)
         provide { LocalSeedPackets.Counter(), LocalSeedTestNet(t, slot), LocalSeedTestSocket(root, "", false, "") } {
             publish_local_seed(root, record, settings, address, schedule, budget, stopping, slot)?
             assert LocalSeedPackets.count() == 1
+            set_job_share_limits(root, id, JobShareLimits { seeding_time: 0 })?
+            assert job_at(folder(root, id)?)?.share_generation == 1
+            let available = available_local_seeds(root, address, false, stopping, 0, budget)?
+            assert available.len() == 1 && available.contains(next_id)
+            let expired: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
+            assert expired.is_none() && LocalSeedPackets.count() == 1
+            set_job_share_limits(root, id, JobShareLimits {})?
             let journal = std.path.join(folder(root, id)?, "payload-location.json")
             std.sys.write_text(journal, "{}")?
             let unresolved: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
@@ -149,7 +167,7 @@ test "local seed publication sends only a current verified share" {
                 // Opening the fake socket again would try to reserve already exhausted quota.
                 let retry: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
                 assert retry.is_none()
-                assert !available_local_seeds(root, address, false, stopping, 1000)?.contains(id)
+                assert !available_local_seeds(root, address, false, stopping, 1000, budget)?.contains(id)
                 assert LocalSeedPackets.count() == 1
             }
             settings.ratio_milli = 0
@@ -157,15 +175,19 @@ test "local seed publication sends only a current verified share" {
                 let limited: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
                 assert limited.is_none() && LocalSeedPackets.count() == 1
             }
-            assert job_at(folder(root, id)?)?.share_generation == 1
-            let blocked = available_local_seeds(root, address, false, stopping)?
+            assert job_at(folder(root, id)?)?.share_generation == 3
+            let blocked = available_local_seeds(root, address, false, stopping, 0, budget)?
             assert !blocked.contains(id) && blocked.contains(next_id)
             let limited: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
             assert limited.is_none() && LocalSeedPackets.count() == 1
             set_job_share_limits(root, id, JobShareLimits { ratio_milli: 2000 })?
-            assert available_local_seeds(root, address, false, stopping)?.contains(id)
+            assert available_local_seeds(root, address, false, stopping, 0, budget)?.contains(id)
             publish_local_seed(root, record, settings, address, schedule, budget, stopping)?
             assert LocalSeedPackets.count() == 2
+            set_job_share_limits(root, id, JobShareLimits { seeding_time: 1 })?
+            let advanced = std.sync.Atomic.new(false)
+            verify_expired_local_send(root, record, settings, address, schedule, budget, stopping, advanced)?
+            set_job_share_limits(root, id, JobShareLimits { ratio_milli: 2000 })?
             stopping.store(true, .Release)
             let retired: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
             assert retired.is_none()
@@ -252,5 +274,13 @@ test "local seed collision scan allows queue commands and rejects a stale result
         defer std.sys.close_quiet(move lock)
         let stale: Option<()> = try check_local_seed_topics(root, topics)
         assert stale.is_none()
+    }
+}
+
+priv fn verify_expired_local_send(root: str, record: Status, settings: Sharing, address: std.sys.SocketAddr, schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, stopping: std.sync.Atomic<bool>, advanced: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.tasks.Tasks, LocalSeedPackets } fails { Invalid, std.sys.IoError } {
+    provide { AdvancePublicationClock(advanced), ExpireAtLocalSeedSend(advanced) } {
+        let expired: Option<()> = try publish_local_seed(root, record, settings, address, schedule, budget, stopping)
+        assert advanced.load(.Acquire) && expired.is_none() && LocalSeedPackets.count() == 2
+        assert !available_local_seeds(root, address, false, stopping, settings.ratio_milli, budget)?.contains(record.id)
     }
 }

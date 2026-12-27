@@ -48,6 +48,7 @@ priv struct SharePolicy {
     lane: u64 = 0
     maximum: u64 = std.u64.MAX
     ipv4: Option<u32> = .None
+    timed: bool = false
     tracked: bool = false
     utp: bool = false
     upload_cache_bytes: u64 = 0
@@ -102,6 +103,7 @@ priv fn restore_shares(root: str, mut schedule: Scheduler) needs { std.sys.Fs } 
             let .Some(image) = stamp else { continue }
             if !(image.kind is .File) || image.nlink != 1 || image.len != t.length { continue }
             index_share(mut schedule.shares, t, record.id)
+            request_seed_time(mut schedule, saved)
             request_seed(mut schedule.seeds, saved)
         }
     }
@@ -125,6 +127,7 @@ priv struct ShareTarget {
     local: Vec<u8>
     maximum: u64
     registered: bool = false
+    timed: bool = false
     share_generation: Option<u64> = .None
     metadata: Option<std.sys.Stat> = .None
     partial: Option<PartialShare> = .None
@@ -166,7 +169,7 @@ priv fn share_target(root: str, other: std.bytes.Bytes, settings: Sharing, sched
     if t.restricted != settings.private_seed.is_some() { fail Invalid {} }
     if record.pieces != t.count || record.total != payload_size(t) { fail Invalid {} }
     if partial.is_some() {
-        if !partial_worker(job, t, false) || !requested.eq(t.hash) { fail Invalid {} }
+        if timed_share(job) || !partial_worker(job, t, false) || !requested.eq(t.hash) { fail Invalid {} }
         let _ = endpoints(job.peers)?
     }
     let (_, charged) = upload_counters(path)?
@@ -181,7 +184,7 @@ priv fn share_target(root: str, other: std.bytes.Bytes, settings: Sharing, sched
         if t.restricted { fail Invalid {} }
         peer_id()?
     }
-    ShareTarget { id: move id, revision: job.revision, path: move path, torrent: move t, local: move local, maximum, registered: registered.is_some(), share_generation, metadata, partial: move partial }
+    ShareTarget { id: move id, revision: job.revision, path: move path, torrent: move t, local: move local, maximum, registered: registered.is_some(), timed: timed_share(job), share_generation, metadata, partial: move partial }
 }
 
 priv fn share_file(path: str, t: Torrent, partial: bool = false) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
@@ -249,11 +252,19 @@ priv struct PublicUploadSource {
     image: Option<UploadImage>
 }
 
-priv layer PublicQueueUpload(schedule: view std.sync.Mutex<Scheduler>, target: view ShareTarget, source: view PublicUploadSource): UploadAccess needs { std.sys.Fs } {
+priv layer PublicQueueUpload(schedule: view std.sync.Mutex<Scheduler>, target: view ShareTarget, source: view PublicUploadSource, budget: view std.sync.Mutex<UploadBudget>): UploadAccess needs { std.sys.Fs, std.sys.Clock } {
     fn active() -> bool {
         let policy: Option<bool> = try share_policy_current(source.root, target.path, target.revision, target.share_generation)
         let current: Option<bool> = try share_payload_current(target.path, source.image)
         if !(policy ?? false) || !(current ?? false) { return false }
+        if target.timed {
+            let .Some(image) = source.image else { return false }
+            let stamp: Option<std.sys.Stat> = try queue_payload_stamp(target.path)
+            if stamp != .Some(image.stat) { return false }
+            if !budget.with({ mut pool =>
+                timed_seed_active(mut pool, target, image.stat)
+            }) { return false }
+        }
         if target.partial is .Some(snapshot) { return partial_current(schedule, snapshot) }
         schedule.with { s => !s.stopping && public_peer_current(s.seeds, target) }
     }
@@ -288,11 +299,11 @@ priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
         return
     }
     let (hello, negotiated) = seed_response(target.torrent, other, target.local)?
-    let source = PublicUploadSource { root: root.clone(), image: .Some(upload_image(target.path, file)?) }
-    provide { PublicQueueUpload(schedule, target, source) } { send_upload_frame(fd, hello)? }
+    let source = PublicUploadSource { root: root.clone(), image: .Some(admit_seed_image(root, target, file, budget)?) }
+    provide { PublicQueueUpload(schedule, target, source, budget) } { send_upload_frame(fd, hello)? }
     let policy = SharePolicy {
         root: root.clone(), path: target.path.clone(), revision: target.revision, limit: settings.limit,
-        share_generation: target.share_generation,
+        share_generation: target.share_generation, timed: target.timed,
         rate_slot, lane, maximum: target.maximum, ipv4: SeedAddress.ipv4(fd),
         upload_cache_bytes: settings.upload_cache_bytes
     }
@@ -300,7 +311,7 @@ priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
     defer detach_sender(budget, lane)
     let ticket = UploadTicket {}
     defer finish_upload(budget, target.path, ticket)
-    provide { PublicQueueUpload(schedule, target, source) } {
+    provide { PublicQueueUpload(schedule, target, source, budget) } {
         let _ = upload_blocks(fd, target.torrent, file, negotiated, policy, budget, mut ticket)?
     }
 }

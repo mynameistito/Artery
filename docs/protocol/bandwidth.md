@@ -51,7 +51,7 @@ Use `bt queue ROOT share-limit ID` to read the saved policy of a public job. App
 {"ratio_milli":1125,"seeding_time":-2,"inactive_time":-2,"action":"Default","mode":"Default"}
 ```
 
-`ratio_milli` is the configured ratio in thousandths, with `-2` for inheritance. CLI updates change only that field. Private and removed jobs are rejected.
+`ratio_milli` is the configured ratio in thousandths, with `-2` for inheritance. A CLI ratio-only update changes only that field. Supplying the ratio and both timers replaces the whole policy with the default action and the specified mode, which defaults to `Default`. Private and removed jobs are rejected.
 
 The effective quota is the smaller of the daemon's startup quota and the job's explicit quota. The daemon startup ratio of `0` means unlimited. An explicit job ratio of `0` blocks uploads. A finite quota is the torrent's total payload size multiplied by the ratio, rounded down to whole bytes. For a 1,001-byte payload, `1.125` sets a quota of 1,126 bytes if the daemon allows at least that much. If 1,000 bytes are already charged, 126 bytes of quota remain. The requested block must fit within available credit.
 
@@ -71,14 +71,46 @@ Supply each field exactly once. The qBittorrent 5.1.4 form sends only `hashes`, 
 | --- | --- | --- |
 | `hashes` | — | One unambiguous public torrent hash in 40- or 64-digit hexadecimal form |
 | `ratioLimit` | `ratio_limit` | `-2` to inherit, or `0` through `1000` with up to three fractional digits |
-| `seedingTimeLimit` | `seeding_time_limit` | `-2` or `-1` |
-| `inactiveSeedingTimeLimit` | `inactive_seeding_time_limit` | `-2` or `-1` |
+| `seedingTimeLimit` | `seeding_time_limit` | `-2`, `-1` or whole minutes from `0` to `525600` |
+| `inactiveSeedingTimeLimit` | `inactive_seeding_time_limit` | `-2`, `-1` or whole minutes from `0` to `525600` |
 | `shareLimitAction` | `share_limit_action` | `Default` or `Stop` |
 | `shareLimitsMode` | `share_limits_mode` | `Default`, `MatchAny` or `MatchAll` |
 
 The listener audits the write before saving and returns an empty HTTP 200 on success. Invalid requests, including multiple hashes, `all`, and an unlimited ratio override of `-1`, return HTTP 400. A listener without control permission returns HTTP 403. Read saved values from public torrent rows in `GET /api/v2/torrents/info` or `GET /api/v2/sync/maindata`. Damaged rows omit the share-limit fields. The example reads back `ratio_limit` as the JSON number `1.125`. The separate `ratio` field, when available, reports observed uploads relative to verified bytes.
 
-Artery bases the quota on total torrent payload size. qBittorrent also uses historical download totals, timers and category policies. Artery stores both timer fields for readback with either sentinel and applies no timers or category share policies. Both actions stop sharing at exhaustion and leave the download and files in place. All three matching modes apply the single ratio condition.
+### Seeding and inactivity timers
+
+`bt queue jobs share-limit ID inherit 120 15 MatchAny` sets a two-hour
+seeding limit and a 15-minute inactivity limit. `-2` inherits the daemon
+setting (currently off), `-1` disables that timer and zero reaches the
+limit immediately. `Default` and `MatchAny` stop on the first enabled
+condition. `MatchAll` waits for all enabled timers. Combining that mode,
+an explicit ratio and an enabled timer is invalid. The daemon and job
+ratios remain hard byte limits. Both actions stop sharing without
+changing the download or removing its files.
+
+A public job with a timer must finish and pass verification before it
+can share anything. The daemon counts eligible seeding time once per
+job, even with no peers. The inactivity clock starts at admission.
+A complete TCP or uTP payload block resets it. Metadata, handshakes,
+reservations and retransmissions do not. Limits withdraw new upload
+and discovery permission, including public tracker, DHT and local
+announcements. Download completion reporting continues.
+
+The [clock worker](../adr/0151-public-seed-time.md) freezes elapsed
+durations on observed pause, loss of eligibility and clean shutdown.
+A pause and resume between observations can still count as seeding.
+Restarting, disabling and re-enabling limits or applying the same
+policy does not erase earlier durations. The daemon reevaluates those
+durations when the policy changes. Both counters saturate at one year.
+Artery does not import qBittorrent's prior completion timestamps or
+apply category share policies.
+
+The daemon checkpoints up to a minute of time before allowing service.
+An unclean exit can consume the unused part and lose a recent inactivity
+reset. A failed save or damaged ledger blocks timed sharing. Keep
+`seed-time-v1` and `seed-time-guard-v1` with the job when moving or
+restoring the queue. Use a current daemon for timed jobs.
 
 Run `interop management BT DAEMON MANAGEMENT NEW_DIRECTORY` to exercise the [authenticated upload controls](../API.md) on a live adaptive TCP connection. The peer checks each 4 KiB block. With the Web API ceiling set to 32 KiB/s, the next 64 KiB took 2,000 ms on isolated Ubuntu x64 under WSL2. After the CLI cleared it, the same peer received 128 KiB in 6 ms. The fixture checks the settled byte count after shutdown.
 

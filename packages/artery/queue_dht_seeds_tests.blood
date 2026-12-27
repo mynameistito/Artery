@@ -136,6 +136,47 @@ test "queue DHT seed cap hands a freed slot to the ninth job" {
             let third = dht_seed_pass(root, sharing, node, schedule, second, stopping, pool)?
             assert third.len() == 8 && third.contains(ids[0]) && !third.contains(ids[8])
             assert SeedLookupCount.count() == 10
+            control(root, ids[9], "pause")?
+            for index in 0..8u64 {
+                set_job_share_limits(root, ids[index], JobShareLimits { seeding_time: 0 })?
+                let job = job_at(folder(root, ids[index])?)?
+                assert share_remaining(job, status(root, ids[index])?.total, 0, 0)? > 0
+            }
+            let refreshed = dht_seed_pass(root, sharing, node, schedule, third, stopping, pool)?
+            assert refreshed.len() == 1 && refreshed.contains(ids[8]) && SeedLookupCount.count() == 11
+            let fresh = dht_seed_pass(root, sharing, node, schedule, Map.new(), stopping, pool)?
+            assert fresh.len() == 1 && fresh.contains(ids[8]) && SeedLookupCount.count() == 12
+            provide { std.sys.Clock.Test } {
+                for index in 0..8u64 {
+                    set_job_share_limits(root, ids[index], JobShareLimits { seeding_time: 1 })?
+                    let path = folder(root, ids[index])?
+                    let job = job_at(path)?
+                    let stamp = queue_payload_stamp(path)?
+                    assert pool.with({ mut budget => seed_time_allowed(mut budget, path, job, stamp)? })
+                }
+                let live = dht_seed_pass(root, sharing, node, schedule, Map.new(), stopping, pool)?
+                assert live.len() == 8 && !live.contains(ids[8]) && SeedLookupCount.count() == 20
+                std.sys.Clock.sleep(std.time.nanos(SEED_MINUTE_NS))
+                let elapsed = dht_seed_pass(root, sharing, node, schedule, live, stopping, pool)?
+                assert elapsed.len() == 1 && elapsed.contains(ids[8]) && SeedLookupCount.count() == 21
+            }
+            for index in 0..8u64 {
+                let path = folder(root, ids[index])?
+                let ledger = std.path.join(path, "seed-time-v1")
+                pool.with { mut budget =>
+                    if budget.seed_clocks.remove(path) is .Some(prior) && index < 2 {
+                        let clock = prior
+                        clock.age.seeded = 0
+                        clock.age.idle = 0
+                        clock.failed = true
+                        budget.seed_clocks.insert(path.clone(), clock)
+                    }
+                }
+                if index >= 5 { std.sys.Fs.remove(ledger)? }
+                else if index >= 2 { std.sys.write_text(ledger, "damaged")? }
+            }
+            let damaged = dht_seed_pass(root, sharing, node, schedule, Map.new(), stopping, pool)?
+            assert damaged.len() == 1 && damaged.contains(ids[8]) && SeedLookupCount.count() == 22
         }
     }
 }
@@ -196,14 +237,14 @@ test "queue DHT seed publication verifies image before its first query" {
             payload: std.sys.Fs.lstat(payload)?, metadata: std.sys.Fs.lstat(std.path.join(path, "meta.torrent"))?,
             wire: std.enc.hex_str(t.hash), alias: "", size: payload_size(t)
         }
-        check_dht_seed_current(lease, image, node, 0)?
+        let _ = check_dht_seed_current(lease, image, node, 0)?
         image.wire = tree.digest[0..40].clone()
-        let alias: Option<()> = try check_dht_seed_current(lease, image, node, 0)
+        let alias: Option<Job> = try check_dht_seed_current(lease, image, node, 0)
         assert alias.is_none()
         image.wire = std.enc.hex_str(t.hash)
         let charge = std.path.join(path, "upload-charge")
         std.sys.write_text(charge, "${image.size}")?
-        let exhausted: Option<()> = try check_dht_seed_current(lease, image, node, 1000)
+        let exhausted: Option<Job> = try check_dht_seed_current(lease, image, node, 1000)
         assert exhausted.is_none()
         std.sys.Fs.remove(charge)?
         let state = queue_scheduler(root, 1)
@@ -217,6 +258,15 @@ test "queue DHT seed publication verifies image before its first query" {
         let pool = std.sync.Mutex.new(UploadBudget {})
         defer { let _ = std.sync.Mutex.into_inner(move pool) }
         verify_dht_seed_credit(lease, image, node, t.hash, stopping, pool)?
+        set_job_share_limits(root, id, JobShareLimits { seeding_time: 0 })?
+        image.share_generation = 1
+        assert check_dht_seed_current(lease, image, node, 0)?.share_generation == 1
+        provide { SeedLookupCount.Live(), CountDhtSeedDatagrams(root) } {
+            let expired: Option<()> = try publish_queue_dht_seed(root, id, sharing, node, schedule, filter, stopping, pool)
+            assert expired.is_none() && SeedLookupCount.count() == 0
+            verify_expired_dht_send(lease, image, node, stopping, pool)?
+        }
+        set_job_share_limits(root, id, JobShareLimits {})?
         provide { SeedLookupCount.Live(), ObserveSeedLookup(std.enc.hex_str(t.hash)) } {
             sharing.adaptive = true
             let unsupported: Option<()> = try publish_queue_dht_seed(root, id, sharing, node, schedule, filter, stopping, pool)
@@ -226,7 +276,7 @@ test "queue DHT seed publication verifies image before its first query" {
                 let limited: Option<()> = try publish_queue_dht_seed(root, id, sharing, node, schedule, filter, stopping, pool)
                 assert limited.is_none() && SeedLookupCount.count() == 0
             }
-            assert job_at(path)?.share_generation == 1
+            assert job_at(path)?.share_generation == 3
             let limited: Option<()> = try publish_queue_dht_seed(root, id, sharing, node, schedule, filter, stopping, pool)
             assert limited.is_none() && SeedLookupCount.count() == 0
             set_job_share_limits(root, id, JobShareLimits { ratio_milli: 1000 })?
@@ -257,5 +307,14 @@ test "queue DHT seed publication verifies image before its first query" {
             let paused: Option<()> = try publish_queue_dht_seed(root, id, sharing, node, schedule, filter, stopping, pool)
             assert paused.is_none() && SeedLookupCount.count() == 1
         }
+    }
+}
+
+priv fn verify_expired_dht_send(lease: LookupLease, image: DhtSeedImage, node: std.sys.SocketAddr, stopping: std.sync.Atomic<bool>, pool: std.sync.Mutex<UploadBudget>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, SeedLookupCount } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    provide { DhtSeedNet(lease, image, node, 0, stopping, pool) } {
+        let sent: Option<u64> = try std.sys.Net.send_to(fd, node, b"synthetic")
+        assert sent.is_none() && SeedLookupCount.count() == 0
     }
 }

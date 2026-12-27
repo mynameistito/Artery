@@ -8,6 +8,7 @@ priv struct QueueTrackerSession {
     tiers: Vec<Vec<TrackerChoice>>
     uploaded_before: u64
     seed_generation: Option<u64> = .None
+    seed_stamp: Option<std.sys.Stat> = .None
     confirmed_left: u64 = 0
     complete_confirmed: bool = false
     due: u64 = 0
@@ -104,25 +105,30 @@ priv fn refresh_announcement(mut session: QueueTrackerSession, hash: [u8], restr
     let revision = session.report.revision
     let attempt = QueuePeerAttempt { root: root.clone(), path: path.clone(), revision, seed_generation: session.seed_generation }
     session.due = tracker_due(15)
-    for tier in mut session.tiers {
-        for index in 0..tier.len() {
+    for tier in 0..session.tiers.len() {
+        for index in 0..session.tiers[tier].len() {
             if tracker_interrupted(schedule, attempt, download) { return }
-            if std.sys.Clock.now() < tier[index].next_regular { continue }
-            let event: TrackerEvent = if tier[index].started { .Regular } else { .Started }
+            if std.sys.Clock.now() < session.tiers[tier][index].next_regular { continue }
+            let event: TrackerEvent = if session.tiers[tier][index].started { .Regular } else { .Started }
             let request = stats
             if attempt.seed_generation.is_some() {
-                // A previous tracker may have stalled while another lane spent
-                // the last grant. Recheck before *each* new public disclosure.
+                // A stalled tracker can leave the command, time or byte
+                // authority obsolete before the next tracker is tried.
                 let .Some(pool) = uploads else { fail Invalid {} }
-                let balance = seed_balance(path, seed_id, pool)?
-                let .Some(sent) = seed_request_bytes(balance, maximum, session.uploaded_before, stats.uploaded)? else {
+                let sent = pool.with { mut budget =>
+                    let (delivered, charged) = upload_counters(path)?
+                    let balance = public_balance(seed_id, budget, delivered, charged)?
+                    if !tracker_seed_time(mut budget, seed_id, session)? { fail Invalid {} }
+                    seed_request_bytes(balance, maximum, session.uploaded_before, stats.uploaded)?
+                }
+                let .Some(sent) = sent else {
                     session.due = 0
                     return
                 }
                 request.uploaded = sent
             }
             request.deadline_ns = tracker_cutoff(std.sys.Clock.now(), QUEUE_ANNOUNCE_NS)
-            let result = watched_announce(schedule, attempt, tier[index].url, hash, id, identity, event, request, download)
+            let result = watched_announce(schedule, attempt, session.tiers[tier][index].url, hash, id, identity, event, request, download)
             let .Some(reply) = result else {
                 if tracker_schedule_blocked(root, download) { return }
                 session.report.failures += 1
@@ -132,15 +138,15 @@ priv fn refresh_announcement(mut session: QueueTrackerSession, hash: [u8], restr
                     save_announce_status(schedule, path, session.report)
                     return
                 }
-                tier[index].next_regular = tracker_due(15)
+                session.tiers[tier][index].next_regular = tracker_due(15)
                 continue
             }
-            tier[index].started = true
-            tier[index].next_regular = tracker_due(reply.interval)
-            session.due = tier[index].next_regular
+            session.tiers[tier][index].started = true
+            session.tiers[tier][index].next_regular = tracker_due(reply.interval)
+            session.due = session.tiers[tier][index].next_regular
             let rank = index
             while rank > 0 {
-                tier.swap(rank - 1, rank)
+                session.tiers[tier].swap(rank - 1, rank)
                 rank -= 1
             }
             if event == .Started { session.report.started += 1 }
@@ -302,6 +308,7 @@ priv fn run_announced(root: str, path: str, schedule: std.sync.Mutex<Scheduler>,
                         let .Some(current) = saved else { return .Some(stamp) }
                         if current.id != record.id || current.revision != record.revision { return .Some(stamp) }
                         session.seed_generation = .Some(current.share_generation)
+                        session.seed_stamp = .Some(stamp)
                     }
                     session.next_sweep.clear()
                     let stats = queue_tracker_stats(session, t, progress)

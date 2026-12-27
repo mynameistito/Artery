@@ -23,6 +23,8 @@
 
 ## Administration
 
+A [timed public job](docs/protocol/bandwidth.md#seeding-and-inactivity-timers) needs its saved policy, duration ledger and initialization marker together. Keep them in the protected queue. The daemon checks time before sending and can withdraw a grant after pacing. A write already accepted by the kernel can finish. A crash can charge up to one minute of reserved time and a damaged ledger prevents timed sharing.
+
 [Controlled HTTPS](docs/API-HTTPS.md) uses the same bearer key, authorization and audit checks. The listener requires a numeric IPv4 bind, an exact DNS authority and private certificate and key files. A non-loopback bind also requires `--allow-non-loopback`. Use only in an isolated network namespace and verify the certificate and hostname before sending credentials. There is no production TLS approval.
 
 The optional HTTP listener requires a 256-bit bearer key for every request. It accepts numeric IPv4 loopback only, with bounded requests, connection counts, read, write and drain times. Store the key outside the queue, under an account-private directory. Key creation is exclusive. Loading refuses final symlinks, multiple hard links and Unix group or other permissions. Windows access depends on the inherited ACL. Never log the key or pass it as a command argument.

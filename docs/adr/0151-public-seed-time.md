@@ -54,6 +54,20 @@ network waits. A write already in the kernel can complete. A late
 delivery cannot reopen a withdrawn generation. Bound live accounting
 by the existing queue entry limit and fail closed if a slot is missing.
 
+The worker samples queue wakes every 100 ms. A very short pause that
+ends before observation can be charged. A separate five-second sweep
+renews active reservations after 45 seconds, even if image verification
+is busy. After an atomic write, observe the clock again before returning
+permission. Refuse a late grant when the save crossed the deadline or
+outlived the reserved minute. Freeze before waiting for workers to exit.
+
+Keep a separate `seed-time-guard-v1` marker alongside the canonical
+duration record. Publish a zero ledger before the first marker and
+publish both before enabling the first timed policy. A job previously
+rewritten by an older client without its initialization field must
+not silently gain a new ledger. Discovery skips unusable clocks and
+expired jobs before allocating any of its eight DHT publication slots.
+
 ## Verification
 
 Use deterministic clock values for exact deadlines, stop combinations,
