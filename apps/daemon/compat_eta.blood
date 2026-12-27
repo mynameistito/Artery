@@ -1,0 +1,61 @@
+namespace daemon
+
+@derive(Copy)
+priv struct EtaBudget {
+    layouts: u64 = 32
+    pieces: u64 = 800000
+}
+
+priv fn wanted_remaining(files: Vec<artery.FileEntry>, ranks: str, piece: u64, states: Vec<u8>) -> u64 fails { artery.Invalid } {
+    if piece == 0 || (!ranks.is_empty() && ranks.len() != files.len()) { fail artery.Invalid {} }
+    let remaining: u64 = 0
+    for i in 0..files.len() {
+        let file = files[i]
+        if file.padding && !ranks.is_empty() && ranks.byte(i) != 48 { fail artery.Invalid {} }
+        let rank = file_rank(file, ranks, i)?
+        if rank == 0 || file.length == 0 { continue }
+        if file.length > std.u64.MAX - file.offset { fail artery.Invalid {} }
+        let first = file.offset / piece
+        let last = (file.offset + file.length - 1) / piece
+        if last >= states.len() { fail artery.Invalid {} }
+        let left = file.length
+        for n in first..(last + 1) {
+            let within = if n == first { file.offset % piece } else { 0 }
+            let length = std.num.min(left, piece - within)
+            if states[n] != 2 {
+                if length > std.u64.MAX - remaining { fail artery.Invalid {} }
+                remaining += length
+            }
+            left -= length
+        }
+    }
+    remaining
+}
+
+priv fn download_eta(root: str, row: artery.Status, mut budget: EtaBudget) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    if row.phase != "downloading" || row.total == 0 || row.bytes >= row.total || row.verified >= row.pieces { return .None }
+    if budget.layouts == 0 || row.pieces > budget.pieces { return .None }
+    let estimate: Option<Option<u64>> = try {
+        let .Some(sample) = artery.download_activity(root, row.id)? else { return .None }
+        let .Some(rate) = artery.current_payload_rate(root, row, sample) else { return .None }
+        if rate == 0 || sample.piece_map.is_empty() { return .None }
+        budget.layouts -= 1
+        budget.pieces -= row.pieces
+        let ranks = artery.priorities(root, row.id)?
+        let .Some(t) = artery.public_queue_torrent(root, row.id) else { return .None }
+        if row.pieces != t.count || row.total != artery.payload_size(t) { return .None }
+        let piece = t.piece
+        let files = artery.logical_files(move t)?
+        let states = artery.piece_report(root, row.id, .States)?
+        if states.len() != row.pieces { return .None }
+        let remaining = wanted_remaining(files, ranks, piece, states)?
+        if remaining == 0 || remaining > row.total || artery.priorities(root, row.id)? != ranks { return .None }
+        let .Some(current) = artery.download_activity(root, row.id)? else { return .None }
+        if current.sampled_ms != sample.sampled_ms || current.piece_map != sample.piece_map ||
+            current.run != sample.run || artery.current_payload_rate(root, row, current) != .Some(rate) ||
+            !artery.piece_status_current(root, row) { return .None }
+        // Adding one for a remainder is safe: the quotient is then strictly below remaining.
+        .Some(remaining / rate + if remaining % rate == 0 { 0 } else { 1 })
+    }
+    estimate ?? .None
+}

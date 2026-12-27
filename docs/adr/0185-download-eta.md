@@ -1,0 +1,5 @@
+# Web API download ETA
+
+The pinned qBittorrent listing serializer and properties controller expose integer ETA seconds. Sync uses the listing serializer. Artery estimates active download time from verified wanted file bytes remaining and a fresh payload rate. Exclude padding and skipped files even when they share a piece with wanted data. Omit ETA when evidence is missing, inconsistent, expired, or there is no remaining wanted work. [Listing serializer](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/serialize/serialize_torrent.cpp#L143) · [Properties controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L847)
+
+Round up to whole seconds so positive remaining work always reports at least one second. Use the public queue boundary and recheck the snapshot, selection, and live sample before returning the estimate. Limit bulk response work to 32 layouts and 800,000 pieces per response.

@@ -1,0 +1,70 @@
+namespace daemon
+
+test "compatibility ETA uses verified wanted bytes and expires across read views" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compat-eta")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let id = artery.enqueue(root, file_fixture()?, "51410")?
+        let path = std.path.join(root, id)
+        let ranks = std.path.join(path, "priorities")
+        std.sys.Fs.write_atomic(ranks, "01000")?
+        let run = "aaaaaaaaaaaaaaaaaaaaaaaa"
+        std.sys.Fs.write_atomic(std.path.join(root, "run-id"), run)?
+        let ready = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move ready)
+        std.sys.Fs.lock(ready, .ExclusiveNonBlocking)?
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            let live = download_fixture(root, id, run, 1)?
+            let row = artery.status(root, id)?
+            let packed: Vec<u8> = [242, 241, 240]
+            std.sys.Fs.write(std.path.join(path, "live-pieces"), packed)?
+            let sample = artery.DownloadActivity {
+                run: run.clone(), attempt: row.attempt.clone(), revision: row.revision,
+                sampled_ms: std.sys.Clock.now() / 1000000, verified_per_second: 1, payload_per_second: .Some(2),
+                bands: [artery.PieceBand { first: 0, count: 3, selected: 2, verified: 1, receiving: 1 }],
+                piece_map: std.enc.hex_str(std.crypto.sha256(packed))
+            }
+            std.sys.Fs.write_atomic(live, std.json.encode(sample))?
+            let empty = fields("")?
+            assert std.json.Cursor.new(torrent_properties(root, id)?).field("eta")?.as_u64()? == 2
+            assert std.json.Cursor.new(info_rows(root, empty)?).index(0)?.field("eta")?.as_u64()? == 2
+            let sync = main_data(root, empty)?
+            let rid = std.json.Cursor.new(sync).field("rid")?.as_u64()?
+            assert std.json.Cursor.new(sync).field("torrents")?.field(id)?.field("eta")?.as_u64()? == 2
+            assert main_data(root, fields("rid=$rid")?)? == "{\"rid\":$rid}"
+
+            sample.payload_per_second = .Some(0)
+            std.sys.Fs.write_atomic(live, std.json.encode(sample))?
+            let zero = main_data(root, fields("rid=$rid")?)?
+            assert std.json.Cursor.new(zero).field("rid")?.as_u64()? != rid
+            assert std.json.Cursor.new(zero).field("torrents")?.field(id)?.get_field("eta")?.is_none()
+            sample.payload_per_second = .Some(2)
+            std.sys.Fs.write_atomic(live, std.json.encode(sample))?
+
+            std.sys.Fs.write_atomic(ranks, "0100")?
+            assert std.json.Cursor.new(torrent_properties(root, id)?).get_field("eta")?.is_none()
+            std.sys.Fs.write_atomic(ranks, "10000")?
+            assert std.json.Cursor.new(info_rows(root, empty)?).index(0)?.get_field("eta")?.is_none()
+            std.sys.Fs.write_atomic(ranks, "01000")?
+            std.sys.Fs.write(std.path.join(path, "live-pieces"), [240u8, 241, 240])?
+            assert std.json.Cursor.new(torrent_properties(root, id)?).get_field("eta")?.is_none()
+            std.sys.Fs.write(std.path.join(path, "live-pieces"), packed)?
+            std.sys.Clock.Test.advance(std.time.millis(3501))
+            let expired = main_data(root, fields("rid=$rid")?)?
+            assert std.json.Cursor.new(expired).field("rid")?.as_u64()? != rid
+            assert std.json.Cursor.new(expired).field("torrents")?.field(id)?.get_field("eta")?.is_none()
+            assert std.json.Cursor.new(torrent_properties(root, id)?).get_field("eta")?.is_none()
+
+            sample.sampled_ms = std.sys.Clock.now() / 1000000
+            std.sys.Fs.write_atomic(live, std.json.encode(sample))?
+            artery.control(root, id, "pause")?
+            assert std.json.Cursor.new(torrent_properties(root, id)?).get_field("eta")?.is_none()
+            artery.control(root, id, "remove")?
+            assert info_rows(root, empty)? == "[]"
+            assert std.json.Cursor.new(main_data(root, empty)?).field("torrents")?.get_field(id)?.is_none()
+        }
+    }
+}
