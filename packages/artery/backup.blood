@@ -79,6 +79,18 @@ priv struct SettingsBackup {
     pub jobs: Vec<SettingsJob>
 }
 
+@derive(std.Json)
+priv struct VersionSevenBackup {
+    pub version: u64
+    pub download_limit: u64
+    pub upload_limit: u64
+    pub schedule: Option<SpeedSchedule>
+    pub storage: StoragePolicy
+    pub max_payload_bytes: u64
+    pub share: ShareTable
+    pub jobs: Vec<SettingsJob>
+}
+
 priv const BACKUP_MAX_BYTES: u64 = 134217728
 priv const BACKUP_MAX_JOBS: u64 = 10032
 
@@ -117,10 +129,12 @@ pub fn backup_queue(root: str, target: str) needs { std.sys.Fs } fails { Invalid
     let commands = command_lock(root)?
     defer std.sys.close_quiet(move commands)
     let rates = checked_queue_rates(root)?
-    let backup = SettingsBackup {
-        version: 6, download_limit: rates.download, upload_limit: rates.upload,
+    let share = share_table(root)?
+    share.defaults.generation = 0
+    let backup = VersionSevenBackup {
+        version: 7, download_limit: rates.download, upload_limit: rates.upload,
         schedule: queue_schedule(root)?,
-        storage: queue_storage(root)?, max_payload_bytes: payload_budget(root)?, jobs: []
+        storage: queue_storage(root)?, max_payload_bytes: payload_budget(root)?, share: move share, jobs: []
     }
     for item in queue_rows(root, false)? {
         let id = item.id
@@ -182,7 +196,7 @@ priv fn legacy_settings_jobs(move legacy: Vec<LegacySettingsJob>) -> Vec<Setting
     jobs
 }
 
-priv fn parse_backup(text: str) -> SettingsBackup fails { Invalid } {
+priv fn parse_backup(text: str) -> (SettingsBackup, Option<ShareTable>) fails { Invalid } {
     // Bound the job array before the typed decoder allocates entries.
     try {
         let jobs = std.json.Cursor.new(text).field("jobs")?
@@ -190,6 +204,14 @@ priv fn parse_backup(text: str) -> SettingsBackup fails { Invalid } {
         while jobs.next_elem()? is .Some(_) {
             count += 1
             if count > BACKUP_MAX_JOBS { fail Invalid {} }
+        }
+        if text.starts_with("{\"version\":7,") {
+            let categories = std.json.Cursor.new(text).field("share")?.field("categories")?
+            let count: u64 = 0
+            while categories.next_elem()? is .Some(_) {
+                count += 1
+                if count > 64 { fail Invalid {} }
+            }
         }
         if text.starts_with("{\"modes\":") {
             let modes = std.json.Cursor.new(text).field("modes")?
@@ -203,6 +225,7 @@ priv fn parse_backup(text: str) -> SettingsBackup fails { Invalid } {
         _ => ?
     }
     // Preserve legacy snapshots without changing settings they did not capture.
+    let share: Option<ShareTable> = .None
     let backup = if text.starts_with("{\"version\":1,") {
         let old = decode_backup<OriginalBackup>(text)?
         legacy_settings(QueueBackup { version: 1, download_limit: old.download_limit, jobs: move old.jobs })
@@ -226,6 +249,15 @@ priv fn parse_backup(text: str) -> SettingsBackup fails { Invalid } {
         }
     } else if text.starts_with("{\"version\":6,") {
         decode_backup<SettingsBackup>(text)?
+    } else if text.starts_with("{\"version\":7,") {
+        let saved = decode_backup<VersionSevenBackup>(text)?
+        check_share_table(saved.share)?
+        if saved.share.defaults.generation != 0 || std.json.encode(saved.share).len() > SHARE_TABLE_MAX { fail Invalid {} }
+        share = .Some(move saved.share)
+        SettingsBackup {
+            version: saved.version, download_limit: saved.download_limit, upload_limit: saved.upload_limit,
+            schedule: saved.schedule, storage: saved.storage, max_payload_bytes: saved.max_payload_bytes, jobs: move saved.jobs
+        }
     } else if text.starts_with("{\"modes\":") {
         let old = decode_backup<QueueBackup>(text)?
         if old.version != 2 || old.modes.len() != old.jobs.len() { fail Invalid {} }
@@ -244,12 +276,12 @@ priv fn parse_backup(text: str) -> SettingsBackup fails { Invalid } {
         if backup.version >= 2 { check_selection(entry.selection)? }
         if backup.version >= 3 { check_rates(entry.rates)? }
     }
-    backup
+    (move backup, move share)
 }
 
 pub fn restore_queue(root: str, source: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let text = backup_text(source)?
-    let backup = parse_backup(text)?
+    let (backup, share) = parse_backup(text)?
     let daemon = queue_lease_lock(root)?
     defer std.sys.close_quiet(move daemon)
     let commands = queue_command_lock(root)?
@@ -276,6 +308,20 @@ pub fn restore_queue(root: str, source: str) needs { std.sys.Fs } fails { Invali
     if present {
         if backup_text(pending)? != text { fail std.sys.io(.WouldBlock, pending) }
     }
+    for entry in backup.jobs {
+        let _ = plan_labels(root, entry.job.id, entry.job.labels, true)?
+    }
+    if share is .Some(table) {
+        let saved = share_table(root)?
+        if table.defaults.seeding_time != saved.defaults.seeding_time ||
+            table.defaults.inactive_time != saved.defaults.inactive_time ||
+            table.categories != saved.categories {
+            if saved.defaults.generation == std.u64.MAX { fail Invalid {} }
+            let next = table.clone()
+            next.defaults.generation = saved.defaults.generation + 1
+            if encode_share_table(next).len() > SHARE_TABLE_MAX { fail Invalid {} }
+        }
+    }
     // Older backups need the current upload rate when a pair exists.
     let saved_rates: Option<JobRates> = if backup.version < 5 { read_queue_rates(root)? } else { .None }
     if !present {
@@ -290,7 +336,7 @@ pub fn restore_queue(root: str, source: str) needs { std.sys.Fs } fails { Invali
         if backup.version >= 6 {
             std.sys.Fs.write_atomic(std.path.join(dir, "first-last-piece-priority"), if entry.first_last_piece_priority { "1" } else { "0" })?
         }
-        std.sys.Fs.write_atomic(std.path.join(dir, "labels.json"), std.json.encode(job.labels))?
+        publish_labels(root, job.id, plan_labels(root, job.id, job.labels, true)?)?
         std.sys.Fs.write_atomic(std.path.join(dir, "priorities"), job.priorities)?
         if backup.version >= 3 { std.sys.Fs.write_atomic(std.path.join(dir, "bandwidth.json"), std.json.encode(entry.rates))? }
     }
@@ -315,5 +361,6 @@ pub fn restore_queue(root: str, source: str) needs { std.sys.Fs } fails { Invali
     } else {
         std.sys.Fs.write_atomic(std.path.join(root, "download-limit"), "${backup.download_limit}")?
     }
+    if share is .Some(table) { replace_share_table_locked(root, table)? }
     std.sys.Fs.remove(pending)?
 }

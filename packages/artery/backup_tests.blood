@@ -8,20 +8,97 @@ priv layer RefuseRestoreJournalRemoval(journal: str): std.sys.Fs needs { std.sys
     ..
 }
 
+test "queue restore repairs a damaged label above its bound revision and replay is idempotent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("restore-label-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = backup_test_job(root, dir.path(), "repair")?
+        let path = folder(root, id)?
+        let record = std.path.join(path, "labels.json")
+        let saved = dir.join("settings.json")?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "A", seeding_time: 2 })?
+        edit_labels(root, id, .Category, "A")?
+        let bound = prepare_share_job(root, path)?
+        backup_queue(root, saved)?
+        std.sys.write_text(record, "bad")?
+        let unreadable: Option<Job> = try share_job_at(path)
+        assert unreadable.is_none()
+        let journal = pending_restore(root)
+        provide { RefuseRestoreJournalRemoval(journal) } {
+            let attempted: Option<()> = try restore_queue(root, saved)
+            assert attempted.is_none()
+        }
+        assert std.sys.Fs.exists(journal)?
+        let (first, revision) = load_label_revision(root, id)?
+        assert first.category == "A" && revision == bound.share_category_revision + 1
+        restore_queue(root, journal)?
+        let (_, replayed) = load_label_revision(root, id)?
+        assert replayed == revision
+        assert !share_policy_current(root, path, bound.revision, .Some(bound.share_generation))?
+        let rebound = prepare_share_job(root, path)?
+        assert rebound.share_generation == bound.share_generation + 1 && rebound.share_category_revision == revision
+        std.sys.Fs.remove(record)?
+        restore_queue(root, saved)?
+        let (_, replaced) = load_label_revision(root, id)?
+        assert replaced == revision + 1
+        std.sys.Fs.remove(record)?
+        std.sys.Fs.create_dir_mode(record, 448)?
+        let unsafe_record: Option<()> = try restore_queue(root, saved)
+        assert unsafe_record.is_none() && !std.sys.Fs.exists(journal)?
+    }
+}
+
 test "queue settings restore retries after paired rates were already published" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("restore-pair-replay")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.join("queue")?
         queue_init(root)?
+        let id = backup_test_job(root, dir.path(), "replay")?
+        set_labels(root, id, LabelInput { category: "Audio/Live", tags: "saved" })?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(120) })?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "Audio", inactive_time: 0 })?
         set_download_limit(root, "65536")?
         set_upload_limit(root, "131072")?
         let source = dir.join("settings.json")?
         backup_queue(root, source)?
         let saved = std.sys.Fs.read_text(source)?
+        assert saved.contains("\"version\":7") && saved.contains("\"generation\":0")
+        let labels_path = std.path.join(folder(root, id)?, "labels.json")
+        let share_path = std.path.join(root, SHARE_DEFAULTS_RECORD)
+        let almost_exhausted = std.u64.MAX - 1
+        std.sys.Fs.write_atomic(labels_path, std.json.encode(CategoryLabelRecord {
+            labels: Labels { category: "Before" }, revision: almost_exhausted,
+        }))?
+        std.sys.Fs.write_atomic(share_path, std.json.encode(ShareDefaults { generation: std.u64.MAX, seeding_time: 30 }))?
         set_download_limit(root, "32768")?
         set_upload_limit(root, "32768")?
         let journal = pending_restore(root)
+        let refused = try {
+            restore_queue(root, source)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert refused && !std.sys.Fs.exists(journal)?
+        assert labels(root, id)?.category == "Before" && download_limit(root)? == 32768
+        std.sys.Fs.write_atomic(share_path, "damaged")?
+        let unknown_generation: Option<()> = try restore_queue(root, source)
+        assert unknown_generation.is_none() && !std.sys.Fs.exists(journal)?
+        assert std.sys.Fs.read_text(share_path)? == "damaged" && labels(root, id)?.category == "Before"
+        std.sys.Fs.write_atomic(share_path, std.json.encode(ShareDefaults { generation: almost_exhausted, seeding_time: 30 }))?
+        std.sys.Fs.write_atomic(labels_path, std.json.encode(CategoryLabelRecord {
+            labels: Labels { category: "Before" }, revision: std.u64.MAX,
+        }))?
+        let refused_label = try {
+            restore_queue(root, source)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert refused_label && !std.sys.Fs.exists(journal)?
+        assert share_defaults(root)?.generation == almost_exhausted && download_limit(root)? == 32768
+        std.sys.Fs.write_atomic(labels_path, std.json.encode(CategoryLabelRecord {
+            labels: Labels { category: "Before" }, revision: almost_exhausted,
+        }))?
         provide { RefuseRestoreJournalRemoval(journal.clone()) } {
             let interrupted = try {
                 restore_queue(root, source)?
@@ -30,6 +107,14 @@ test "queue settings restore retries after paired rates were already published" 
             assert interrupted
         }
         assert std.sys.Fs.read_text(journal)? == saved
+        let applied_share = std.sys.Fs.read_text(share_path)?
+        let applied_labels = std.sys.Fs.read_text(labels_path)?
+        let defaults = share_defaults(root)?
+        assert defaults.generation == std.u64.MAX && defaults.seeding_time == 120
+        let rules = category_share_defaults(root)?
+        assert rules.len() == 1 && rules[0].category == "Audio" && rules[0].inactive_time == 0
+        let (restored_labels, revision) = load_label_revision(root, id)?
+        assert revision == std.u64.MAX && restored_labels.category == "Audio/Live"
         let obstacle = std.path.join(root, "upload-limit")
         std.sys.Fs.remove(obstacle)?
         std.sys.Fs.create_dir_mode(obstacle, 448)?
@@ -41,6 +126,7 @@ test "queue settings restore retries after paired rates were already published" 
         restore_queue(root, source)?
         assert !std.sys.Fs.exists(journal)?
         assert download_limit(root)? == 65536 && upload_limit(root)? == 131072
+        assert std.sys.Fs.read_text(share_path)? == applied_share && std.sys.Fs.read_text(labels_path)? == applied_labels
     }
 }
 
@@ -120,13 +206,23 @@ test "queue settings backup restores saved caps schedule and storage alongside e
         assert std.json.encode(job_rates(root, id)?) == std.json.encode(rates)
         assert std.json.encode(queue_schedule(root)?) == std.json.encode(schedule)
         assert payload_budget(root)? == 4294967297
-        let v5 = exported.replace("\"version\":6", "\"version\":5")
+        let empty_share = std.json.encode(ShareTable { defaults: ShareDefaults {} })
+        let v6 = exported.replace("\"version\":7", "\"version\":6").replace(",\"share\":$empty_share", "")
+        let v5 = v6.replace("\"version\":6", "\"version\":5")
             .replace(",\"first_last_piece_priority\":true", "").replace(",\"first_last_piece_priority\":false", "")
         let previous = dir.join("v5.json")?
         std.sys.write_text(previous, v5)?
         let v4 = v5.replace("\"version\":5", "\"version\":4").replace("\"upload_limit\":131072,", "")
         let old = dir.join("v4.json")?
         std.sys.write_text(old, v4)?
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(45) })?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "Audio", seeding_time: 60 })?
+        let share_path = std.path.join(root, SHARE_DEFAULTS_RECORD)
+        let saved_share = std.sys.Fs.read_text(share_path)?
+        let sixth = dir.join("v6.json")?
+        std.sys.write_text(sixth, v6)?
+        restore_queue(root, sixth)?
+        assert std.sys.Fs.read_text(share_path)? == saved_share
         set_labels(root, id, LabelInput { category: "Before", tags: "" })?
         set_queue_budget(root, "0")?
         std.sys.write_text(queue_rates_path(root), "damaged")?
@@ -142,6 +238,7 @@ test "queue settings backup restores saved caps schedule and storage alongside e
         assert download_limit(root)? == 65536 && upload_limit(root)? == 131072
         assert labels(root, id)?.category == "Audio" && payload_budget(root)? == 4294967297
         assert first_last_piece_priority(root, id)? && !first_last_piece_priority(root, other)?
+        assert std.sys.Fs.read_text(share_path)? == saved_share
         // Replay a journal written by the previous version after an interruption.
         set_upload_limit(root, "32768")?
         set_queue_budget(root, "0")?
@@ -149,6 +246,7 @@ test "queue settings backup restores saved caps schedule and storage alongside e
         restore_queue(root, pending_restore(root))?
         assert !std.sys.Fs.exists(pending_restore(root))?
         assert payload_budget(root)? == 4294967297 && upload_limit(root)? == 32768
+        assert std.sys.Fs.read_text(share_path)? == saved_share
         assert first_last_piece_priority(root, id)? && !first_last_piece_priority(root, other)?
 
         let v3 = v4.replace("\"version\":4", "\"version\":3").replace("\"max_payload_bytes\":4294967297,", "")
@@ -158,6 +256,7 @@ test "queue settings backup restores saved caps schedule and storage alongside e
         set_storage_policy(root, "sparse", "0")?
         restore_queue(root, legacy)?
         assert payload_budget(root)? == 1048576 && upload_limit(root)? == 32768
+        assert std.sys.Fs.read_text(share_path)? == saved_share
         assert first_last_piece_priority(root, id)? && !first_last_piece_priority(root, other)?
         let storage = queue_storage(root)?
         assert storage.allocation == "reserve" && storage.max_image_bytes == 123456
@@ -181,6 +280,10 @@ test "legacy queue settings backups restore only the fields their version saved"
         set_selection(root, id, "sequential")?
         toggle_public_first_last_piece_priority(root, id)?
         set_upload_limit(root, "32768")?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(15) })?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "Legacy", inactive_time: 5 })?
+        let share_path = std.path.join(root, SHARE_DEFAULTS_RECORD)
+        let saved_share = std.sys.Fs.read_text(share_path)?
 
         let v1 = "{\"version\":1,\"download_limit\":65536,\"jobs\":[{\"id\":\"$id\",\"revision\":1,\"labels\":{\"category\":\"Legacy\",\"tags\":[]},\"priorities\":\"2\"}]}"
         let v2 = "{\"modes\":[\"rarest\"],${v1[1..v1.len()]}".replace("\"version\":1", "\"version\":2")
@@ -201,6 +304,7 @@ test "legacy queue settings backups restore only the fields their version saved"
             assert std.json.encode(queue_schedule(root)?) == std.json.encode(schedule)
             assert job_rates(root, id)?.download == 32768 && job_rates(root, id)?.upload == 131072
             assert queue_storage(root)?.allocation == "reserve" && queue_storage(root)?.max_image_bytes == 1234
+            assert std.sys.Fs.read_text(share_path)? == saved_share
         }
         assert std.sys.Fs.read_text(first)? == v1 && std.sys.Fs.read_text(second)? == v2
     }
@@ -228,9 +332,15 @@ test "queue settings restore rejects malformed unsafe duplicate and stale record
         set_upload_limit(root, "32768")?
         let candidate = dir.join("candidate.json")?
         let invalid = [
-            exported.replace("\"version\":6", "\"version\":7"),
-            exported.replace("\"version\":6", "\"version\":6,\"peers\":\"51501\""),
-            exported.replace("\"version\":6", "\"version\":6,\"version\":6"),
+            exported.replace("\"version\":7", "\"version\":8"),
+            exported.replace("\"version\":7", "\"version\":7,\"peers\":\"51501\""),
+            exported.replace("\"version\":7", "\"version\":7,\"version\":7"),
+            exported.replace("\"generation\":0", "\"generation\":1"),
+            exported.replace("\"generation\":0,", ""),
+            exported.replace("\"seeding_time\":-1", "\"seeding_time\":-2"),
+            exported.replace(",\"categories\":[]", ""),
+            exported.replace("\"categories\":[]", "\"categories\":[{\"category\":\"Audio\",\"seeding_time\":-2,\"inactive_time\":-2}]"),
+            exported.replace("\"categories\":[]", "\"categories\":[{\"category\":\"Z\",\"seeding_time\":1,\"inactive_time\":-2},{\"category\":\"A\",\"seeding_time\":1,\"inactive_time\":-2}]"),
             exported.replace(",\"first_last_piece_priority\":false", ""),
             exported.replace("\"first_last_piece_priority\":false", "\"first_last_piece_priority\":0"),
             exported.replace("\"first_last_piece_priority\":false", "\"first_last_piece_priority\":null"),
