@@ -1,0 +1,76 @@
+namespace interop
+
+priv fn watch_config_fixture(bt: str, daemon: str, dir: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "preparing the two inboxes"
+    errdefer { std.sys.Stdio.eprintln("watch-config failed during $stage") }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "queue")
+    let review = std.path.join(dir, "review")
+    let ready = std.path.join(dir, "ready")
+    let config = std.path.join(dir, "watch.tsv")
+    let report = std.path.join(dir, "admission.log")
+    artery.queue_init(root)?
+    std.sys.Fs.create_dir_mode(review, 448)?
+    std.sys.Fs.create_dir_mode(ready, 448)?
+    let first = std.path.join(dir, "first.bin")
+    let second = std.path.join(dir, "second.bin")
+    let a = std.path.join(review, "first.torrent")
+    let b = std.path.join(ready, "second.torrent")
+    std.sys.write_text(first, "manual inbox content")?
+    std.sys.write_text(second, "automatic inbox content")?
+    artery.create_v2(first, a, false)?
+    artery.create_v2(second, b, false)?
+    std.sys.Fs.write(std.path.join(ready, "duplicate.torrent"), std.sys.Fs.read(a)?)?
+    let manual = artery.identifier(artery.load(a)?)
+    let automatic = artery.identifier(artery.load(b)?)
+    let port = storage_port()?
+    let paused_seed = storage_seed(bt, first, a, port, std.path.join(dir, "manual.log"))?
+    defer std.sys.IoChild.abort(move paused_seed)
+    let other = storage_port()?
+    let ready_seed = storage_seed(bt, second, b, other, std.path.join(dir, "automatic.log"))?
+    defer std.sys.IoChild.abort(move ready_seed)
+    std.sys.write_text(config, "artery-watch-v1\n$review\t$port\tpaused\tReview\tmanual,batch\n$ready\t$other\tqueued\tReady\tautomatic\n")?
+
+    stage = "starting the daemon and the watcher"
+    let service = storage_child(daemon, ["queue", root.clone(), "2"], std.path.join(dir, "daemon.log"))?
+    defer std.sys.IoChild.abort(move service)
+    wait_queue_started(root, 0)?
+    let watcher = storage_child(bt, ["queue", root.clone(), "watch-config", config.clone()], report)?
+    defer std.sys.IoChild.abort(move watcher)
+    stage = "waiting for both publications"
+    for _ in 0..240u64 {
+        if artery.queue_list(root)?.len() == 2 { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    if artery.queue_list(root)?.len() != 2 { fail artery.Invalid {} }
+    storage_phase(root, automatic, "complete")?
+    source_matches(std.path.join(std.path.join(root, automatic), "payload"), second)?
+
+    stage = "checking the duplicate kept the first folder policy"
+    let labels = artery.labels(root, manual)?
+    let other_labels = artery.labels(root, automatic)?
+    if artery.status(root, manual)?.phase != "paused" || artery.configured_peers(root, manual)? != "$port"
+        || labels.category != "Review" || labels.tags != ["manual", "batch"]
+        || other_labels.category != "Ready" || other_labels.tags != ["automatic"] {
+        fail artery.Invalid {}
+    }
+    stage = "resuming the paused job"
+    let _ = storage_command(bt, ["queue", root.clone(), "resume", manual.clone()])?
+    storage_phase(root, manual, "complete", 2)?
+    source_matches(std.path.join(std.path.join(root, manual), "payload"), first)?
+    stage = "stopping the daemon and the watcher"
+    private_stop(mut service, root)?
+    if stop_exit_error(watcher.wait_within(6000000000)?) is .Some(reason) {
+        stage = reason
+        fail artery.Invalid {}
+    }
+    let reports = std.sys.Fs.read_text(report) catch {
+        std.Malformed { .. } => fail artery.Invalid {}
+        _ => ?
+    }
+    if !reports.contains("\"existing\":1") || !std.sys.Fs.exists(a)? || !std.sys.Fs.exists(b)? {
+        fail artery.Invalid {}
+    }
+    std.sys.Stdio.write_out("Two inboxes imported two verified payloads. The duplicate retained its paused policy and source until resume. Watcher exited with the daemon.\n")?
+}

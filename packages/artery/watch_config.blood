@@ -1,0 +1,163 @@
+namespace artery
+
+priv struct WatchRule {
+    directory: str
+    peers: str
+    options: ImportOptions
+}
+
+priv struct WatchFolder {
+    rule: WatchRule
+    chain: Vec<(u64, u64, u64)>
+    watch: Watch
+}
+
+pub struct WatchConfig {
+    priv root: str
+    priv root_chain: Vec<(u64, u64, u64)>
+    priv folders: Vec<WatchFolder>
+}
+
+priv const WATCH_CONFIG_BYTES: u64 = 32768
+
+// Use one spelling for separators and refuse ambiguous path components.
+priv fn watch_path(path: str, directory: bool) -> str fails { Invalid } {
+    let value = if std.os.windows() { path.replace("\\", "/") } else { path.clone() }
+    if value.len() > 1024 || !export_absolute(value) { fail Invalid {} }
+    let start: u64 = if std.os.windows() { 3 } else { 1 }
+    if directory && value.len() > start && value.ends_with("/") {
+        value = value[0..(value.len() - 1)].clone()
+    }
+    if value.len() <= start { fail Invalid {} }
+    let tail = value[start..value.len()].clone()
+    let parts = tail.split("/")
+    if parts.len() > 64 { fail Invalid {} }
+    for part in parts {
+        if !safe_component(part) { fail Invalid {} }
+    }
+    move value
+}
+
+priv fn watch_parent(path: str) -> str fails { Invalid } {
+    let parent = std.path.parent(path) catch { std.NotFound {} => fail Invalid {} }
+    if std.os.windows() && parent.len() == 2 { return "$parent/" }
+    move parent
+}
+
+priv fn watch_identity(stat: std.sys.Stat) -> (u64, u64, u64) fails { Invalid } {
+    if stat.file_id().is_none() { fail Invalid {} }
+    (stat.dev, stat.inode, stat.inode_hi)
+}
+
+priv fn watch_chain(path: str) -> Vec<(u64, u64, u64)> needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    let dir = export_dir(path) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path)
+        _ => ?
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let chain: Vec<(u64, u64, u64)> = []
+    let current = path.clone()
+    while true {
+        let stat = std.sys.Fs.lstat(current)?
+        if !(stat.kind is .Dir) { fail Invalid {} }
+        chain.push(watch_identity(stat)?)
+        if current == "/" || (std.os.windows() && current.len() == 3) { break }
+        current = watch_parent(current)?
+    }
+    let opened = export_dir_stat(dir) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path)
+        _ => ?
+    }
+    if (std.sys.stat_dev(opened), std.sys.stat_ino(opened), 0u64) != chain[0] { fail Invalid {} }
+    move chain
+}
+
+priv fn watch_overlap(a: Vec<(u64, u64, u64)>, b: Vec<(u64, u64, u64)>) -> bool {
+    a.contains(b[0]) || b.contains(a[0])
+}
+
+priv fn parse_watch_config(text: str) -> Vec<WatchRule> fails { Invalid } {
+    if text.len() > WATCH_CONFIG_BYTES { fail Invalid {} }
+    let normalized = text.replace("\r\n", "\n")
+    let size = normalized.len()
+    let body = if normalized.ends_with("\n") { normalized[0..(size - 1)].clone() } else { move normalized }
+    let rows = body.split("\n")
+    if rows.len() < 2 || rows.len() > 9 || rows[0] != "artery-watch-v1" { fail Invalid {} }
+    let rules: Vec<WatchRule> = []
+    for i in 1..rows.len() {
+        let fields = rows[i].split("\t")
+        if fields.len() != 5 || fields[3].len() > 64 || fields[4].len() > 1039 { fail Invalid {} }
+        let directory = watch_path(fields[0], true)?
+        let _ = endpoints(fields[1])?
+        let paused = match fields[2] {
+            "paused" => true
+            "queued" => false
+            _ => fail Invalid {}
+        }
+        let labels = Labels { category: fields[3].clone() }
+        if !fields[4].is_empty() { labels.tags = fields[4].split(",") }
+        validate_labels(labels)?
+        rules.push(WatchRule { directory: move directory, peers: fields[1].clone(), options: ImportOptions { paused, labels: move labels } })
+    }
+    move rules
+}
+
+priv fn read_watch_config(path: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let entry = std.sys.Fs.lstat(path)?
+    if !(entry.kind is .File) || entry.nlink != 1 || entry.len == 0 || entry.len > WATCH_CONFIG_BYTES { fail Invalid {} }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != entry { fail Invalid {} }
+    let bytes = read_range(fd, 0, entry.len)?
+    if std.sys.Fs.stat_fd(fd)? != entry || std.sys.Fs.lstat(path)? != entry { fail Invalid {} }
+    bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+}
+
+pub fn load_watch_config(queue_root: str, config_path: str) -> WatchConfig needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    let root = watch_path(queue_root, true)?
+    let path = watch_path(config_path, false)?
+    let parent = watch_parent(path)?
+    let parent_chain = watch_chain(parent)?
+    let rules = parse_watch_config(read_watch_config(path)?)?
+    if watch_chain(parent)? != parent_chain { fail Invalid {} }
+    let root_chain = watch_chain(root)?
+    check_root(root)?
+    let folders: Vec<WatchFolder> = []
+    for rule in rules {
+        let chain = watch_chain(rule.directory)?
+        if watch_overlap(root_chain, chain) { fail Invalid {} }
+        for prior in folders {
+            if watch_overlap(prior.chain, chain) { fail Invalid {} }
+        }
+        folders.push(WatchFolder { rule: rule.clone(), chain: move chain, watch: new_watch() })
+    }
+    WatchConfig { root: move root, root_chain: move root_chain, folders: move folders }
+}
+
+pub fn watch_directories(config: WatchConfig) -> Vec<str> {
+    let paths: Vec<str> = []
+    for folder in config.folders { paths.push(folder.rule.directory.clone()) }
+    move paths
+}
+
+pub fn configured_watch_tick(mut config: WatchConfig, entries: Vec<Vec<str>>) -> Vec<ImportReport> needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    if entries.len() != config.folders.len() || watch_chain(config.root)? != config.root_chain { fail Invalid {} }
+    check_root(config.root)?
+    for index in 0..entries.len() {
+        let folder = config.folders[index]
+        if entries[index].len() > 1024 || watch_chain(folder.rule.directory)? != folder.chain { fail Invalid {} }
+        let names = std.BTreeSet.new<str>()
+        for name in entries[index] {
+            if !safe_component(name) || !name.ends_with(".torrent") || names.contains(name) { fail Invalid {} }
+            names.insert(name.clone())
+        }
+    }
+    let reports: Vec<ImportReport> = []
+    for index in 0..entries.len() {
+        let rule = config.folders[index].rule.clone()
+        let source = ImportSource { directory: move rule.directory, peers: move rule.peers, paused: false }
+        let report = scan_watch(mut config.folders[index].watch, config.root, source, entries[index], .Some(move rule.options))?
+        reports.push(report)
+    }
+    move reports
+}
