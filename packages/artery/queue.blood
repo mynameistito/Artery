@@ -358,6 +358,7 @@ priv struct ImportOptions {
     sequential: bool = false
     first_last: bool = false
     rates: JobRates = JobRates {}
+    share_limits: Option<JobShareLimits> = .None
     tracker_approvals: Option<TrackerApprovals> = .None
     private_tracker: Option<str> = .None
 }
@@ -374,16 +375,35 @@ priv fn unused_stage(target: str) -> str needs { std.sys.Fs } fails { Invalid, s
 
 priv fn discard_staged_job(path: str) needs { std.sys.Fs } {
     // Clean up known files while preserving the publication error.
-    for leaf in ["job.json", "status.json", "selection", "first-last-piece-priority", "priorities", "labels.json", "bandwidth.json", "meta.torrent", "trackers.json", "webseeds.json", "payload"] {
+    for leaf in ["job.json", "status.json", "selection", "first-last-piece-priority", "priorities", "labels.json", "bandwidth.json", "meta.torrent", "trackers.json", "webseeds.json", "payload", "seed-time-v1", SEED_TIME_GUARD] {
         std.sys.Fs.remove(std.path.join(path, leaf)) catch { std.sys.IoError { .. } => continue }
     }
     std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
 }
 
+priv fn prepare_import_share_policy(target: str, mut job: Job, options: ImportOptions) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let .Some(limits) = options.share_limits else { return }
+    if !options.paused || !share_defaults_route(job) { fail Invalid {} }
+    let defaults = if inherits_share_defaults(options.share_limits) {
+        let table = share_table(std.path.parent(target) ?? ".")?
+        if !table.categories.is_empty() { job.share_category = .Some(options.labels.category.clone()) }
+        category_defaults(table, options.labels.category)
+    } else { ShareDefaults {} }
+    let effective = resolve_share_limits(limits, defaults)?
+    job.share_defaults_generation = defaults.generation
+    job.share_generation = 1
+    job.share_limits = .Some(limits.clone())
+    job.seed_time_initialized = effective.seeding_time >= 0 || effective.inactive_time >= 0
+    check_job_share_limits(job)?
+}
+
 priv fn insert_job(target: str, t: Torrent, id: str, peers: str, options: ImportOptions) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    let path = unused_stage(target)?
     let record = new_status(t, id)?
     let action = if options.paused { "pause" } else { "resume" }
+    let job = Job { id: id.clone(), peers: peers.clone(), action, revision: 1,
+        tracker_approvals: options.tracker_approvals.clone(), private_tracker: options.private_tracker.clone() }
+    prepare_import_share_policy(target, mut job, options)?
+    let path = unused_stage(target)?
     if options.paused {
         record.phase = "paused"
         record.revision = 1
@@ -407,8 +427,7 @@ priv fn insert_job(target: str, t: Torrent, id: str, peers: str, options: Import
         check_rates(options.rates)?
         std.sys.Fs.write_atomic(std.path.join(path, "bandwidth.json"), std.json.encode(options.rates))?
     }
-    let job = Job { id: id.clone(), peers: peers.clone(), action, revision: 1,
-        tracker_approvals: options.tracker_approvals.clone(), private_tracker: options.private_tracker.clone() }
+    if job.seed_time_initialized { initialize_seed_time(path, job.share_generation)? }
     publish(path, record)?
     std.sys.Fs.write_atomic(std.path.join(path, "job.json"), std.json.encode(job))?
     std.sys.Fs.rename(path, target)?

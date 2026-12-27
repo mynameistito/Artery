@@ -49,7 +49,7 @@ priv fn fixture_insert(mut db: bsqlite.Database, id: str, category: str, tags: s
         INSERT INTO torrents (torrent_id, category, tags, target_save_path, content_layout, ratio_limit,
         seeding_time_limit, inactive_seeding_time_limit, has_outer_pieces_priority, has_seed_status,
         operating_mode, stopped, metadata, libtorrent_resume_data)
-        VALUES (?1, ?2, ?3, '../source-path', 'Original', -2, -2, -2, 1, 1, 'AutoManaged', 0, ?4, ?5)
+        VALUES (?1, ?2, ?3, '../source-path', 'Original', -2000, -2, -2, 1, 1, 'AutoManaged', 0, ?4, ?5)
         """, params.view_of())?
 }
 
@@ -252,6 +252,85 @@ test "SQLite migration preserves static job caps in v8 and v10 backups" {
             for i in 2..pairs.len() {
                 assert !std.sys.Fs.exists(std.path.join(queue, ids[i]))?
             }
+        }
+    }
+}
+
+test "SQLite migration preserves representable share limits and rejects hostile cells" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("sqlite-share")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.SipKey.from_bytes([0; 16])
+        for version in [8u64, 10u64] {
+            let file = temp.join("torrents-$version.db")?
+            let queue = temp.join("queue-$version")?
+            artery.queue_init(queue)?
+            let settings: Vec<str> = [
+                "ratio_limit=-2000, seeding_time_limit=10, inactive_seeding_time_limit=0, share_limit_action='Stop'",
+                "ratio_limit=1250, seeding_time_limit=-1, inactive_seeding_time_limit=-1",
+                "ratio_limit=-1000",
+                "ratio_limit=1.25",
+                "ratio_limit=9223372036854775807",
+                "seeding_time_limit=525601",
+                "inactive_seeding_time_limit=X'31'",
+                "share_limit_action='RemoveWithContent'",
+            ]
+            if version == 10 {
+                settings.push("share_limits_mode='MatchAll', ratio_limit=1000, seeding_time_limit=10")
+                settings.push("share_limits_mode='Bogus'")
+            }
+            let ids: Vec<str> = []
+            {
+                let db = bsqlite.Database.open_rw(file)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec(if version == 8 { fixture_schema_v8() } else { FIXTURE_SCHEMA.clone() })?
+                for i in 0..settings.len() {
+                    let metadata = fixture_metainfo("share-$i", false)
+                    let torrent = artery.parse(metadata)?
+                    let id = artery.identifier(torrent)
+                    fixture_insert(mut db, id, "", "", move metadata, fixture_resume(torrent.hash, ""))?
+                    let _ = db.exec("UPDATE torrents SET ${settings[i]} WHERE id=(SELECT MAX(id) FROM torrents)")?
+                    ids.push(move id)
+                }
+                if version == 10 { let _ = db.exec("UPDATE torrents SET share_limits_mode='MatchAll' WHERE id=1")? }
+            }
+            let before = std.sys.Fs.read(file)?
+            let report = import_sqlite(queue, file, "51987", key)?
+            assert report.added == 2 && report.existing == 0 && report.rejected == settings.len() - 2
+            let mode = if version == 8 { "MatchAny" } else { "MatchAll" }
+            let timers = artery.JobShareLimits { seeding_time: 10, inactive_time: 0, action: "Stop", mode }
+            assert artery.job_share_limits(queue, ids[0])? == timers
+            assert artery.status(queue, ids[0])?.phase == "paused"
+            let ratio = artery.job_share_limits(queue, ids[1])?
+            assert ratio.ratio_milli == 1250 && ratio.seeding_time == -1 && ratio.inactive_time == -1
+            let local = artery.JobShareLimits { ratio_milli: 2000 }
+            artery.set_job_share_limits(queue, ids[0], local)?
+            let again = import_sqlite(queue, file, "51988", key)?
+            assert again.added == 0 && again.existing == 2 && again.rejected == report.rejected
+            assert artery.job_share_limits(queue, ids[0])? == local
+            assert std.sys.Fs.read(file)? == before
+            assert artery.queue_list(queue)?.len() == 2
+            for i in 2..ids.len() {
+                assert !std.sys.Fs.exists(std.path.join(queue, ids[i]))?
+                assert !std.sys.Fs.exists(std.path.join(queue, "${ids[i]}.pending-0"))?
+            }
+            {
+                let db = bsqlite.Database.open_rw(file)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("UPDATE torrents SET share_limit_action='Remove', ratio_limit=X'31' WHERE id=1")?
+            }
+            let edited = import_sqlite(queue, file, "51989", key)?
+            assert edited.existing == 2 && edited.added == 0 && edited.rejected == report.rejected
+            assert artery.job_share_limits(queue, ids[0])? == local
+            {
+                let db = bsqlite.Database.open_rw(file)?
+                defer bsqlite.Database.close(move db)
+                let params: Vec<bsqlite.OwnedVal> = [.Blob(fixture_resume([0; 20], ""))]
+                let _ = db.exec_params("UPDATE torrents SET libtorrent_resume_data=?1 WHERE id=1", params.view_of())?
+            }
+            let wrong_hash = import_sqlite(queue, file, "51989", key)?
+            assert wrong_hash.existing == 1 && wrong_hash.added == 0 && wrong_hash.rejected == report.rejected + 1
+            assert artery.job_share_limits(queue, ids[0])? == local
         }
     }
 }

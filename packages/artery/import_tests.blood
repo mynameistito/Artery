@@ -406,7 +406,7 @@ test "migration imports paused metadata, validates identity and verifies an expl
         let other = temp.join("other")?
         create(bad, other)?
         let mismatch = load(other)?
-        assert (try resume_options(mismatch, data, Labels {})).is_err()
+        assert (try check_resume_identity(mismatch, data)).is_err()
         control(root, id, "resume")?
         queue_tick(root)?
         assert status(root, id)?.phase == "complete"
@@ -505,6 +505,81 @@ test "migration validates and publishes static job rates in both resume paths" {
                 assert job_rates(root, id)?.upload == 65536
             }
         }
+    }
+}
+
+test "fastresume migration stages share policy and refuses unrepresentable limits" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("fastresume-share")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("backup")?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        let t = one_piece_torrent(b"abc")?
+        let id = identifier(t)
+        std.sys.Fs.write_atomic(std.path.join(dir, "one.torrent"), encode_metainfo(t, .None))?
+        let path = std.path.join(dir, "one.fastresume")
+        let cases = ["i1250e", "4:1.25", "i-1000e", "2:-1", "i18446744073709551615e", "6:1.2501", "le", "i1250e", "i1250e", "i1250e"]
+        for i in 0..cases.len() {
+            let root = temp.join("queue-$i")?
+            queue_init(root)?
+            let resume = std.bytes.Bytes.new()
+            resume.push_str("d9:info-hash20:")
+            resume.push_bytes(t.hash)
+            let idle = if i == 8 { "i525601e" } else { "i12e" }
+            let action = if i == 7 { "6:Remove" } else { "4:Stop" }
+            let mode = if i == 9 { "8:MatchAll" } else { "8:MatchAny" }
+            resume.push_str("28:qBt-inactiveSeedingTimeLimit${idle}14:qBt-ratioLimit${cases[i]}20:qBt-seedingTimeLimiti6e20:qBt-shareLimitAction${action}19:qBt-shareLimitsMode${mode}e")
+            std.sys.Fs.write_atomic(path, resume)?
+            let report = import_directory(root, dir, "51987", true, ["one.torrent"])?
+            if i >= 2 {
+                assert report.rejected == 1 && report.added == 0
+                assert queue_list(root)?.is_empty()
+                assert !std.sys.Fs.exists(std.path.join(root, "$id.pending-0"))?
+                continue
+            }
+            assert report.added == 1 && report.rejected == 0
+            let limits = JobShareLimits { ratio_milli: 1250, seeding_time: 6, inactive_time: 12, mode: "MatchAny", action: "Stop" }
+            assert job_share_limits(root, id)? == limits
+            let job_path = folder(root, id)?
+            assert seed_time_guarded(job_path)?
+            let .Some(ledger) = saved_seed_time(job_path)? else { fail Invalid {} }
+            assert ledger.generation == 1 && ledger.seeded == 0 && ledger.idle == 0
+            assert status(root, id)?.phase == "paused"
+            let local = JobShareLimits { ratio_milli: 500 }
+            set_job_share_limits(root, id, local)?
+            assert import_directory(root, dir, "51988", true, ["one.torrent"])?.existing == 1
+            assert job_share_limits(root, id)? == local
+        }
+    }
+}
+
+test "import checks inherited category timers before durable admission" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("import-share-inheritance")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        queue_init(root)?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "Local", seeding_time: 15 })?
+        let t = one_piece_torrent(b"abc")?
+        let id = identifier(t)
+        let metadata = encode_metainfo(t, .None)
+        let resume = std.bytes.Bytes.new()
+        resume.push_str("d11:file-format22:libtorrent resume file12:file-versioni2e9:info-hash20:")
+        resume.push_bytes(t.hash)
+        resume.push_str("e")
+        let policy = JobShareLimits { ratio_milli: 1250, mode: "MatchAll" }
+        let row = QbittorrentRow { id: id.clone(), category: "Local/Child", tags: "", share_limits: .Some(policy.clone()) }
+        let rejected: Option<bool> = try import_qbittorrent_row(root, "51987", row, metadata, resume)
+        assert rejected.is_none()
+        assert !std.sys.Fs.exists(std.path.join(root, id))?
+        assert !std.sys.Fs.exists(std.path.join(root, "$id.pending-0"))?
+        policy.mode = "MatchAny"
+        row.share_limits = .Some(policy.clone())
+        assert import_qbittorrent_row(root, "51987", row, metadata, resume)?
+        let path = folder(root, id)?
+        assert share_job_at(path)?.share_limits == .Some(JobShareLimits { ratio_milli: 1250, seeding_time: 15, inactive_time: -1, mode: "MatchAny" })
+        assert job_share_limits(root, id)? == policy
+        assert seed_time_guarded(path)?
     }
 }
 

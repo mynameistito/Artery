@@ -24,7 +24,7 @@ priv fn check_columns(rows: bsqlite.RowSet, mut expected: Vec<str>) fails { arte
     if names != expected { fail artery.Invalid {} }
 }
 
-priv fn check_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { artery.Invalid, bsqlite.Error } {
+priv fn check_schema(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { artery.Invalid, bsqlite.Error } {
     let objects = db.query("SELECT name, type, rootpage FROM sqlite_schema WHERE type <> 'index' ORDER BY name LIMIT 3")?
     if objects.len() != 2 { fail artery.Invalid {} }
     for i in 0..objects.len() {
@@ -54,10 +54,26 @@ priv fn check_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { arte
         torrents.push("share_limits_mode TEXT")
     }
     check_columns(db.query("PRAGMA table_xinfo(torrents)")?, mut torrents)?
+    number
 }
 
-priv fn import_row(root: str, peers: str, cells: Vec<bsqlite.OwnedVal>) -> bool needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
-    if cells.len() != 6 { fail artery.Invalid {} }
+priv fn row_share_limits(cells: Vec<bsqlite.OwnedVal>) -> artery.JobShareLimits fails { artery.Invalid } {
+    let .Int(ratio) = cells[6] else { fail artery.Invalid {} }
+    let .Int(seeding) = cells[7] else { fail artery.Invalid {} }
+    let .Int(inactive) = cells[8] else { fail artery.Invalid {} }
+    let limits = artery.JobShareLimits {
+        ratio_milli: artery.qbittorrent_share_ratio(ratio)?,
+        seeding_time: seeding,
+        inactive_time: inactive,
+        action: text_cell(cells[9], 7, false)?,
+        mode: text_cell(cells[10], 8, false)?,
+    }
+    artery.check_share_limits(limits)?
+    limits
+}
+
+priv fn import_row(root: str, peers: str, cells: Vec<bsqlite.OwnedVal>) -> (bool, bool) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    if cells.len() != 11 { fail artery.Invalid {} }
     let id = text_cell(cells[0], 40, false)?
     let category = text_cell(cells[1], 64, true)?
     let tags = text_cell(cells[2], 1039, true)?
@@ -65,11 +81,13 @@ priv fn import_row(root: str, peers: str, cells: Vec<bsqlite.OwnedVal>) -> bool 
     let .Blob(resume) = cells[4] else { fail artery.Invalid {} }
     let .Int(priority) = cells[5] else { fail artery.Invalid {} }
     if priority != 0 && priority != 1 { fail artery.Invalid {} }
-    let row = artery.QbittorrentRow { id: move id, category: move category, tags: move tags, first_last: priority == 1 }
-    artery.import_qbittorrent_row(root, peers, row, metadata.view_of(), resume.view_of())?
+    let row = artery.QbittorrentRow {
+        id: move id, category: move category, tags: move tags, first_last: priority == 1,
+    }
+    artery.import_qbittorrent_row_with_policy(root, peers, row, metadata.view_of(), resume.view_of(), || .Some(row_share_limits(cells)?))?
 }
 
-priv fn import_sqlite(root: str, path: str, peers: str, key: std.crypto.SipKey) -> artery.ImportReport needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError, bsqlite.Error } {
+priv fn import_sqlite(root: str, path: str, peers: str, key: std.crypto.SipKey) -> artery.ImportReport needs { std.sys.Fs, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError, bsqlite.Error } {
     artery.check_root(root)?
     let _ = artery.endpoints(peers)?
     check_source_directory(root, path)?
@@ -77,18 +95,21 @@ priv fn import_sqlite(root: str, path: str, peers: str, key: std.crypto.SipKey) 
         let image = read_source(path, DATABASE_LIMIT, true)?
         let db = bsqlite.Database.open_memory_with_key(image.view_of(), .Reader, key)?
         defer bsqlite.Database.close(move db)
-        check_schema(mut db)?
-        db.query("SELECT torrent_id, category, tags, metadata, libtorrent_resume_data, has_outer_pieces_priority FROM torrents NOT INDEXED LIMIT ${ROW_LIMIT + 1}")?
+        let version = check_schema(mut db)?
+        let mode = if version == 8 { "'MatchAny'" } else { "share_limits_mode" }
+        db.query("SELECT torrent_id, category, tags, metadata, libtorrent_resume_data, has_outer_pieces_priority, ratio_limit, seeding_time_limit, inactive_seeding_time_limit, share_limit_action, $mode FROM torrents NOT INDEXED LIMIT ${ROW_LIMIT + 1}")?
     }
     if rows.len() > ROW_LIMIT { fail artery.Invalid {} }
     let report = artery.ImportReport {}
+    let inherited = false
     for row in rows.rows {
-        let added: Option<bool> = try { .Some(import_row(root, peers, row.vals)?) } catch { artery.Invalid {} => .None, _ => ? }
+        let added: Option<(bool, bool)> = try { .Some(import_row(root, peers, row.vals)?) } catch { artery.Invalid {} => .None, _ => ? }
         match added {
-            .Some(true) => report.added += 1
-            .Some(false) => report.existing += 1
+            .Some((true, inherits)) => { report.added += 1; inherited = inherited || inherits }
+            .Some((false, _)) => report.existing += 1
             .None => report.rejected += 1
         }
     }
+    if inherited { std.sys.Stdio.eprintln(artery.IMPORT_SHARE_INHERITANCE_NOTICE) }
     report
 }

@@ -13,6 +13,13 @@ pub struct ImportReport {
     pub rejected: u64 = 0
 }
 
+pub const IMPORT_SHARE_INHERITANCE_NOTICE: str = "Share limit inheritance uses Artery settings. qBittorrent category and global defaults are not imported. Inherited mode is MatchAny and inherited action stops sharing."
+
+priv fn imported_share_inheritance(policy: Option<JobShareLimits>) -> bool {
+    let .Some(limits) = policy else { return true }
+    inherits_share_defaults(policy) || limits.ratio_milli == -2 || limits.mode == "Default" || limits.action == "Default"
+}
+
 priv fn check_resume_identity(t: Torrent, data: [u8]) fails { Invalid } {
     if !t.hashes.is_empty() {
         let h = string_field(data, "info-hash")?
@@ -55,8 +62,63 @@ priv fn resume_rate(bytes: [u8], name: str) -> u64 fails { Invalid } {
     rate
 }
 
+pub fn qbittorrent_share_ratio(raw: i64) -> i64 fails { Invalid } {
+    if raw == -2000 { return -2 }
+    if raw < 0 || raw > 1000000 { fail Invalid {} }
+    raw
+}
+
+priv fn resume_share_integer(bytes: [u8], span: Span) -> i64 fails { Invalid } {
+    if bytes[span.start] != 105 { fail Invalid {} }
+    let pos = span.start + 1
+    let negative = bytes[pos] == 45
+    if negative { pos += 1 }
+    let n = number(bytes, mut pos, 101)?
+    if n > 1000000 { fail Invalid {} }
+    if negative { -n.to_i64() } else { n.to_i64() }
+}
+
+priv fn resume_share_minutes(bytes: [u8], value: Option<Span>) -> i64 fails { Invalid } {
+    let .Some(span) = value else { return -2 }
+    resume_share_integer(bytes, span)?
+}
+
+priv fn resume_share_text(bytes: [u8], value: Span, limit: u64) -> str fails { Invalid } {
+    let pos = value.start
+    let span = blob(bytes, mut pos)?
+    if span.end - span.start > limit { fail Invalid {} }
+    std.text.from_utf8_slice(bytes[span.start..span.end]) catch { std.Malformed { .. } => fail Invalid {} }
+}
+
+priv fn resume_share_limits(bytes: [u8]) -> Option<JobShareLimits> fails { Invalid } {
+    let seeding = field(bytes, "qBt-seedingTimeLimit")?
+    let inactive = field(bytes, "qBt-inactiveSeedingTimeLimit")?
+    let ratio = field(bytes, "qBt-ratioLimit")?
+    let action = field(bytes, "qBt-shareLimitAction")?
+    let mode = field(bytes, "qBt-shareLimitsMode")?
+    if seeding.is_none() && inactive.is_none() && ratio.is_none() && action.is_none() && mode.is_none() { return .None }
+    let limits = JobShareLimits {
+        seeding_time: resume_share_minutes(bytes, seeding)?,
+        inactive_time: resume_share_minutes(bytes, inactive)?,
+    }
+    if ratio is .Some(span) {
+        limits.ratio_milli = if bytes[span.start] == 105 {
+            qbittorrent_share_ratio(resume_share_integer(bytes, span)?)?
+        } else {
+            parse_share_ratio(resume_share_text(bytes, span, 8)?)?
+        }
+    }
+    if action is .Some(span) {
+        limits.action = resume_share_text(bytes, span, 7)?
+    }
+    if mode is .Some(span) {
+        limits.mode = resume_share_text(bytes, span, 8)?
+    }
+    check_share_limits(limits)?
+    .Some(move limits)
+}
+
 priv fn resume_options(t: Torrent, bytes: [u8], move labels: Labels) -> ImportOptions fails { Invalid } {
-    check_resume_identity(t, bytes)?
     validate_labels(labels)?
     let rates = JobRates {
         download: resume_rate(bytes, "download_rate_limit")?,
@@ -120,6 +182,7 @@ pub struct QbittorrentRow {
     pub category: str
     pub tags: str
     pub first_last: bool = false
+    pub share_limits: Option<JobShareLimits> = .None
 }
 
 priv fn check_absent_hash(data: [u8], name: str, size: u64) fails { Invalid } {
@@ -130,6 +193,11 @@ priv fn check_absent_hash(data: [u8], name: str, size: u64) fails { Invalid } {
 }
 
 pub fn import_qbittorrent_row(root: str, peers: str, row: QbittorrentRow, metadata: [u8], resume: [u8]) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (added, _) = import_qbittorrent_row_with_policy(root, peers, row, metadata, resume, || row.share_limits.clone())?
+    added
+}
+
+pub fn import_qbittorrent_row_with_policy(root: str, peers: str, row: QbittorrentRow, metadata: [u8], resume: [u8], policy: () -> Option<JobShareLimits> fails E) -> (bool, bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
     check_root(root)?
     let _ = endpoints(peers)?
     let t = restore_metainfo(metadata, resume)?
@@ -142,15 +210,25 @@ pub fn import_qbittorrent_row(root: str, peers: str, row: QbittorrentRow, metada
     if !resume[format.start..format.end].eq(b"libtorrent resume file") || (version != 1 && version != 2) || field(resume, "info")?.is_some() { fail Invalid {} }
     if t.hashes.is_empty() { check_absent_hash(resume, "info-hash", 20)? }
     if t.merkle.is_none() { check_absent_hash(resume, "info-hash2", 32)? }
+    check_resume_identity(t, resume)?
+    if std.sys.Fs.exists(std.path.join(root, id))? { return (false, false) }
     if row.category.len() > 64 || row.tags.len() > 1039 { fail Invalid {} }
     let labels = Labels { category: row.category.clone() }
     if !row.tags.is_empty() { labels.tags = row.tags.split(",") }
     let options = resume_options(t, resume, move labels)?
     options.first_last = row.first_last
-    publish_import(root, t, id, peers, options)?
+    options.share_limits = policy()?
+    let inherits = imported_share_inheritance(options.share_limits)
+    let added = publish_import(root, t, id, peers, options)?
+    (added, added && inherits)
 }
 
 priv fn import_entry(root: str, source: ImportSource, name: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (added, _) = import_entry_with_policy(root, source, name)?
+    added
+}
+
+priv fn import_entry_with_policy(root: str, source: ImportSource, name: str) -> (bool, bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let dir = source.directory
     let paused = source.paused
     if !safe_component(name) || !name.ends_with(".torrent") || name.len() <= 8 { fail Invalid {} }
@@ -167,36 +245,42 @@ priv fn import_entry(root: str, source: ImportSource, name: str) -> bool needs {
     }
     let t = if saved.is_empty() { parse(data)? } else { restore_metainfo(data, saved)? }
     if t.restricted { fail Invalid {} }
+    if !saved.is_empty() { check_resume_identity(t, saved)? }
     let id = identifier(t)
     let path = std.path.join(root, id)
-    if std.sys.Fs.exists(path)? { return false }
+    if std.sys.Fs.exists(path)? { return (false, false) }
     let options = ImportOptions { paused }
     if !saved.is_empty() {
         options = resume_options(t, saved, resume_labels(saved)?)?
+        options.share_limits = resume_share_limits(saved)?
         if field(saved, "qBt-firstLastPiecePriority")? is .Some(flag) {
             let encoded = saved.view_range(flag.start, flag.end)
             if !encoded.eq(b"i0e") && !encoded.eq(b"i1e") { fail Invalid {} }
             options.first_last = encoded.eq(b"i1e")
         }
     }
-    publish_import(root, t, id, source.peers, options)?
+    let inherits = paused && imported_share_inheritance(options.share_limits)
+    let added = publish_import(root, t, id, source.peers, options)?
+    (added, added && inherits)
 }
 
-pub fn import_directory(root: str, dir: str, peers: str, paused: bool, entries: Vec<str>) -> ImportReport needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+pub fn import_directory(root: str, dir: str, peers: str, paused: bool, entries: Vec<str>) -> ImportReport needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
     check_root(root)?
     let _ = endpoints(peers)?
     if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail Invalid {} }
     if entries.len() > 10000 { fail Invalid {} }
     let source = ImportSource { directory: dir.clone(), peers: peers.clone(), paused }
     let report = ImportReport {}
+    let inherited = false
     for name in entries {
-        let added: Option<bool> = try import_entry(root, source, name)
+        let added: Option<(bool, bool)> = try import_entry_with_policy(root, source, name)
         match added {
-            .Some(true) => report.added += 1
-            .Some(false) => report.existing += 1
+            .Some((true, inherits)) => { report.added += 1; inherited = inherited || inherits }
+            .Some((false, _)) => report.existing += 1
             .None => report.rejected += 1
         }
     }
+    if inherited { std.sys.Stdio.eprintln(IMPORT_SHARE_INHERITANCE_NOTICE) }
     report
 }
 
