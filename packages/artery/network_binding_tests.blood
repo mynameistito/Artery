@@ -1,5 +1,61 @@
 namespace artery
 
+@derive(Copy)
+priv enum BoundWaitWake { Writable, ExpiredEmpty, ExpiredWritable }
+
+priv layer BoundWaitPoll(wake: BoundWaitWake, polls: std.sync.Atomic<u64>): std.sys.Poll needs { std.sys.Poll, std.sys.Clock.TestControl } {
+    fn wait(mut _poller: std.sys.Poller, mut _events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let attempt = polls.fetch_add(1, .Relaxed)
+        if attempt == 0 {
+            assert timeout == .Some(200000000)
+            std.sys.Clock.Test.advance(std.time.millis(50))
+            return 0
+        }
+        assert attempt == 1 && timeout == .Some(150000000)
+        std.sys.Clock.Test.advance(std.time.millis(if wake is .Writable { 50 } else { 150 }))
+        if wake is .ExpiredEmpty { 0 } else { 1 }
+    }
+    ..
+}
+
+priv layer BoundWaitFinish(finishes: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net } {
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = finishes.fetch_add(1, .Relaxed)
+    }
+    ..
+}
+
+priv fn bound_wait_case(wake: BoundWaitWake, polls: std.sync.Atomic<u64>, finishes: std.sync.Atomic<u64>) needs { std.sys.Host, std.sys.Clock.TestControl } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Stream)?
+    defer std.sys.Net.close_quiet(move fd)
+    provide { BoundWaitPoll(wake, polls), BoundWaitFinish(finishes) } {
+        let connected = try {
+            bound_wait(fd, .Some(std.os.Timespec { sec: 0, nsec: 200000000 }))?
+            true
+        } catch { std.sys.IoError { kind: .TimedOut, .. } => false, _ => ? }
+        assert connected == (wake is .Writable)
+    }
+    assert polls.load(.Relaxed) == 2
+    assert finishes.load(.Relaxed) == (if wake is .Writable { 1 } else { 0 })
+}
+
+test "bound TCP connect retries an early empty wake with the remaining timeout" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            bound_wait_case(.Writable, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))?
+        }
+    }
+}
+
+test "bound TCP connect rejects empty and writable wakes at deadline expiry" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            bound_wait_case(.ExpiredEmpty, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))?
+            bound_wait_case(.ExpiredWritable, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))?
+        }
+    }
+}
+
 priv layer ObservedOwner(identity: std.sync.Shared<std.sync.Mutex<u64>>): InterfaceAddresses {
     fn owner(_binding: NetworkBinding) -> u64 fails { std.sys.IoError } {
         let value = std.sync.Shared.with_mutex(identity, { mut value => value })
@@ -135,7 +191,7 @@ test "interface binding rejects aliases, automatic routing, multicast and mapped
     }
 }
 
-priv fn loopback_binding(source: str) needs { std.sys.Net, std.os.Libc, std.sys.Poll, InterfaceAddresses } fails { Invalid, std.sys.IoError } {
+priv fn loopback_binding(source: str) needs { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, InterfaceAddresses } fails { Invalid, std.sys.IoError } {
     let binding = network_binding("1", source)?
     let pin = verify_binding(binding)?
     defer release_binding(move pin)
