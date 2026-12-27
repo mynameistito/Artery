@@ -1,6 +1,7 @@
 namespace artery
 
 priv const CHOKE_IO: u64 = 2000000000
+priv const CHOKE_POLL: u64 = 100000000
 
 priv fn choke_group(root: str, listener: std.os.Fd, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, budget: std.sync.Mutex<UploadBudget>, candidates: std.sync.Mutex<Vec<ChokeCandidate>>, slots: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, SeedAddress, std.tasks.Tasks } {
     scope {
@@ -41,6 +42,13 @@ priv fn choke_worker(root: str, listener: std.os.Fd, settings: Sharing, schedule
 
 priv fn choke_send(fd: std.os.Fd, frame: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UploadAccess } fails { Invalid, std.sys.IoError } {
     send_upload_frame(fd, frame, CHOKE_IO)?
+}
+
+priv fn choke_send_waiting(fd: std.os.Fd, frame: std.bytes.Bytes, deadline: Option<(u64, u64)>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UploadAccess } fails { Invalid, std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let budget = choke_waiting_io(deadline, now, CHOKE_IO)
+    let offset: u64 = 0
+    send_observed_by(fd, frame, now, budget, CHOKE_POLL, mut offset)?
 }
 
 priv fn choke_current(schedule: std.sync.Mutex<Scheduler>, partial: Option<PartialShare>) -> bool {
@@ -103,11 +111,16 @@ priv fn choke_session(root: str, fd: std.os.Fd, settings: Sharing, schedule: std
         let expired = candidates.with { mut peers => choke_expired(peers[candidate], std.sys.Clock.now()) }
         if expired { return }
         // A complete frame can still have more choked input queued behind it.
-        if reader.started.is_some() || peer_readable(fd)? {
+        let deadline = candidates.with { peers => choke_waiting_deadline(peers[candidate]) }
+        let poll = choke_waiting_io(deadline, std.sys.Clock.now(), CHOKE_POLL)
+        if poll == 0 { return }
+        if reader.started.is_some() || peer_readable(fd, poll)? {
             candidates.with { mut peers => peers[candidate].ready = false }
             let pending = choke_request(fd, t, candidates, candidate, mut reader, mut received, mut metadata)?
             if pending is .Some(request) {
-                if negotiated.fast { choke_send(fd, choke_reject(request))? }
+                if negotiated.fast {
+                    choke_send_waiting(fd, choke_reject(request), deadline)?
+                }
             }
             continue
         }
@@ -169,19 +182,40 @@ priv fn choke_extension(t: Torrent, mut metadata: ChokeMetadata, frame: [u8]) ->
 }
 
 priv fn choke_request(fd: std.os.Fd, t: Torrent, candidates: std.sync.Mutex<Vec<ChokeCandidate>>, candidate: u64, mut reader: PeerReader, mut received: Availability, mut metadata: ChokeMetadata) -> Option<ChokeRequest> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UploadAccess } fails { Invalid, std.sys.IoError } {
-    let .Some(frame) = peer_frame(fd, t.count, mut reader)? else { return .None }
+    let deadline = candidates.with { peers => choke_waiting_deadline(peers[candidate]) }
+    let poll = choke_waiting_io(deadline, std.sys.Clock.now(), CHOKE_POLL)
+    if poll == 0 { fail Invalid {} }
+    let .Some(frame) = peer_frame(fd, t.count, mut reader, poll)? else { return .None }
+    if choke_waiting_io(deadline, std.sys.Clock.now(), CHOKE_POLL) == 0 { fail Invalid {} }
     let m = frame.view_of()
     if !m.is_empty() && m[0] == 20 {
-        if choke_extension(t, mut metadata, m)? is .Some(reply) { choke_send(fd, reply.packet)? }
+        if choke_extension(t, mut metadata, m)? is .Some(reply) { choke_send_waiting(fd, reply.packet, deadline)? }
         return .None
     }
     let request = choke_frame(t, mut received, m)?
-    if m.len() != 0 && (m[0] == 2 || m[0] == 3) {
-        candidates.with { mut peers =>
-            choke_interest(mut peers[candidate], m[0] == 2, std.sys.Clock.now())
+    if choke_interest_message(m) is .Some(message) {
+        let accepted = candidates.with { mut peers =>
+            choke_track_interest(mut peers[candidate], message, std.sys.Clock.now())
         }
+        if !accepted { fail Invalid {} }
     }
     request
+}
+
+priv fn choke_interest_message(m: [u8]) -> Option<u8> {
+    if m.len() == 1 && (m[0] == 2 || m[0] == 3 || m[0] == 15) { return .Some(m[0]) }
+    .None
+}
+
+// Only called after choke_frame validates the complete wire message.
+priv fn choke_track_interest(mut peer: ChokeCandidate, message: u8, now: u64) -> bool {
+    if choke_expired(peer, now) { return false }
+    if message == 15 {
+        peer.first_interest_allowance = true
+    } else {
+        choke_interest(mut peer, message == 2, now)
+    }
+    true
 }
 
 priv fn choke_frame(t: Torrent, mut received: Availability, m: [u8]) -> Option<ChokeRequest> fails { Invalid } {

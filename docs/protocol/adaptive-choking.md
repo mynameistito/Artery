@@ -18,7 +18,7 @@ Up to three regular permits favor peers that delivered the most bytes on their p
 
 Candidates that are draining queued requests or waiting for the rest of a partial frame stay out of permit selection. A worker rejoins selection only after observing an idle socket at a frame boundary.
 
-Handshake input and individual writes have two-second deadlines. A peer that remains uninterested or unproductive has a five-second allowance, and an interested candidate can wait up to 30 seconds for another turn. Started frames keep the existing ten-second frame deadline. Each upload uses verified pieces and the existing queue and job rate controls, durable ratio reservations and cooperative stop checks. Completed TCP writes count toward the selection score and upload counters. TCP writes alone cannot establish that a receiver saved the bytes.
+Handshake input and individual writes have two-second deadlines. The usual idle allowance is five seconds. A Fast peer that sends a valid Have None within that window has up to twelve seconds from admission to send its first interest decision. Neither keepalives nor repeated Have None frames extend it. The first Interested or Not Interested consumes the allowance. An interested candidate can wait up to 30 seconds for another turn. See [ADR 0154](../adr/0154-adaptive-first-interest.md). Started frames keep the existing ten-second frame deadline. Each upload uses verified pieces and the existing queue and job rate controls, durable ratio reservations and cooperative stop checks. Completed TCP writes count toward the selection score and upload counters. TCP writes alone cannot establish that a receiver saved the bytes.
 
 ## Share verified pieces during a download
 
