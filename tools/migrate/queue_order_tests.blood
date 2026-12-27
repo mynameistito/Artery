@@ -1,0 +1,80 @@
+namespace migrate
+
+test "SQLite queue order previews public matches and rejects malformed positions before writing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("sqlite-queue-order")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("torrents.db")?
+        let queue = temp.join("queue")?
+        artery.queue_init(queue)?
+        let ids: Vec<str> = []
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(FIXTURE_SCHEMA)?
+            for name in ["first", "second", "unranked", "restricted", "unsupported", "finished"] {
+                let metadata = fixture_metainfo(name, name == "restricted")
+                let torrent = artery.parse(metadata.view_of())?
+                let id = artery.identifier(torrent)
+                fixture_insert(mut db, id, "", "", move metadata, fixture_resume(torrent.hash, ""))?
+                ids.push(move id)
+            }
+        }
+        let key = std.crypto.SipKey.from_bytes([0; 16])
+        assert import_sqlite(queue, file, "51987", key)?.added == 5
+        artery.toggle_public_first_last_piece_priority(queue, ids[1])?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE torrents SET has_seed_status=0 WHERE id<6")?
+            let _ = db.exec("UPDATE torrents SET queue_position=1 WHERE id=1")?
+            for id in [2u64, 4, 5, 6] {
+                let _ = db.exec("UPDATE torrents SET queue_position=0 WHERE id=$id")?
+            }
+            let _ = db.exec("UPDATE torrents SET metadata=NULL WHERE id=5")?
+        }
+        let source = std.sys.Fs.read(file)?
+        let order_file = std.path.join(queue, "download-order.json")
+        let initial: Vec<str> = [ids[0].clone(), ids[2].clone(), ids[1].clone(), ids[4].clone(), ids[5].clone()]
+        std.sys.Fs.write_atomic(order_file, std.json.encode(initial))?
+        let before = std.sys.Fs.read(order_file)?
+        let matched: Vec<str> = [ids[1].clone(), ids[0].clone()]
+        assert restore_sqlite_order(queue, file, key, true)? == matched
+        assert std.sys.Fs.read(order_file)? == before
+        assert restore_sqlite_order(queue, file, key, false)? == matched
+        assert std.sys.Fs.read(file)? == source
+        let ranks = artery.download_priorities(queue, artery.public_catalog(queue)?)?
+        assert ranks.get_cloned(ids[1]) == .Some(1)
+        assert ranks.get_cloned(ids[2]) == .Some(2)
+        assert ranks.get_cloned(ids[0]) == .Some(3)
+        assert ranks.get_cloned(ids[4]) == .Some(4)
+        assert ranks.get_cloned(ids[5]) == .Some(5)
+        assert !artery.first_last_piece_priority(queue, ids[1])?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE torrents SET queue_position=0 WHERE id=1")?
+        }
+        assert restore_sqlite_order(queue, file, key, true)? == [ids[0].clone(), ids[1].clone()]
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE torrents SET queue_position=2 WHERE id=2")?
+            let _ = db.exec("UPDATE torrents SET queue_position='invalid' WHERE id=5")?
+        }
+        let applied = std.sys.Fs.read(order_file)?
+        let refused: Option<Vec<str>> = try restore_sqlite_order(queue, file, key, false)
+        assert refused.is_none() && std.sys.Fs.read(order_file)? == applied
+        for marker in ["2", "'invalid'", "1.5", "X'31'"] {
+            {
+                let db = bsqlite.Database.open_rw(file)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("UPDATE torrents SET queue_position=0 WHERE id=5")?
+                let _ = db.exec("UPDATE torrents SET has_seed_status=$marker WHERE id=3")?
+            }
+            let rejected_preview: Option<Vec<str>> = try restore_sqlite_order(queue, file, key, true)
+            let rejected_apply: Option<Vec<str>> = try restore_sqlite_order(queue, file, key, false)
+            assert rejected_preview.is_none() && rejected_apply.is_none() && std.sys.Fs.read(order_file)? == applied
+        }
+    }
+}
