@@ -1,0 +1,136 @@
+namespace interop
+
+priv const WIDE_SWARM_LANES: u64 = 16
+priv const WIDE_SWARM_PIECE: u64 = 16384
+priv const WIDE_SWARM_TAIL: u64 = WIDE_SWARM_LANES * WIDE_SWARM_PIECE
+
+priv fn wide_swarm_payload(piece: u64) -> Vec<u8> {
+    let data = Vec.zeroed_u8(WIDE_SWARM_LANES * piece + 1)
+    for i in 0..data.len() { data[i] = (1 + (i + i / piece) % 251).to_u8() }
+    data
+}
+
+priv fn wide_swarm_metadata(data: [u8], piece: u64) -> std.bytes.Bytes {
+    let meta = std.bytes.Bytes.new()
+    meta.push_str("d4:infod6:lengthi${data.len()}e4:name8:wide.bin12:piece lengthi${piece}e6:pieces340:")
+    for index in 0..WIDE_SWARM_LANES + 1 {
+        let start = index * piece
+        let stop = std.num.min(start + piece, data.len())
+        meta.push_bytes(std.crypto.sha1(data[start..stop]))
+    }
+    meta.push_str("ee")
+    meta
+}
+
+priv fn wide_swarm_inventory(lane: u64, resume: bool) -> Vec<u8> {
+    let bits: Vec<u8> = [0, 0, 0]
+    bits[lane / 8] = 128u8 >> (lane % 8).to_u8()
+    // The final byte must come from OLD_FILE on resume.
+    if lane == 0 && !resume { bits[2] = 128 }
+    bits
+}
+
+priv fn wide_swarm_request(frame: [u8], lane: u64, inventory: [u8]) -> u64 fails { artery.Invalid } {
+    if frame.len() != 13 || frame[0] != 6 || std.bytes.load_u32_be(frame, 5) != 0 { fail artery.Invalid {} }
+    let index = std.bytes.load_u32_be(frame, 1).to_u64()
+    if index != lane && !(index == WIDE_SWARM_LANES && inventory[2] != 0) { fail artery.Invalid {} }
+    let size = if index == WIDE_SWARM_LANES { 1 } else { WIDE_SWARM_PIECE }
+    if std.bytes.load_u32_be(frame, 9).to_u64() != size { fail artery.Invalid {} }
+    index
+}
+
+priv fn wide_swarm_frame(peer: std.os.Fd, start: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let header = endgame_read(peer, 4, start)?
+    let size = std.bytes.load_u32_be(header, 0).to_u64()
+    if size > 13 { fail artery.Invalid {} }
+    endgame_read(peer, size, start)?
+}
+
+priv fn wide_swarm_offer(listener: std.os.Fd, hash: [u8], data: [u8], lane: u64, resume: bool, start: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let peer = proof_partial_accept(listener, start)?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(peer, true)?
+    let hello = endgame_read(peer, 68, start)?
+    if hello.view_of()[0] != 19 || !hello.view_range(1, 20).eq("BitTorrent protocol") ||
+        !hello.view_range(28, 48).eq(hash) { fail artery.Invalid {} }
+    let inventory = wide_swarm_inventory(lane, resume)
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(hello.view_range(0, 20))
+    reply.push_u64_be(0)
+    reply.push_bytes(hash)
+    reply.push_str("-ARWIDE-00000000000")
+    reply.push_byte(65 + lane.to_u8())
+    reply.push_bytes([0, 0, 0, 4, 5])
+    reply.push_bytes(inventory)
+    reply.push_bytes([0, 0, 0, 1, 1])
+    fixture_send_by(peer, reply, start)?
+    if !wide_swarm_frame(peer, start)?.view_of().eq([2]) { fail artery.Invalid {} }
+    let remaining = wide_swarm_inventory(lane, resume)
+    for _ in 0..(if inventory[2] == 0 { 1u64 } else { 2u64 }) {
+        let frame = wide_swarm_frame(peer, start)?
+        let index = wide_swarm_request(frame, lane, remaining)?
+        let byte = index / 8
+        let bit = 128u8 >> (index % 8).to_u8()
+        if remaining[byte] & bit == 0 { fail artery.Invalid {} }
+        remaining[byte] ^= bit
+        let offset = index * WIDE_SWARM_PIECE
+        let stop = std.num.min(offset + WIDE_SWARM_PIECE, data.len())
+        fixture_send_by(peer, endgame_piece_frame(frame, data[offset..stop]), start)?
+    }
+    if !wide_swarm_frame(peer, start)?.view_of().eq([3]) { fail artery.Invalid {} }
+}
+
+priv fn wide_swarm_peers(listeners: Vec<std.os.Fd>, hash: [u8], data: [u8], lane: u64, resume: bool, start: u64) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+    if lane == WIDE_SWARM_LANES { return true }
+    scope {
+        let peer = fork {
+            let served: Option<()> = try wide_swarm_offer(listeners.view_linear()[lane], hash, data, lane, resume, start)
+            if served.is_none() { std.sys.Stdio.eprintln("wide-swarm lane $lane failed") }
+            served.is_some()
+        }
+        let others = wide_swarm_peers(listeners, hash, data, lane + 1, resume, start)
+        std.tasks.Task.join_ok(move peer) && others
+    }
+}
+
+priv fn wide_swarm_transfer(bt: str, root: str, meta: str, hash: [u8], data: [u8], old: Option<str>) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
+    let listeners: Vec<std.os.Fd> = []
+    defer (move listeners).drain_with(|move fd| std.sys.Net.close_quiet(move fd))
+    let ports = ""
+    for lane in 0..WIDE_SWARM_LANES {
+        let listener = dispatch_listener()?
+        listeners.push(move listener)
+        let port = std.sys.Net.local_port(listeners.view_linear()[lane])?
+        ports = if lane == 0 { "$port" } else { "$ports,$port" }
+    }
+    let command = if old.is_some() { "resume" } else { "get" }
+    let target = std.path.join(root, "$command.bin")
+    let args: Vec<str> = [command.clone(), meta.clone(), target.clone(), ports]
+    if old is .Some(path) { args.push(path.clone()) }
+    let log = std.path.join(root, "$command.log")
+    let child = storage_child(bt, move args, log)?
+    defer std.sys.IoChild.abort(move child)
+    if !wide_swarm_peers(listeners, hash, data, 0, old.is_some(), std.sys.Clock.now()) { fail artery.Invalid {} }
+    endgame_run_wait(mut child, log, 10000000000)?
+    let received = std.sys.Fs.read(target)?
+    if !received.view_of().eq(data) { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["recheck", meta.clone(), target])?
+    std.sys.Stdio.write_out("Verified ${data.len()} bytes from all sixteen loopback lanes with bt $command and recheck.\n")?
+}
+
+priv fn wide_swarm(bt: str, root: str) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    let data = wide_swarm_payload(WIDE_SWARM_PIECE)
+    let metadata = wide_swarm_metadata(data, WIDE_SWARM_PIECE)
+    let torrent = artery.parse(metadata)?
+    if torrent.count != 17 || torrent.piece != WIDE_SWARM_PIECE || torrent.restricted { fail artery.Invalid {} }
+    let meta = std.path.join(root, "wide.torrent")
+    std.sys.Fs.write(meta, std.bytes.Bytes.into_vec(move metadata))?
+    wide_swarm_transfer(bt, root, meta, torrent.hash, data, .None)?
+
+    let old = std.path.join(root, "old.bin")
+    let partial = Vec.zeroed_u8(data.len())
+    partial[WIDE_SWARM_TAIL] = data[WIDE_SWARM_TAIL]
+    std.sys.Fs.write(old, partial)?
+    wide_swarm_transfer(bt, root, meta, torrent.hash, data, .Some(old))?
+}

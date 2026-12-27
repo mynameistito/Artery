@@ -6,10 +6,11 @@ pub struct Rarity {
     priv words: Vec<u64> = []
     priv levels: Vec<u64> = []
     priv stride: u64 = 0
+    priv buckets: u64 = 0
     priv positions: Vec<u64> = []
-    priv advertised: Vec<u8> = []
-    priv active: u8 = 0
-    priv unknown: u8 = 0
+    priv advertised: Vec<u16> = []
+    priv active: u16 = 0
+    priv unknown: u16 = 0
     priv in_flight: u64 = 0
     priv remaining: u64 = 0
     priv serial: u64 = 0
@@ -27,10 +28,12 @@ priv fn init_rarity(mut state: Progress, width: u64) {
         if size == 1 { break }
         size = (size + 63) / 64
     }
-    let words = state.rarity.stride * width * 9
+    state.rarity.buckets = width + 1
+    let words = state.rarity.stride * width * state.rarity.buckets
     state.rarity.words = Vec.with_capacity(words)
     for _ in 0..words { state.rarity.words.push(0) }
-    state.rarity.advertised = Vec.zeroed_u8(count)
+    state.rarity.advertised = Vec.with_capacity(count)
+    for _ in 0..count { state.rarity.advertised.push(0) }
     for lane in 0..width {
         state.rarity.flights.push(FlightPiece {})
     }
@@ -47,21 +50,24 @@ priv fn rarity_index(state: Progress, position: u64) -> u64 {
     if state.order.is_empty() { position } else { state.order[position] }
 }
 
-priv fn lane_bit(lane: u64) -> u8 { 1u8 << lane.to_u8() }
+priv fn lane_bit(lane: u64) -> u16 { 1u16 << lane.to_u16() }
 
-priv fn rarity_bucket(mask: u8) -> u64 {
+priv fn advertiser_count(mask: u16) -> u64 {
     let peers = mask
-    if peers == 0 { return 8 }
     let count: u64 = 0
     while peers != 0 {
         peers &= peers - 1
         count += 1
     }
-    count - 1
+    count
+}
+
+priv fn rarity_bucket(mask: u16, buckets: u64) -> u64 {
+    if mask == 0 { buckets - 1 } else { advertiser_count(mask) - 1 }
 }
 
 priv fn mark_rarity(mut r: Rarity, lane: u64, bucket: u64, position: u64, present: bool) {
-    let base = (lane * 9 + bucket) * r.stride
+    let base = (lane * r.buckets + bucket) * r.stride
     let cursor = position
     for offset in r.levels {
         let word = cursor / 64
@@ -76,7 +82,7 @@ priv fn mark_rarity(mut r: Rarity, lane: u64, bucket: u64, position: u64, presen
 }
 
 priv fn first_rarity(r: Rarity, lane: u64, bucket: u64) -> Option<u64> {
-    let base = (lane * 9 + bucket) * r.stride
+    let base = (lane * r.buckets + bucket) * r.stride
     let level = r.levels.len()
     let word: u64 = 0
     while level != 0 {
@@ -88,14 +94,14 @@ priv fn first_rarity(r: Rarity, lane: u64, bucket: u64) -> Option<u64> {
     .Some(word)
 }
 
-priv fn move_rarity(mut r: Rarity, position: u64, before: u8, old_unknown: u8, after: u8, new_unknown: u8) {
-    let old_bucket = rarity_bucket(before)
-    let bucket = rarity_bucket(after)
+priv fn move_rarity(mut r: Rarity, position: u64, before: u16, old_unknown: u16, after: u16, new_unknown: u16) {
+    let old_bucket = rarity_bucket(before, r.buckets)
+    let bucket = rarity_bucket(after, r.buckets)
     let old_lanes = before | old_unknown
     let lanes = after | new_unknown
     if old_bucket == bucket && old_lanes == lanes { return }
     let changed = if old_bucket == bucket { old_lanes ^ lanes } else { old_lanes | lanes }
-    for lane in 0..8u64 {
+    for lane in 0..(r.buckets - 1) {
         let bit = lane_bit(lane)
         if changed & bit == 0 { continue }
         if old_lanes & bit != 0 { mark_rarity(mut r, lane, old_bucket, position, false) }
@@ -103,7 +109,7 @@ priv fn move_rarity(mut r: Rarity, position: u64, before: u8, old_unknown: u8, a
     }
 }
 
-priv fn record_piece(mut state: Progress, position: u64, after: u8, old_unknown: u8, new_unknown: u8) {
+priv fn record_piece(mut state: Progress, position: u64, after: u16, old_unknown: u16, new_unknown: u16) {
     let before = state.rarity.advertised[position]
     state.rarity.advertised[position] = after
     if state.pieces[rarity_index(state, position)] == 0 {
@@ -142,7 +148,7 @@ priv fn record_have(mut state: Progress, lane: u64, index: u64) {
 priv fn claim_rarest(mut state: Progress, peer: Availability, lane: u64) -> Option<u64> {
     if state.stopping { return .None }
     let best: Option<u64> = .None
-    for bucket in 0..9u64 {
+    for bucket in 0..state.rarity.buckets {
         let .Some(position) = first_rarity(state.rarity, lane, bucket) else { continue }
         if state.sequential {
             if best is .Some(earlier) && earlier < position { continue }
@@ -160,7 +166,7 @@ priv fn claim_rarest(mut state: Progress, peer: Availability, lane: u64) -> Opti
 
 priv fn exhausted_inventory(state: Progress, peer: Availability, lane: u64) -> bool {
     if state.stopping || state.rarity.remaining == 0 { return false }
-    for bucket in 0..9u64 {
+    for bucket in 0..state.rarity.buckets {
         if first_rarity(state.rarity, lane, bucket).is_some() { return false }
     }
     // Claims are absent from the picker until they complete or are released.
@@ -180,8 +186,8 @@ priv fn earlier_piece(state: Progress, index: u64, other: u64) -> bool {
     let pos = if state.order.is_empty() { index } else { state.rarity.positions[index] }
     let previous = if state.order.is_empty() { other } else { state.rarity.positions[other] }
     if !state.sequential && priority_tier(state, pos) == priority_tier(state, previous) {
-        let rank = rarity_bucket(state.rarity.advertised[pos])
-        let earlier = rarity_bucket(state.rarity.advertised[previous])
+        let rank = rarity_bucket(state.rarity.advertised[pos], state.rarity.buckets)
+        let earlier = rarity_bucket(state.rarity.advertised[previous], state.rarity.buckets)
         if rank != earlier { return rank < earlier }
     }
     pos < previous
