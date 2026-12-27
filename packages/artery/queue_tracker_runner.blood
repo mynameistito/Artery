@@ -7,6 +7,7 @@ priv struct QueueTrackerSession {
     identity: TrackerIdentity
     tiers: Vec<Vec<TrackerChoice>>
     uploaded_before: u64
+    seed_generation: Option<u64> = .None
     confirmed_left: u64 = 0
     complete_confirmed: bool = false
     due: u64 = 0
@@ -95,13 +96,13 @@ priv fn queue_refresh_stats(mut session: QueueTrackerSession, stats: TrackerStat
     .Some(stats)
 }
 
-priv fn refresh_announcement(mut session: QueueTrackerSession, hash: [u8], restricted: bool, stats: TrackerStats, filter: IpFilter, schedule: std.sync.Mutex<Scheduler>, download: Option<view std.sync.Mutex<Progress>> = .None) needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+priv fn refresh_announcement(mut session: QueueTrackerSession, hash: [u8], restricted: bool, stats: TrackerStats, filter: IpFilter, schedule: std.sync.Mutex<Scheduler>, download: Option<view std.sync.Mutex<Progress>> = .None, uploads: Option<view std.sync.Mutex<UploadBudget>> = .None, seed_id: str = "", maximum: u64 = 0) needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
     let id = session.id
     let identity = session.identity
     let path = session.path
     let root = session.root
     let revision = session.report.revision
-    let attempt = QueuePeerAttempt { root: root.clone(), path: path.clone(), revision }
+    let attempt = QueuePeerAttempt { root: root.clone(), path: path.clone(), revision, seed_generation: session.seed_generation }
     session.due = tracker_due(15)
     for tier in mut session.tiers {
         for index in 0..tier.len() {
@@ -109,6 +110,17 @@ priv fn refresh_announcement(mut session: QueueTrackerSession, hash: [u8], restr
             if std.sys.Clock.now() < tier[index].next_regular { continue }
             let event: TrackerEvent = if tier[index].started { .Regular } else { .Started }
             let request = stats
+            if attempt.seed_generation.is_some() {
+                // A previous tracker may have stalled while another lane spent
+                // the last grant. Recheck before *each* new public disclosure.
+                let .Some(pool) = uploads else { fail Invalid {} }
+                let balance = seed_balance(path, seed_id, pool)?
+                let .Some(sent) = seed_request_bytes(balance, maximum, session.uploaded_before, stats.uploaded)? else {
+                    session.due = 0
+                    return
+                }
+                request.uploaded = sent
+            }
             request.deadline_ns = tracker_cutoff(std.sys.Clock.now(), QUEUE_ANNOUNCE_NS)
             let result = watched_announce(schedule, attempt, tier[index].url, hash, id, identity, event, request, download)
             let .Some(reply) = result else {
@@ -284,6 +296,13 @@ priv fn run_announced(root: str, path: str, schedule: std.sync.Mutex<Scheduler>,
                 if !interrupted(root, path, record.revision)? {
                     queue_tracker_terminal(mut session, t, progress, .Completed, schedule)
                     if interrupted(root, path, record.revision)? { return .Some(stamp) }
+                    // A policy edit must never cancel the download's completed event.
+                    if !t.restricted {
+                        let saved: Option<Job> = try job_at(path)
+                        let .Some(current) = saved else { return .Some(stamp) }
+                        if current.id != record.id || current.revision != record.revision { return .Some(stamp) }
+                        session.seed_generation = .Some(current.share_generation)
+                    }
                     session.next_sweep.clear()
                     let stats = queue_tracker_stats(session, t, progress)
                     let size = payload_size(t)

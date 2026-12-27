@@ -64,6 +64,7 @@ priv fn local_seed_socket(address: std.sys.SocketAddr) -> std.os.Fd needs { std.
 
 priv struct LocalSeedImage {
     revision: u64
+    share_generation: u64
     payload: std.sys.Stat
     metadata: std.sys.Stat
 }
@@ -121,6 +122,7 @@ priv fn check_local_seed_current(root: str, path: str, t: Torrent, image: LocalS
     let record = snapshot_at(path, id)?
     if record.phase != "complete" || record.bytes != record.total || record.verified != record.pieces { fail Invalid {} }
     if t.restricted || job.id != id || job.revision != image.revision || record.revision != image.revision ||
+        job.share_generation != image.share_generation ||
         record.total != payload_size(t) || record.pieces != t.count || !local_seed_route(job, address)? ||
         queue_payload_stamp(path)? != image.payload ||
         std.sys.Fs.lstat(std.path.join(path, "meta.torrent"))? != image.metadata { fail Invalid {} }
@@ -147,13 +149,15 @@ priv fn publish_local_seed(root: str, record: Status, sharing: Sharing, address:
     let t = load_queue_torrent(path, job)?
     if sharing.adaptive && t.hashes.is_empty() { fail Invalid {} }
     let (_, charged) = upload_counters(path)?
-    if allowance(payload_size(t), sharing.ratio_milli, charged) == 0 { fail Invalid {} }
+    if share_remaining(job, payload_size(t), sharing.ratio_milli, charged)? == 0 { fail Invalid {} }
     let wire = std.enc.hex_str(t.hash)
     let message = local_message(t, address.port(), address.is_v6())?
     if !local_seed_active(schedule, stopping, wire, record.id) { fail Invalid {} }
     let file = share_file(path, t)?
     defer std.sys.close_quiet(move file)
-    let image = LocalSeedImage { revision: job.revision, payload: std.sys.Fs.stat_fd(file)?, metadata }
+    let image = LocalSeedImage {
+        revision: job.revision, share_generation: job.share_generation, payload: std.sys.Fs.stat_fd(file)?, metadata
+    }
     if image.payload.nlink != 1 || image.payload.len != t.length { fail Invalid {} }
     check_local_seed_current(root, path, t, image, sharing, address)?
     verify_local_seed(root, path, image.revision, t, file, stopping)?
@@ -182,15 +186,19 @@ priv fn publish_local_seed(root: str, record: Status, sharing: Sharing, address:
     // reservations cannot change the counter between its read and the send.
     budget.with { mut pool =>
         if pool.failed || pool.closing || std.sys.Clock.now() - observed >= LOCAL_SEED_FINAL_WINDOW { fail Invalid {} }
-        let (_, charged) = upload_counters(path)?
-        if allowance(payload_size(t), sharing.ratio_milli, charged) == 0 { fail Invalid {} }
-        let lock = command_lock(root)?
-        defer std.sys.close_quiet(move lock)
-        check_local_seed_topics(root, topics)?
-        if std.sys.Fs.exists(std.path.join(root, "stop"))? ||
-            std.sys.Fs.lstat(job_path)? != job_stamp || std.sys.Fs.lstat(status_path)? != status_stamp ||
-            queue_payload_stamp(path)? != image.payload ||
-            std.sys.Fs.lstat(std.path.join(path, "meta.torrent"))? != image.metadata { fail Invalid {} }
+        let _checked = {
+            let lock = command_lock(root)?
+            defer std.sys.close_quiet(move lock)
+            check_local_seed_topics(root, topics)?
+            if std.sys.Fs.exists(std.path.join(root, "stop"))? ||
+                std.sys.Fs.lstat(job_path)? != job_stamp || std.sys.Fs.lstat(status_path)? != status_stamp ||
+                queue_payload_stamp(path)? != image.payload ||
+                std.sys.Fs.lstat(std.path.join(path, "meta.torrent"))? != image.metadata { fail Invalid {} }
+            let current = job_at(path)?
+            let (_, charged) = upload_counters(path)?
+            if current.share_generation != image.share_generation ||
+                share_remaining(current, payload_size(t), sharing.ratio_milli, charged)? == 0 { fail Invalid {} }
+        }
         if !local_seed_active(schedule, stopping, wire, record.id) ||
             std.sys.Clock.now() < slot ||
             std.sys.Clock.now() - observed >= LOCAL_SEED_FINAL_WINDOW { fail Invalid {} }
@@ -206,9 +214,9 @@ priv fn available_local_seeds(root: str, address: std.sys.SocketAddr, adaptive: 
         let eligible: Option<bool> = try {
             let path = folder(root, record.id)?
             let job = job_at(path)?
-            let (_, charged) = if ratio != 0 { upload_counters(path)? } else { (0u64, 0u64) }
+            let (_, charged) = upload_counters(path)?
             job.id == record.id && job.revision == record.revision && local_seed_route(job, address)? &&
-                allowance(record.total, ratio, charged) != 0
+                share_remaining(job, record.total, ratio, charged)? != 0
         }
         if eligible ?? false { ids.push(record.id.clone()) }
     }

@@ -1,7 +1,9 @@
 namespace artery
 
-priv fn interrupted(root: str, path: str, revision: u64) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    std.sys.Fs.exists(std.path.join(root, "stop"))? || job_at(path)?.revision != revision
+priv fn interrupted(root: str, path: str, revision: u64, seed_generation: Option<u64> = .None) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if std.sys.Fs.exists(std.path.join(root, "stop"))? { return true }
+    let job = job_at(path)?
+    job.revision != revision || (seed_generation.is_some() && seed_generation != .Some(job.share_generation))
 }
 
 priv fn monitor(root: str, path: str, mut record: Status, progress: std.sync.Mutex<Progress>, done: std.sync.Atomic<bool>, move cursor: Option<SampleCursor>, schedule: std.sync.Mutex<Scheduler>, startup: Option<u64>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
@@ -421,21 +423,34 @@ pub fn run_locked_with_local(lease: QueueLease, slots: u64, sharing: Sharing) ne
 
 priv fn run_sharing(root: str, schedule: std.sync.Mutex<Scheduler>, slots: u64, filter: IpFilter, sharing: Sharing, listener: std.os.Fd, pending: std.sync.Mutex<Option<std.os.Fd>>, received: std.sync.Atomic<u64>) -> bool needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, SeedAddress, CompletionPlatform, InterfaceAddresses } {
     note_event(root, schedule, QueueEvent { phase: "started" })
+    let ceiling: Option<u64> = try upload_limit(root)
+    let .Some(initial_limit) = ceiling else { return false }
+    let rates: Vec<UploadRate> = []
+    let senders: Vec<Sending> = []
+    for _ in 0..UPLOAD_SLOTS {
+        rates.push(UploadRate {})
+        senders.push(Sending {})
+    }
+    let pool = std.sync.Mutex.new(UploadBudget {
+        cached_schedule: read_schedule(root, std.sys.Clock.now()), ceiling: .Rate(initial_limit), ceiling_checked: .Some(std.sys.Clock.now()),
+        jobs: move rates, sending: move senders,
+    })
+    defer { let _ = std.sync.Mutex.into_inner(move pool) }
     let publication_stopping = std.sync.Atomic.new<bool>(false)
     scope {
         let task = fork {
-            let served: Option<()> = try share_loop(root, listener, pending, sharing, schedule, filter)
+            let served: Option<()> = try share_loop(root, listener, pending, sharing, schedule, filter, pool)
             publication_stopping.store(true, .Release)
             if served.is_none() { schedule.with { mut s => s.stopping = true } }
             served.is_some()
         }
         let publication = fork {
             if sharing.dht_seeds is .Some(bootstrap) {
-                run_dht_seeds(root, sharing, bootstrap, schedule, publication_stopping)
+                run_dht_seeds(root, sharing, bootstrap, schedule, publication_stopping, pool)
             }
         }
         let downloads = if sharing.announce || sharing.private_seed.is_some() {
-            run_with_announcements(root, schedule, slots, filter, sharing, received)
+            run_with_announcements(root, schedule, slots, filter, sharing, received, pool)
         } else { run_lanes(root, schedule, slots, filter, received) }
         schedule.with { mut s => s.stopping = true }
         publication_stopping.store(true, .Release)

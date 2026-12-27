@@ -197,7 +197,23 @@ priv layer UtpUploadPacing: UploadAccess needs { std.sys.Clock, UtpWait } {
     fn delivered(_size: u64) {}
 }
 
-priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, negotiated: Negotiated, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, mut ticket: UploadTicket) -> (u64, bool) needs { std.sys.Clock, std.sys.Fs, UtpWait } fails { Invalid, std.sys.IoError } {
+priv fn utp_write_block(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, reply: std.bytes.Bytes, size: u64, mut ticket: UploadTicket, accepted: std.sync.Atomic<bool>) needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+    accepted.store(false, .Relaxed)
+    utp_write(fd, peer, mut poll, mut s, reply, false) catch {
+        Invalid {} => {
+            if accepted.load(.Relaxed) { ticket.attempted = ticket.sent + size }
+            fail Invalid {}
+        }
+        std.sys.IoError { kind, path } => {
+            if accepted.load(.Relaxed) { ticket.attempted = ticket.sent + size }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    ticket.attempted = ticket.sent + size
+    ticket.sent = ticket.attempted
+}
+
+priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, file: std.os.Fd, negotiated: Negotiated, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, mut ticket: UploadTicket, accepted: view std.sync.Atomic<bool>) -> (u64, bool) needs { std.sys.Clock, std.sys.Fs, UtpWait } fails { Invalid, std.sys.IoError } {
     let bitmap = packet(5, 1 + (t.count + 7) / 8)
     for _ in 0..(t.count / 8) { bitmap.push_byte(255) }
     if t.count % 8 != 0 { bitmap.push_byte(255u8 << (8 - t.count % 8).to_u8()) }
@@ -223,7 +239,7 @@ priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Po
             utp_finish(fd, peer, mut poll, mut s)?
             return (ticket.sent, sent_metadata)
         }
-        if !policy.root.is_empty() && interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
+        if !share_policy_current(policy.root, policy.path, policy.revision, policy.share_generation)? { fail Invalid {} }
         let m = frame.view_of()
         if m.is_empty() { continue }
         if m[0] == 4 || m[0] == 5 {
@@ -258,10 +274,9 @@ priv fn utp_upload(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Po
             reply.resize(13 + size, 0)
             if !reserve_upload(budget, policy, mut ticket, size)? { fail Invalid {} }
             provide { UtpUploadPacing } { pace_upload(budget, policy, size)? }
-            if !policy.root.is_empty() && interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
-            ticket.attempted = ticket.sent + size
-            utp_write(fd, peer, mut poll, mut s, reply, false)?
-            ticket.sent = ticket.attempted
+            begin_public_block(budget, policy)
+            if !share_policy_current(policy.root, policy.path, policy.revision, policy.share_generation)? { fail Invalid {} }
+            utp_write_block(fd, peer, mut poll, mut s, reply, size, mut ticket, accepted)?
             if !policy.root.is_empty() { budget.with { mut pool => sent_block(mut pool, policy.lane, size) } }
         } else if m[0] == 20 && negotiated.extended {
             if metadata_reply(t, m, mut remote, mut metadata_budget)? is .Some(reply) {
@@ -314,7 +329,8 @@ priv fn utp_serve_session(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std
             let budget = std.sync.Mutex.new(UploadBudget {})
             defer { let _ = std.sync.Mutex.into_inner(move budget) }
             let ticket = UploadTicket {}
-            utp_upload(fd, peer, mut poll, mut s, t, file, negotiated, SharePolicy {}, budget, mut ticket)?
+            let accepted = std.sync.Atomic.new(false)
+            utp_upload(fd, peer, mut poll, mut s, t, file, negotiated, SharePolicy {}, budget, mut ticket, accepted)?
         }
     } catch {
         std.sys.IoError { kind, path } => fail utp_abort_io(fd, peer, s, std.sys.IoError { kind, path })

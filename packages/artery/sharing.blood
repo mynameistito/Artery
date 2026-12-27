@@ -42,6 +42,7 @@ priv struct SharePolicy {
     root: str = ""
     path: str = ""
     revision: u64 = 0
+    share_generation: Option<u64> = .None
     limit: u64 = 0
     rate_slot: u64 = 0
     lane: u64 = 0
@@ -123,6 +124,8 @@ priv struct ShareTarget {
     torrent: Torrent
     local: Vec<u8>
     maximum: u64
+    registered: bool = false
+    share_generation: Option<u64> = .None
     metadata: Option<std.sys.Stat> = .None
     partial: Option<PartialShare> = .None
 }
@@ -166,15 +169,19 @@ priv fn share_target(root: str, other: std.bytes.Bytes, settings: Sharing, sched
         if !partial_worker(job, t, false) || !requested.eq(t.hash) { fail Invalid {} }
         let _ = endpoints(job.peers)?
     }
-    let maximum = allowance(payload_size(t), settings.ratio_milli, 0)
     let (_, charged) = upload_counters(path)?
-    if charged >= maximum { fail Invalid {} }
-    let registered = schedule.with { mut s => registered_peer(s.seeds, id, record.revision) }
+    let remaining = if t.restricted {
+        allowance(payload_size(t), settings.ratio_milli, charged)
+    } else { share_remaining(job, payload_size(t), settings.ratio_milli, charged)? }
+    if remaining == 0 || remaining > std.u64.MAX - charged { fail Invalid {} }
+    let maximum = charged + remaining
+    let share_generation: Option<u64> = if t.restricted { .None } else { .Some(job.share_generation) }
+    let registered = schedule.with { mut s => registered_peer(s.seeds, id, record.revision, job.share_generation) }
     let local = if registered is .Some(peer) { peer.clone() } else {
         if t.restricted { fail Invalid {} }
         peer_id()?
     }
-    ShareTarget { id: move id, revision: job.revision, path: move path, torrent: move t, local: move local, maximum, metadata, partial: move partial }
+    ShareTarget { id: move id, revision: job.revision, path: move path, torrent: move t, local: move local, maximum, registered: registered.is_some(), share_generation, metadata, partial: move partial }
 }
 
 priv fn share_file(path: str, t: Torrent, partial: bool = false) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
@@ -190,16 +197,65 @@ priv fn share_file(path: str, t: Torrent, partial: bool = false) -> std.os.Fd ne
     move file
 }
 
-priv fn share_payload_current(path: str, stamp: Option<std.sys.Stat>) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    if stamp is .Some(expected) { return queue_payload_stamp(path)? == expected }
-    payload_move(path)?.is_none()
+priv struct UploadImage {
+    stat: std.sys.Stat
+    journal: str = ""
 }
 
-priv layer PublicQueueUpload(schedule: view std.sync.Mutex<Scheduler>, target: view ShareTarget, root: str, stamp: Option<std.sys.Stat>): UploadAccess needs { std.sys.Fs } {
+priv fn upload_image(path: str, file: std.os.Fd) -> UploadImage needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let state = payload_move(path)?
+    let stat = std.sys.Fs.stat_fd(file)?
+    if !(stat.kind is .File) || stat.nlink != 1 { fail Invalid {} }
+    if state is .Some(record) {
+        let .Some(receipt) = record.receipt else { fail Invalid {} }
+        if moved_file_stamp(path, record)? != stat { fail Invalid {} }
+        return UploadImage { stat, journal: receipt.journal.clone() }
+    }
+    if std.sys.Fs.lstat(std.path.join(path, "payload"))? != stat { fail Invalid {} }
+    UploadImage { stat }
+}
+
+priv fn held_upload_image(expected: std.sys.Stat, current: std.sys.Stat) -> bool {
+    if !(current.kind is .File) || current.nlink != 1 || current.len != expected.len || current.mode != expected.mode { return false }
+    // A verified piece stays valid across an in-place write. A miss rehashes
+    // the entire piece on the held descriptor before serving any bytes.
+    if expected.file_id().is_none() { return expected == current }
+    expected.file_id() == current.file_id()
+}
+
+priv fn share_payload_current(path: str, stamp: Option<UploadImage>) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let state = payload_move(path)?
+    let .Some(expected) = stamp else { return state.is_none() }
+    if state is .Some(record) {
+        let .Some(receipt) = record.receipt else { fail Invalid {} }
+        // The receipt binds the canonical journal bytes and the change time
+        // checked by moved_file_stamp. Both must match this admission.
+        return receipt.journal == expected.journal && moved_file_stamp(path, record)? == expected.stat
+    }
+    expected.journal.is_empty() && held_upload_image(expected.stat, std.sys.Fs.lstat(std.path.join(path, "payload"))?)
+}
+
+priv fn share_policy_current(root: str, path: str, revision: u64, generation: Option<u64>) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if root.is_empty() { return true }
+    if std.sys.Fs.exists(std.path.join(root, "stop"))? { return false }
+    let job = job_at(path)?
+    if job.revision != revision { return false }
+    if generation is .Some(expected) { return job.share_generation == expected }
+    true
+}
+
+priv struct PublicUploadSource {
+    root: str
+    image: Option<UploadImage>
+}
+
+priv layer PublicQueueUpload(schedule: view std.sync.Mutex<Scheduler>, target: view ShareTarget, source: view PublicUploadSource): UploadAccess needs { std.sys.Fs } {
     fn active() -> bool {
-        let stopped: Option<bool> = try interrupted(root, target.path, target.revision)
-        let current: Option<bool> = try share_payload_current(target.path, stamp)
-        !(stopped ?? true) && (current ?? false) && choke_current(schedule, target.partial)
+        let policy: Option<bool> = try share_policy_current(source.root, target.path, target.revision, target.share_generation)
+        let current: Option<bool> = try share_payload_current(target.path, source.image)
+        if !(policy ?? false) || !(current ?? false) { return false }
+        if target.partial is .Some(snapshot) { return partial_current(schedule, snapshot) }
+        schedule.with { s => !s.stopping && public_peer_current(s.seeds, target) }
     }
     fn delivered(_size: u64) {}
 }
@@ -232,10 +288,11 @@ priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
         return
     }
     let (hello, negotiated) = seed_response(target.torrent, other, target.local)?
-    let stamp: Option<std.sys.Stat> = .Some(std.sys.Fs.stat_fd(file)?)
-    provide { PublicQueueUpload(schedule, target, root.clone(), stamp) } { send_upload_frame(fd, hello)? }
+    let source = PublicUploadSource { root: root.clone(), image: .Some(upload_image(target.path, file)?) }
+    provide { PublicQueueUpload(schedule, target, source) } { send_upload_frame(fd, hello)? }
     let policy = SharePolicy {
         root: root.clone(), path: target.path.clone(), revision: target.revision, limit: settings.limit,
+        share_generation: target.share_generation,
         rate_slot, lane, maximum: target.maximum, ipv4: SeedAddress.ipv4(fd),
         upload_cache_bytes: settings.upload_cache_bytes
     }
@@ -243,7 +300,7 @@ priv fn share_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
     defer detach_sender(budget, lane)
     let ticket = UploadTicket {}
     defer finish_upload(budget, target.path, ticket)
-    provide { PublicQueueUpload(schedule, target, root.clone(), stamp) } {
+    provide { PublicQueueUpload(schedule, target, source) } {
         let _ = upload_blocks(fd, target.torrent, file, negotiated, policy, budget, mut ticket)?
     }
 }
@@ -284,19 +341,8 @@ priv fn share_group(root: str, listener: std.os.Fd, settings: Sharing, schedule:
     }
 }
 
-priv fn share_loop(root: str, listener: std.os.Fd, pending: std.sync.Mutex<Option<std.os.Fd>>, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, SeedAddress, InterfaceAddresses, std.tasks.Tasks } fails { Invalid, std.sys.IoError } {
+priv fn share_loop(root: str, listener: std.os.Fd, pending: std.sync.Mutex<Option<std.os.Fd>>, settings: Sharing, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, pool: std.sync.Mutex<UploadBudget>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, SeedAddress, InterfaceAddresses, std.tasks.Tasks } fails { Invalid, std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
-    let rates: Vec<UploadRate> = []
-    let senders: Vec<Sending> = []
-    for _ in 0..UPLOAD_SLOTS {
-        rates.push(UploadRate {})
-        senders.push(Sending {})
-    }
-    let pool = std.sync.Mutex.new(UploadBudget {
-        cached_schedule: read_schedule(root, std.sys.Clock.now()), ceiling: .Rate(upload_limit(root)?), ceiling_checked: .Some(std.sys.Clock.now()),
-        jobs: move rates, sending: move senders,
-    })
-    defer { let _ = std.sync.Mutex.into_inner(move pool) }
     let candidates = std.sync.Mutex.new(if settings.adaptive { choke_candidates() } else { [] })
     defer { let _ = std.sync.Mutex.into_inner(move candidates) }
     let done = std.sync.Atomic.new<bool>(false)

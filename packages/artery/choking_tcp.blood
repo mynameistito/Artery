@@ -71,8 +71,9 @@ priv fn choke_connection(root: str, fd: std.os.Fd, settings: Sharing, schedule: 
     let target = share_target(root, other, settings, schedule, true)?
     let file = share_file(target.path, target.torrent, target.partial.is_some())?
     defer std.sys.close_quiet(move file)
-    let stamp: Option<std.sys.Stat> = if target.partial.is_none() { .Some(std.sys.Fs.stat_fd(file)?) } else { .None }
-    provide { PublicQueueUpload(schedule, target, root.clone(), stamp) } {
+    let image: Option<UploadImage> = if target.partial.is_none() { .Some(upload_image(target.path, file)?) } else { .None }
+    let source = PublicUploadSource { root: root.clone(), image: move image }
+    provide { PublicQueueUpload(schedule, target, source) } {
         choke_session(root, fd, settings, schedule, budget, candidates, candidate, other, target, file)?
     }
 }
@@ -98,7 +99,7 @@ priv fn choke_session(root: str, fd: std.os.Fd, settings: Sharing, schedule: std
     let received = Availability { fast: negotiated.fast }
     let total: u64 = 0
     while !reader.ended && choke_current(schedule, target.partial) {
-        if interrupted(root, target.path, target.revision)? || total >= 2 * t.length { return }
+        if !share_policy_current(root, target.path, target.revision, target.share_generation)? || total >= 2 * t.length { return }
         let expired = candidates.with { mut peers => choke_expired(peers[candidate], std.sys.Clock.now()) }
         if expired { return }
         // A complete frame can still have more choked input queued behind it.
@@ -120,6 +121,7 @@ priv fn choke_session(root: str, fd: std.os.Fd, settings: Sharing, schedule: std
                 defer detach_upload_rate(budget, rate_slot)
                 let policy = SharePolicy {
                     root: root.clone(), path: target.path.clone(), revision: target.revision, limit: settings.limit,
+                    share_generation: target.share_generation,
                     rate_slot, lane, maximum: target.maximum, ipv4: SeedAddress.ipv4(fd),
                     upload_cache_bytes: if target.partial.is_none() { settings.upload_cache_bytes } else { 0 }
                 }
@@ -201,24 +203,24 @@ priv fn choke_frame(t: Torrent, mut received: Availability, m: [u8]) -> Option<C
     .None
 }
 
-priv layer ChokePacing(start: u64, schedule: view std.sync.Mutex<Scheduler>, partial: view Option<PartialShare>): UploadAccess needs { std.sys.Clock } {
+priv layer ChokePacing(start: u64): UploadAccess needs { std.sys.Clock, UploadAccess } {
     fn active() -> bool {
-        std.sys.Clock.now() - start < CHOKE_IDLE && choke_current(schedule, partial)
+        std.sys.Clock.now() - start < CHOKE_IDLE && UploadAccess.active()
     }
-    fn delivered(_size: u64) {}
+    ..
 }
 
 priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: SharePolicy, budget: std.sync.Mutex<UploadBudget>, candidates: std.sync.Mutex<Vec<ChokeCandidate>>, candidate: u64, schedule: std.sync.Mutex<Scheduler>, capacity: u64, negotiated: Negotiated, mut reader: PeerReader, mut received: Availability, mut metadata: ChokeMetadata) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, UploadAccess } fails { Invalid, std.sys.IoError } {
     let t = target.torrent
-    let ticket = UploadTicket {}
-    defer finish_upload(budget, target.path, ticket)
     attach_sender(budget, target.id, policy, negotiated)
     defer detach_sender(budget, policy.lane)
+    let ticket = UploadTicket {}
+    defer finish_upload(budget, target.path, ticket)
     choke_send(fd, packet(1, 1))?
     let cache = UploadCache { limit: policy.upload_cache_bytes }
     let yielded = false
     while !reader.ended {
-        if !choke_current(schedule, target.partial) || interrupted(policy.root, policy.path, policy.revision)? { fail Invalid {} }
+        if !choke_current(schedule, target.partial) || !share_policy_current(policy.root, policy.path, policy.revision, policy.share_generation)? { fail Invalid {} }
         let state = candidates.with { mut peers => choke_decision(peers, candidate, policy.lane, std.sys.Clock.now()) }
         if state.expired { fail Invalid {} }
         if state.relinquish {
@@ -241,11 +243,12 @@ priv fn choke_turn(fd: std.os.Fd, file: std.os.Fd, target: ShareTarget, policy: 
             if negotiated.fast { choke_send(fd, choke_reject(request))? }
             fail Invalid {}
         }
-        provide { ChokePacing(state.active_since, schedule, target.partial) } { pace_upload(budget, policy, request.length)? }
+        provide { ChokePacing(state.active_since) } { pace_upload(budget, policy, request.length)? }
         let reply = packet(7, 9 + request.length)
         reply.push_u32_be(request.index.to_u32())
         reply.push_u32_be(request.start.to_u32())
         reply.push_bytes(cache.current.bytes.view_range(request.start, request.start + request.length))
+        begin_public_block(budget, policy)
         send_upload_by(fd, reply, request.length, CHOKE_IO, mut ticket)?
         budget.with { mut pool =>
             sent_block(mut pool, policy.lane, request.length)
