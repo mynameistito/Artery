@@ -81,8 +81,8 @@ The listener audits the write before saving and returns an empty HTTP 200 on suc
 ### Seeding and inactivity timers
 
 `bt queue jobs share-limit ID inherit 120 15 MatchAny` sets a two-hour
-seeding limit and a 15-minute inactivity limit. `-2` inherits the queue
-default, `-1` disables that timer and zero reaches the
+seeding limit and a 15-minute inactivity limit. `-2` inherits the nearest
+category or queue default, `-1` disables that timer and zero reaches the
 limit immediately. `Default` and `MatchAny` stop on the first enabled
 condition. `MatchAll` waits for all enabled timers. Combining that mode,
 an explicit ratio and an enabled timer is invalid. The daemon and job
@@ -113,8 +113,17 @@ A pause and resume between observations can still count as seeding.
 Restarting, disabling and re-enabling limits or applying the same
 policy does not erase earlier durations. The daemon reevaluates those
 durations when the policy changes. Both counters saturate at one year.
-Artery does not import qBittorrent's prior completion timestamps or
-apply category share policies.
+A new import starts with fresh counters.
+
+### Category defaults
+
+Run `bt queue jobs category-timers` to list rules. For example,
+`bt queue jobs category-timers News 120 -2` limits seeding to two hours
+and inherits the idle timer. Use `-2 -2` to remove both overrides.
+Each timer resolves independently from the job through the exact category,
+then slash-separated ancestors from longest to shortest, then the queue.
+`News/Local` inherits from `News`. Case matters. Assigning a category can
+change the effective limits on an existing job. See [timer inheritance](../adr/0178-category-seeding-timers.md).
 
 The daemon checkpoints up to a minute of time before allowing service.
 An unclean exit can consume the unused part and lose a recent inactivity

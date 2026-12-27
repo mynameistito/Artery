@@ -41,7 +41,7 @@ bt queue ROOT move-payload ID /srv/finished/example.bin
 
 Artery verifies all pieces and moves the backing file without replacing
 another entry. A multi-file job stays packed in **one file**. To create
-a directory tree or copy a multi-file job to another volume, use
+a directory tree, use
 [completion export](completion.md). The job keeps its ID, revision and settings. Restart the queue to
 seed the new file. A later `recheck` reads the moved file without
 allocating, redownloading or writing to it. A changed file or parent
@@ -69,9 +69,19 @@ both paths are on the same device. If the kernel refuses the rename with
 file, directories, absent target and unchanged journal. A previous pending
 move still requires its original target or explicit cancellation.
 
+## Move a completed payload on Windows
+
+Stop the queue and use the same move or cancellation command as on Linux.
+Choose a new drive-absolute filename on the same fixed, local NTFS volume
+on Windows x64. Protect both directories with private ACLs and keep the
+drive mapping stable. Artery verifies the file identity and all pieces
+after the rename. [Recovery](../adr/0198-windows-payload-relocation.md)
+covers process interruption. Directory durability after power loss remains
+unverified.
+
 ## Copy a completed file across Linux filesystems
 
-For a completed public image containing one unpadded file, use a private
+For a completed public single-file or [packed multi-file image](../adr/0180-multifile-cross-device-copy.md), use a private
 directory on a different supported local device. Reserve enough free space
 for the whole file. Stop the queue and keep both mounts in place.
 

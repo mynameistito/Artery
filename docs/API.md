@@ -32,8 +32,8 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | --- | --- |
 | GET app/version, app/webapiVersion | Product identifier and protocol family |
 | GET app/buildInfo | [Daemon build target](adr/0169-build-information.md). Returns lowercase `platform` and numeric `bitness` only. No parameters |
-| GET app/preferences | Saved queue limits in `dl_limit` and `up_limit` in bytes per second, plus both [seeding timers](#saved-seeding-timers) in minutes and their enable flags |
-| POST app/setPreferences | One `json` form field containing either [bandwidth limits](#saved-bandwidth-preferences) or [seeding timers](#saved-seeding-timers) |
+| GET app/preferences | Saved queue limits in `dl_limit` and `up_limit` in bytes per second, plus [seeding timers](#saved-seeding-timers) and the [UTC schedule](#alternate-speed-schedule) |
+| POST app/setPreferences | One `json` form field containing one group of fields for [bandwidth limits](#saved-bandwidth-preferences), [seeding timers](#saved-seeding-timers) or the [UTC schedule](#alternate-speed-schedule) |
 | GET transfer/downloadLimit, transfer/uploadLimit | No parameters. Returns the saved queue limit as decimal text in bytes per second |
 | GET transfer/speedLimitsMode | [Effective speed mode](protocol/webui-speed-mode.md) at the time of the request. Plain text `1` for alternate limits, `0` for normal limits |
 | POST transfer/setSpeedLimitsMode | `mode=0` selects normal limits. `mode=1` selects the saved alternate limits. Manual selection expires at the next UTC schedule transition |
@@ -42,7 +42,9 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | GET transfer/info | Selected queue limits in `dl_rate_limit` and `up_rate_limit` (including the saved upload ceiling) and fresh public session measurements in `dl_info_data`, `dl_info_speed`, `up_info_data` and `up_info_speed` when available |
 | GET torrents/info | Optional `hashes` separated by pipes, `category`, `tag`, `filter`, `private`, `sort`, `reverse`, signed `offset`, `limit`, `includeFiles` and `includeTrackers` |
 | GET torrents/count | No parameters or body. Returns the number of rows eligible for the unfiltered public torrent listing as decimal plain text. See [WebUI torrent count](adr/0123-webui-count.md) |
-| GET torrents/tags | No parameters. Returns a sorted JSON array of distinct saved tag names on visible torrents |
+| GET torrents/tags | No parameters. Returns a sorted union of explicit tags and visible public assignments |
+| POST torrents/createTags | Comma-separated `tags`. Save up to 16 names per call and 256 explicit names per queue |
+| GET torrents/export | One `hash`. Returns a [public torrent attachment](adr/0190-public-metainfo-export.md) up to 16,777,000 bytes, retaining `info` and v2 piece layers. It omits top-level trackers and web seeds. Inspect extensions inside `info` before sharing |
 | GET torrents/categories | No parameters. Returns an object keyed by the distinct categories assigned to visible torrents. Each entry has its saved `name` and an empty `savePath` |
 | GET torrents/trackers | One hash. Returns [redacted tracker origins](protocol/inspection.md) |
 | GET torrents/webseeds | One public hash. Returns [web seed origins](protocol/inspection.md#web-seed-origins) with paths, queries and fragments removed |
@@ -57,8 +59,9 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | POST transfer/setDownloadLimit, transfer/setUploadLimit | One `limit` in bytes per second. Zero and −1 [clear the saved ceiling](adr/0091-webui-queue-rate-commands.md). Returns an empty body on success |
 | POST torrents/setDownloadLimit, torrents/setUploadLimit | Exactly one `hashes` value and a `limit`. Zero and −1 clear that direction |
 | POST torrents/setShareLimits | One public hash in `hashes` plus `ratioLimit`, `seedingTimeLimit` and `inactiveSeedingTimeLimit`. Include both `shareLimitAction` and `shareLimitsMode` or omit both to restore defaults as in the qBittorrent 5.1.4 form. See [accepted values and readback](protocol/bandwidth.md#public-job-share-limits). Timers apply to verified public completions. |
-| POST torrents/add | Supply one magnet in `urls`. Every exact topic must match the public torrent approved at startup. A hybrid accepts its complete v1 hash, complete v2 hash or both. Duplicate, conflicting and unsupported topics fail before audit or enqueue. Only the configured peers are used. Optional `sequentialDownload` and `firstLastPiecePrio` flags accept `true`, `false`, `1` or `0`. Optional `stopped` accepts case-insensitive `true` or `false`. Any of these flags requires a new job, and omitted flags default to false. `stopped=true` publishes a paused job that waits for an explicit start. Legacy `paused` and duplicate fields are rejected. |
-| POST torrents/start, resume, stop, pause, recheck | hashes must name exactly one job |
+| POST torrents/add | Supply one magnet in `urls`. Every exact topic must match the public torrent approved at startup. A hybrid accepts its complete v1 hash, complete v2 hash or both. Duplicate, conflicting and unsupported topics fail before audit or enqueue. Only the configured peers are used. Optional `sequentialDownload` and `firstLastPiecePrio` flags accept `true`, `false`, `1` or `0`. Optional `stopped` accepts case-insensitive `true` or `false`. Any of these flags requires a new job, and omitted flags default to false. `stopped=true` publishes a paused job that waits for an explicit start. New jobs also accept [initial category, tags and limits](adr/0187-approved-add-fields.md) in `category`, `tags`, `dlLimit` and `upLimit`. Rates are zero or 32,768 through 2,147,483,646 bytes per second. Assigning a category requires share-limit authorization when category timers exist. Legacy `paused` and duplicate fields are rejected. |
+| POST torrents/start, resume, stop, pause, recheck | One to 32 distinct public jobs in pipe-separated `hashes`. See [group writes](#group-writes) |
+| POST torrents/increasePrio, decreasePrio, topPrio, bottomPrio | One to 32 distinct incomplete public downloads in pipe-separated `hashes`. See [group writes](#group-writes) |
 | POST torrents/delete | Requires one hashes value and explicit deleteFiles=false. Retains the entire job directory |
 | POST torrents/setCategory, addTags, removeTags | One hashes value, plus category or tags respectively |
 | POST torrents/setTags | Replace tags on one visible public job. Supply `hashes` and `tags` exactly once. Use `tags=` to clear. The decoded `tags` field is limited to 1,039 bytes before trimming. Supply up to 16 comma-separated names of at most 64 bytes each after trimming. Empty entries, trailing commas and ASCII case duplicates fail. The category is preserved. Requires `--control`. [ADR 0153](adr/0153-webui-tag-replacement.md) |
@@ -83,7 +86,7 @@ POST requires control permission. Send `application/x-www-form-urlencoded` with 
 
 The [pinned qBittorrent controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1574-L1633) accepts bulk writes. Artery requires one ID per write. It rejects an entire limit query if any ID is unknown, private or pending removal. `info` and `sync/maindata` include the saved `seq_dl`, `f_l_piece_prio`, `dl_limit` and `up_limit` values. Unlimited caps are zero in those views and −1 in `properties`. A committed removal hides the row immediately. The worker still announces the final removal in the event stream.
 
-Tag names retain their saved spelling. A tag disappears when its last visible torrent loses it or is removed. The [pinned qBittorrent endpoint](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1992-L1998) reads a session-wide registry that can also contain unassigned tags.
+Tag names retain their saved spelling. [Explicit tags](adr/0184-explicit-tags.md) survive removal of their last assignment. Names inferred entirely from assignments disappear with the last visible assignment. The [pinned qBittorrent endpoint](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1992-L1998) reads a session-wide registry that can also contain unassigned tags.
 
 The [sequential toggle](adr/0055-webui-sequential-download.md) updates the preference shown by `seq_dl`. The worker uses it on the next start or resume. Two successful toggles restore the previous mode. Read `seq_dl` after an uncertain response before deciding whether to toggle again.
 
@@ -129,6 +132,27 @@ updates return HTTP 400 before audit. The server audits a valid write as
 [ADR 0171](adr/0171-web-timer-preferences.md) describes differences between
 the supported qBittorrent versions.
 
+### Group writes
+
+Supply explicit hashes, for example `hashes=HASH1%7CHASH2`. Both group operations reject `all`, empty entries, unresolved names and multiple aliases for one job. A failed validation leaves the group untouched.
+
+* [Start, stop and recheck](adr/0194-webui-group-lifecycle.md) audit every target before writing any commands. Audit failure can leave audit entries. Publication writes one job at a time in request order. After an I/O failure, check each job before retrying.
+* [Priority changes](adr/0192-atomic-webui-download-order.md) preserve queue order within the selection and publish one order after one audit entry. Increase and decrease move each consecutive run past one unselected neighbor when possible. Read back `torrents/info?sort=priority` before retrying an interrupted move. Completed jobs report zero. Paused downloads keep their positions.
+
+The listing, sync and properties reports include [ETA in seconds](adr/0185-download-eta.md) when a fresh positive rate and verified remaining wanted bytes support an estimate.
+
+### Alternate speed schedule
+
+To create a [schedule](adr/0196-webui-speed-schedules.md), send the following object in the `json` field of `app/setPreferences`.
+
+```json
+{"scheduler_enabled":true,"scheduler_days":2,"schedule_from_hour":22,"schedule_from_min":30,"schedule_to_hour":6,"schedule_to_min":15,"alt_dl_limit":131072,"alt_up_limit":196608}
+```
+
+This selects Saturday and Sunday nights in UTC, ending just before 06:15 the following morning. Day codes 0, 1 and 2 select daily, weekdays and weekends. Codes 3 through 9 select Monday through Sunday. A custom mask outside this set omits `scheduler_days` on read. The end is exclusive. qBittorrent uses local time and includes the endpoint.
+
+Edit either rate, the days or a complete hour and minute pair on a saved rule. An unchanged rule retains a manual mode selection. Changing the rule restores scheduled operation. Send `{"scheduler_enabled":false}` alone to clear both the rule and override. Disabled queues report only the enable flag for this group.
+
 ### Saved bandwidth preferences
 
 With `--compat --control`, send `app/setPreferences` an `application/x-www-form-urlencoded` body. The single `json` field holds an object with `dl_limit`, `up_limit` or both, in either order. Use integers from 32,768 through 1,099,511,627,776 bytes per second, or 0 or −1 to clear a limit. For example, this body sets 128 KiB/s down and 64 KiB/s up.
@@ -146,7 +170,7 @@ ceiling still omits just `up_rate_limit`.
 
 ### WebUI sync labels
 
-A full `sync/maindata` response includes a `categories` object keyed by category name and a `tags` array of tag names. Each category contains `name` and an empty `savePath`. Both collections use the saved spellings from the public torrent rows in the same response. Names are sorted and identical spellings appear once. Empty collections are omitted. A matching `rid` still returns only `rid`. The complete JSON body is limited to 16,777,000 bytes. See [WebUI sync labels](adr/0082-webui-sync-labels.md).
+A full `sync/maindata` response includes a `categories` object keyed by category name and a `tags` array of tag names. Each category contains `name` and an empty `savePath`. Categories and assigned tags use the saved spellings from the public rows. The tag list also includes explicit names without assignments. Names are sorted and identical spellings appear once. Empty collections are omitted. A matching `rid` still returns only `rid`. The complete JSON body is limited to 16,777,000 bytes. See [WebUI sync labels](adr/0082-webui-sync-labels.md).
 
 ### File observations
 

@@ -44,6 +44,14 @@ second. Absent fields and the libtorrent unlimited values (-1, 0 and
 unrepresentable cap rejects the job. Caps are stored before the paused
 job is published.
 Inspect the imported rates with `bt queue ROOT job-limit ID`.
+
+Use `bt queue ROOT share-limit ID` to check a newly imported job's ratio,
+seeding minutes and idle minutes. An [inherited value](../../docs/adr/0186-imported-job-limits.md)
+uses the destination policy. Read the inheritance notices on stderr before
+resuming a job. Imported counters start at zero. An existing job retains
+local edits on repeat import. Explicit ratio disable and actions other
+than Default or Stop cause the import to reject that new job.
+
 Private torrents, incomplete magnet entries, malformed priority, invalid labels or ranks, and v2
 torrents without sufficient data to verify their piece layers are rejected.
 Source paths, renamed files, peer addresses, tracker settings, credentials,

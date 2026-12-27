@@ -99,6 +99,47 @@ following checks in isolated loopback namespaces. Each used Blood 0.0.22
   passed over IPv4 HTTP and UDP. These suites reported no failures,
   skips or refusals.
 
+## Queue and transfer verification on 27 December 2026
+
+Blood 0.0.22 used store `97d9c993` on both platforms. Each run passed
+`blood check`, `blood lint`, `blood test --timeout 30` and 256 VM cases of
+`binary strings retain`. Neither run had failed, skipped or refused tests.
+
+| Platform and Git tree | Tests | Independent processes |
+| --- | --- | --- |
+| Windows x64, `97ef26bfe2169f16c41f9c918e5bf91e71968b74` | 1,162 | NTFS move and reseed (530,009 bytes), mirror failover, IPv6 HTTP, category timers, seed time and tracker withdrawal |
+| Isolated Debian 13 x86-64 KVM, `eb7966a9aa87dd8417403aea8dcf853532678344` | 1,158 executed and six cached | Packed cross-device copy and paged search |
+
+Both platforms built the CLI, daemon, management and interop binaries and
+passed `watch-config`, `request-window`, `partial-utp`, `management`,
+`tracked-queue` and `private-queue`. The Windows run preceded the desktop
+intake change. Five focused Windows tests and the desktop build and
+offscreen frame check covered that change separately.
+
+Additional loopback-only Linux runs used these Git trees.
+
+- `65dd42708e9328ed246ebc9e664da322eab28d97` moved packed images across
+  devices. The v1 image held 524,275 bytes. The v2-only and hybrid images
+  held 524,288 bytes including 13 bytes of alignment or explicit padding.
+  With MTU 1,280, dropping the trailing 16-byte IPv6 fragment on five
+  transmissions produced zero reassemblies. A replacement uTP session
+  completed the 700,013-byte transfer. The control reassembled on the
+  first attempt. Both images passed independent recheck.
+- `7bc6a32af58acb02970db42d26407998aefd8339` fetched v1, v2-only and
+  hybrid images from nginx over TLS 1.3. Three HTTP 206 ranges per image
+  covered all 540,013 bytes. Each image matched the source and passed
+  recheck. A mismatched hostname failed before any HTTP request. See
+  [the tracker trials](docs/compatibility/external-tracker.md#ipv6-and-https-handoff).
+- `16da03e6c9d5c305ca4f424790b4a1a7448650e2` migrated qBittorrent
+  5.1.4-dmo1 (libtorrent 2.0.12) backups in legacy and SQLite formats,
+  including magnet-only imports and repeat runs. The weekend schedule
+  started at 22:30 UTC and ended at 06:15 UTC with alternate rates of
+  131,072 and 196,608 bytes/s. The driver checked the live source settings.
+  Earlier legacy and SQLite trials on `41f000f5b3ee7534c52f3136130909af1cf3f1b5`
+  and `700b9cc3a516f28b1dbf7f32df0314e1db5130d7` covered a 1.5 ratio,
+  41-minute seeding and 17-minute inactivity limits, inheritance and
+  preservation of a locally edited 2.0 ratio.
+
 ## Tooling
 
 Blood 0.0.22 rejects a local slice passed directly into a returning service call on both x86-64 hosts. The [minimal example and workaround](docs/compatibility/service-view.md) use an owned operation name.

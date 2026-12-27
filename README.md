@@ -57,6 +57,8 @@ Run `bt trackers TORRENT` to inspect redacted tier origins as JSON. Only `bt tra
 
 Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a directory URL ending in a slash. Multi-file torrents require a directory URL. The client appends encoded torrent paths, requests matching byte ranges and verifies shared pieces. Controlled HTTP and HTTPS tests exercise verified ranges. Never supply URLs from untrusted sources without inspection. [Mixed sources](docs/protocol/web-seeds.md) allow TCP and explicit web seeds to supply distinct verified pieces.
 
+For [mirror failover](docs/adr/0188-approved-web-seed-failover.md), run `bt webseed-auto TORRENT NEW_IMAGE APPROVAL_FILE`. List up to eight exact URLs, one per line. Artery uses only matching embedded URLs in approval order and retries a failed piece on the next mirror.
+
 ## DHT discovery
 
 Use `bt dht TORRENT NEW_IMAGE BOOTSTRAP_PORT` for a read-only IPv4 lookup. See the [persistent DHT guide](docs/protocol/dht.md) for `dht-node`, `dht-node-dual`, `dht-fetch`, `dht-seed`, `dht-announce` and restart testing over IPv4 or IPv6. Use `bt queue ROOT add-dht TORRENT_OR_MAGNET LOOPBACK_BOOTSTRAP` for a fresh read-only [lookup on each download attempt](docs/protocol/dht.md#persistent-queue-jobs). Serving and publication are limited to loopback. External lookup requires an operator-supplied public address for BEP 42 and remains unverified.
@@ -83,6 +85,8 @@ The [short commands](docs/cli.md) take `--queue ABSOLUTE_PATH` or `ARTERY_QUEUE`
 The default picker takes the rarest available piece within each priority tier. To prefer earlier pieces instead, use `bt queue jobs selection ID sequential` before starting or resuming. Use `rarest` to switch back or omit the mode to inspect it. Concurrent peers can still finish pieces out of order.
 
 The [authenticated WebUI compatibility route](docs/API.md#optional-qbittorrent-compatibility) can also toggle the saved order for one visible job.
+
+Run `bt queue ROOT download-order` to list incomplete public downloads. Append `ID up`, `ID down`, `ID top` or `ID bottom` to change which ready job gets the next slot. Active downloads keep their slots.
 
 Choose the job's source at admission. [Public tracked jobs](docs/protocol/queue-trackers.md) require one to eight approved URLs. [Private jobs](docs/protocol/private-queue.md) require `bt queue jobs add-private TORRENT APPROVED_URL` with one exact embedded tracker. They remain local to CLI control. Direct public jobs can use [queued uTP](docs/protocol/utp-queue.md) or, for a controlled TCP route, a [loopback SOCKS5 proxy](docs/protocol/peer-proxy.md). To let other peers on an approved host suggest TCP ports, use [`bt queue jobs add-pex TORRENT_OR_MAGNET TCP_PEERS`](docs/protocol/discovery.md#queued-peer-exchange). This can disclose other connected addresses.
 
@@ -128,9 +132,10 @@ Stop Artery and make a private backup of the queue before running `ini-rates`. U
 ## Automation and settings
 
 - With the daemon running, start `bt queue jobs watch incoming 51378` in another console. It scans every two seconds, requires two matching file observations and processes up to eight new torrents per pass. Keep the directory private with at most 1,024 entries. The watcher leaves files in place and exits when the daemon stops. It ignores resume sidecars.
+- Use `bt queue jobs watch-config PATH` for [up to eight inboxes](docs/adr/0193-configured-watch-folders.md) with separate peers, starting states, categories and tags.
 - Stop the daemon to [back up and recover settings](docs/protocol/settings-backup.md) with `bt queue jobs backup settings.json` and `bt queue jobs restore settings.json`. The backup includes selection, labels, priorities, bandwidth, schedule and storage limits. It omits private jobs, peer routes, tracker approvals, payloads and the completion destination.
 - Change a saved [RSS or Atom filter](docs/protocol/feeds.md) with `bt feeds jobs filter NAME INCLUDE [--exclude-title TEXT]`. Preview matching items with `bt feeds jobs preview NAME`. Editing the rule preserves previous receipts.
-- [Torznab search](docs/protocol/search.md) filters results locally by title, minimum seeder count and inclusive byte range before sorting and limiting output.
+- [Torznab search](docs/protocol/search.md) filters results locally by title, minimum seeder count and inclusive byte range before sorting and limiting output. To [request additional pages](docs/protocol/search.md#fetch-multiple-pages), append both `--pages=3` and `--page-size=20`, for example.
 - The desktop graph samples verified downloads and outgoing peer traffic. Short transfers can fall between samples. `bt queue jobs uploads ID` reports current connections. Saved upload totals settle after disconnect.
 
 ## Optional peer discovery

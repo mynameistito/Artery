@@ -235,7 +235,7 @@ echo 'Tracker exited 0 and released port 53128.'
 
 On 27 December 2026 UTC, two shared Debian 13 x86-64 KVM guests
 (Linux 6.12.96, AMD EPYC 9254, eight vCPUs and 8 GiB each) ran Blood
-0.0.22 with compiler `bf91a928` and store `97d9c993`. The public CLI
+0.0.22 with compiler `22a8a91f` and store `97d9c993`. The public CLI
 trial used tree `44451f37e548d26063716d8dd71b04a1e7570eb1`. The
 private daemon trial used `b3212cc5998a6d8517b87f0e5145e122b1506631`.
 
@@ -291,4 +291,18 @@ covers this case. The UDP trace showed a 16-byte connect exchange before
 each 98-byte announce and replies of 32, 20 and 20 bytes in event order.
 Both daemon stops succeeded and the tracker released TCP and UDP port
 53128 after SIGTERM. This covers IPv4 v1 handoff between Artery peers.
-Periodic refresh and IPv6 remain untested with this tracker.
+### IPv6 and HTTPS handoff
+
+On 27 December 2026 UTC, isolated Debian 13 guests ran the public and
+private transfers over HTTP on `[::1]:53128` with tree
+`aef581b1013c200226602ce2a38e0bb86ad0049b`. Both receivers verified all
+540,013 bytes. The private tracker recorded one start, completion and stop
+and no failure. Pausing closed the registration.
+
+Tree `7bc6a32af58acb02970db42d26407998aefd8339` used nginx on
+`https://tracker.artery.test:53128/announce` with a test CA confined to
+the guest and opentracker behind it on HTTP port 53129. Both transfers
+matched the same source, including private handoff and pause withdrawal.
+The first private run stopped at a harness check for an IPv4 listener.
+The successful rerun accounted for the IPv4-mapped IPv6 socket. Both
+ports closed. Native tracker TLS and periodic refresh remain untested.
