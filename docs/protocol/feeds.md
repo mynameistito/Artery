@@ -1,11 +1,10 @@
 # RSS and Atom subscriptions
 
-Each subscription grants access to one exact feed URL, up to four exact metainfo
-URLs and a list of numeric BitTorrent peers. A matching title and enclosure can
-select an authorized URL. The HTTP client requests the URL from the subscription
-record, with redirects disabled. The queue receives public metainfo and the
-operator's peers. Feed entries supply no filesystem paths, peers, trackers or
-magnet identifiers to the downloader.
+Each subscription grants access to one exact feed URL and a list of numeric
+BitTorrent peers. It has up to four approval slots for exact metainfo URLs or
+magnet topic sets. A matching title and enclosure can select an approval.
+The HTTP client requests saved URLs with redirects disabled. The queue
+receives verified public metainfo and the operator's peers.
 
 Configuration and enclosure history live in an atomically replaced record under
 the queue root. Keep that directory account-private. Polls and configuration
@@ -27,7 +26,7 @@ bt feeds ./queue list
 bt feeds ./queue poll
 ```
 
-Append `--exclude-title 'preview'` after the last enclosure URL when adding a
+Append `--exclude-title 'preview'` after the last enclosure approval when adding a
 subscription to skip titles containing that text. Omit the option or pass an
 empty value to disable exclusion. Existing subscriptions without an exclusion
 continue to use their positive filter and saved receipts.
@@ -36,7 +35,7 @@ When adding a subscription, give `--exclude-title` its own value. Another
 before saving. Use `feeds filter` to set a literal exclusion with one of those
 values.
 
-Append `--min-bytes=N` or `--max-bytes=N` after the enclosure URLs to set
+Append `--min-bytes=N` or `--max-bytes=N` after the enclosure approvals to set
 inclusive bounds on total content bytes. Each bound takes unsigned decimal
 bytes. When both are set the minimum must be at most the maximum.
 `bt feeds ROOT size NAME [--min-bytes=N] [--max-bytes=N]` replaces both bounds
@@ -110,24 +109,24 @@ Jobs already published to the queue retain their current state.
 
 Both title filters use literal substrings with ASCII case folding. Each filter
 allows up to 128 UTF-8 bytes and rejects control characters. Spaces, wildcards,
-and regex punctuation are literal. For each authorized enclosure URL, the first
+and regex punctuation are literal. For each approved enclosure slot, the first
 item in document order that passes the title and episode rules is eligible.
 Excluded items do not trigger metainfo requests or create receipts. A source
 that changes the torrent behind a stable URL should put the latest matching
 item first and use a new RSS GUID or Atom ID for each release. If the ID is
 missing, the item title identifies the release.
 
-Poll checks size after safely parsing the approved enclosure's metainfo. A
+Poll checks size after obtaining and validating the approved enclosure's metainfo. A
 single-file torrent uses its file length. Multi-file torrents sum non-padding
 file lengths, excluding alignment gaps. Feed size attributes and HTTP headers
 play no role in this decision. The separate 1 GiB image ceiling includes
 padding and alignment. Preview continues to report title and receipt
 candidates and does not request metainfo even with size bounds configured.
 
-The queue persists one receipt per authorized enclosure URL. It records the
+The queue persists one receipt per approved enclosure slot. It records the
 item after publication, when its torrent identifier is already in the queue,
-or when the torrent is private or above the automatic size limit. Failed
-network requests, malformed responses and failed job publication are eligible
+when HTTP metainfo describes a private torrent, or when the torrent exceeds
+the automatic size limit. Failed network requests, malformed responses and failed job publication are eligible
 for retry on the next pass. A subscription size mismatch counts as refused
 and leaves the receipt untouched so a later poll can apply changed bounds or
 metainfo. The poll summary counts attempted feeds, added
@@ -137,7 +136,7 @@ Existing jobs keep their peers, labels and operator-selected state.
 
 ## Select TV episodes
 
-Append `--episodes=S02E03-S02E05,S03E98-S04E02` after the enclosure URLs
+Append `--episodes=S02E03-S02E05,S03E98-S04E02` after the enclosure approvals
 when adding a subscription. Use `bt feeds ROOT episodes NAME RULE` to
 replace the selection offline or `bt feeds ROOT episodes NAME` to clear it.
 `list` shows the saved `episodes` rule. Existing subscriptions default to
@@ -166,6 +165,50 @@ be empty.
 See [the episode rule decision](../adr/0152-episode-rules.md) for the upstream
 scope.
 
+## Approve a magnet enclosure
+
+Pass a quoted magnet URI in an enclosure position to approve that exact topic
+set. Slots can mix metainfo URLs and magnets.
+
+```powershell
+bt feeds ./queue add magnet-release https://publisher.example/feed.atom 127.0.0.1:51378 'stable' 'Releases' 'atom,stable' 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567' --start-paused
+```
+
+Approve one BTIH (40 hex or 32 base32 characters), one BTMH (hex multihash
+prefix `1220` and the full 64-character SHA-256 digest), or both for a hybrid.
+The feed enclosure must have the same complete topic set. Topic order and
+supported encodings are normalized. Unsupported, duplicate, or conflicting
+topics, including numbered topic keys, make the enclosure ineligible. Display
+names, tracker URLs, web seeds and peer hints are discarded. Feed magnets
+provide no DNS, DHT, tracker, web seed, or peer discovery authority.
+
+Preview lists matching slot indices without resolving metadata. Poll resolves
+the saved topics through the subscription's numeric TCP peers, subject to the
+queue IP filter and a ten-second aggregate lookup deadline per enclosure.
+Every supplied identity must match verified
+public metainfo before admission. A metadata lookup that fails, including
+when the peer's metadata is private, counts as a retry and leaves the receipt
+unchanged. Use only public torrent identifiers because the peer sees the
+identifier before Artery learns the private flag. Size limits, labels,
+start-paused and receipts work as for metainfo URLs.
+
+Subscriptions with magnet approvals use version four of the feed store.
+Existing URL-only subscriptions continue to use their saved approvals and
+receipts. See the [magnet approval decision](../adr/0199-feed-magnet-approvals.md).
+
+With the CLI, daemon and fixture built from the same checkout, run
+`interop feed-magnets BT DAEMON INTEROP NEW_DIRECTORY` to verify RSS and Atom
+magnet polling over loopback. The fixture provides an enclosure with an
+unapproved secondary identity before the eligible enclosure. It expects only
+feed requests on its HTTP port, even though the eligible link points its
+tracker, web seed and peer hints at that port. The runner checks the paused
+job, labels, receipt and repeat poll before resuming through a separate seeder
+and comparing the downloaded bytes.
+
+The RSS and Atom loopback fixtures passed on Windows 11 x64 build 26300
+using Blood 0.0.22. The CLI and seed peer used the same Artery executable.
+Each download matched all 540,013 synthetic bytes.
+
 ## Supported inputs and limits
 
 - RSS 2.0 uses `channel/item/enclosure`. Atom uses `feed/entry/link` with
@@ -179,8 +222,8 @@ scope.
   `/payload.torrent` are permitted, on ports 1024 through 65535. HTTP responses
   must be full, identity-encoded 200 responses. Relative URLs, credentials,
   fragments and redirects are excluded.
-- Each queue accepts 8 subscriptions, with 4 exact enclosure URLs each.
-  URLs are limited to 2,048 bytes, feed responses to 256 KiB, metainfo responses
+- Each queue accepts 8 subscriptions, with 4 exact enclosure approvals each.
+  Enclosure URLs and magnets are limited to 2,048 bytes, feed responses to 256 KiB, metainfo responses
   to 8 MiB and automatic torrent images to 1 GiB. Each HTTP request has a
   10-second timeout. Each XML document permits up to 128 items, 8 distinct
   torrent enclosure URLs per item, 4,096 tokens and 24 levels of nesting.

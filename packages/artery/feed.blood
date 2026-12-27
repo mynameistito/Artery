@@ -103,7 +103,10 @@ priv fn validate_subscription(sub: FeedSubscription) fails { Invalid } {
     }
     let known: Vec<str> = []
     for url in sub.enclosures {
-        if !feed_url_allowed(url, true) || url == sub.source || known.contains(url) { fail Invalid {} }
+        if url.starts_with("magnet:?") {
+            if feed_magnet(url)? != url { fail Invalid {} }
+        } else if !feed_url_allowed(url, true) || url == sub.source { fail Invalid {} }
+        if known.contains(url) { fail Invalid {} }
         known.push(url.clone())
     }
     validate_labels(sub.labels)?
@@ -142,21 +145,23 @@ pub fn list_feeds(root: str) -> Vec<FeedState> needs { std.sys.Fs } fails { Inva
     let bytes = read_range(fd, 0, stat.len)?
     let json = bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
     let store = std.json.decode<FeedStore>(json) catch { std.json.Bad { .. } => fail Invalid {} }
-    if store.version < 1 || store.version > 3 || store.entries.len() > FEED_LIMIT { fail Invalid {} }
-    if store.version == 3 { require_feed_episode_fields(json)? }
+    if store.version < 1 || store.version > 4 || store.entries.len() > FEED_LIMIT { fail Invalid {} }
+    if store.version >= 3 { require_feed_episode_fields(json)? }
     let names: Vec<str> = []
     let has_episodes = false
+    let has_magnets = false
     for entry in store.entries {
         if store.version == 1 && entry.subscription.start_paused { fail Invalid {} }
         if !entry.subscription.episodes.is_empty() { has_episodes = true }
         validate_subscription(entry.subscription)?
+        if feed_has_magnets(entry.subscription) { has_magnets = true }
         if names.contains(entry.subscription.name) || entry.receipts.len() != entry.subscription.enclosures.len() { fail Invalid {} }
         names.push(entry.subscription.name.clone())
         for key in entry.receipts {
             if !key.is_empty() && !valid_feed_key(key) { fail Invalid {} }
         }
     }
-    if has_episodes != (store.version == 3) { fail Invalid {} }
+    if has_magnets != (store.version == 4) || (store.version < 4 && has_episodes != (store.version == 3)) { fail Invalid {} }
     move store.entries
 }
 
@@ -174,18 +179,28 @@ priv fn require_feed_episode_fields(json: str) fails { Invalid } {
 priv fn write_feeds(root: str, entries: Vec<FeedState>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let version = 1u64
     for entry in entries {
-        if !entry.subscription.episodes.is_empty() {
-            version = 3
+        if feed_has_magnets(entry.subscription) {
+            version = 4
             break
         }
-        if entry.subscription.start_paused { version = 2 }
+        if !entry.subscription.episodes.is_empty() {
+            version = 3
+        }
+        if version < 2 && entry.subscription.start_paused { version = 2 }
     }
     let text = std.json.encode(FeedStore { version, entries: entries.clone() })
     if text.len() > FEED_STORE_BYTES { fail Invalid {} }
     std.sys.Fs.write_atomic(std.path.join(root, "feeds.json"), text)?
 }
 
-pub fn add_feed(root: str, sub: FeedSubscription) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+pub fn add_feed(root: str, approval: FeedSubscription) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if approval.enclosures.len() > 4 { fail Invalid {} }
+    let sub = approval.clone()
+    for i in 0..sub.enclosures.len() {
+        if sub.enclosures[i].starts_with("magnet:?") {
+            sub.enclosures[i] = feed_magnet(sub.enclosures[i])?
+        }
+    }
     validate_subscription(sub)?
     let lock = lock_feeds(root)?
     defer std.sys.close_quiet(move lock)
@@ -196,7 +211,7 @@ pub fn add_feed(root: str, sub: FeedSubscription) needs { std.sys.Fs } fails { I
     }
     let receipts: Vec<str> = []
     for _ in sub.enclosures { receipts.push("") }
-    entries.push(FeedState { subscription: sub.clone(), receipts: move receipts })
+    entries.push(FeedState { subscription: move sub, receipts: move receipts })
     write_feeds(root, entries)?
 }
 
@@ -345,7 +360,7 @@ pub fn feed_matches(entry: FeedState, items: Vec<FeedItem>) -> Vec<FeedMatch> {
     let excluded = std.text.ascii_lower_str(entry.subscription.title_excludes)
     for i in 0..entry.subscription.enclosures.len() {
         for item in items {
-            if item.enclosures.contains(entry.subscription.enclosures[i]) {
+            if feed_enclosure_matches(entry.subscription.enclosures[i], item.enclosures) {
                 let title = std.text.ascii_lower_str(item.title)
                 if !needle.is_empty() && !title.contains(needle) { continue }
                 if !excluded.is_empty() && title.contains(excluded) { continue }
