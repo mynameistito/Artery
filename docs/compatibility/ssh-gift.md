@@ -184,3 +184,46 @@ cases, the same three builds and the 802-file inventory scan passed.
 See the [sixteen-candidate measurements](../protocol/adaptive-choking.md#sixteen-candidates)
 and [independent client trials](adaptive-clients.md#independent-contention-result)
 for separate runs and the source trees used.
+
+## Shutdown during the last tracker reply on 27 December 2026 UTC
+
+A private v2 download from qBittorrent 5.1.4 on tree `5ad1902` matched
+the source and passed recheck. After shutdown the queue still reported
+a download in progress. A six-byte loopback case reproduced this on
+Windows with two verified pieces. The [shutdown change](../adr/0134-bound-queue-tracker-shutdown.md#completion-during-shutdown)
+checks the payload and current command before recording completion.
+
+On tree `02760555e9a588871b9e2687195dde0a2bd3ea31`,
+`performance private-daemon BT DAEMON INTEROP QBIT TRANSMISSION RECEIVER`
+ran once for each of `qbittorrent-v2`, `transmission-v1`,
+`qbittorrent-hybrid` and `qbittorrent-v1`.
+Artery first fetched the image, stopped and then seeded it from a new
+daemon session. Each leg matched all 1,680,021 bytes with SHA-256
+`531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`
+and passed recheck. The tracker and queue agreed on the upload count,
+which exceeded the image length by 7,531 bytes for the v2 trial.
+
+| Client | Format | Bytes charged on daemon upload |
+| --- | --- | ---: |
+| qBittorrent 5.1.4 | v2 | 1,687,552 |
+| qBittorrent 5.1.4 | hybrid | 1,680,021 |
+| qBittorrent 5.1.4 | v1 | 1,680,021 |
+| Transmission 4.1.1 | v1 | 1,680,021 |
+
+Both HTTP and private completion fixtures passed twice. The UDP
+control passed once. These external client runs use cold registration.
+The independent Artery fixture exercises the live handoff separately.
+
+Tree `581f8ef36c2b1d7a7e3482d5e497d5065a990471` (`eedbdd7`)
+adds a silent tracker and checks cancellation just before export.
+On a fresh guest all 906 tests ran and passed with no skips or refusals.
+Check, lint, 256 parser VM cases, the CLI, daemon and interop builds,
+`private-queue`, `tracker-shutdown`, `tracked-queue` and the HTTP and
+UDP queue tracker fixtures passed. The private daemon handed off its
+registered peer identity and served 540,013 verified bytes. Windows
+x64 also passed the same gates with 540 tests executed and 366 cached.
+
+Both Linux guests used Debian 13 x86-64, kernel 6.12.96+deb13-amd64,
+eight virtual CPUs on a shared AMD EPYC 9254 host, 12 GB requested RAM
+and the pinned Blood 0.0.22 toolchain. All peer and tracker activity
+stayed inside a disposable loopback namespace.

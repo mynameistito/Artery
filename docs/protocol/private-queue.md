@@ -46,6 +46,20 @@ The [tracked queue fixture](tracked-seeding.md) also completed v1, v2 and hybrid
 
 The dedicated daemon case runs as part of `interop tracked-queue BT ARTERYD NEW_DIRECTORY`. With Blood 0.0.22 on Windows x64 and Ubuntu x64 under WSL2, an independent Artery CLI received and rechecked all 540,013 bytes of a private hybrid image both after registration handoff and after cold recovery. A pause disconnected an established peer. With a tracker reply pending, replacing the saved metainfo (including with identical bytes) or the payload closed the existing connection and refused the next one. A failed refresh revoked a paced request before payload delivery. The fixture also verified the original tracker's stopped event, persisted upload accounting, the ratio limit, refusal of a damaged image and absence of the private job from public listings. Both peers and the HTTP tracker ran on loopback.
 
+### Shutdown at completion
+
+A stop can arrive after payload verification while the tracker still
+owes a reply. The daemon checks both the open file and the named file
+against the verified stamp. It checks the job command again under the
+queue lock. A newer pause wins. If the lock remains busy for 100 ms,
+the next startup can recover the job. A timeout on the stopped event
+leaves the acknowledgement count unchanged.
+
+The `private-queue` fixture checks a successful reply, a silent tracker
+and a concurrent pause. See the [Windows and isolated Linux results](../compatibility/ssh-gift.md#shutdown-during-the-last-tracker-reply-on-27-december-2026-utc)
+for the separate download and cold reseeding runs against qBittorrent
+and Transmission.
+
 ## Isolated HTTPS
 
 The Linux step “Verify private tracker TLS” in [the verification workflow](../../.github/workflows/verify.yml) is the reproduction command. Build `bt`, `arteryd` and `interop`, set `RUNNER_TEMP` to a private temporary directory and run the entire step from the build directory on a disposable runner. It requires noninteractive sudo for PID, mount and network namespace setup, iproute2, util-linux and OpenSSL. The runner binds a synthetic hosts file and trust bundle inside the private mount namespace, generates the keys in memory and drops privileges before running each Artery fixture. The test address exists only on the isolated loopback device.
