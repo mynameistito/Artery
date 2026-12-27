@@ -1,0 +1,64 @@
+namespace daemon
+
+test "approved add fields publish labels rates and stopped picker settings together" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compat-add-fields")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let torrent = artery.parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let id = artery.identifier(torrent)
+        let server = admin.Server { root: root.clone(), api: true, listener: true, control: true, approved: .Some(move torrent), peers: "51411" }
+        let key = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        let plain = "Host: 127.0.0.1:47809\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+        let auth = "${plain}Authorization: Bearer $key\r\n"
+        let policy = Policy { port: 47809, key, server: move server, compat: true }
+        let route = "/api/v2/torrents/add"
+        let magnet = "urls=magnet:?xt=urn:btih:$id"
+        let logs = std.path.join(root, "audit")
+        provide { Gateway(move policy) } {
+            let body = "$magnet&category=Media%2FTV&tags=first%2C+second&dlLimit=32768&upLimit=2147483646&sequentialDownload=true&firstLastPiecePrio=true&stopped=true"
+            assert http.call(.Post, route, plain, body).status == 401
+            for invalid in [
+                "urls=magnet:?xt=urn:btih:0000000000000000000000000000000000000000&dlLimit=32768",
+                "$magnet&savepath=elsewhere", "$magnet&stopped=1",
+                "$magnet&category=bad%2Cname", "$magnet&tags=one%2CONE", "$magnet&tags=one%2C%2Ctwo",
+                "$magnet&dlLimit=", "$magnet&dlLimit=32767", "$magnet&dlLimit=-1",
+                "$magnet&upLimit=2147483647", "$magnet&upLimit=2147483648",
+                "$magnet&category=one&%63ategory=two", "$magnet&dlLimit=32768&dlLimit=0"
+            ] {
+                assert http.call(.Post, route, auth, invalid).status == 400
+            }
+            assert !std.sys.Fs.exists(logs)?
+            assert artery.public_queue_list(root)?.is_empty()
+
+            {
+                let lock = std.sys.Fs.open(std.path.join(root, "audit.lock"), .ReadWriteCreateNoFollow)?
+                defer std.sys.close_quiet(move lock)
+                std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+                assert http.call(.Post, route, auth, body).status == 409
+                assert artery.public_queue_list(root)?.is_empty()
+                assert !std.sys.Fs.exists(logs)?
+            }
+            let response = http.call(.Post, route, auth, body)
+            assert response.status == 200
+            assert std.text.from_utf8_slice(response.body.as_bytes())? == "Ok."
+            assert artery.status(root, id)?.phase == "paused"
+            assert artery.selection(root, id)? == "sequential"
+            assert artery.first_last_piece_priority(root, id)?
+            let labels = artery.labels(root, id)?
+            assert labels.category == "Media/TV"
+            assert labels.tags.len() == 2 && labels.tags[0] == "first" && labels.tags[1] == "second"
+            let rates = artery.job_rates(root, id)?
+            assert rates.download == 32768 && rates.upload == 2147483646
+
+            for duplicate in ["category=", "tags=", "upLimit=0", "stopped=false"] {
+                assert http.call(.Post, route, auth, "$magnet&$duplicate").status == 400
+            }
+            let saved = artery.job_rates(root, id)?
+            assert saved.download == rates.download && saved.upload == rates.upload
+            assert artery.labels(root, id)?.category == "Media/TV"
+            assert std.sys.Fs.list(logs)?.len() == 1
+        }
+    }
+}
