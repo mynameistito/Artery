@@ -26,6 +26,13 @@ bt feeds ./queue list
 bt feeds ./queue poll
 ```
 
+To change the approved downloads, pass the entire new list of one to four
+exact torrent URLs or magnet links to `bt feeds ./queue enclosures-replace releases URL_OR_MAGNET...`.
+The feed URL and peers stay fixed. A receipt follows its exact URL or magnet
+topic set even when the order changes. Removing an approval forgets its receipt.
+Adding it again makes the current match eligible for another poll. Existing
+queue jobs keep their settings.
+
 Append `--exclude-title 'preview'` after the last enclosure approval when adding a
 subscription to skip titles containing that text. Omit the option or pass an
 empty value to disable exclusion. Existing subscriptions without an exclusion
