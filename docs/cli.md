@@ -37,7 +37,9 @@ Use `--json` for one JSON value on stdout. Errors go to stderr. A successful mut
 The [offline commands](protocol/storage.md#move-a-completed-payload-on-linux)
 `bt queue ROOT move-payload ID ABSOLUTE_FILE` and
 `bt queue ROOT cancel-move ID` require the explicit queue form on Linux.
-The destination stays out of command output.
+The destination stays out of command output. Choose one new filename
+even for a contiguous multi-file job. To unpack the files into a directory
+tree, use [completion export](protocol/completion.md).
 
 ## Queue speed mode
 

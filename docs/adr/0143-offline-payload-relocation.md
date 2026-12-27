@@ -1,5 +1,7 @@
 # Move a verified single-file queue payload without breaking seeding
 
+[ADR 0149](0149-contiguous-payload-moves.md) extends the eligible layouts to contiguous multi-file images.
+
 ## Decision
 
 Support an explicit offline operation on native Linux local filesystems.

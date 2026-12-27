@@ -1,5 +1,27 @@
 namespace interop
 
+// A live listener can still refuse this torrent while its dispatch claim
+// is held. Require the matching greeting before launching the one-shot get.
+priv fn move_wait_seed(port: u16, hash: [u8]) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let hello = choking_greeting(hash, 1, false)?
+    for _ in 0..100u64 {
+        if std.sys.Clock.now() - start >= 10000000000 { break }
+        {
+            let peer = stalled_peer_socket(port)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.send(peer, hello)?
+            let reply: Option<std.bytes.Bytes> = try endgame_read(peer, 68, start)
+            if reply is .Some(data) {
+                if !data.view_range(0, 20).eq(hello.view_range(0, 20)) || !data.view_range(28, 48).eq(hash) { fail artery.Invalid {} }
+                return
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail std.sys.io(.TimedOut, "relocated seed handshake")
+}
+
 priv fn move_payload_refused(bt: str, root: str, id: str, target: str) needs { std.sys.Process, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
     let cmd = std.sys.command(bt)
     cmd.args = ["queue", root.clone(), "move-payload", id.clone(), target.clone()]
@@ -108,6 +130,25 @@ priv fn move_payload_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Hos
     source_matches(payload, source)?
     std.sys.Fs.remove(target)?
 
+    if std.sys.Env.var("ARTERY_MOVE_MOUNT_TRIAL") == .Some("1") {
+        stage = "checking cross-mount refusals"
+        let job = std.path.join(root, id)
+        for suffix in ["-other", "-bind"] {
+            let mount = "$dir$suffix"
+            let info = std.sys.Fs.lstat(mount)?
+            if !(info.kind is .Dir) || (info.dev == before.dev) != (suffix == "-bind") ||
+                !std.sys.Fs.list(mount)?.is_empty() { fail artery.Invalid {} }
+            let blocked = std.path.join(mount, "forbidden.bin")
+            move_payload_refused(bt, root, id, blocked)?
+            if !std.sys.Fs.list(mount)?.is_empty() || std.sys.Fs.exists(std.path.join(job, "payload-location.json"))? ||
+                std.sys.Fs.exists(std.path.join(job, "payload-moved"))? { fail artery.Invalid {} }
+            move_payload_identity(payload, before)?
+            source_matches(payload, source)?
+            move_payload_budget(bt, root, size)?
+        }
+        std.sys.Stdio.write_out("Refused a different device and a separate mount of the same device with both move records absent.\n")?
+    }
+
     stage = "moving the payload offline and repeating the move"
     for _ in 0..2u64 {
         let _ = storage_command(bt, ["queue", root.clone(), "move-payload", id.clone(), target.clone()])?
@@ -125,7 +166,8 @@ priv fn move_payload_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Hos
     let restarted = storage_child(daemon, ["queue", root.clone(), "1", "$port"], std.path.join(dir, "restart.log"))?
     defer std.sys.IoChild.abort(move restarted)
     storage_phase(root, id, "complete", original.revision + 1)?
-    private_wait_listener(port)?
+    stage = "waiting for the relocated seed handshake"
+    move_wait_seed(port, artery.load(meta)?.hash)?
 
     stage = "seeding exact bytes to a separate client"
     let copy = std.path.join(dir, "received.bin")
@@ -147,4 +189,6 @@ priv fn move_payload_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Hos
     move_payload_identity(target, before)?
     source_matches(target, source)?
     std.sys.Stdio.write_out("Moved and rechecked $size bytes, seeded an exact copy, and verified the retained queue charge after removal.\n")?
+    stage = "checking multi-file images"
+    move_multifile_fixture(bt, daemon, dir)?
 }
