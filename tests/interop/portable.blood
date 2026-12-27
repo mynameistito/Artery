@@ -14,6 +14,117 @@ priv fn run(pack: str, step: str, move args: Vec<str>, expected: u8 = 0)
     }
 }
 
+priv fn member_payload(archive: [u8], name: str) -> u64 fails { Unexpected } {
+    let offset: u64 = 0
+    while archive.len() - offset >= 512 {
+        let start = offset + 512
+        let size: u64 = 0
+        for index in offset + 124..offset + 135 {
+            let digit = archive[index]
+            if digit < 48 || digit > 55 { fail Unexpected { step: "fixture tar size" } }
+            size = size * 8 + (digit - 48).to_u64()
+        }
+        let padded = size + (512 - size % 512) % 512
+        if padded > archive.len() - start { fail Unexpected { step: "fixture tar payload" } }
+        if size > 0 && std.bytes.eq(archive[offset..offset + name.len()], name) &&
+            archive[offset + name.len()] == 0 {
+            return start
+        }
+        offset = start + padded
+    }
+    fail Unexpected { step: "missing fixture member $name" }
+}
+
+priv fn change_byte(path: str, offset: u64, value: u8)
+    needs { std.sys.Fs } fails { Unexpected, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    if std.sys.Fs.write_at(fd, offset, [value])? != 1 { fail Unexpected { step: "write fixture byte" } }
+}
+
+priv fn archive_args(target: str, revision: str, builder: str, digest: str, archive: str, dest: str) -> Vec<str> {
+    ["install-archive", "--controlled-test", target.clone(), revision.clone(), builder.clone(),
+        digest.clone(), archive.clone(), dest.clone()]
+}
+
+priv fn refuse_archive(pack: str, step: str, move command: Vec<str>, dest: str)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Unexpected, std.sys.IoError } {
+    run(pack, step, move command, 3)?
+    if std.sys.Fs.exists(dest)? { fail Unexpected { step: "$step created destination" } }
+}
+
+priv fn archive_trial(args: Vec<str>, out: str, digest: str)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Unexpected, std.sys.IoError } {
+    let pack = args[0]
+    let target = args[2]
+    let revision = args[3]
+    let builder = args[4]
+    let root = args[8]
+    let standalone = std.path.join(root, "standalone")
+    let archive = std.path.join(standalone, "fixture.tar")
+    let dest = std.path.join(root, "archive-installed")
+    std.sys.Fs.create_dir_mode(standalone, 448)?
+    let source = std.path.join(out, "artery-$target-unsigned-controlled-test.tar")
+    // Use one bounded snapshot and one standalone file. Each mutation changes only one byte on disk.
+    let bytes = {
+        let fd = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        let snapshot = std.sys.Fs.read_regular_bounded_fd(fd, 5 * 16777216 + 12 * 131072 + 36 * 512)?
+        snapshot.into_vec()
+    }
+    {
+        let fd = std.sys.Fs.open(archive, .CreateNew)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+
+    let wrong_digest = if digest.byte(0) == 48 { "1${digest[1..64]}" } else { "0${digest[1..64]}" }
+    refuse_archive(pack, "wrong archive digest", archive_args(target, revision, builder, wrong_digest, archive, dest), dest)?
+    let wrong_target = if target == "linux-x64" { "windows-x64" } else { "linux-x64" }
+    refuse_archive(pack, "wrong archive target", archive_args(wrong_target, revision, builder, digest, archive, dest), dest)?
+    let wrong_revision = if revision.byte(0) == 48 { "1${revision[1..40]}" } else { "0${revision[1..40]}" }
+    refuse_archive(pack, "wrong archive revision", archive_args(target, wrong_revision, builder, digest, archive, dest), dest)?
+
+    let members: Vec<str> = ["Blood-LICENSE", "provenance.json"]
+    for member in members {
+        let offset = member_payload(bytes, member)?
+        let byte = bytes[offset]
+        let changed = byte ^ 1u8
+        change_byte(archive, offset, changed)?
+        bytes[offset] = changed
+        let tampered_digest = std.enc.hex_str(std.crypto.sha256(bytes))
+        refuse_archive(pack, "changed archive $member", archive_args(target, revision, builder, tampered_digest, archive, dest), dest)?
+        change_byte(archive, offset, byte)?
+        bytes[offset] = byte
+    }
+
+    let last = bytes.len() - 1
+    change_byte(archive, bytes.len(), 0)?
+    bytes.push(0)
+    let extra_digest = std.enc.hex_str(std.crypto.sha256(bytes))
+    refuse_archive(pack, "extra trailing byte", archive_args(target, revision, builder, extra_digest, archive, dest), dest)?
+    {
+        let fd = std.sys.Fs.open(archive, .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, last)?
+    }
+    let truncated_digest = std.enc.hex_str(std.crypto.sha256(bytes.view_of()[0..last]))
+    refuse_archive(pack, "truncated archive", archive_args(target, revision, builder, truncated_digest, archive, dest), dest)?
+    change_byte(archive, last, bytes[last])?
+
+    let occupied = std.path.join(root, "archive-occupied")
+    let marker = std.path.join(occupied, "marker")
+    std.sys.Fs.create_dir_mode(occupied, 448)?
+    std.sys.Fs.write_atomic(marker, "occupied")?
+    run(pack, "occupied archive destination", archive_args(target, revision, builder, digest, archive, occupied), 4)?
+    let listing = std.sys.Fs.list_lossless(occupied)?
+    if !std.bytes.eq(std.sys.Fs.read(marker)?, "occupied") || !listing.invalid.is_empty() || listing.entries.len() != 1 {
+        fail Unexpected { step: "occupied archive destination changed" }
+    }
+    run(pack, "install standalone archive", archive_args(target, revision, builder, digest, archive, dest))?
+    run(pack, "verify standalone installation", ["verify-stage", target.clone(), revision.clone(), builder.clone(), dest.clone()])?
+}
+
 priv fn trial(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Unexpected, std.sys.IoError } {
     let pack = args[0]
     let target = args[2]
@@ -35,6 +146,7 @@ priv fn trial(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs
     let path = std.path.join(out, "artery-$target-unsigned-controlled-test.tar.sha256")
     let original = std.sys.Fs.read(path)?
     if original.len() < 64 { fail Unexpected { step: "sidecar length" } }
+    let digest = std.text.from_utf8_lossy(original.view_of()[0..64])
     let changed = original.clone()
     changed[0] = if original[0] == 48 { 49u8 } else { 48u8 }
     std.sys.Fs.write_atomic(path, changed)?
@@ -45,6 +157,7 @@ priv fn trial(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs
     run(pack, "install", install.clone())?
     run(pack, "occupied destination", move install, 4)?
     run(pack, "verify after refusal", ["verify-stage", target.clone(), revision.clone(), builder.clone(), dest.clone()])?
+    archive_trial(args, out, digest)?
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
@@ -55,7 +168,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     try {
         trial(args)?
-        std.sys.Stdio.write_out("Verified portable install, missing acknowledgement, corrupt sidecar and occupied destination.\n")?
+        std.sys.Stdio.write_out("Verified portable and standalone archive installs and refusal cases.\n")?
         0
     } catch {
         Unexpected { step } => { std.sys.Stdio.eprintln("Portable install trial failed at $step"); 3 },

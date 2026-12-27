@@ -143,6 +143,31 @@ destination on retry. Keep concurrent writers away from the package and
 destination. Run the executables directly when needed. The command makes no
 PATH, profile or service changes.
 
+### Install from a standalone archive
+
+If you have just the USTAR file, obtain the target, source revision,
+builder and **lowercase SHA-256 from a trusted, independent build record**.
+A hash next to an unsigned archive cannot identify its publisher. Use
+the matching host and the same private, stable local directories as above.
+Keep Windows paths free of reparse points, including cloud placeholders.
+
+```powershell
+$archive = Join-Path $privateParent "artery-$target-unsigned-controlled-test.tar"
+$install = Join-Path $privateParent standalone
+& $pack install-archive --controlled-test $target $revision $builder $expectedSha256 $archive $install
+if ($LASTEXITCODE -ne 0) { throw 'Archive installation failed' }
+& $pack verify-stage $target $revision $builder $install
+```
+
+The installer reads one bounded, singly linked regular file. It verifies
+the digest, canonical member names, modes, padding, executable headers,
+pinned inputs, regenerated metadata and exact end blocks before it creates
+the destination. It copies the verified bytes from memory, then checks
+the installed files. The same incomplete-directory precautions apply.
+[ADR 0147](adr/0147-standalone-archive-installation.md) records the size
+limits and path assumptions. The archive remains unsigned and restricted
+to controlled tests.
+
 ### Exercise installer refusals
 
 Run the Blood process fixture on the target OS with the same inputs as the
@@ -158,7 +183,11 @@ $trial = Join-Path $root "portable-trial$suffix"
 Omitting the acknowledgement and changing one checksum digit must each
 leave the destination absent. After restoring the checksum the same install
 must succeed. A second install must fail and the installed stage must still
-pass verification.
+pass verification. The standalone trial also checks a wrong digest, target
+and revision, modified notices and provenance, truncation, an extra byte
+and an occupied directory. It verifies a clean standalone installation.
+The altered-content cases use new matching digests to exercise the
+archive checks after the initial SHA-256 check.
 
 ## Software inventory
 

@@ -1,0 +1,77 @@
+namespace distribution
+
+priv const BLOCK: u64 = 512
+pub const MAX_ARCHIVE: u64 = 5 * MAX_BINARY + 12 * MAX_METADATA + 36 * BLOCK
+
+// Read only the size field. The writer supplies every other header byte,
+// including the name, type, mode and checksum, for exact comparison.
+pub fn archive_member(archive: [u8], mut offset: u64, name: str, mode: u32, limit: u64) -> File
+    fails { Invalid, tar.Error } {
+    if offset > archive.len() || archive.len() - offset < BLOCK {
+        fail Invalid { subject: name.clone() }
+    }
+    let header = archive[offset..offset + BLOCK]
+    let size: u64 = 0
+    for index in 124..135 {
+        let digit = header[index]
+        if digit < 48 || digit > 55 { fail Invalid { subject: name.clone() } }
+        // Eleven octal digits fit in 33 bits.
+        size = size * 8 + (digit - 48).to_u64()
+    }
+    let start = offset + BLOCK
+    let padding = (BLOCK - size % BLOCK) % BLOCK
+    if size > limit || size > archive.len() - start || padding > archive.len() - start - size {
+        fail Invalid { subject: name.clone() }
+    }
+    let writer = tar.Writer.for_format(.Ustar, tar.Options.standard())
+    let expected: Vec<u8> = []
+    writer.begin_entry(tar.Header { path: name.clone(), size, mode }, mut expected)?
+    if !std.bytes.eq(header, expected) { fail Invalid { subject: name.clone() } }
+    let end = start + size
+    for index in end..end + padding {
+        if archive[index] != 0 { fail Invalid { subject: name.clone() } }
+    }
+    let data = std.bytes.Bytes.with_capacity(size)
+    data.push_bytes(archive[start..end])
+    offset = end + padding
+    File.new(name, move data, mode)
+}
+
+priv fn archive_pinned(archive: [u8], mut offset: u64, name: str, sha256: str) -> File
+    fails { Invalid, tar.Error } {
+    let file = archive_member(archive, mut offset, name, DATA_MODE, MAX_METADATA)?
+    if file.sha256 != sha256 { fail Invalid { subject: name.clone() } }
+    file
+}
+
+pub fn verified_archive_files(build: Build, archive: [u8], expected_sha256: str) -> Vec<File>
+    fails { Invalid, tar.Error } {
+    if expected_sha256.len() != 64 || !std.enc.is_lower_hex(expected_sha256) {
+        fail Invalid { subject: "expected archive SHA-256 must be 64 lowercase hex characters" }
+    }
+    if archive.len() > MAX_ARCHIVE || digest(archive) != expected_sha256 {
+        fail Invalid { subject: "archive size or SHA-256 mismatch" }
+    }
+    let offset: u64 = 0
+    let files: Vec<File> = []
+    for name in build.target.executables() {
+        let file = archive_member(archive, mut offset, name, EXEC_MODE, MAX_BINARY)?
+        if !executable_header(build.target, file.data) { fail Invalid { subject: name.clone() } }
+        files.push(move file)
+    }
+    if build.target is .Windows {
+        files.push(archive_pinned(archive, mut offset, WINDOWS_RUNTIME, WINDOWS_RUNTIME_SHA256)?)
+    }
+    for notice in blood_notices() {
+        files.push(archive_pinned(archive, mut offset, "Blood-${notice.name}", notice.sha256)?)
+    }
+    files.push(archive_pinned(archive, mut offset, LOCK_NAME, LOCK_SHA256)?)
+    files.push(archive_pinned(archive, mut offset, "LICENSE", LICENSE_SHA256)?)
+    let first_generated = files.len()
+    complete_payload(build, mut files)
+    let expected = archive_bytes(files.view_of()[first_generated..files.len()])?
+    if !std.bytes.eq(archive[offset..archive.len()], expected) {
+        fail Invalid { subject: "archive metadata or end blocks" }
+    }
+    files
+}
