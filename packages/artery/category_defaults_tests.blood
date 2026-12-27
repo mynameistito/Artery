@@ -1,0 +1,117 @@
+namespace artery
+
+test "category share defaults resolve each timer at its nearest slash ancestor" {
+    let table = ShareTable {
+        defaults: ShareDefaults { generation: 9, seeding_time: 10, inactive_time: 20 },
+        categories: [
+            CategoryShareDefaults { category: "TV", inactive_time: 30 },
+            CategoryShareDefaults { category: "TV/Drama", seeding_time: 40 },
+            CategoryShareDefaults { category: "TV/Drama/Local", inactive_time: -1 },
+        ],
+    }
+    let exact = category_defaults(table, "TV/Drama/Local")
+    assert exact.generation == 9 && exact.seeding_time == 40 && exact.inactive_time == -1
+    let inherited = category_defaults(table, "TV/Drama/Other")
+    assert inherited.seeding_time == 40 && inherited.inactive_time == 30
+    let boundary = category_defaults(table, "TV/Dramatic")
+    assert boundary.seeding_time == 10 && boundary.inactive_time == 30
+    for name in ["", "tv/Drama", "TVish"] {
+        let global = category_defaults(table, name)
+        assert global.seeding_time == 10 && global.inactive_time == 20
+    }
+}
+
+test "category share defaults preserve partial edits and restore destination generations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("category-defaults-edits")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let path = std.path.join(root, SHARE_DEFAULTS_RECORD)
+        let rule = CategoryShareDefaults { category: "Series", seeding_time: 0 }
+        let cleared = CategoryShareDefaults { category: "Series" }
+        set_category_share_defaults(root, cleared)?
+        assert !std.sys.Fs.exists(path)?
+        set_category_share_defaults(root, rule)?
+        set_category_share_defaults(root, rule)?
+        assert share_defaults(root)?.generation == 1
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(12) })?
+        let rules = category_share_defaults(root)?
+        assert rules.len() == 1 && rules[0] == rule
+        let restored = ShareTable {
+            defaults: ShareDefaults { generation: 99, inactive_time: 12 },
+            categories: [rule.clone()],
+        }
+        {
+            let lock = command_lock(root)?
+            defer std.sys.close_quiet(move lock)
+            replace_share_table_locked(root, restored)?
+            assert share_defaults(root)?.generation == 2
+            replace_share_table_locked(root, ShareTable { defaults: ShareDefaults { generation: 99, inactive_time: 13 }, categories: [rule.clone()] })?
+        }
+        assert share_defaults(root)?.generation == 3
+        set_category_share_defaults(root, cleared)?
+        set_category_share_defaults(root, cleared)?
+        let saved = share_defaults(root)?
+        assert saved.generation == 4 && saved.inactive_time == 13
+        assert read_record(path, 96)? == std.json.encode(saved)
+    }
+}
+
+test "category share defaults cap the record and distinct category count" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("category-defaults-capacity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let rules: Vec<CategoryShareDefaults> = []
+        for n in 10u64..74u64 {
+            rules.push(CategoryShareDefaults { category: "Category-${n}", seeding_time: 525600 })
+        }
+        {
+            let lock = command_lock(root)?
+            defer std.sys.close_quiet(move lock)
+            replace_share_table_locked(root, ShareTable { defaults: ShareDefaults {}, categories: move rules })?
+        }
+        let extra = CategoryShareDefaults { category: "Extra", inactive_time: 0 }
+        let overflow: Option<()> = try set_category_share_defaults(root, extra)
+        assert overflow.is_none() && category_share_defaults(root)?.len() == 64
+        assert share_defaults(root)?.generation == 1
+        let path = std.path.join(root, SHARE_DEFAULTS_RECORD)
+        let text = read_record(path, SHARE_TABLE_MAX)?
+        let oversized = text.clone()
+        while oversized.len() <= SHARE_TABLE_MAX { oversized = "$oversized$text" }
+        std.sys.Fs.write_atomic(path, oversized)?
+        let read: Option<ShareDefaults> = try share_defaults(root)
+        assert read.is_none()
+    }
+}
+
+test "category share defaults reject malformed tables on reads and edits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("category-defaults-invalid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let a = CategoryShareDefaults { category: "A", seeding_time: 525600 }
+        let b = CategoryShareDefaults { category: "B", inactive_time: -1 }
+        set_category_share_defaults(root, b)?
+        set_category_share_defaults(root, a)?
+        let sorted = category_share_defaults(root)?
+        assert sorted.len() == 2 && sorted[0] == a && sorted[1] == b
+        let defaults = share_defaults(root)?
+        let path = std.path.join(root, SHARE_DEFAULTS_RECORD)
+        let invalid: Vec<Vec<CategoryShareDefaults>> = [[], [b.clone(), a.clone()], [a.clone(), a.clone()],
+            [CategoryShareDefaults { category: "A" }],
+            [CategoryShareDefaults { category: "A,B", seeding_time: 0 }],
+            [CategoryShareDefaults { category: "A", inactive_time: 525601 }]]
+        for categories in invalid {
+            let malformed = std.json.encode(ShareTable { defaults, categories: categories.clone() })
+            std.sys.Fs.write_atomic(path, malformed)?
+            let read: Option<ShareDefaults> = try share_defaults(root)
+            let edit: Option<()> = try set_category_share_defaults(root, a)
+            assert read.is_none() && edit.is_none()
+            assert read_record(path, SHARE_TABLE_MAX)? == malformed
+        }
+    }
+}

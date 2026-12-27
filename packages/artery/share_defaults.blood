@@ -29,31 +29,33 @@ priv fn read_share_defaults_file(path: str, maximum: u64) -> Option<str> needs {
     .Some(read_record(path, maximum)?)
 }
 
-priv fn saved_share_defaults(root: str) -> (ShareDefaults, bool, bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn saved_share_defaults(root: str) -> (ShareTable, bool, bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let path = std.path.join(root, SHARE_DEFAULTS_RECORD)
-    let initial = read_share_defaults_file(path, 96)?
+    let initial = read_share_defaults_file(path, SHARE_TABLE_MAX)?
     let guard = read_share_defaults_file(std.path.join(root, SHARE_DEFAULTS_GUARD), 16)?
     let guarded = guard.is_some()
     if guard is .Some(text) && text != "initialized\n" { fail Invalid {} }
     // The first writer can publish both files between these reads.
-    let snapshot = if initial.is_none() && guarded { read_share_defaults_file(path, 96)? } else { initial }
+    let snapshot = if initial.is_none() && guarded { read_share_defaults_file(path, SHARE_TABLE_MAX)? } else { initial }
     let .Some(text) = snapshot else {
         if guarded { fail Invalid {} }
-        return (ShareDefaults {}, false, false)
+        return (ShareTable { defaults: ShareDefaults {} }, false, false)
     }
-    let saved = std.json.decode<ShareDefaults>(text) catch { std.json.Bad { .. } => fail Invalid {} }
-    if text != std.json.encode(saved) { fail Invalid {} }
-    check_share_default(saved.seeding_time)?
-    check_share_default(saved.inactive_time)?
+    let table = decode_share_table(text)?
+    let saved = table.defaults
     if saved.generation == 0 {
-        if saved.seeding_time != -1 || saved.inactive_time != -1 { fail Invalid {} }
+        if saved.seeding_time != -1 || saved.inactive_time != -1 || !table.categories.is_empty() { fail Invalid {} }
     } else if !guarded { fail Invalid {} }
-    (saved, true, guarded)
+    (move table, true, guarded)
+}
+
+priv fn share_table(root: str) -> ShareTable needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (saved, _, _) = saved_share_defaults(root)?
+    move saved
 }
 
 pub fn share_defaults(root: str) -> ShareDefaults needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    let (saved, _, _) = saved_share_defaults(root)?
-    saved
+    share_table(root)?.defaults
 }
 
 pub fn set_share_defaults(root: str, patch: ShareDefaultsPatch) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -64,16 +66,42 @@ pub fn set_share_defaults(root: str, patch: ShareDefaultsPatch) needs { std.sys.
     let lock = command_lock(root)?
     defer std.sys.close_quiet(move lock)
     let (saved, has_snapshot, guarded) = saved_share_defaults(root)?
-    let seeding_time = patch.seeding_time ?? saved.seeding_time
-    let inactive_time = patch.inactive_time ?? saved.inactive_time
-    if seeding_time == saved.seeding_time && inactive_time == saved.inactive_time { return }
-    if saved.generation == std.u64.MAX { fail Invalid {} }
+    let next = ShareTable {
+        defaults: ShareDefaults {
+            seeding_time: patch.seeding_time ?? saved.defaults.seeding_time,
+            inactive_time: patch.inactive_time ?? saved.defaults.inactive_time,
+        },
+        categories: saved.categories.clone(),
+    }
+    write_share_table(root, saved, has_snapshot, guarded, next)?
+}
+
+priv fn replace_share_table_locked(root: str, table: ShareTable) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (saved, has_snapshot, guarded) = saved_share_defaults(root)?
+    write_share_table(root, saved, has_snapshot, guarded, table)?
+}
+
+priv fn write_share_table(root: str, saved: ShareTable, has_snapshot: bool, guarded: bool, table: ShareTable) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_share_table(table)?
+    if table.defaults.seeding_time == saved.defaults.seeding_time &&
+        table.defaults.inactive_time == saved.defaults.inactive_time &&
+        table.categories == saved.categories { return }
+    if saved.defaults.generation == std.u64.MAX { fail Invalid {} }
+    let next = ShareTable {
+        defaults: ShareDefaults {
+            generation: saved.defaults.generation + 1,
+            seeding_time: table.defaults.seeding_time,
+            inactive_time: table.defaults.inactive_time,
+        },
+        categories: table.categories.clone(),
+    }
+    let text = encode_share_table(next)
+    if text.len() > SHARE_TABLE_MAX { fail Invalid {} }
     let path = std.path.join(root, SHARE_DEFAULTS_RECORD)
     // Only a disabled generation may exist before the guard is installed.
-    if !has_snapshot { std.sys.Fs.write_atomic(path, std.json.encode(saved))? }
+    if !has_snapshot { std.sys.Fs.write_atomic(path, std.json.encode(saved.defaults))? }
     if !guarded { std.sys.Fs.write_atomic(std.path.join(root, SHARE_DEFAULTS_GUARD), "initialized\n")? }
-    let next = ShareDefaults { generation: saved.generation + 1, seeding_time, inactive_time }
-    std.sys.Fs.write_atomic(path, std.json.encode(next))?
+    std.sys.Fs.write_atomic(path, text)?
 }
 
 priv fn resolve_share_limits(limits: JobShareLimits, defaults: ShareDefaults) -> JobShareLimits fails { Invalid } {
