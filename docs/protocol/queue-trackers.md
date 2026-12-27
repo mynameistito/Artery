@@ -69,6 +69,23 @@ The `tracked-queue` HTTP test checks identity continuity from download through s
 
 The `tracked-queue-scale` fixture queues five distinct public v1 torrents through one download slot. The first four keep their tracker registrations and the fifth sends `stopped` after completion. Pausing the first seed frees a slot. The waiting seed announces a fresh peer ID with zero bytes left and no repeat `completed` event. The fixture compares each 540,013-byte download and upload with its own synthetic source, checks the registered IDs against TCP handshakes and checks the persisted upload totals against the final tracker announces. This passed on Windows 11 x64 with Blood 0.0.22 (compiler `bf91a928`, store `97d9c993`) using Artery CLI and daemon peers at revision `623787b` on IPv4 loopback.
 
+To exercise [sixteen jobs](../adr/0175-tracked-seed-rotation.md), use
+a fresh directory and run the same binaries on isolated loopback.
+
+```sh
+ARTERY_TRACKED_SCALE=16 timeout -k 5 300 ./interop tracked-queue-scale ./bt ./arteryd ./tracked-sixteen
+```
+
+On 27 December 2026 UTC both cases passed on a shared Debian 13 x86-64
+KVM guest with eight vCPUs, AMD EPYC 9254 and 12 GiB of RAM. Blood 0.0.22
+built the CLI, daemon and fixture from tree
+`32bba9c3954622a18d9f5e18d2c919297154cf12`. Four initial jobs held their
+registrations while twelve more finished downloading. Three stayed
+registered while each waiting job took a turn in the fourth slot. Each
+of the sixteen jobs served 540,013 bytes matching its source. The five-job
+run took about four seconds and the sixteen-job run about eleven. These
+times include process startup and tracker checks.
+
 On Windows x64 with Blood 0.0.22 (compiler `bf91a928`, store `97d9c993`), the standalone tracker pool fixture ran the Artery CLI and daemon at revision `c20c6df` as independent processes. An IPv4 loopback HTTP tracker returned a self endpoint, a duplicate, and nine distinct candidates. The first served one piece, seven ports were unavailable, and the ninth served the missing piece before the 60-second regular announce. The fixture compared all six bytes and checked the terminal announce accounting.
 
 The `refresh` variant starts with 32 distinct peers. The first 31 ports are unavailable. The 32nd peer serves one piece and holds the connection open while the daemon reports three bytes left in a regular announce. That reply repeats all 32 endpoints and appends the sole peer with the missing piece. It sets an interval of 86,401 seconds, beyond the daemon's regular announce limit. The fixture requires completed and stopped events with six downloaded bytes and compares the full payload. Both variants passed on native Windows x64 and IPv4 loopback with Blood 0.0.22, Artery CLI `c20c6df` and daemon `53d41a9`. Daemon `c20c6df` acknowledged the refresh and failed to complete the transfer.
