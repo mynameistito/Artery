@@ -101,6 +101,12 @@ following checks in isolated loopback namespaces. Each used Blood 0.0.22
 
 ## Queue and transfer verification on 27 December 2026
 
+### Subscription controls, proxy failover and queue recovery
+
+With Blood 0.0.22 on tree `5e231e39e9a94b3d3f6f15bd944033299302d330`, Windows x64 and isolated Debian 13 x86-64 passed check, lint with advice, all 1,219 tests (six cached on Linux) and 256 VM fuzz cases. Neither platform skipped or refused a test. A fresh guest ran the Linux process tests after the full suite reached its instance time budget during the build. On both systems, `management`, `feed-controls` and `feed-magnets` exercised subscription edits across restart, paused admission and explicit downloads. The Windows offscreen tests also checked feed controls and keyboard edits to categories and tags on two selected transfers.
+
+The `utp-swarm` fixture compared 524,289 bytes downloaded from complementary partial seeds and verified a 262,145-byte repair on both platforms. The `peer-proxy` trials exercised magnet failover without a direct dial. On isolated Linux, qBittorrent-nox 5.1.4 restored two incomplete paused downloads in priority order. The migration checker preserved the order in the dry run and refused both while the queue lease was held.
+
 ### Sixteen-peer transfers and queue controls
 
 At tree `ca5d6ae0f4b83ac272d0b7f9e29a1d6396a1d150`, Blood 0.0.22

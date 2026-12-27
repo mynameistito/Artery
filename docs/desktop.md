@@ -10,9 +10,9 @@ blood build desktop.main -o Artery.exe
 ./Artery.exe sample.torrent payload.bin
 ```
 
-**Transfers** opens a private queue directory and refreshes it while the view is active. Start the daemon separately to run transfers. Select a row for file priorities, labels, pause or resume, recheck, and remove. **Select transfers** turns row activation into a toggle. **Select matches** selects every matching transfer, including rows beyond the viewport. Pause, resume and recheck apply to that selection. Use **To top**, **Up**, **Down** or **To bottom** to move selected public downloads together in queue order. Changing the filter or search clears it. Removal takes an explicit confirmation and keeps the payload on disk.
+**Transfers** opens a private queue directory and refreshes it while the view is active. Start the daemon separately to run transfers. Select a row for file priorities, labels, pause or resume, recheck, and remove. **Select transfers** turns row activation into a toggle. **Select matches** selects every matching transfer, including rows beyond the viewport. Pause, resume and recheck apply to that selection. Use **To top**, **Up**, **Down** or **To bottom** to move selected public downloads together in queue order. To update labels, choose **Edit labels**, then set the category or add, remove or replace tags. Choose **Apply labels** to save the edit for all selected transfers. Changing the filter or search clears the selection. Removal takes an explicit confirmation and keeps the payload on disk.
 
-Open **Subscriptions** in the queue to review feed rules and receipt counts. You can pause or resume polling and choose whether future transfers start paused. These settings leave existing transfers alone.
+Open **Subscriptions** in the queue to review feed rules and receipt counts. Choose **New subscription** to enter a name, the exact RSS or Atom feed URL, comma-separated numeric peers and space-separated torrent URLs. Select **Review approvals** to check every address before **Approve and save**. Polling starts enabled and matched transfers start paused. You can pause or resume polling and choose whether future transfers start paused. These settings leave existing transfers alone.
 
 Use **All categories** and **All tags** to choose labels assigned in the open queue. Type in the picker to narrow its choices, then press Tab to reach the matching labels. A named choice matches the full label, including capitalization. Hidden formatting characters appear as decimal Unicode escapes in the picker and active filter button. **Unassigned** shows transfers without a category and **Untagged** shows transfers without any tags. Category, tag, state and search filters apply together. Transfer search still matches partial names, hashes, categories and tags. Press Escape or choose **Back to transfers** to leave a picker without changing its filter. Choose **All categories** or **All tags** again to clear that filter. Refresh keeps the chosen filters and drops selections that no longer match.
 
@@ -141,7 +141,7 @@ Activating **Remove** focuses **Cancel**. Cancelling a removal started from a ro
 
 ## Native frame verification
 
-Run `frames --subscriptions` and `frames --batch-order` to exercise feed controls and grouped download moves with temporary queues.
+Run `frames --subscriptions`, `frames --batch-order` and `frames --grouped-labels` to exercise feed controls, queue order and label edits with temporary queues.
 
 Build `blood build frames.main --dev -o frames.exe` separately from the application. Run `./frames.exe` for an isolated temporary queue, or run `./frames.exe QUEUE ID` against a synthetic queue with that ID in the initial viewport. Pass a new, empty directory as a third argument to retain the four queue BMP frames. These capture file names, paths and peer information. Keep captures private.
 

@@ -65,12 +65,7 @@ state, approvals, receipts and existing jobs. `list` shows the subscription's
 `start_paused` flag. It defaults to false for new subscriptions and older
 stores. Resume a paused job with `bt queue ROOT resume ID`.
 
-With no episode rules configured, the store uses version two while any
-subscription requests paused admission. Older clients reject version two before
-polling. A version-one store can omit the mode or specify running, and the
-current client rejects version one with paused admission. Writes return the
-store to version one when all subscriptions use running admission and have
-empty episode rules.
+New subscriptions and changes to saved rules or controls use [store version five](../adr/0208-subscription-management.md). Each entry records both pause flags and a revision. Older clients refuse the new store. Artery still reads versions one through four and keeps existing approvals and receipts. A store upgraded to version five stays there even after the last subscription is removed.
 
 `bt feeds ./queue filter releases 'stable' --exclude-title 'preview'`
 replaces both title filters on the named subscription. Omit
@@ -157,11 +152,7 @@ can match. Alternate formats such as `2x03` and a pair such as
 `S02E03-S02E04` do not match. Preview and poll apply the episode rule
 alongside the existing title and receipt rules before any enclosure request.
 
-The store uses version three while at least one subscription has an episode
-rule, so older clients refuse it before polling. Clearing the last rule
-returns the store to the version appropriate for its saved admission modes.
-Every version-three subscription stores an explicit episode rule, which can
-be empty.
+Episode rules require version three or later. Each subscription in these stores has an explicit episode rule, which can be empty.
 See [the episode rule decision](../adr/0152-episode-rules.md) for the upstream
 scope.
 
@@ -192,7 +183,7 @@ unchanged. Use only public torrent identifiers because the peer sees the
 identifier before Artery learns the private flag. Size limits, labels,
 start-paused and receipts work as for metainfo URLs.
 
-Subscriptions with magnet approvals use version four of the feed store.
+Magnet approvals require version four or later.
 Existing URL-only subscriptions continue to use their saved approvals and
 receipts. See the [magnet approval decision](../adr/0199-feed-magnet-approvals.md).
 

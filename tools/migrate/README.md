@@ -64,6 +64,17 @@ published jobs persist if a later row or queue write fails. Use `bt queue jobs
 adopt ID SOURCE_IMAGE` with an explicitly selected local image to verify and
 adopt existing bytes separately.
 
+## Restore the SQLite download order
+
+After import, stop the queue and preview the [saved positions](../../docs/adr/0204-migration-queue-order.md) using the same offline database copy.
+
+```sh
+./artery-migrate sqlite-queue-order jobs offline/torrents.db --preview
+./artery-migrate sqlite-queue-order jobs offline/torrents.db --apply
+```
+
+The preview lists matched public downloads in source order. Applying it replaces only those slots and leaves other jobs in place. Finished and unranked source jobs are excluded. Both commands refuse a live queue. The source database stays read-only.
+
 ## Import both normal rates together
 
 Stop Artery and qBittorrent. Keep a private backup of the queue and a

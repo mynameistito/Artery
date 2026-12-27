@@ -45,7 +45,9 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | GET torrents/tags | No parameters. Returns a sorted union of explicit tags and visible public assignments |
 | POST torrents/createTags | Comma-separated `tags`. Save up to 16 names per call and 256 explicit names per queue |
 | GET torrents/export | One `hash`. Returns a [public torrent attachment](adr/0190-public-metainfo-export.md) up to 16,777,000 bytes, retaining `info` and v2 piece layers. It omits top-level trackers and web seeds. Inspect extensions inside `info` before sharing |
-| GET torrents/categories | No parameters. Returns an object keyed by the distinct categories assigned to visible torrents. Each entry has its saved `name` and an empty `savePath` |
+| GET torrents/categories | No parameters. Lists explicit and publicly assigned categories, each with its saved `name` and an empty `savePath` |
+| POST torrents/createCategory | One flat `category` with absent or empty `savePath`. Stores up to 256 explicit categories |
+| POST torrents/removeCategories, torrents/deleteTags | Up to 16 unused names. Separate `categories` with newlines or `tags` with commas. If a public job still uses any name, HTTP 409 leaves the registry unchanged |
 | GET torrents/trackers | One hash. Returns [redacted tracker origins](protocol/inspection.md) |
 | GET torrents/webseeds | One public hash. Returns [web seed origins](protocol/inspection.md#web-seed-origins) with paths, queries and fragments removed |
 | GET torrents/downloadLimit, torrents/uploadLimit | Up to 32 distinct public hashes separated by pipes in `hashes`. Returns a hash-to-bytes-per-second map. Unlimited is zero |
@@ -62,13 +64,13 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | POST torrents/add | Supply one magnet in `urls`. Every exact topic must match the public torrent approved at startup. A hybrid accepts its complete v1 hash, complete v2 hash or both. Duplicate, conflicting and unsupported topics fail before audit or enqueue. Only the configured peers are used. Optional `sequentialDownload` and `firstLastPiecePrio` flags accept `true`, `false`, `1` or `0`. Optional `stopped` accepts case-insensitive `true` or `false`. Any of these flags requires a new job, and omitted flags default to false. `stopped=true` publishes a paused job that waits for an explicit start. New jobs also accept [initial category, tags and limits](adr/0187-approved-add-fields.md) in `category`, `tags`, `dlLimit` and `upLimit`. Rates are zero or 32,768 through 2,147,483,646 bytes per second. Assigning a category requires share-limit authorization when category timers exist. Legacy `paused` and duplicate fields are rejected. |
 | POST torrents/start, resume, stop, pause, recheck | One to 32 distinct public jobs in pipe-separated `hashes`. See [group writes](#group-writes) |
 | POST torrents/increasePrio, decreasePrio, topPrio, bottomPrio | One to 32 distinct incomplete public downloads in pipe-separated `hashes`. See [group writes](#group-writes) |
-| POST torrents/delete | Requires one hashes value and explicit deleteFiles=false. Retains the entire job directory |
+| POST torrents/delete | One to 32 public jobs in `hashes` and explicit `deleteFiles=false`. Keeps each job directory and payload |
 | POST torrents/setCategory, addTags, removeTags | One to 32 public jobs in `hashes` plus `category` or `tags`, respectively |
 | POST torrents/setTags | Replace tags on one to 32 visible public jobs. Supply `hashes` and `tags` exactly once. Use `tags=` to clear. The decoded `tags` field is limited to 1,039 bytes before trimming. Supply up to 16 comma-separated names of at most 64 bytes each after trimming. Empty entries, trailing commas and ASCII case duplicates fail. The category is preserved. Requires `--control`. [ADR 0153](adr/0153-webui-tag-replacement.md) |
 | POST torrents/rename | One public `hash` and a UTF-8 display `name`. Requires `--control` and returns an empty 200 response on success |
 | POST torrents/filePrio | hash, pipe-separated id indices and priority. Values 0 and 1 are skip and normal. Both 6 and 7 map to high, reported as 6 |
-| POST torrents/toggleSequentialDownload | Exactly one visible `hashes` value. Flips saved piece order and returns an empty HTTP 200 |
-| POST torrents/toggleFirstLastPiecePrio | Exactly one visible `hashes` value. Flips first/last-piece priority and returns an empty HTTP 200 |
+| POST torrents/toggleSequentialDownload | One to 32 public jobs in `hashes`. Flips each job’s saved piece order |
+| POST torrents/toggleFirstLastPiecePrio | One to 32 public jobs in `hashes`. Flips each job’s file-edge priority |
 
 Successful torrent control, label, priority, share limit and rate writes return HTTP 200 with an empty body. A successful `torrents/add` returns `Ok.`. A stopped admission keeps the pause in the saved command. If its derived status is missing or unreadable, the queue still reports a pause and repairs the status on the next daemon scan.
 
@@ -136,6 +138,7 @@ the supported qBittorrent versions.
 
 Supply explicit hashes, for example `hashes=HASH1%7CHASH2`. Group writes reject `all`, empty entries, unresolved names and multiple aliases for one job. A failed validation leaves the group untouched.
 
+* [Picker toggles and removal](adr/0209-webui-grouped-picker-and-removal.md) check and audit the whole selection before publishing one change at a time. Read back the flags before retrying an interrupted toggle.
 * [Start, stop and recheck](adr/0194-webui-group-lifecycle.md) audit every target before writing any commands. Audit failure can leave audit entries. Publication writes one job at a time in request order. After an I/O failure, check each job before retrying.
 * [Labels, bandwidth and share limits](adr/0201-webui-policy-groups.md) validate the update against each selected job, then audit all targets before writing. A storage failure can leave some jobs updated. Read back the selected jobs before retrying.
 * [Priority changes](adr/0192-atomic-webui-download-order.md) preserve queue order within the selection and publish one order after one audit entry. Increase and decrease move each consecutive run past one unselected neighbor when possible. Read back `torrents/info?sort=priority` before retrying an interrupted move. Completed jobs report zero. Paused downloads keep their positions.
@@ -171,7 +174,7 @@ ceiling still omits just `up_rate_limit`.
 
 ### WebUI sync labels
 
-A full `sync/maindata` response includes a `categories` object keyed by category name and a `tags` array of tag names. Each category contains `name` and an empty `savePath`. Categories and assigned tags use the saved spellings from the public rows. The tag list also includes explicit names without assignments. Names are sorted and identical spellings appear once. Empty collections are omitted. A matching `rid` still returns only `rid`. The complete JSON body is limited to 16,777,000 bytes. See [WebUI sync labels](adr/0082-webui-sync-labels.md).
+A full `sync/maindata` response includes a `categories` object keyed by category name and a `tags` array of tag names. Each category contains `name` and an empty `savePath`. Both collections include [saved names](adr/0205-webui-label-registry.md) without assignments and labels on visible public jobs. Names are sorted and identical spellings appear once. Empty collections are omitted. A matching `rid` still returns only `rid`. The complete JSON body is limited to 16,777,000 bytes. See [WebUI sync labels](adr/0082-webui-sync-labels.md).
 
 ### File observations
 
@@ -246,6 +249,8 @@ Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.
 | speed_mode | none | Effective profile as `{"alternate":true}` or `{"alternate":false}` |
 | set_speed_mode | alternate | Boolean. Selects the profile until the next UTC transition and returns the effective profile. Alternate requires a saved rule |
 | pause, resume, recheck | id | Accepted command, applied asynchronously |
+| subscriptions | none | Up to eight saved subscriptions with names, decimal string revisions, pause flags, receipt and approval counts, rule flags and tag counts. URLs, peers, rule text and receipt keys stay local |
+| set_subscription_polling, set_subscription_start_paused | name, revision, paused | Returns the updated row. Use its new revision for subsequent changes. The first method pauses polling when true. The second starts newly matched transfers paused |
 | label | id, category, tags | Replaces both fields. Tags are comma-separated, at most 16. Each label is at most 64 UTF-8 bytes |
 | priority | id, ranks | Stores ranks for next resume, in files order |
 | file_priority | id, indices, rank | JSON-RPC only. Set nonempty distinct file indices to 0, 1 or 2 under the command lock |
@@ -279,7 +284,9 @@ management mcp jobs --allow add,pause sample.torrent 51413
 
 The first two commands connect to the numeric loopback listener through [the shared RPC client](adr/0028-authenticated-mcp.md). Connected mode authenticates at startup and on every tool call. It has no queue path. The daemon needs `--control` for writes and its own startup approval for `add`. A missing grant, a rejected key or an unavailable daemon never triggers direct queue access. Restart the MCP process when changing the daemon policy or rotating keys.
 
-The last two commands open a trusted local queue. This mode inherits the launching account's filesystem access. Omit write options for read-only tools. Local `--control` grants all supported writes except `set_speed_mode` and `set_job_share_limits`. Prefer `--allow` followed by distinct comma-separated names from `pause`, `resume`, `recheck`, `add`, `label`, `priority`, `set_selection`, `set_limit`, `set_upload_limit`, `set_job_limits`, `set_job_share_limits`, `set_speed_mode` and `set_transport`. Tool discovery and dispatch apply the same checks. The allowance restricts this process. Anyone with the full daemon key can still call the daemon directly.
+The last two commands open a trusted local queue. This mode inherits the launching account's filesystem access. Omit write options for read-only tools. Local `--control` grants all supported writes except `set_speed_mode`, `set_job_share_limits` and both subscription setters. Prefer `--allow` followed by distinct comma-separated names from `pause`, `resume`, `recheck`, `add`, `label`, `priority`, `set_selection`, `set_limit`, `set_upload_limit`, `set_job_limits`, `set_job_share_limits`, `set_speed_mode`, `set_subscription_polling`, `set_subscription_start_paused` and `set_transport`. Tool discovery and dispatch apply the same checks. The allowance restricts this process. Anyone with the full daemon key can still call the daemon directly.
+
+[Subscription controls](adr/0208-subscription-management.md) require `subscriptionControls: true` for connected MCP. Grant each setter separately with `--allow`. Refresh the list after restoring a queue or receiving a stale revision error. An accepted write audits only the operation, time and constant target `subscription`.
 
 Connected MCP discovers upload ceiling support through `uploadCeiling: true` in the daemon's `v1.server` response. Older v1 daemons omit the capability. Other tools remain available under the usual scope rules, and startup rejects an explicit `set_upload_limit` grant when the daemon lacks that capability.
 

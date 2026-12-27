@@ -47,7 +47,7 @@ The seed handles one peer. Start it again for the next transfer. Use `resume sam
 
 A port means IPv4 loopback. Explicit numeric IP endpoints such as `[::1]:51378` are also supported. For a torrent file, `get` and `resume` accept up to sixteen comma-separated TCP endpoints. For a quoted magnet, `get`, `resolve` and `queue ROOT add` can try up to eight peers in order or use `--dht BOOTSTRAP` for [loopback discovery](docs/protocol/magnet-discovery.md). Use `resolve MAGNET NEW_TORRENT PEERS` to save metadata separately. Use `tracked TORRENT NEW_IMAGE TRACKER_URL` for a download with one explicitly approved tracker. Numeric UDP URLs accept either IP family, including `udp://[::1]:51383/announce`. See [interoperability](docs/INTEROPERABILITY.md) for a controlled tracker.
 
-Use `bt utp-seed TORRENT IMAGE BIND_ADDRESS` and `bt utp-get TORRENT NEW_IMAGE PEER` for a direct UDP transfer with a single peer. See [uTP transfers](docs/protocol/utp.md) for supported endpoints, verification and transport limits. Use `bt utp-resolve MAGNET NEW_TORRENT PEER` or `bt utp-get MAGNET NEW_IMAGE PEER` for [metadata exchange over uTP](docs/protocol/utp-metadata.md).
+Use `bt utp-seed TORRENT IMAGE BIND_ADDRESS` to seed over UDP. `bt utp-get TORRENT NEW_IMAGE PEERS` and `bt utp-resume TORRENT IMAGE PEERS` accept up to eight comma-separated peers. See [uTP transfers](docs/protocol/utp.md) for supported endpoints, verification and transport limits. Use `bt utp-resolve MAGNET NEW_TORRENT PEER` or `bt utp-get MAGNET NEW_IMAGE PEER` for [metadata exchange over uTP](docs/protocol/utp-metadata.md).
 
 ## Tracker tiers and web seeds
 
@@ -86,7 +86,7 @@ The [short commands](docs/cli.md) take `--queue ABSOLUTE_PATH` or `ARTERY_QUEUE`
 
 The default picker takes the rarest available piece within each priority tier. To prefer earlier pieces instead, use `bt queue jobs selection ID sequential` before starting or resuming. Use `rarest` to switch back or omit the mode to inspect it. Concurrent peers can still finish pieces out of order.
 
-The [authenticated WebUI compatibility route](docs/API.md#optional-qbittorrent-compatibility) can also toggle the saved order for one visible job.
+The [authenticated WebUI compatibility route](docs/API.md#optional-qbittorrent-compatibility) can toggle the saved order independently for up to 32 selected public jobs.
 
 Run `bt queue ROOT download-order` to list incomplete public downloads. Append `ID up`, `ID down`, `ID top` or `ID bottom` to change which ready job gets the next slot. Active downloads keep their slots.
 
