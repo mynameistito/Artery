@@ -32,8 +32,8 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | --- | --- |
 | GET app/version, app/webapiVersion | Product identifier and protocol family |
 | GET app/buildInfo | [Daemon build target](adr/0169-build-information.md). Returns lowercase `platform` and numeric `bitness` only. No parameters |
-| GET app/preferences | Saved queue limits in `dl_limit` and `up_limit`, in bytes per second |
-| POST app/setPreferences | One `json` form field containing `dl_limit`, `up_limit` or both. See [saved bandwidth preferences](#saved-bandwidth-preferences). |
+| GET app/preferences | Saved queue limits in `dl_limit` and `up_limit` in bytes per second, plus both [seeding timers](#saved-seeding-timers) in minutes and their enable flags |
+| POST app/setPreferences | One `json` form field containing either [bandwidth limits](#saved-bandwidth-preferences) or [seeding timers](#saved-seeding-timers) |
 | GET transfer/downloadLimit, transfer/uploadLimit | No parameters. Returns the saved queue limit as decimal text in bytes per second |
 | GET transfer/speedLimitsMode | [Effective speed mode](protocol/webui-speed-mode.md) at the time of the request. Plain text `1` for alternate limits, `0` for normal limits |
 | POST transfer/setSpeedLimitsMode | `mode=0` selects normal limits. `mode=1` selects the saved alternate limits. Manual selection expires at the next UTC schedule transition |
@@ -102,6 +102,32 @@ line breaks, control characters or invisible format controls. Artery
 rejects invalid names with HTTP 400 instead of silently normalizing
 them. Unknown, private, removed and ambiguous targets also fail.
 The native CLI and desktop share the same validation.
+
+### Saved seeding timers
+
+`app/preferences` returns `max_seeding_time`, `max_inactive_seeding_time`,
+`max_seeding_time_enabled` and `max_inactive_seeding_time_enabled`.
+A disabled timer returns `-1` and `false`. The defaults apply to public jobs
+that [inherit either timer](protocol/bandwidth.md#seeding-and-inactivity-timers).
+The job's saved timer still reads as `-2` when it inherits.
+
+With `--compat --control`, submit one URL-encoded `json` field to
+`app/setPreferences`. The decoded example sets a two-hour seeding limit
+and disables the inactivity limit.
+
+```json
+{"max_seeding_time_enabled":true,"max_seeding_time":120,"max_inactive_seeding_time_enabled":false}
+```
+
+Supply whole minutes from `0` to `525600` or `-1` for off. Minutes alone
+set the timer. An explicit `true` requires nonnegative minutes in the same
+request. An explicit `false` disables the timer after any supplied minutes
+pass validation. Omitting both fields leaves that timer unchanged.
+Empty objects, duplicate or unknown keys and mixed bandwidth and timer
+updates return HTTP 400 before audit. The server audits a valid write as
+`set_share_defaults` for `queue` and commits the pair together.
+[ADR 0171](adr/0171-web-timer-preferences.md) describes differences between
+the supported qBittorrent versions.
 
 ### Saved bandwidth preferences
 

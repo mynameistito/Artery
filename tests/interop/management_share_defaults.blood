@@ -1,0 +1,169 @@
+namespace interop
+
+priv fn management_preferences(body: str, download: u64, upload: Option<u64>, seed: i64 = -1, idle: i64 = -1)
+    fails { artery.Invalid } {
+    try {
+        let doc = std.json.Doc.parse(body)?
+        let row = std.json.Cursor.new(body)
+        let fields = if upload.is_some() { 6u64 } else { 5u64 }
+        let upload_field = row.get_field("up_limit")?
+        if doc.root().len() != fields || row.field("dl_limit")?.as_u64()? != download
+            || row.field("max_seeding_time_enabled")?.as_bool()? != (seed >= 0)
+            || row.field("max_seeding_time")?.as_i64()? != seed
+            || row.field("max_inactive_seeding_time_enabled")?.as_bool()? != (idle >= 0)
+            || row.field("max_inactive_seeding_time")?.as_i64()? != idle {
+            fail artery.Invalid {}
+        }
+        if upload_field is .Some(value) {
+            if upload != .Some(value.as_u64()?) { fail artery.Invalid {} }
+        } else if upload.is_some() { fail artery.Invalid {} }
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn share_defaults_write(port: u16, key: str, form: str, status: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let body = compat_exchange(port, key, "setPreferences", form, status, "app")?
+    if status == 200 && !body.is_empty() { fail artery.Invalid {} }
+}
+
+priv fn share_defaults_audit(root: str, count: u64)
+    needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let audit = std.path.join(root, "audit")
+    let entries = std.sys.Fs.list(audit)?
+    if entries.len() != count { fail artery.Invalid {} }
+    for item in entries {
+        let record = private_read_text(std.path.join(audit, item.name))?
+        try {
+            let stamp = std.json.Cursor.new(record).field("timestampNs")?.as_i64()?
+            if record != "{\"timestampNs\":$stamp,\"request\":\"set_share_defaults\",\"id\":\"queue\"}\n" {
+                fail artery.Invalid {}
+            }
+        } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+    }
+}
+
+priv fn share_defaults_job(port: u16, key: str, id: str, configured: i64)
+    needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let body = compat_exchange(port, key, "info?hashes=$id", "", 200)?
+    try {
+        let row = std.json.Cursor.new(body).index(0)?
+        if row.field("hash")?.as_str()? != id || row.field("seeding_time_limit")?.as_i64()? != configured
+            || row.field("inactive_seeding_time_limit")?.as_i64()? != configured { fail artery.Invalid {} }
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn management_share_defaults(bt: str, daemon: str, dir: str, key: str, key_path: str, wrong: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare two verified public jobs"
+    errdefer { std.sys.Stdio.eprintln("Management share defaults failed during $stage") }
+    let fixture = std.path.join(dir, "share-defaults")
+    std.sys.Fs.create_dir_mode(fixture, 448)?
+    let root = std.path.join(fixture, "queue")
+    artery.queue_init(root)?
+    let source = std.path.join(fixture, "inherited.bin")
+    let meta = std.path.join(fixture, "inherited.torrent")
+    let control_source = std.path.join(fixture, "override.bin")
+    let control_meta = std.path.join(fixture, "override.torrent")
+    let data = Vec.zeroed_u8(32768)
+    for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+    let control_data = Vec.zeroed_u8(4097)
+    for i in 0..control_data.len() { control_data[i] = (255 - i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    std.sys.Fs.write(control_source, control_data)?
+    artery.create(source, meta)?
+    artery.create(control_source, control_meta)?
+    let torrent = artery.load(meta)?
+    let route = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move route)
+    let route_port = std.sys.Net.local_port(route)?
+    let id = schedule_fixture_seed(bt, root, meta, source, route_port)?
+    let control_id = schedule_fixture_seed(bt, root, control_meta, control_source, route_port)?
+    seed_time_policy(bt, root, control_id, -1, -1, "Default")?
+    let enabled = "json={\"max_seeding_time_enabled\":true,\"max_seeding_time\":0,\"max_inactive_seeding_time_enabled\":true,\"max_inactive_seeding_time\":37}"
+    let disabled = "json={\"max_seeding_time_enabled\":false,\"max_seeding_time\":-1,\"max_inactive_seeding_time_enabled\":false,\"max_inactive_seeding_time\":-1}"
+    let revision: u64 = 0
+    let control_revision: u64 = 0
+    for trial in 0..5u64 {
+        stage = "start the daemon for trial $trial"
+        let (port, api) = {
+            let held = dispatch_listener()?
+            defer std.sys.Net.close_quiet(move held)
+            (std.sys.Net.local_port(held)?, storage_port()?)
+        }
+        let args: Vec<str> = ["queue", root.clone(), "1", "$port", "--api", "$api", key_path.clone(), "--compat"]
+        if trial != 1 && trial != 4 { args.push("--control") }
+        let worker = storage_child(daemon, move args, std.path.join(fixture, "daemon-$trial.log"))?
+        defer std.sys.IoChild.abort(move worker)
+        private_wait_listener(port)?
+        private_wait_listener(api)?
+        storage_phase(root, id, "complete")?
+        storage_phase(root, control_id, "complete")?
+
+        if trial == 0 {
+            stage = "read disabled defaults and copy the inherited job"
+            revision = artery.status(root, id)?.revision
+            control_revision = artery.status(root, control_id)?.revision
+            management_preferences(compat_exchange(api, key, "preferences", "", 200, "app")?, 0, .Some(0))?
+            share_limit_download(bt, meta, fixture, port, "initial-copy", "get", data, true)?
+            stage = "save both defaults and audit the authenticated edit"
+            share_defaults_write(api, wrong, enabled, 401)?
+            management_preferences(compat_exchange(api, key, "preferences", "", 200, "app")?, 0, .Some(0))?
+            share_defaults_write(api, key, enabled, 200)?
+            management_preferences(compat_exchange(api, key, "preferences", "", 200, "app")?, 0, .Some(0), 0, 37)?
+            share_defaults_audit(root, 1)?
+            stage = "reject invalid timers and mixed rate and timer edits atomically"
+            for invalid in [
+                "json={\"max_seeding_time_enabled\":true,\"max_seeding_time\":-2}",
+                "json={\"max_inactive_seeding_time_enabled\":true,\"max_inactive_seeding_time\":525601}",
+                "json={\"max_seeding_time_enabled\":true,\"max_seeding_time\":1,\"max_inactive_seeding_time_enabled\":true,\"max_inactive_seeding_time\":1.5}",
+                "json={\"dl_limit\":32768,\"max_seeding_time_enabled\":true,\"max_seeding_time\":3}",
+                "json={\"up_limit\":65536,\"max_inactive_seeding_time_enabled\":true,\"max_inactive_seeding_time\":4}",
+            ] {
+                share_defaults_write(api, key, invalid, 400)?
+            }
+        }
+
+        stage = "check configured overrides and sharing in trial $trial"
+        share_defaults_job(api, key, id, -2)?
+        share_defaults_job(api, key, control_id, -1)?
+        if trial < 3 {
+            if trial == 1 { share_defaults_write(api, key, disabled, 403)? }
+            management_preferences(compat_exchange(api, key, "preferences", "", 200, "app")?, 0, .Some(0), 0, 37)?
+            share_defaults_audit(root, 1)?
+            share_limit_download(bt, control_meta, fixture, port, "override-copy-$trial", "get", control_data, true)?
+            private_deny_share(port, torrent.hash)?
+        }
+        if trial == 2 {
+            stage = "disable elapsed seeding time while retaining the idle timer"
+            share_defaults_write(api, key, "json={\"max_seeding_time_enabled\":false,\"max_seeding_time\":-1}", 200)?
+            management_preferences(compat_exchange(api, key, "preferences", "", 200, "app")?, 0, .Some(0), -1, 37)?
+            share_defaults_audit(root, 2)?
+            share_limit_download(bt, meta, fixture, port, "elapsed-disabled-copy", "get", data, true)?
+            stage = "set the idle timer to zero while elapsed seeding time stays disabled"
+            share_defaults_write(api, key, "json={\"max_inactive_seeding_time_enabled\":true,\"max_inactive_seeding_time\":0}", 200)?
+        }
+        if trial == 2 || trial == 3 {
+            stage = "check withdrawal from the idle timer alone in trial $trial"
+            management_preferences(compat_exchange(api, key, "preferences", "", 200, "app")?, 0, .Some(0), -1, 0)?
+            share_defaults_audit(root, 3)?
+            share_limit_download(bt, control_meta, fixture, port, "idle-override-copy-$trial", "get", control_data, true)?
+            private_deny_share(port, torrent.hash)?
+        }
+        if trial == 3 {
+            stage = "disable both defaults and copy the inherited job again"
+            share_defaults_write(api, key, disabled, 200)?
+        }
+        if trial >= 3 {
+            stage = "check disabled defaults and byte-exact serving in trial $trial"
+            if trial == 4 { share_defaults_write(api, key, enabled, 403)? }
+            management_preferences(compat_exchange(api, key, "preferences", "", 200, "app")?, 0, .Some(0))?
+            share_defaults_audit(root, 4)?
+            share_defaults_job(api, key, id, -2)?
+            share_limit_download(bt, meta, fixture, port, "restored-copy-$trial", "get", data, true)?
+        }
+        seed_time_complete(root, id, revision, data.len())?
+        seed_time_complete(root, control_id, control_revision, control_data.len())?
+        private_stop(mut worker, root)?
+    }
+    std.sys.Stdio.write_out("Each WebUI seeding timer independently withdrew an inherited job across restart. Partial edits preserved the other timer, and disabling both restored byte-exact sharing across restart.\n")?
+}

@@ -130,7 +130,7 @@ Stop Artery and make a private backup of the queue before running `ini-rates`. U
 - With the daemon running, start `bt queue jobs watch incoming 51378` in another console. It scans every two seconds, requires two matching file observations and processes up to eight new torrents per pass. Keep the directory private with at most 1,024 entries. The watcher leaves files in place and exits when the daemon stops. It ignores resume sidecars.
 - Stop the daemon to [back up and recover settings](docs/protocol/settings-backup.md) with `bt queue jobs backup settings.json` and `bt queue jobs restore settings.json`. The backup includes selection, labels, priorities, bandwidth, schedule and storage limits. It omits private jobs, peer routes, tracker approvals, payloads and the completion destination.
 - Change a saved [RSS or Atom filter](docs/protocol/feeds.md) with `bt feeds jobs filter NAME INCLUDE [--exclude-title TEXT]`. Preview matching items with `bt feeds jobs preview NAME`. Editing the rule preserves previous receipts.
-- [Torznab search](docs/protocol/search.md) supports local minimum seeder and inclusive byte-size filters.
+- [Torznab search](docs/protocol/search.md) filters results locally by title, minimum seeder count and inclusive byte range before sorting and limiting output.
 - The desktop graph samples verified downloads and outgoing peer traffic. Short transfers can fall between samples. `bt queue jobs uploads ID` reports current connections. Saved upload totals settle after disconnect.
 
 ## Optional peer discovery
@@ -145,7 +145,7 @@ To share completed queue jobs on loopback while downloading, run `arteryd queue 
 
 For a public job, `bt queue jobs share-limit ID 0.5` caps uploads at half the payload size. The command takes a decimal ratio. Use `0` to stop seeding without pausing a download, or `inherit` to remove the override. The daemon ceiling still applies. Omit the value to inspect the [saved policy](docs/protocol/bandwidth.md#public-job-share-limits).
 
-Use `bt queue jobs share-limit ID inherit 120 15 MatchAny` to stop sharing after two hours of eligible seeding or 15 minutes without sending a complete block. A job with a timer shares only its verified, completed image. Use `inherit -1 -1` to disable both timers and remove the job ratio override. Changing only the ratio preserves the timers.
+Use `bt queue jobs share-limit ID inherit 120 15 MatchAny` to stop sharing after two hours of eligible seeding or 15 minutes without sending a complete block. A job with a timer shares only its verified, completed image. Use `inherit -1 -1` to disable both timers and remove the job ratio override. Changing only the ratio preserves the timers. Set a timer to `-2` to use its [queue default](docs/API.md#saved-seeding-timers). Both defaults start disabled. Stop older daemons before enabling these defaults.
 
 Append `--announce-seeds` before any API flags to keep up to four completed [public tracker jobs](docs/protocol/queue-trackers.md) registered. For example, `arteryd queue jobs 2 51381 1000 524288 --announce-seeds` advertises each verified seed until its ratio is reached, the job changes, or the daemon stops. `bt queue jobs tracker-status ID` reports the session phase and acknowledged events.
 

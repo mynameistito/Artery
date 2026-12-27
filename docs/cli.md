@@ -63,7 +63,7 @@ bt queue ROOT share-limit ID RATIO|inherit SEED_MINUTES INACTIVE_MINUTES [MODE]
 
 Read the configured policy as JSON, or set a decimal ratio from 0 through 1000 with up to three fractional digits. For example, `1.25` permits uploads up to 125% of the verified job's total payload size, subject to the daemon ceiling. The JSON field `ratio_milli` then reads `1250`. Set `0` to stop public sharing and `inherit` to return to the daemon policy. A ratio-only edit preserves both timers and all [charged bytes](protocol/bandwidth.md#public-job-share-limits).
 
-Supply both timers to replace the full policy. For each timer use `-2` to inherit (currently off), `-1` to disable it or an integer from `0` to `525600` minutes. Zero stops immediately when it satisfies the selected mode. `Default` and `MatchAny` stop when either enabled timer expires. `MatchAll` waits for every enabled timer and requires `inherit` for the ratio when a timer is enabled. The full command restores the default stop action and uses `Default` if the mode is omitted. See [timer accounting](protocol/bandwidth.md#seeding-and-inactivity-timers).
+Supply both timers to replace the full policy. For each timer use `-2` to inherit the [queue default](API.md#saved-seeding-timers), `-1` to disable it or an integer from `0` to `525600` minutes. Zero stops immediately when it satisfies the selected mode. `Default` and `MatchAny` stop when either enabled timer expires. `MatchAll` waits for every enabled timer and requires `inherit` for the ratio when a timer is enabled. The full command restores the default stop action and uses `Default` if the mode is omitted. See [timer accounting](protocol/bandwidth.md#seeding-and-inactivity-timers).
 
 ## Queue picker preferences
 
