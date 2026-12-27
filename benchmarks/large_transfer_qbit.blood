@@ -1,0 +1,52 @@
+namespace performance
+
+priv fn large_qbit(program: str, fixture: Fixture, dir: str, size: u64, deadline: u64) -> u64 needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+    let cmd = qbit_command(program, dir)?
+    cmd.timeout_ns = time_remaining(deadline, LARGE_TRIAL_NS)?
+    cmd.stderr = .Inherit
+    let client = launch(cmd)?
+    defer client.abort()
+    wait_listening(WEB_PORT, "qBittorrent WebUI", "0100007F", deadline)?
+    let version = run(qapi("app/version", []), deadline)?.trim()
+    if version != "v5.1.4" { fail rejection("Large transfer requires qBittorrent-nox 5.1.4 (found $version)") }
+    let _ = run(qapi("app/setPreferences", ["--data", "json={\"bittorrent_protocol\":1}"]), deadline)?
+    let prefs = run(qapi("app/preferences", []), deadline)?
+    if (std.json.Cursor.new(prefs).u64_or("bittorrent_protocol", 0) ?? 0) != 1 {
+        fail rejection("Large transfer requires the qBittorrent TCP-only setting")
+    }
+    let build = run(qapi("app/buildInfo", []), deadline)?
+    let libtorrent = std.json.Cursor.new(build).str_or("libtorrent", "") ?? ""
+    if libtorrent.is_empty() { fail rejection("Missing qBittorrent build information") }
+    output("large-transfer,client,qbittorrent,$version,libtorrent,$libtorrent")?
+    qbit_add(fixture, dir, WEB_PORT, deadline)?
+    qbit_wait(fixture, "downloading", WEB_PORT, deadline)?
+    let endpoint = "127.0.0.1:$ARTERY_PORT"
+    let start = std.perf.now_ns()
+    let reply = run(qapi("torrents/addPeers", ["--data", "hashes=${fixture.digest}", "--data", "peers=$endpoint"]), deadline)?
+    receiver_check_peer_reply(reply, fixture.digest, endpoint)?
+    large_qbit_wait(fixture.digest, size, deadline)?
+    let elapsed = std.perf.now_ns() - start
+    let _ = run(qapi("app/shutdown", ["-X", "POST"]), deadline)?
+    if !(client.wait_within(time_remaining(deadline, 5_000_000_000)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("Large transfer qBittorrent receiver did not shut down cleanly")
+    }
+    elapsed
+}
+
+priv fn large_qbit_wait(hash: str, size: u64, deadline: u64) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    while std.perf.now_ns() < deadline {
+        let raw = run(qapi("torrents/info?hashes=$hash", []), deadline)?
+        let row: Option<std.json.Cursor> = try std.json.Cursor.new(raw).index(0)
+        if row is .Some(job) {
+            let state = job.str_or("state", "") ?? ""
+            if state == "error" || state == "missingFiles" {
+                fail rejection("Large transfer qBittorrent receiver reported $state")
+            }
+            let left = job.u64_or("amount_left", size) ?? size
+            let completed = job.u64_or("completed", 0) ?? 0
+            if (job.str_or("hash", "") ?? "") == hash && left == 0 && completed == size { return }
+        }
+        tick_before(deadline, 250_000_000)
+    }
+    fail rejection("Large transfer qBittorrent receiver missed the completion deadline")
+}

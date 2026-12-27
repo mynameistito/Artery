@@ -1,0 +1,151 @@
+namespace performance
+
+priv const LARGE_CHUNK: u64 = 1024 * 1024
+priv const LARGE_PIECE: u64 = 256 * 1024
+priv const LARGE_FULL_BYTES: u64 = 2048 * LARGE_CHUNK + 13
+priv const LARGE_TRIAL_NS: u64 = 720_000_000_000
+priv const LARGE_READY_NS: u64 = 120_000_000_000
+
+priv fn large_size(mode: str) -> u64 fails { Failure } {
+    match mode {
+        "smoke" => 8 * LARGE_CHUNK + 13,
+        "full" => LARGE_FULL_BYTES,
+        _ => fail rejection("Choose smoke or full for the large-transfer fixture"),
+    }
+}
+
+priv fn large_chunk(offset: u64, count: u64) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.with_capacity(count)
+    // Include the full offset in the initial state so blocks differ across 2 GiB.
+    let state: u64 = offset ^ 0x9e3779b97f4a7c15
+    for _ in 0..count {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        data.push_byte((state & 255).to_u8())
+    }
+    data
+}
+
+priv fn large_write(path: str, size: u64, deadline: u64) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close(move file)?
+    let offset: u64 = 0
+    while offset < size {
+        let _ = time_remaining(deadline, LARGE_TRIAL_NS)?
+        let data = large_chunk(offset, std.num.min(LARGE_CHUNK, size - offset))
+        let written: u64 = 0
+        while written < data.len() {
+            let n = std.sys.Fs.write_at(file, offset + written, data.view_range(written, data.len()))?
+            if n == 0 { fail rejection("Large fixture write made no progress") }
+            written += n
+        }
+        offset += written
+    }
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+priv fn large_compare(source: str, target: str, size: u64, deadline: u64) -> u64 needs { std.sys.Fs } fails { Failure, artery.Invalid, std.sys.IoError } {
+    let original = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move original)
+    let received = std.sys.Fs.open(target, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move received)
+    for stat in [std.sys.Fs.stat_fd(original)?, std.sys.Fs.stat_fd(received)?] {
+        if !(stat.kind is .File) || stat.len != size {
+            fail rejection("Large transfer file has an unexpected type or length")
+        }
+    }
+    let offset: u64 = 0
+    while offset < size {
+        let _ = time_remaining(deadline, LARGE_TRIAL_NS)?
+        let count = std.num.min(LARGE_CHUNK, size - offset)
+        let expected = artery.read_range(original, offset, count)?
+        let actual = artery.read_range(received, offset, count)?
+        if !expected.view_of().eq(actual) {
+            let mismatch = offset + std.bytes.common_prefix_len(expected, actual)
+            fail rejection("Large transfer differs at payload offset $mismatch")
+        }
+        offset += count
+    }
+    offset
+}
+
+priv fn large_ready(mut seed: std.sys.IoChild, deadline: u64) needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+    let end = std.num.min(deadline, std.perf.now_ns() + LARGE_READY_NS)
+    let port = std.bytes.Bytes.new()
+    port.push_hex(ARTERY_PORT, 4, .Upper)
+    let hex = port.to_str()?
+    while std.perf.now_ns() < end {
+        if seed.wait_within(1_000_000)? is .Some(_) { fail rejection("Large transfer seed exited before readiness") }
+        if tcp_listening(std.sys.Fs.read_text("/proc/net/tcp")?, hex) { return }
+        tick_before(end, 100_000_000)
+    }
+    fail rejection("Large transfer seed did not listen before the readiness deadline")
+}
+
+priv fn large_artery(bt: str, f: Fixture, dir: str, target: str, deadline: u64) -> u64 needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let cmd = peer_profile(command(bt, ["get", f.torrent.clone(), target.clone(), "$ARTERY_PORT"]), dir)
+    cmd.timeout_ns = LARGE_TRIAL_NS
+    cmd.stderr = .Capture
+    let start = std.perf.now_ns()
+    let _ = run(cmd, deadline)?
+    std.perf.now_ns() - start
+}
+
+priv fn large_transfer(args: Vec<str>) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    if args.len() != 3 && args.len() != 4 {
+        fail rejection("usage: performance large-transfer /absolute/bt smoke|full [/absolute/qbittorrent-nox]")
+    }
+    let bt = args[1].clone()
+    let size = large_size(args[2])?
+    let qbit: Option<str> = if args.len() == 4 { .Some(args[3].clone()) } else { .None }
+    if !bt.starts_with("/") { fail rejection("Use an absolute bt executable path") }
+    if qbit is .Some(program) && !program.starts_with("/") {
+        fail rejection("Use an absolute qBittorrent-nox executable path")
+    }
+    let deadline = std.perf.now_ns() + LARGE_TRIAL_NS
+    verify_loopback(deadline)?
+    let temp = std.r#test.TempDir.with_prefix("artery-large-transfer")?
+    defer std.r#test.TempDir.close(move temp)?
+    let base = temp.path()
+    let seed_dir = "$base/seed"
+    let receive_dir = "$base/receive"
+    std.sys.Fs.create_dir_mode(seed_dir, 448)?
+    std.sys.Fs.create_dir_mode(receive_dir, 448)?
+    let source = "$seed_dir/payload.bin"
+    let target = "$receive_dir/payload.bin"
+    let meta = "$seed_dir/large.torrent"
+    output("large-transfer,preparing,$size")?
+    let prepare = std.perf.now_ns()
+    large_write(source, size, deadline)?
+    artery.create_file(source, meta, artery.AuthorOptions { format: .V1 })?
+    let torrent = artery.load(meta)?
+    if torrent.length != size || torrent.piece != LARGE_PIECE ||
+        artery.piece_size(torrent, torrent.count - 1)? != 13 {
+        fail rejection("Large transfer metainfo has unexpected piece geometry")
+    }
+    let digest = artery.identifier(torrent)
+    let fixture = Fixture { source: source.clone(), torrent: meta.clone(), digest: digest.clone() }
+    output("large-transfer,fixture,$digest,$size,$LARGE_PIECE,${std.perf.now_ns() - prepare}")?
+
+    let cmd = peer_profile(command(bt, ["seed", meta.clone(), source.clone(), "$ARTERY_PORT"]), seed_dir)
+    cmd.timeout_ns = time_remaining(deadline, LARGE_TRIAL_NS)?
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let seed = launch(cmd)?
+    defer seed.abort()
+    large_ready(mut seed, deadline)?
+    let (receiver, elapsed) = if qbit is .Some(program) {
+        ("qbittorrent", large_qbit(program, fixture, receive_dir, size, deadline)?)
+    } else {
+        ("artery", large_artery(bt, fixture, receive_dir, target, deadline)?)
+    }
+    if !(seed.wait_within(time_remaining(deadline, DEADLINE_NS)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("Large transfer seed failed or did not exit before its deadline")
+    }
+    let verify = std.perf.now_ns()
+    let verified = large_compare(source, target, size, deadline)?
+    let compare = std.perf.now_ns() - verify
+    let bytes_per_second = verified * 1_000_000_000 / std.num.max(elapsed, 1)
+    output("large-transfer,verified,$receiver,$verified,$elapsed,$compare,$bytes_per_second")?
+}
