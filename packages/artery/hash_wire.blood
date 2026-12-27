@@ -31,6 +31,7 @@ priv fn hash_response(reply: [u8], request: std.bytes.Bytes, w: HashWindow, size
     true
 }
 
+@derive(Copy)
 priv struct PendingWindow {
     request: HashWindow
     file_size: u64
@@ -38,12 +39,14 @@ priv struct PendingWindow {
     output_at: u64
     output_size: u64
     verified: bool = false
+    subdivided: bool = false
 }
 
 priv struct PendingLayers {
     // Reserved layer bytes are filled only after authenticating the entire window.
     result: std.bytes.Bytes = std.bytes.Bytes.new()
     windows: Vec<PendingWindow> = []
+    splits_left: u64 = 32
     lookup_until: Option<u64> = .None
     terminal: bool = false
 }
@@ -136,6 +139,29 @@ priv fn plan_layers(info: [u8]) -> PendingLayers fails { Invalid } {
     plan
 }
 
+priv fn split_rejected_window(mut window: PendingWindow, mut remaining: u64) -> Option<(PendingWindow, PendingWindow)> {
+    let half = window.request.count / 2
+    if remaining == 0 || window.subdivided || half < 2 || window.output_size <= half * 32 { return .None }
+    remaining -= 1
+    window.subdivided = true
+    let lower = window
+    lower.request.count = half
+    lower.output_size = half * 32
+    let upper = window
+    upper.request.count = half
+    upper.request.index += half
+    upper.output_at += lower.output_size
+    upper.output_size -= lower.output_size
+    .Some((lower, upper))
+}
+
+priv fn fetch_hash_window(fd: std.os.Fd, mut stream: MagnetStream, mut result: std.bytes.Bytes, window: PendingWindow, mut budget: ProofBudget) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
+    let root = result.view_range(window.root_at, window.root_at + 32)
+    let .Some(frame) = receive_hash_window(fd, mut stream, root, window.request, window.file_size, mut budget)? else { return false }
+    result.copy_from_slice(window.output_at, frame, HASH_HEADER, window.output_size)
+    true
+}
+
 priv fn resolve_layers(fd: std.os.Fd, mut stream: MagnetStream, mut plan: PendingLayers, v2_session: bool, more_peers: bool) -> Torrent needs { std.sys.Clock, std.sys.Net, std.sys.Poll, UtpWait } fails { Invalid, std.sys.IoError } {
     if !v2_session && !plan.windows.is_empty() { fail Invalid {} }
     let incomplete = false
@@ -146,14 +172,20 @@ priv fn resolve_layers(fd: std.os.Fd, mut stream: MagnetStream, mut plan: Pendin
     }
     for window in mut plan.windows {
         if window.verified { continue }
-        let root = plan.result.view_range(window.root_at, window.root_at + 32)
-        let .Some(frame) = receive_hash_window(fd, mut stream, root, window.request, window.file_size, mut budget)? else {
-            if !more_peers { fail Invalid {} }
-            incomplete = true
+        if fetch_hash_window(fd, mut stream, mut plan.result, window, mut budget)? {
+            window.verified = true
             continue
         }
-        plan.result.copy_from_slice(window.output_at, frame, HASH_HEADER, window.output_size)
-        window.verified = true
+        if !more_peers { fail Invalid {} }
+        if split_rejected_window(mut window, mut plan.splits_left) is .Some((lower, upper)) {
+            let have_lower = fetch_hash_window(fd, mut stream, mut plan.result, lower, mut budget)?
+            // Preserve progress even if the peer disconnects during the second reply.
+            if have_lower { window = upper }
+            if fetch_hash_window(fd, mut stream, mut plan.result, upper, mut budget)? {
+                if have_lower { window.verified = true } else { window = lower }
+            }
+        }
+        if !window.verified { incomplete = true }
     }
     if incomplete { fail Invalid {} }
     plan.terminal = true

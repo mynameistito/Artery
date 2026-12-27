@@ -1,0 +1,138 @@
+namespace interop
+
+priv fn subdivision_fixture() -> (std.bytes.Bytes, std.bytes.Bytes, std.bytes.Bytes) {
+    let layer = std.bytes.Bytes.new()
+    let piece = std.bytes.Bytes.zeroed(16384)
+    for value in 0..4u64 {
+        piece.set(0, value.to_u8())
+        layer.push_bytes(std.crypto.sha256(piece))
+    }
+    let parents = std.bytes.Bytes.new()
+    parents.push_bytes(std.crypto.sha256(layer.view_range(0, 64)))
+    parents.push_bytes(std.crypto.sha256(layer.view_range(64, 128)))
+    let root = std.crypto.sha256(parents)
+    let info = std.bytes.Bytes.new()
+    info.push_str("d9:file treed1:xd0:d6:lengthi65536e11:pieces root32:")
+    info.push_bytes(root)
+    info.push_str("eee12:meta versioni2e4:name1:x12:piece lengthi16384ee")
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("d4:info")
+    expected.push_bytes(info)
+    expected.push_str("12:piece layersd32:")
+    expected.push_bytes(root)
+    expected.push_str("128:")
+    expected.push_bytes(layer)
+    expected.push_str("ee")
+    (move info, move layer, move expected)
+}
+
+priv fn subdivision_request(fd: std.os.Fd, layer: std.bytes.Bytes, index: u32, count: u32, start: u64) -> std.bytes.Bytes needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let parents = std.bytes.Bytes.new()
+    parents.push_bytes(std.crypto.sha256(layer.view_range(0, 64)))
+    parents.push_bytes(std.crypto.sha256(layer.view_range(64, 128)))
+    let request = partial_frame_by(fd, 49, start)?
+    let expected = std.bytes.Bytes.new()
+    expected.push_byte(21)
+    expected.push_bytes(std.crypto.sha256(parents))
+    expected.push_u32_be(0)
+    expected.push_u32_be(index)
+    expected.push_u32_be(count)
+    expected.push_u32_be(1)
+    if !request.view_of().eq(expected) { fail artery.Invalid {} }
+    let echo = std.bytes.Bytes.new()
+    echo.push_bytes(request.view_range(1, 49))
+    echo
+}
+
+priv fn subdivision_first(listener: std.os.Fd, info: [u8], layer: std.bytes.Bytes, target: str, start: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = proof_partial_accept(listener, start)?
+    defer std.sys.Net.close_quiet(move fd)
+    proof_partial_session(fd, info, true, start)?
+    let greeting = partial_frame_by(fd, 128, start)?
+    if greeting.len() < 2 || !greeting.view_range(0, 2).eq([20, 0]) { fail artery.Invalid {} }
+    let extension = std.bytes.Bytes.new()
+    extension.push_byte(0)
+    extension.push_str("d1:md11:ut_metadatai1ee13:metadata_sizei${info.len()}ee")
+    proof_partial_packet(fd, 20, extension, start)?
+    if !partial_frame_by(fd, 128, start)?.view_of().eq(b"\x14\x01d8:msg_typei0e5:piecei0ee") { fail artery.Invalid {} }
+    let block = std.bytes.Bytes.new()
+    block.push_byte(1)
+    block.push_str("d8:msg_typei1e5:piecei0e10:total_sizei${info.len()}ee")
+    block.push_bytes(info)
+    proof_partial_packet(fd, 20, block, start)?
+    proof_partial_packet(fd, 23, subdivision_request(fd, layer, 0, 4, start)?, start)?
+    let lower = subdivision_request(fd, layer, 0, 2, start)?
+    lower.push_bytes(layer.view_range(0, 64))
+    lower.push_bytes(std.crypto.sha256(layer.view_range(64, 128)))
+    proof_partial_packet(fd, 22, lower, start)?
+    // Receiving the upper request proves the resolver consumed the lower reply.
+    let _ = subdivision_request(fd, layer, 2, 2, start)?
+    if std.sys.Fs.exists(target)? { fail artery.Invalid {} }
+}
+
+priv fn subdivision_second(listener: std.os.Fd, info: [u8], layer: std.bytes.Bytes, target: str, mode: str, start: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = proof_partial_accept(listener, start)?
+    defer std.sys.Net.close_quiet(move fd)
+    proof_partial_session(fd, info, false, start)?
+    // The first frame must be the outstanding upper half, even with BEP 10 advertised.
+    let upper = subdivision_request(fd, layer, 2, 2, start)?
+    if std.sys.Fs.exists(target)? { fail artery.Invalid {} }
+    if mode == "missing" {
+        proof_partial_packet(fd, 23, upper, start)?
+    } else {
+        upper.push_bytes(layer.view_range(64, 128))
+        upper.push_bytes(std.crypto.sha256(layer.view_range(0, 64)))
+        if mode == "corrupt" {
+            let first_byte = upper.view_of()[48]
+            upper.set(48, first_byte ^ 1)
+        }
+        proof_partial_packet(fd, 22, upper, start)?
+    }
+    if mode == "valid" {
+        if !partial_frame_by(fd, 1, start)?.view_of().eq([3]) { fail artery.Invalid {} }
+        return
+    }
+    let reply: Option<std.bytes.Bytes> = try endgame_read(fd, 1, start)
+    if reply.is_some() || std.sys.Clock.now() - start >= 10_000_000_000 { fail artery.Invalid {} }
+}
+
+priv fn subdivision_attempt(bt: str, directory: str, info: [u8], layer: std.bytes.Bytes, expected: [u8], mode: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let target = std.path.join(directory, "$mode.torrent")
+    let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move second)
+    let peers = "${std.sys.Net.local_port(first)?},${std.sys.Net.local_port(second)?}"
+    let digest = std.enc.hex_str(std.crypto.sha256(info))
+    let cmd = std.sys.command(bt)
+    cmd.args = ["resolve", "magnet:?xt=urn:btmh:1220$digest", target.clone(), peers]
+    std.sys.timeout(mut cmd, 25_000_000_000)
+    let start = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: std.path.join(directory, "$mode.log") }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move child)
+    subdivision_first(first, info, layer, target, start)?
+    subdivision_second(second, info, layer, target, mode, start)?
+    let status = child.wait_within(10_000_000_000)?
+    if mode != "valid" {
+        if !(status is .Some(.Code { code: 3 })) || std.sys.Fs.exists(target)? { fail artery.Invalid {} }
+        return
+    }
+    if !(status is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let file = std.sys.Fs.open(target, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file)?
+    if !(stat.kind is .File) || stat.len != expected.len() || !artery.read_range(file, 0, expected.len())?.view_of().eq(expected) { fail artery.Invalid {} }
+}
+
+priv fn proof_subdivision(bt: str, directory: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if bt.is_empty() || directory.is_empty() { fail artery.Invalid {} }
+    std.sys.Fs.create_dir_mode(directory, 448)?
+    let (info, layer, expected) = subdivision_fixture()
+    for mode in ["missing", "corrupt", "valid"] {
+        subdivision_attempt(bt, directory, info, layer, expected, mode)?
+    }
+    std.sys.Stdio.write_out("Verified TCP proof subdivision, upper-half failover, incomplete proof refusal and exact metainfo recovery.\n")?
+}

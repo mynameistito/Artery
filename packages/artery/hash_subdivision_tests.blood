@@ -1,0 +1,69 @@
+namespace artery
+
+test "BEP 52 halves only rejected splittable requests within the lookup budget" {
+    let plan = plan_layers(partial_layer_info()?)?
+    let head = plan.windows[0]
+    let tail = plan.windows[1]
+    assert split_rejected_window(mut tail, mut plan.splits_left).is_none()
+    assert plan.splits_left == 32
+    for i in 0..32u64 {
+        let candidate = head
+        let .Some((lower, upper)) = split_rejected_window(mut candidate, mut plan.splits_left) else { fail Invalid {} }
+        assert lower.request.count == 256 && upper.request.count == 256
+        assert lower.request.index == 0 && upper.request.index == 256
+        assert lower.request.proof == head.request.proof && upper.request.proof == head.request.proof
+        assert valid_window(lower.request, lower.file_size, 0) && valid_window(upper.request, upper.file_size, 0)
+        assert lower.output_at == head.output_at && upper.output_at == head.output_at + 8192
+        assert lower.output_size + upper.output_size == head.output_size
+        assert split_rejected_window(mut candidate, mut plan.splits_left).is_none()
+        assert split_rejected_window(mut upper, mut plan.splits_left).is_none()
+        assert plan.splits_left == 31 - i
+    }
+    assert split_rejected_window(mut head, mut plan.splits_left).is_none()
+}
+
+test "BEP 52 saves a padded upper half without copying padding into the missing lower half" {
+    provide { std.sys.Host, StandaloneUtpWait } {
+        let a = std.crypto.sha256(b"lower left")
+        let b = std.crypto.sha256(b"lower right")
+        let c = std.crypto.sha256(b"upper left")
+        let pad = hash_padding(0)
+        let sibling = hash_pair(a, b)
+        let root = hash_pair(sibling, hash_pair(c, pad))
+        let info = std.bytes.Bytes.new()
+        info.push_str("d9:file treed1:xd0:d6:lengthi49152e11:pieces root32:")
+        info.push_bytes(root)
+        info.push_str("eee12:meta versioni2e4:name1:x12:piece lengthi16384ee")
+        let plan = plan_layers(info)?
+        let original = plan.windows[0]
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let whole = hash_request(root, original.request)
+        let lower = hash_request(root, HashWindow { base: 0, index: 0, count: 2, proof: 1 })
+        let upper = hash_request(root, HashWindow { base: 0, index: 2, count: 2, proof: 1 })
+        send_peer(peer, hash_reject(whole.view_range(4, whole.len()))?)?
+        send_peer(peer, hash_reject(lower.view_range(4, lower.len()))?)?
+        let reply = packet(22, HASH_HEADER + 96)
+        reply.push_bytes(upper.view_range(5, upper.len()))
+        reply.push_bytes(c)
+        reply.push_bytes(pad)
+        reply.push_bytes(sibling)
+        send_peer(peer, reply)?
+        let stream = MagnetStream {}
+        let incomplete: Option<Torrent> = try resolve_layers(fd, mut stream, mut plan, true, true)
+        assert incomplete.is_none() && !plan.terminal
+        assert plan.windows[0].request.index == 0 && plan.windows[0].request.count == 2
+        assert plan.windows[0].output_size == 64 && !plan.windows[0].verified
+        let at = original.output_at
+        assert plan.result.view_range(at, at + 64).eq(std.bytes.Bytes.zeroed(64))
+        assert plan.result.view_range(at + 64, at + 96).eq(c)
+        assert plan.result.view_range(at + 96, at + 98).eq(b"ee")
+        for expected in [whole, lower, upper] {
+            assert read_frame(peer, HASH_HEADER)?.view_of().eq(expected.view_range(4, expected.len()))
+        }
+    }
+}
