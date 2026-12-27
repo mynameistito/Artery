@@ -20,12 +20,14 @@ priv fn job_options(root: str, id: str) -> JobOptions needs { std.sys.Fs } {
 }
 
 priv struct ShareDraft {
-    // Refresh updates the saved value while the draft keeps its original observation.
+    // Keep the CAS observation across refreshes. Only a refused save can rebase it.
     base: artery.JobShareSnapshot
     value: str
     seeding: str
     inactivity: str
     mode: str
+    reviewing: bool = false
+    awaiting_share: bool = false
 }
 
 @derive(Copy)
@@ -90,6 +92,20 @@ priv fn edit_share(mut s: State, view: ShareView, value: str) {
     if value.len() > 32 { share_feedback(mut s, SHARE_RATIO_HELP) }
 }
 
+priv fn rebase_share_draft(move draft: ShareDraft, saved: artery.JobShareSnapshot) -> ShareDraft {
+    let ratio: Option<i64> = try parse_share_ratio(draft.value)
+    let seeding: Option<i64> = try parse_share_timer(draft.seeding)
+    let inactivity: Option<i64> = try parse_share_timer(draft.inactivity)
+    if ratio == .Some(draft.base.ratio_milli) { draft.value = share_ratio_text(saved.ratio_milli) }
+    if seeding == .Some(draft.base.limits.seeding_time) { draft.seeding = share_timer_text(saved.limits.seeding_time) }
+    if inactivity == .Some(draft.base.limits.inactive_time) { draft.inactivity = share_timer_text(saved.limits.inactive_time) }
+    if draft.mode == draft.base.limits.mode { draft.mode = saved.limits.mode.clone() }
+    draft.base = saved.clone()
+    draft.reviewing = true
+    draft.awaiting_share = false
+    move draft
+}
+
 priv fn share_draft(d: Details, base: artery.JobShareSnapshot) -> ShareDraft {
     d.share_draft.clone() ?? ShareDraft { base: base.clone(), value: share_ratio_text(base.ratio_milli),
         seeding: share_timer_text(base.limits.seeding_time), inactivity: share_timer_text(base.limits.inactive_time),
@@ -102,8 +118,12 @@ priv fn edit_share_timer(mut s: State, view: ShareView, timer: ShareTimer, value
     let draft = share_draft(s.queue.details, base)
     let bounded = if value.len() <= 32 { value.clone() } else { "" }
     match timer {
-        .Seeding => { draft.seeding = move bounded }
-        .Inactivity => { draft.inactivity = move bounded }
+        .Seeding => {
+            draft.seeding = move bounded
+        }
+        .Inactivity => {
+            draft.inactivity = move bounded
+        }
     }
     s.queue.details.share_draft = .Some(move draft)
     s.queue.details.share_note = ""
@@ -123,6 +143,12 @@ priv fn cycle_share_mode(mut s: State, view: ShareView) {
 priv const SHARE_RATIO_HELP: str = "Enter inherit or a ratio from 0 to 1000 with up to three decimal places."
 priv const SHARE_TIMER_HELP: str = "For each timer, enter inherit, off, or 0 to 525600 whole minutes. Zero stops immediately when that condition applies."
 priv const SHARE_MODE_HELP: str = "To match all active timers, set the ratio to inherit."
+priv const SHARE_REVIEW: str = "The transfer or its share policy changed. Review the saved limits and your retained edits."
+
+priv fn parse_share_ratio(text: str) -> i64 fails { artery.Invalid } {
+    if text == "-2" { fail artery.Invalid {} }
+    artery.parse_share_ratio(if text == "inherit" { "-2" } else { text })?
+}
 
 priv fn parse_share_timer(text: str) -> i64 fails { artery.Invalid } {
     match text {
@@ -133,16 +159,12 @@ priv fn parse_share_timer(text: str) -> i64 fails { artery.Invalid } {
     }
 }
 
-priv fn save_share(mut s: State, view: ShareView, value: str) {
+priv fn save_share(mut s: State, view: ShareView, value: str, reviewed: bool) {
     if !can_edit_share(s, view) { return }
     let d = s.queue.details
     let .Some(draft) = d.share_draft else { return }
-    if value != draft.value { return }
-    if value == "-2" {
-        share_feedback(mut s, SHARE_RATIO_HELP)
-        return
-    }
-    let ratio = artery.parse_share_ratio(if value == "inherit" { "-2" } else { value }) catch {
+    if draft.awaiting_share || reviewed != draft.reviewing || value != draft.value { return }
+    let ratio = parse_share_ratio(value) catch {
         artery.Invalid {} => { share_feedback(mut s, SHARE_RATIO_HELP); return }
     }
     let seeding_time = parse_share_timer(draft.seeding) catch {
@@ -189,6 +211,7 @@ priv fn draw_share_ratio(s: State, mut v: ui.View<Msg>, ink: Ink, padding: f32, 
     let d = s.queue.details
     let view = share_view(s)
     let enabled = can_edit_share(s, view)
+    let reviewing = d.share_draft is .Some(edits) && edits.reviewing
     v.col("share-ratio", ui.Box { style: ink.panel, pad: ui.Insets.xy(16.0, padding), gap }) { mut v =>
         v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             v.text("title", "Share limits", ink.body)
@@ -218,16 +241,22 @@ priv fn draw_share_ratio(s: State, mut v: ui.View<Msg>, ink: Ink, padding: f32, 
             v.button_styled("mode", "Stop mode: ${share_mode_label(draft.mode)}", if enabled { ink.button } else { ink.disabled }, .CycleShareMode(view))
             if !enabled { v.describe(ui.DISABLED, "") }
             let can_save = enabled && d.share_draft.is_some()
-            v.button_styled("save", "Save share limits", if can_save { ink.accent } else { ink.disabled }, .SaveShareRatio(view, draft.value.clone()))
+            let label = if draft.reviewing { "Save reviewed limits" } else { "Save share limits" }
+            let message: Msg = if draft.reviewing { .SaveReviewedShare(view, draft.value.clone()) }
+                else { .SaveShareRatio(view, draft.value.clone()) }
+            v.button_styled("save", label, if can_save { ink.accent } else { ink.disabled }, message)
             if !can_save { v.describe(ui.DISABLED, "") }
         }
         let note = if s.active_work == .Some(.ShareRatio) { "Saving share limits." }
+            else if d.share_draft is .Some(edits) && edits.awaiting_share { d.share_note.clone() }
             else if !s.queue.read_error.is_empty() || d.options.share.is_none() { "Share limits are unavailable. Refresh the queue before editing." }
+            else if reviewing && d.share_note.is_empty() { SHARE_REVIEW }
             else { d.share_note.clone() }
         if !note.is_empty() { v.text_box("feedback", note, .Fill, .Hug, ink.label) }
         if d.options.share is .Some(saved) {
             let limits = saved.limits
-            v.text_box("saved", "Saved · Ratio ${share_ratio_text(limits.ratio_milli)} · Seeding ${share_timer_text(limits.seeding_time)} · Inactivity ${share_timer_text(limits.inactive_time)} · ${share_mode_label(limits.mode)}", .Fill, .Hug, ink.body)
+            let action = if reviewing { " · Action ${limits.action}" } else { "" }
+            v.text_box("saved", "Saved · Ratio ${share_ratio_text(limits.ratio_milli)} · Seeding ${share_timer_text(limits.seeding_time)} · Inactivity ${share_timer_text(limits.inactive_time)} · ${share_mode_label(limits.mode)}$action", .Fill, .Hug, ink.body)
             v.text_box("ratio-help", "$SHARE_RATIO_HELP Inherit uses the daemon ratio. A lower daemon cap still applies.", .Fill, .Hug, ink.label)
             v.text_box("timer-help", SHARE_TIMER_HELP, .Fill, .Hug, ink.label)
             v.text_box("mode-help", "Default stops on any enabled timer. Ratio caps always apply. $SHARE_MODE_HELP", .Fill, .Hug, ink.label)

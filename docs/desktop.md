@@ -65,14 +65,23 @@ files and their locations intact.
 
 Open **Options** for per-torrent download and upload caps. Enter bytes per second, using 0 for unlimited or 32768 through 1099511627776. **Save limits** writes edited directions only. External changes to untouched fields survive. **Discard edits** restores the latest saved values. A shared limit or speed schedule may impose a lower rate.
 
-For a public transfer, choose **Options** → **Edit share ratio**.
-Enter `inherit` to use the daemon limit, `0` to stop uploads and seed
-publication, or a [ratio](protocol/bandwidth.md#public-job-share-limits)
-up to `1000` with at most three decimal places. A lower daemon limit
-still applies. **Save share ratio** checks that the job and its saved
-policy still match the original edit. Reopen the editor after a
-conflicting change. **Back to job options** discards an unsaved edit
-and returns focus to **Edit share ratio**.
+For a public transfer, choose **Options** → **Edit share limits**.
+Enter `inherit` for the daemon ratio or a [ratio](protocol/bandwidth.md#public-job-share-limits)
+from `0` to `1000` with up to three decimal places. Zero stops sharing.
+A lower daemon ratio still applies.
+
+For seeding time and inactivity, enter `inherit` for the queue default,
+`off` to disable that timer, or `0` through `525600` whole minutes.
+Zero satisfies the timer immediately. The default mode and **Any enabled timer**
+stop when either enabled timer expires. **All enabled timers** waits for
+every enabled timer. Use an inherited ratio with that mode when a timer is active.
+
+**Save share limits** checks the job and its saved policy again. If another
+writer changed them, the editor keeps your changes and refreshes untouched
+fields. Check the new saved values and choose **Save reviewed limits** to
+retry. If the queue could not be read, refresh before retrying.
+**Back to job options** discards an unsaved edit and returns focus to
+**Edit share limits**.
 
 Choose **Rarest first** or **Sequential** to change the order for the next start or resume. Switching download transport wakes the worker. **uTP** works with direct peers and queued DHT discovery. Tracker, proxy, local discovery and peer exchange jobs display **TCP only**. Leaving details discards pending limit edits. The details view closes if a refresh confirms that the job has left the public queue.
 
@@ -150,10 +159,13 @@ The Files fixture checks focus on entry, Tab to **Files**, Down into the priorit
 
 The public transfer **Options** fixture runs at 760 × 580 and 1120 × 780 logical points at 100%, 150% and 200% effective scale. It checks visible focus and control bounds during Tab and Shift+Tab navigation, including the download and upload limit fields, piece order, first and last piece priority, and transport. It reads the saved limit, piece order, edge priority and transport back from an isolated queue. The edge priority button exposes its On or Off value in Blood’s semantic tree. The 150% runs use window zoom and the 200% runs use a 2× backing surface.
 
-At each size and scale the fixture also opens the share editor, changes
-the ratio by keyboard, verifies the saved value of `1.025` and returns
-to job options. It checks that Tab skips controls during a save and that
-a completed save preserves focus when the user has moved elsewhere.
+At each size and scale the fixture edits the ratio, both timers and the
+stop mode by keyboard. It verifies the first saved ratio of `1.025`, changes
+the underlying policy during another edit and checks the conflict notice
+and focused retry. After **Save reviewed limits**, the stored policy must
+combine the updated ratio of `2` with 60 minutes of seeding, 15 minutes of
+inactivity and `MatchAny`. Tab skips controls during a save. Completion
+preserves focus when the user has moved elsewhere.
 
 All four headless configurations passed on Windows x64 with Blood 0.0.22 (`#bf91a928`, store `#97d9c993`).
 

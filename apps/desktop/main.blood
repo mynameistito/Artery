@@ -18,7 +18,7 @@ priv enum Msg {
     OpenSchedule, CloseSchedule, EditSchedule(ScheduleField, str), SaveSchedule, DisableSchedule, ResetSchedule,
     SwitchSpeedMode,
     DisplayName(str, u64, str), SaveDisplayName(str, u64),
-    OpenShareRatio(ShareView, bool), EditShareRatio(ShareView, str), SaveShareRatio(ShareView, str),
+    OpenShareRatio(ShareView, bool), EditShareRatio(ShareView, str), SaveShareRatio(ShareView, str), SaveReviewedShare(ShareView, str),
     EditShareTimer(ShareView, ShareTimer, str), CycleShareMode(ShareView),
     IntakeMode(IntakeKind), IntakePath(str), MagnetUri(str), PeerMode(PeerSource), PeerList(str), Bootstrap(str), LocalInterface(str),
     IntakePaused(bool),
@@ -201,13 +201,18 @@ priv fn queue_request(mut s: State, kind: WorkKind) {
 }
 
 priv fn request_inspection(mut s: State) {
-    if busy(s) || s.path.trim().is_empty() { return }
+    if s.screen != .Inspector || busy(s) || s.path.trim().is_empty() { return }
     s.inspection = Inspection { status: if s.file.is_empty() { "Reading metadata…" } else { "Verifying pieces…" } }
     submit(mut s, Request { epoch: 0, kind: .Inspect, path: s.path.clone(), value: s.file.clone() })
 }
 
+priv fn can_edit_inspection(s: State) -> bool {
+    s.screen == .Inspector && (!busy(s) || s.active_work == .Some(.Inspect))
+}
+
 priv fn set_inspection_path(mut s: State, move path: str) {
-    cancel(mut s)
+    if !can_edit_inspection(s) { return }
+    if s.active_work == .Some(.Inspect) { cancel(mut s) }
     s.path = move path
     s.inspection = Inspection { status: "Ready to inspect." }
 }
@@ -258,6 +263,12 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
                 s.announcement = "Saved queue limits changed. Enter both limits again to save them together."
             }
             apply_snapshot(mut s.queue, move snapshot)
+            if s.queue.details.share_draft is .Some(draft) && draft.awaiting_share &&
+                s.queue.details.options.share is .Some(latest) {
+                s.queue.details.share_draft = .Some(rebase_share_draft(draft.clone(), latest))
+                s.queue.details.share_note = SHARE_REVIEW
+                if s.screen == .Transfers { s.announcement = SHARE_REVIEW }
+            }
             if s.queue.details.piece_sample.sampled_ns is .Some(sampled) {
                 let remaining = piece_time_left(sampled, now)
                 if remaining == 0 { s.queue.details.piece_sample = PieceSample {} }
@@ -304,12 +315,22 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
         .ShareRatio(share, saved) => {
             let editor_current = current_share_editor(s, result.share_editor)
             s.share_view_generation += 1
-            s.queue.details.options.share = move share
-            s.queue.details.share_draft = .None
-            if editor_current {
-                share_feedback(mut s, if saved { "Share limits saved." }
-                    else { "The transfer or its share policy changed. Review the saved limits and enter your edit again." })
+            let draft = std.mem.take(mut s.queue.details.share_draft)
+            if !saved && draft is .Some(edits) {
+                let waiting = share.is_none()
+                let retained = if share is .Some(latest) { rebase_share_draft(move edits, latest) }
+                    else {
+                        edits.awaiting_share = true
+                        move edits
+                    }
+                s.queue.details.share_draft = .Some(move retained)
+                let note = if waiting { "Your edits were kept. Refresh the queue to review the saved limits." } else { SHARE_REVIEW }
+                s.queue.details.share_note = note.clone()
+                if editor_current { s.announcement = move note }
+            } else if editor_current && saved {
+                share_feedback(mut s, "Share limits saved.")
             }
+            s.queue.details.options.share = move share
         }
         .History(page) => apply_history(mut s.history, move page, history_row(s.prefs))
         .Saved(note) => {
@@ -387,6 +408,8 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
             else if result.kind == .ShareRatio {
                 if current_share_editor(s, result.share_editor) {
                     share_feedback(mut s, note)
+                } else if s.queue.details.share_draft.is_some() {
+                    s.queue.details.share_note = move note
                 }
             }
             else if result.kind == .History { s.history.error = move note }
@@ -755,20 +778,24 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.prefs.show_graph = show
         }
         .Path(path) => {
-            s.picker_note = ""
-            if s.screen == .Inspector { set_inspection_path(mut s, move path) }
+            if can_edit_inspection(s) {
+                s.picker_note = ""
+                set_inspection_path(mut s, move path)
+            }
         }
         .BrowseTorrent => {
             if can_browse_torrent(s) { s.picker_requested = true }
         }
         .TorrentPicked(result) => apply_picker(mut s, move result, mut cmds)
         .File(file) => {
-            cancel(mut s)
+            if !can_edit_inspection(s) { return }
+            if s.active_work == .Some(.Inspect) { cancel(mut s) }
             s.file = move file
             s.inspection = Inspection { status: "Ready to inspect." }
         }
         .Inspect => request_inspection(mut s)
         .CancelInspect => {
+            if s.screen != .Inspector || s.active_work != .Some(.Inspect) { return }
             cancel(mut s)
             s.inspection = Inspection { status: "Verification cancelled." }
         }
@@ -955,13 +982,11 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .EditShareRatio(view, value) => edit_share(mut s, view, value)
         .EditShareTimer(view, timer, value) => edit_share_timer(mut s, view, timer, value)
         .CycleShareMode(view) => cycle_share_mode(mut s, view)
-        .SaveShareRatio(view, value) => save_share(mut s, view, value)
+        .SaveShareRatio(view, value) => save_share(mut s, view, value, false)
+        .SaveReviewedShare(view, value) => save_share(mut s, view, value, true)
         .DetailsTab(tab) => {
             if s.queue.details.tab == tab { return }
             s.share_view_generation += 1
-            s.queue.details.share_open = false
-            s.queue.details.share_draft = .None
-            s.queue.details.share_note = ""
             s.queue.details.name_draft = .None
             s.queue.details.name_note = ""
             s.queue.details.tab = tab
