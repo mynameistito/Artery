@@ -56,6 +56,26 @@ published jobs persist if a later row or queue write fails. Use `bt queue jobs
 adopt ID SOURCE_IMAGE` with an explicitly selected local image to verify and
 adopt existing bytes separately.
 
+## Import both normal rates together
+
+Stop Artery and qBittorrent. Keep a private backup of the queue and a
+separate offline copy of qBittorrent's INI file. To set both limits from
+one snapshot, run
+
+```sh
+./artery-migrate ini-rates jobs offline/qBittorrent.conf
+./bt config show --queue "$PWD/jobs"
+```
+
+The selected download and upload keys must each occur once. Use bare
+decimal integers from 32 through 2,097,151 KiB/s. Keep comments on
+separate lines. An inline comment on a selected value prevents import. The UTF-8 copy must fit in 1 MiB.
+Append `--alternate` to import the alternate pair as Artery's **normal**
+limits. This leaves the UTC schedule unchanged. If either value is missing
+or ambiguous, neither limit changes. After the first paired write, use
+[compatible binaries](../../docs/protocol/bandwidth.md#saving-both-normal-rates)
+or restore the pre-import backup before downgrading.
+
 ## Import a static rate limit
 
 Copy the qBittorrent INI file into the private input directory and explicitly

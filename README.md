@@ -121,7 +121,9 @@ Replace ID with a returned job hash. Migration scans the top level for lowercase
 
 Adoption is optional. It copies verified pieces from a single-file or packed image into an empty paused job. Resume rechecks the copy. A saved completion flag never authorizes seeding. If the copy is interrupted, [repeat the adoption command](docs/protocol/storage.md#adoption-recovery) before resuming. Artery verifies the journal and rehashes any recoverable bytes.
 
-Use the [standalone migration tool](tools/migrate/README.md) for SQLite backups or to import one static limit from an offline qBittorrent INI copy. `artery-migrate ini-upload jobs offline/qBittorrent.conf` sets the queue upload ceiling. Append `--alternate` to select the alternative value. The download command is `ini`.
+Use the [standalone migration tool](tools/migrate/README.md) for SQLite backups or static limits from a private qBittorrent INI copy made after qBittorrent shuts down. `artery-migrate ini-rates jobs offline/qBittorrent.conf` sets the normal queue download and upload ceilings together. Append `--alternate` to use both qBittorrent alternate values as the normal ceilings. Both selected values must be explicit integers from 32 through 2,097,151 KiB/s in the same UTF-8 copy of at most 1 MiB. The source copy is opened read-only. Use `ini` or `ini-upload` for a single ceiling.
+
+Stop Artery and make a private backup of the queue before running `ini-rates`. Use current Artery binaries with the migrated queue. To return to an older release, restore the pre-migration queue backup first. See [the paired import decision](docs/adr/0150-paired-rate-import.md).
 
 ## Automation and settings
 
