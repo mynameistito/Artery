@@ -104,6 +104,49 @@ reduced-credit trial also passed. Both files had SHA-256
 `aeda56c56a88cd07cd599ca313d65bcb7bb156302107970b844a3a8aa5ccec81`.
 The test covers a path that delivers IPv4 fragments.
 
+### Loss of one IPv4 fragment
+
+In a disposable Linux guest, repeat the [namespace checks](#native-linux-mtu-reduction).
+Use a fresh directory and start a full loopback capture of
+`ip and ip proto 17 and ip[6:2] & 0x3fff != 0` before each trial. Run
+`ARTERY_UTP_PATH_SHRINK=fragment interop utp-flow /absolute/bt /absolute/new`
+as an unprivileged user. Keep the fixture on IPv4 and start at MTU 65,536.
+
+1. The relay waits for the probe ACK, withholds the first 1,220-byte
+   promoted datagram and reports its ports, connection ID and sequence
+   in `FRAGMENT_LOSS`. Keep forwarding the rest of the stream.
+2. At that marker use a private [nftables](https://netfilter.org/projects/nftables/manpage.html)
+   netdev ingress chain on `lo` at priority −500, before reassembly. Match
+   IPv4 UDP first fragments of length 1,140 with MF set, offset zero,
+   both reported ports, `@th,80,16` equal to the connection ID and
+   `@th,192,16` equal to the sequence. Remember their IP IDs in a dynamic
+   set of 32 entries expiring after 15 seconds. For a matching UDP tail
+   of length 128 and offset 140 in eight-byte units with MF clear, count
+   each match and drop only the first using `numgen inc mod 65536 0`.
+   Then lower the loopback MTU to 1,140. Keep the filter and capture
+   inside the disposable namespace.
+3. Require one counted drop, a second fragment pair for the same uTP
+   sequence and stream bytes, `FRAGMENT_RETRY`, a covering cumulative
+   `FRAGMENT_ACK`, new 1,044-byte DATA on that connection, completion,
+   an exact comparison and a successful recheck. The relay cannot
+   establish kernel packet loss on its own. Discard a run that missed
+   the drop or lost capture packets.
+
+Two trials of `ca9875a` on Debian 13 x86-64, Linux 6.12.96+deb13-amd64
+and Blood 0.0.22 each counted two matching first fragments, two tails
+and one 128-byte drop. Each capture also contained the relay's forwarded
+pair, with zero kernel capture drops. The retry changed the IP ID and
+preserved the full stream payload. Both 700,013-byte v1 copies matched
+the source and passed recheck.
+
+| Connection | Sequence | Lost IP ID | Delivered IP ID | Cumulative ACK |
+| --- | --- | --- | --- | --- |
+| 50192 | 27137 | 53819 | 54056 | 27141 |
+| 58488 | 44217 | 57691 | 57824 | 44221 |
+
+This covers transient fragment loss on loopback. Continuous fragment
+filtering can still exhaust the original connection's deadline.
+
 ### Live IPv6 reduction to the minimum link MTU
 
 On 26 December 2026 the [Debian 13 x86-64 guest](../compatibility/ssh-gift.md)

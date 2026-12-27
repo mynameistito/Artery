@@ -227,3 +227,28 @@ Both Linux guests used Debian 13 x86-64, kernel 6.12.96+deb13-amd64,
 eight virtual CPUs on a shared AMD EPYC 9254 host, 12 GB requested RAM
 and the pinned Blood 0.0.22 toolchain. All peer and tracker activity
 stayed inside a disposable loopback namespace.
+
+## Rate limits and uTP on 27 December 2026 UTC
+
+Tree `6606d501deb260b1a85a3d717f208799dbbcf203` (`60901ed`) passed all
+915 Linux tests without skips or refusals. Check, lint, 256 parser VM
+cases, CLI, daemon, management and interop builds passed. Independent
+processes passed `management`, `adaptive-choking`, `queue-sharing`,
+`private-queue`, `share-limit`, `share-tracker` and `tracked-queue-scale`.
+Windows x64 passed the same gates on the same code before documentation
+edits, with 547 tests executed and 368 cached.
+
+Tree `fd9e46b03f1cb74ed14f9c6b41819390927f0d25` (`ca9875a`) passed
+six focused tests and the normal three-format `utp-flow` fixture on
+Windows and Linux. The first Linux guest lacked netfilter modules for
+the additional loss trial. In a fresh KVM guest we verified the matching
+Debian kernel package against its signed archive metadata and loaded
+its stock modules in the guest. With nftables 1.1.3 and tcpdump 4.99.5,
+[two independent v1 transfers](../protocol/utp-flow.md#loss-of-one-ipv4-fragment)
+each recovered from one lost tail fragment. Capture and trace SHA-256
+digests matched after retrieval.
+
+Both batches used Blood 0.0.22 and Debian 13 x86-64 with kernel
+6.12.96+deb13-amd64, eight shared AMD EPYC 9254 virtual CPUs and a
+loopback-only namespace. The suite used 12 GB requested RAM and the
+fragment trials used 8 GB.
