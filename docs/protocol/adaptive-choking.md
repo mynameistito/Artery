@@ -12,9 +12,9 @@ A receiver can also start with a v1 magnet. A complete public job negotiates [me
 
 Run `interop adaptive-metadata BT DAEMON NEW_DIRECTORY` with absolute executable paths. The fixture verifies a short final block, remapping, the request ceiling, rejection of choked payload requests and byte-for-byte CLI magnet resolution and download. These checks passed on Windows x64 and isolated Linux x86-64 with Blood 0.0.22.
 
-The daemon accepts up to [twelve TCP candidates](../adr/0104-adaptive-candidate-limit.md) across public jobs and requests an operating-system listen backlog of four. Peers start choked and become eligible when they send Interested. The listener offers no Allowed Fast pieces because a choked connection has no upload permit. It answers valid choked Fast requests with Reject Request and discards valid choked requests from base peers. Each accepted request is completed synchronously, so a Cancel read after a Piece or Reject Request generates no additional response.
+The daemon accepts up to [sixteen TCP candidates](../adr/0145-adaptive-swarm-capacity.md) across public jobs and requests an operating-system listen backlog of four. Peers start choked and become eligible when they send Interested. The listener offers no Allowed Fast pieces because a choked connection has no upload permit. It answers valid choked Fast requests with Reject Request and discards valid choked requests from base peers. Each accepted request is completed synchronously, so a Cancel read after a Piece or Reject Request generates no additional response.
 
-Up to three regular permits favor peers that delivered the most bytes on their previous turn, with longer-waiting peers winning ties. The fourth permit favors the longest-waiting eligible candidate. Once an eligible candidate has waited ten seconds, the oldest eligible waiter takes priority on any free permit. Waiting starts on a transition to Interested or release of the previous permit. A repeated Interested message leaves the timestamp unchanged. Under contention the regular and optimistic turns are eligible for rotation after six and four seconds respectively. A response being paced or written can finish before the choke is sent. The daemon closes a peer that makes no progress during a turn instead of leaving it in the rotation.
+Up to three regular permits favor peers that delivered the most bytes on their previous turn, with longer-waiting peers winning ties. The fourth permit favors the longest-waiting eligible candidate. Once an eligible candidate has waited ten seconds, the oldest eligible waiter takes priority on any free permit. Waiting starts on a transition to Interested or release of the previous permit. Repeated Interested messages leave this timestamp unchanged. A peer that withdraws interest loses its queue position and remains subject to the five-second idle check until it rejoins. Under contention the regular and optimistic turns are eligible for rotation after six and four seconds respectively. A response being paced or written can finish before the choke is sent. The daemon closes a peer that makes no progress during a turn instead of leaving it in the rotation.
 
 Candidates that are draining queued requests or waiting for the rest of a partial frame stay out of permit selection. A worker rejoins selection only after observing an idle socket at a frame boundary.
 
@@ -84,16 +84,16 @@ The fixture starts a separate daemon for the Fast and active shutdown checks. Th
 
 Run `interop adaptive-shutdown BT DAEMON NEW_DIRECTORY` to exercise
 shutdown under the minimum shared rate of 32,768 bytes per second.
-Twelve connections include six Fast peers. Each of the four unchoked
+Sixteen connections include eight Fast peers. Each of the four unchoked
 peers must verify a 4,096-byte block before asking for 16,384 bytes.
-A single fresh sample must show all twelve interested, four granted
+A single fresh sample must show all sixteen interested, four granted
 and four waiting for credit. The fixture checks that even a bucket
 started at the first Interested could not earn the next block before
 the stop marker was written. It allows two seconds total for socket
 closure and a successful process exit. Received, settled and charged
 bytes must still match the total observed before stop.
 
-Use the opt-in full-capacity run with a fresh fixture directory to fill all twelve candidate positions with six Fast and six base peers.
+Use the opt-in full-capacity run with a fresh fixture directory to fill all sixteen candidate positions with eight Fast and eight base peers.
 
 ```powershell
 $fullFixture = Join-Path ([System.IO.Path]::GetTempPath()) ("artery-choking-full-" + [guid]::NewGuid())
@@ -103,9 +103,12 @@ $fullFixture = Join-Path ([System.IO.Path]::GetTempPath()) ("artery-choking-full
 The fixture first makes just one peer interested. Its Unchoke and
 the daemon's optimistic grant must agree before the others join. Within
 four seconds of observing the first wire grant, a fresh sample must show
-twelve active and interested peers and four permits. Before six seconds
+sixteen active and interested peers and four permits. Before six seconds
 elapse, the first peer must yield and a fifth peer must verify a block
-while the three regular holders keep their grants.
+while the three regular holders keep their grants. The full exchange has a
+30-second budget. A productive peer at the end of the queue can receive
+its first permit at 24 seconds, leaving time for a block and the final
+300 ms quiet interval.
 
 The fixture counts outstanding grants from Choke and Unchoke messages, checks the four-grant ceiling immediately during the first four seconds and samples the daemon's upload activity. After the first rotation can occur, it allows under 300 ms for both sides of a cross-socket handoff to arrive. The peak counts reconciled grants. This detects sustained overlap but cannot rule out briefer overlap during rotation. The initial rejection probe and the post-choke probe have separate offsets that no regular request uses. It verifies a block on every socket and requires a peer to receive another verified block after a wire choke and unchoke.
 
@@ -135,14 +138,18 @@ functional checks on loopback. They do not measure WAN throughput.
 
 ## Admission across jobs
 
-Run `interop adaptive-admission BT DAEMON NEW_DIRECTORY 12` with the
+Run `interop adaptive-admission BT DAEMON NEW_DIRECTORY` with the
 same builds. The fixture opens one socket per completed public job.
 It waits for a common activity sample showing every candidate, sends a
-thirteenth handshake and checks for 500 ms of silence. After one held
+seventeenth handshake and checks for 500 ms of silence. After one held
 socket closes, the queued connection must complete its handshake and
 deliver a matching 4,096-byte block. The fixture requests cooperative
 shutdown, checks socket closure, settled bytes per job and removal of
 live activity.
+
+The optional count must match the daemon under test. The current daemon
+admits sixteen candidates. Use `8` or `12` only when reproducing the
+historical comparisons below with their corresponding daemon builds.
 
 ### Observations on 26 December 2026
 

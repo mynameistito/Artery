@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [Adaptive TCP seeding](docs/protocol/adaptive-choking.md) now admits sixteen candidates across public jobs. It keeps four upload permits and starts each wait when a peer becomes interested or releases its permit.
+
 - Set a [public job's share ratio](docs/protocol/bandwidth.md#public-job-share-limits) through `bt queue ROOT share-limit ID` or the authenticated WebUI compatibility API. Lowering the limit retires old senders and updates completed-seed discovery without interrupting the download.
 - A public sender can serve verified cached bytes after an in-place write to its original image. A replacement file or damaged move record still closes the connection.
 - Magnet handshakes, interface-bound dials, local discovery and DHT requests now recheck their time budgets after early wakeups.
