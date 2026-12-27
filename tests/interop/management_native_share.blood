@@ -1,0 +1,189 @@
+namespace interop
+
+priv fn native_share_policy(view: std.json.Cursor, expected: artery.JobShareLimits) fails { artery.Invalid, std.json.Bad } {
+    if view.field("ratio_milli")?.as_i64()? != expected.ratio_milli
+        || view.field("seeding_time")?.as_i64()? != expected.seeding_time
+        || view.field("inactive_time")?.as_i64()? != expected.inactive_time
+        || view.field("action")?.as_str()? != expected.action
+        || view.field("mode")?.as_str()? != expected.mode { fail artery.Invalid {} }
+}
+
+priv fn native_share_exchange(port: u16, key: str, method: str, params: str, status: u64) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"v1.$method\",\"params\":$params}"
+    std.sys.Net.send(fd, "POST /api/v1/rpc HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer $key\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+    compat_reply(fd, key, status)?
+}
+
+priv fn native_share_denied(view: std.json.Cursor) fails { artery.Invalid, std.json.Bad } {
+    if view.field("error")?.field("code")?.as_i64()? != -32602 || view.get_field("result")?.is_some() {
+        fail artery.Invalid {}
+    }
+}
+
+priv fn native_share_rpc(port: u16, key: str, method: str, params: str, expected: Option<artery.JobShareLimits>)
+    needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let reply = native_share_exchange(port, key, method, params, 200)?
+    try {
+        let view = std.json.Cursor.new(reply)
+        if view.field("jsonrpc")?.as_str()? != "2.0" || view.field("id")?.as_u64()? != 1 { fail artery.Invalid {} }
+        if expected is .Some(policy) {
+            if view.get_field("error")?.is_some() { fail artery.Invalid {} }
+            native_share_policy(view.field("result")?, policy)?
+        } else { native_share_denied(view)? }
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn native_share_params(id: str, limits: artery.JobShareLimits) -> str {
+    std.json.encode(limits).replace("{", "{\"id\":\"$id\",")
+}
+
+priv fn native_share_catalogue(result: std.json.Cursor, allowed: bool) fails { artery.Invalid, std.json.Bad } {
+    let tools = result.field("tools")?
+    let readers = 0u64
+    let writers = 0u64
+    while tools.next_elem()? is .Some(tool) {
+        match tool.field("name")?.as_str()? {
+            "job_share_limits" => readers += 1
+            "set_job_share_limits" => writers += 1
+            _ => {}
+        }
+    }
+    if readers != 1 || writers != (if allowed { 1u64 } else { 0u64 }) { fail artery.Invalid {} }
+}
+
+priv fn native_share_mcp_reply(reply: str, allowed: bool, expected: artery.JobShareLimits) fails { artery.Invalid, std.json.Bad } {
+    let seen = 0u64
+    for line in reply.split("\n") {
+        if line.trim().is_empty() { continue }
+        let view = std.json.Cursor.new(line)
+        seen += 1
+        if view.field("jsonrpc")?.as_str()? != "2.0" || view.field("id")?.as_u64()? != seen { fail artery.Invalid {} }
+        if seen == 3 && !allowed {
+            native_share_denied(view)?
+            continue
+        }
+        if view.get_field("error")?.is_some() { fail artery.Invalid {} }
+        let result = view.field("result")?
+        match seen {
+            1 => if result.field("protocolVersion")?.as_str()? != "2025-06-18" { fail artery.Invalid {} }
+            2 => native_share_catalogue(result, allowed)?
+            3 | 4 => {
+                let content = result.field("content")?.index(0)?
+                if content.field("type")?.as_str()? != "text" { fail artery.Invalid {} }
+                native_share_policy(std.json.Cursor.new(content.field("text")?.as_str()?), expected)?
+            }
+            _ => fail artery.Invalid {}
+        }
+    }
+    if seen != 4 { fail artery.Invalid {} }
+}
+
+priv fn native_share_mcp(program: str, move args: Vec<str>, log: str, key: str, id: str, params: str,
+    allowed: bool, expected: artery.JobShareLimits) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .File { path: log.clone() }, stderr: .Inherit,
+        own_group: true, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move child)
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"set_job_share_limits\",\"arguments\":$params}}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"job_share_limits\",\"arguments\":{\"id\":\"$id\"}}}\n")?
+    child.close_stdin()
+    if !(child.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let reply = private_read_text(log)?
+    if reply.contains(key) { fail artery.Invalid {} }
+    native_share_mcp_reply(reply, allowed, expected) catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn management_native_share(bt: str, daemon: str, program: str, dir: str, key: str, key_path: str, wrong: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare a paused public job"
+    errdefer { std.sys.Stdio.eprintln("Native share limits failed during $stage") }
+    let fixture = std.path.join(dir, "native-share")
+    std.sys.Fs.create_dir_mode(fixture, 448)?
+    let root = std.path.join(fixture, "jobs")
+    let audit = std.path.join(root, "audit")
+    let source = std.path.join(fixture, "payload.bin")
+    let meta = std.path.join(fixture, "payload.torrent")
+    std.sys.write_text(source, "native share limit fixture payload")?
+    artery.create(source, meta)?
+    let torrent = artery.load(meta)?
+    if torrent.restricted { fail artery.Invalid {} }
+    artery.queue_init(root)?
+    let listener = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let peer = std.sys.Net.local_port(listener)?
+    let id = artery.enqueue(root, torrent, "$peer")?
+    artery.control(root, id, "pause")?
+
+    let reader = "job_share_limits"
+    let writer = "set_job_share_limits"
+    let read = "{\"id\":\"$id\"}"
+    let defaults = artery.JobShareLimits {}
+    let initial = artery.JobShareLimits { seeding_time: 17, inactive_time: 9, action: "Stop", mode: "MatchAll" }
+    let replacement = artery.JobShareLimits { ratio_milli: 1250, seeding_time: 23, inactive_time: -1, action: "Stop", mode: "MatchAny" }
+    let invalid = artery.JobShareLimits { ratio_milli: 1250, seeding_time: 23, inactive_time: -1, action: "Stop", mode: "MatchAll" }
+    let replace = native_share_params(id, replacement)
+    for control in [true, false] {
+        stage = if control { "start control daemon" } else { "restart daemon read-only" }
+        let port = storage_port()?
+        let args: Vec<str> = ["queue", root.clone(), "1", "--api", "$port", key_path.clone(), "--compat"]
+        if control { args.push("--control") }
+        let worker = storage_child(daemon, move args, "$fixture/daemon-$control.log")?
+        defer std.sys.IoChild.abort(move worker)
+        private_wait_listener(port)?
+        storage_phase(root, id, "paused")?
+        let granted: Vec<str> = ["mcp", "--connect", "$port", key_path.clone(), "--allow", writer.clone()]
+        if control {
+            stage = "check authentication and reject the invalid policy before audit"
+            if native_share_exchange(port, wrong, reader, read, 401)?.contains(key)
+                || native_share_exchange(port, wrong, writer, replace, 401)?.contains(key) { fail artery.Invalid {} }
+            native_share_rpc(port, key, reader, read, .Some(defaults.clone()))?
+            native_share_rpc(port, key, writer, native_share_params(id, invalid), .None)?
+            native_share_rpc(port, key, reader, read, .Some(defaults.clone()))?
+            if std.sys.Fs.exists(audit)? { fail artery.Invalid {} }
+
+            stage = "save via authenticated RPC and replace via explicitly granted MCP"
+            native_share_rpc(port, key, writer, native_share_params(id, initial), .Some(initial.clone()))?
+            native_share_rpc(port, key, reader, read, .Some(initial.clone()))?
+            verify_share_limit_views(port, key, id, initial)?
+            native_share_mcp(program, ["mcp", "--connect", "$port", key_path.clone(), "--allow", "pause"],
+                "$fixture/mcp-unrelated.log", key, id, replace, false, initial)?
+            if std.sys.Fs.list(audit)?.len() != 1 { fail artery.Invalid {} }
+            native_share_mcp(program, move granted, "$fixture/mcp-granted.log", key, id, replace, true, replacement)?
+        } else {
+            stage = "read the persisted policy and refuse writes after restart"
+            native_share_rpc(port, key, reader, read, .Some(replacement.clone()))?
+            native_share_rpc(port, key, writer, native_share_params(id, initial), .None)?
+            native_speed_grant_denied(program, move granted, key)?
+            native_share_mcp(program, ["mcp", "--connect", "$port", key_path.clone()],
+                "$fixture/mcp-readonly.log", key, id, native_share_params(id, initial), false, replacement)?
+        }
+        native_share_rpc(port, key, reader, read, .Some(replacement.clone()))?
+        verify_share_limit_views(port, key, id, replacement)?
+        stage = "stop daemon and verify audit records"
+        private_stop(mut worker, root)?
+        let entries = std.sys.Fs.list(audit)?
+        if entries.len() != 2 { fail artery.Invalid {} }
+        for entry in entries {
+            let record = private_read_text(std.path.join(audit, entry.name))?
+            if record.contains(key) || record.contains(wrong) || record.contains("ratio_milli") { fail artery.Invalid {} }
+            try {
+                let view = std.json.Cursor.new(record)
+                if view.field("request")?.as_str()? != writer || view.field("id")?.as_str()? != id
+                    || view.field("timestampNs")?.as_u64()? == 0 { fail artery.Invalid {} }
+            } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+        }
+    }
+    stage = "read the saved policy offline through the CLI"
+    let cli = storage_command(bt, ["queue", root.clone(), "share-limit", id.clone()])?
+    verify_timed_share_limit_cli(cli, replacement)?
+    std.sys.Stdio.write_out("Native RPC, connected MCP and WebUI agreed on the saved job share policy across daemon restart. Two authorized writes were audited.\n")?
+}

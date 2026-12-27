@@ -184,6 +184,8 @@ Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.
 | set_transport | id, transport | Saves `tcp` or `utp` and wakes the worker. Tracker and SOCKS5 jobs require TCP |
 | job_limits | id | Saved `download` and `upload` caps in bytes per second |
 | set_job_limits | id, download and/or upload | Returns both saved caps. Omitted directions are preserved under the command lock. Use integer zero for unlimited or 32768 through 1099511627776 |
+| job_share_limits | id | Saved public job policy with the five fields below |
+| set_job_share_limits | id, ratio_milli, seeding_time, inactive_time, action, mode | Replaces the complete public job policy and returns the saved values |
 | labels, priorities | id | Category and tags or rank string |
 | limit | none | Queue download payload limit in bytes per second |
 | set_limit | bytesPerSecond | Authorized update effective at next start or resume. Use integer 0 for unlimited or 32768 through 1099511627776 |
@@ -201,6 +203,8 @@ Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.
 | add | id | Enqueues startup-approved metadata and peers |
 | remove | id | HTTP control only, removes the job while retaining its image |
 | shutdown | none | HTTP control only, requests a cooperative stop |
+
+For [job share limits](adr/0159-native-job-share-limits.md), use an integer ratio in thousandths from 0 to 1000000, or `-2` to inherit. Each timer accepts 0 through 525600 whole minutes, `-1` for off or `-2` to inherit. Use `Default` or `Stop` for the action. The mode applies to enabled timers. `Default` and `MatchAny` stop when either expires. `MatchAll` waits for every enabled timer and requires an inherited ratio if either timer is finite. Daemon ratio caps always apply.
 
 Launch with `--control` to enable mutations. Adding a torrent always requires metadata and peers approved at startup, and only the exact approved ID can be added. Mutations record a request under QUEUE/audit before acting. A log entry does not establish success. The MCP catalogue excludes server, remove and shutdown. No transport offers payload deletion.
 
@@ -223,9 +227,11 @@ management mcp jobs --allow add,pause sample.torrent 51413
 
 The first two commands connect to the numeric loopback listener through [the shared RPC client](adr/0028-authenticated-mcp.md). Connected mode authenticates at startup and on every tool call. It has no queue path. The daemon needs `--control` for writes and its own startup approval for `add`. A missing grant, a rejected key or an unavailable daemon never triggers direct queue access. Restart the MCP process when changing the daemon policy or rotating keys.
 
-The last two commands open a trusted local queue. This mode inherits the launching account's filesystem access. Omit write options for read-only tools. Local `--control` grants all supported writes except `set_speed_mode`. Prefer `--allow` followed by distinct comma-separated names from `pause`, `resume`, `recheck`, `add`, `label`, `priority`, `set_selection`, `set_limit`, `set_upload_limit`, `set_job_limits`, `set_speed_mode` and `set_transport`. Tool discovery and dispatch apply the same checks. The allowance restricts this process. Anyone with the full daemon key can still call the daemon directly.
+The last two commands open a trusted local queue. This mode inherits the launching account's filesystem access. Omit write options for read-only tools. Local `--control` grants all supported writes except `set_speed_mode` and `set_job_share_limits`. Prefer `--allow` followed by distinct comma-separated names from `pause`, `resume`, `recheck`, `add`, `label`, `priority`, `set_selection`, `set_limit`, `set_upload_limit`, `set_job_limits`, `set_job_share_limits`, `set_speed_mode` and `set_transport`. Tool discovery and dispatch apply the same checks. The allowance restricts this process. Anyone with the full daemon key can still call the daemon directly.
 
 Connected MCP discovers upload ceiling support through `uploadCeiling: true` in the daemon's `v1.server` response. Older v1 daemons omit the capability. Other tools remain available under the usual scope rules, and startup rejects an explicit `set_upload_limit` grant when the daemon lacks that capability.
+
+Connected MCP exposes both job share tools only when `v1.server` advertises `shareLimits: true`. Grant `--allow set_job_share_limits` explicitly to write in either mode. A connected server rejects this grant at startup if the daemon lacks support.
 
 [Speed mode](adr/0141-native-speed-mode.md) uses `speedMode: true` for discovery. Connected MCP hides both speed mode tools if this flag is missing or false. The setter needs `--allow set_speed_mode` even on a local queue.
 
