@@ -1,0 +1,141 @@
+namespace artery
+
+priv fn utp_admission_denied(root: str, t: Torrent, peers: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = enqueue_utp(root, t, peers)?
+        false
+    } catch { Invalid {} => true, _ => ? }
+}
+
+test "queue uTP admission publishes revision one and reactivates removed jobs atomically" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queue-utp-admission")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        std.sys.write_text(source, "abc")?
+        create_v2(source, meta, true)?
+        let t = load(meta)?
+        queue_init(root)?
+
+        let peers = "51370,[::1]:51371,51372,51373,51374,51375,51376,51377"
+        let id = enqueue_utp(root, t, peers, true)?
+        let path = folder(root, id)?
+        let saved = job_at(path)?
+        assert saved.revision == 1 && saved.action == "resume"
+        assert saved.transport == "utp" && saved.peers == peers && saved.utp_v2
+        let .Some(merkle) = t.merkle else { fail Invalid {} }
+        let .Some(route) = queued_utp_identity(saved, load_queue_torrent(path, saved)?)? else { fail Invalid {} }
+        assert route.v2_only && std.enc.hex_str(route.hash) == merkle.digest[0..40]
+        assert !route.hash.view_of().eq(t.hash)
+        let duplicate_tcp: Option<str> = try enqueue(root, t, "51378")
+        assert duplicate_tcp.is_none()
+        assert utp_admission_denied(root, t, "51379")?
+        assert job_at(path)?.revision == 1 && configured_peers(root, id)? == peers
+
+        control(root, id, "remove")?
+        assert utp_admission_denied(root, t, "51379")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "removed"
+        assert enqueue_utp(root, t, "[::1]:51379")? == id
+        let resumed = job_at(path)?
+        assert resumed.revision == 3 && resumed.action == "resume" && !resumed.utp_v2
+        assert queue_transport(root, id)? == "utp" && resumed.peers == "[::1]:51379"
+
+        control(root, id, "pause")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "paused"
+        control(root, id, "remove")?
+        queue_tick(root)?
+        assert enqueue_utp(root, t, "51379", true)? == id
+        assert job_at(path)?.utp_v2
+        set_queue_transport(root, id, "tcp")?
+        assert queue_transport(root, id)? == "tcp" && !job_at(path)?.utp_v2
+    }
+}
+
+test "queue uTP admission rejects unauthorized peers and private torrents before publication" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queue-utp-reject")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let deny = dir.join("deny")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let t = load(meta)?
+        queue_init(root)?
+        let id = identifier(t)
+        let non_hybrid: Option<str> = try enqueue_utp(root, t, "51378", true)
+        assert non_hybrid.is_none()
+        for peers in ["", "51378,", "localhost:51378", "80", "51378,127.0.0.1:51378", "dht=51378",
+            "pex=51378", "socks5=51378;51379", "0.0.0.0:51378", "224.0.0.1:51378", "[::]:51378",
+            "51370,51371,51372,51373,51374,51375,51376,51377,51378"] {
+            assert utp_admission_denied(root, t, peers)?
+        }
+        t.restricted = true
+        assert utp_admission_denied(root, t, "51378")?
+        t.restricted = false
+        std.sys.write_text(deny, "127.0.0.1/32\n")?
+        import_queue_filter(root, deny)?
+        assert utp_admission_denied(root, t, "51378,[::1]:51379")?
+        assert !std.sys.Fs.exists(std.path.join(root, id))?
+
+        // An interrupted publisher's stage must remain untouched.
+        let stage = std.path.join(root, "$id.pending-0")
+        std.sys.write_text(stage, "sentinel")?
+        assert enqueue_utp(root, t, "[::1]:51379")? == id
+        assert read_record(stage)? == "sentinel"
+        assert queue_transport(root, id)? == "utp"
+    }
+}
+
+priv fn utp_queue_topic_denied(root: str, v1: str, v2: str, readmit: bool = true) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        check_queue_topics(root, v1, v2, readmit)?
+        false
+    } catch { Invalid {} => true, _ => ? }
+}
+
+test "queue uTP magnet admission reuses only a settled and intact public removal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queue-utp-readmit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("payload")?
+        std.sys.write_text(source, "hello")?
+        for format in ["v1", "v2", "hybrid"] {
+            let root = dir.join(format)?
+            queue_init(root)?
+            let file = dir.join("$format.torrent")?
+            if format == "v1" { create(source, file)? } else { create_v2(source, file, format == "hybrid")? }
+            let t = load(file)?
+            let id = enqueue(root, t, "51378")?
+            let v1 = if t.hashes.is_empty() { "" } else { id.clone() }
+            let v2 = if t.merkle is .Some(tree) { tree.digest.clone() } else { "" }
+            assert utp_queue_topic_denied(root, v1, v2)?
+            control(root, id, "remove")?
+            assert utp_queue_topic_denied(root, v1, v2)?
+            queue_tick(root)?
+            check_queue_topics(root, v1, v2, true)?
+            if !v2.is_empty() { check_queue_topics(root, "", v2, true)? }
+            assert utp_queue_topic_denied(root, v1, v2, false)?
+            let path = folder(root, id)?
+            std.sys.write_text(std.path.join(path, "status.json"), "invalid")?
+            assert utp_queue_topic_denied(root, v1, v2)?
+            if !v2.is_empty() { assert utp_queue_topic_denied(root, "", v2)? }
+        }
+    }
+}
+
+test "queue uTP admission rejects invalid saved v2 swarm routes" {
+    let job = Job { id: "test", peers: "51378", action: "resume", revision: 1, transport: "utp", utp_v2: true }
+    check_job_transport(job, "utp")?
+    assert (try check_job_transport(job, "tcp")).is_err()
+    job.peers = "dht=51378"
+    assert (try check_job_transport(job, "utp")).is_err()
+    job.peers = ""
+    job.private_tracker = .Some("http://127.0.0.1:51378/announce")
+    assert (try check_job_transport(job, "utp")).is_err()
+}

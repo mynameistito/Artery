@@ -7,6 +7,7 @@ pub struct Job {
     pub action: str
     pub revision: u64
     pub transport: str = "tcp"
+    priv utp_v2: bool = false
     priv tracker_approvals: Option<TrackerApprovals> = .None
     priv private_tracker: Option<str> = .None
     priv web_approvals: Option<Vec<SavedWebMirror>> = .None
@@ -95,6 +96,7 @@ priv fn read_job(text: str) -> Job fails { Invalid, std.json.Bad } {
             "share_category" => { job.share_category = input.decode<Option<str>>()?; 2048 },
             "share_category_revision" => { job.share_category_revision = input.read_u64()?; 4096 },
             "web_approvals" => { job.web_approvals = input.decode<Option<Vec<SavedWebMirror>>>()?; 8192 },
+            "utp_v2" => { job.utp_v2 = input.read_bool()?; 16384 },
             _ => { input.skip_value()?; 0 },
         }
         if seen & bit != 0 { fail Invalid {} }
@@ -272,6 +274,11 @@ pub fn enqueue(root: str, t: Torrent, peers: str) -> str needs { std.sys.Fs } fa
     enqueue_on(root, t, peers)?
 }
 
+pub fn enqueue_utp(root: str, t: Torrent, peers: str, v2_swarm: bool = false) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if v2_swarm && (t.hashes.is_empty() || t.merkle.is_none()) { fail Invalid {} }
+    enqueue_prepared(root, t, peers, ImportOptions { transport: "utp", utp_v2: v2_swarm }, false, true) { () }?
+}
+
 @derive(Copy)
 pub struct QueuePickerOptions {
     pub sequential: bool = false
@@ -318,28 +325,35 @@ priv fn enqueue_on(root: str, t: Torrent, peers: str, picker: Option<QueuePicker
     enqueue_prepared(root, t, peers, admission, picker.is_some() || stopped, true) { () }?
 }
 
+priv fn reusable_public_job(path: str, id: str) -> (Job, Torrent) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let record = status_at(path, id)?
+    let job = job_at(path)?
+    if record.phase != "removed" || job.id != id || job.private_tracker.is_some() || job.action != "remove" || job.revision != record.revision || job.revision == std.u64.MAX { fail Invalid {} }
+    if adoption_pending(path)? { fail Invalid {} }
+    check_payload_reuse(path, job)?
+    let old = load_queue_torrent(path, job)?
+    (move job, move old)
+}
+
 priv fn enqueue_prepared(root: str, t: Torrent, peers: str, admission: ImportOptions, require_new: bool, can_set_share_limits: bool, audit: () -> () fails E) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
     check_root(root)?
     if t.restricted { fail Invalid {} }
     let lock = command_lock(root)?
     defer std.sys.close_quiet(move lock)
+    if admission.transport == "utp" { let _ = checked_utp_targets(root, peers)? }
     let id = identifier(t)
     let path = std.path.join(root, id)
     if admission.web_approvals.is_some() { check_web_admission(root, path)? }
     if std.sys.Fs.exists(path)? {
         if require_new { fail Invalid {} }
-        let record = status_at(folder(root, id)?, id)?
-        let job = job_at(path)?
-        if record.phase != "removed" || job.id != id || job.private_tracker.is_some() || job.action != "remove" || job.revision != record.revision || job.revision == std.u64.MAX { fail Invalid {} }
-        if adoption_pending(path)? { fail Invalid {} }
-        check_payload_reuse(path, job)?
-        let old = load(std.path.join(path, "meta.torrent"))?
+        let (job, old) = reusable_public_job(folder(root, id)?, id)?
         if !old.info.view_of().eq(t.info.view_of()) { fail Invalid {} }
         job.action = "resume"
         job.peers = peers.clone()
         job.tracker_approvals = .None
         job.web_approvals = .None
-        job.transport = "tcp"
+        job.transport = admission.transport.clone()
+        job.utp_v2 = admission.utp_v2
         job.revision += 1
         std.sys.Fs.write_atomic(std.path.join(path, "job.json"), std.json.encode(job))?
         wake_job(root, id)
@@ -356,6 +370,8 @@ priv fn enqueue_prepared(root: str, t: Torrent, peers: str, admission: ImportOpt
 }
 
 priv struct ImportOptions {
+    transport: str = "tcp"
+    utp_v2: bool = false
     paused: bool = false
     labels: Labels = Labels {}
     ranks: str = ""
@@ -406,6 +422,7 @@ priv fn insert_job(target: str, t: Torrent, id: str, peers: str, options: Import
     let record = new_status(t, id)?
     let action = if options.paused { "pause" } else { "resume" }
     let job = Job { id: id.clone(), peers: peers.clone(), action, revision: 1,
+        transport: options.transport.clone(), utp_v2: options.utp_v2,
         tracker_approvals: options.tracker_approvals.clone(), private_tracker: options.private_tracker.clone(),
         web_approvals: options.web_approvals.clone() }
     prepare_import_share_policy(target, mut job, options)?
