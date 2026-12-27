@@ -101,6 +101,10 @@ following checks in isolated loopback namespaces. Each used Blood 0.0.22
 
 ## Queue and transfer verification on 27 December 2026
 
+At `78fd3c1`, Blood 0.0.22 passed check, lint with advice, 1,246 tests and 256 VM fuzz cases on Windows x64 and isolated Debian 13 x86-64. Linux reused six results. Neither suite skipped or refused any tests. The `utp-swarm` fixture on both platforms checked fresh magnet downloads, resume and queued uTP. Windows also passed the offscreen saved-search and accessibility checks.
+
+At `18797d5`, the native peer editor showed all eight endpoints and all three review buttons at 760 × 580 and 1120 × 780 on Windows at 100% and 150%. The Linux management fixture on tree `a0d4323a136a2a43b82de53d907206b0a61dd536` exercised two approved hybrid downloads across WebUI and MCP. It checked the saved peers, pause state and redacted audit counts after adding a peer twice and refusing an unapproved one.
+
 ### Subscription controls, proxy failover and queue recovery
 
 With Blood 0.0.22 on tree `5e231e39e9a94b3d3f6f15bd944033299302d330`, Windows x64 and isolated Debian 13 x86-64 passed check, lint with advice, all 1,219 tests (six cached on Linux) and 256 VM fuzz cases. Neither platform skipped or refused a test. A fresh guest ran the Linux process tests after the full suite reached its instance time budget during the build. On both systems, `management`, `feed-controls` and `feed-magnets` exercised subscription edits across restart, paused admission and explicit downloads. The Windows offscreen tests also checked feed controls and keyboard edits to categories and tags on two selected transfers.

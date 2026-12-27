@@ -28,4 +28,21 @@ The [native transfer list benchmark](docs/performance/transfer-frames.md) measur
 
 The [two-hop DHT benchmark](docs/performance/dht-lookup.md) records three 50-sample runs on one shared Linux guest. Every lookup used fresh client state and an isolated IPv4 responder. It includes the raw timings and the variation between runs.
 
+## Mixed receivers
+
+On tree `1333aae7607c9bb3d555b852ff1a4a4cb5c1e64a`, [six qBittorrent 5.1.4 and two Transmission 4.1.1 receivers](docs/adr/0217-mixed-adaptive-swarm.md) shared four upload slots and 512 KiB/s. All eight made progress, including receivers that waited for a slot. The sampled peak was four grants. Each 8,388,621-byte file matched its source. This was a correctness run with Blood 0.0.22 `--dev` in a loopback-only namespace on a shared ssh.gift KVM guest (Debian 13 x86-64, AMD EPYC 9254, 8 vCPUs, 11,966 MiB RAM).
+
+## Transfers above 2 GiB
+
+The [large transfer fixture](docs/adr/0211-large-transfer-trial.md) used a 2,147,483,661-byte image, 256 KiB pieces and v1 hash `a6d6ad517e20cb6228422887d57bf13d7e292597`. Default Blood 0.0.22 builds ran on tmpfs and loopback on a shared ssh.gift KVM guest (Debian 13 x86-64, Linux 6.12.96+deb13-amd64, AMD EPYC 9254, 8 vCPUs, 15,998 MiB RAM). The two source trees differed only in [TCP poller reuse](https://github.com/mynameistito/Artery/commit/640246848fe64b6d0bd31ecdb58ad8d7b110c481).
+
+| Run in order | Poller | Transfer (s) | Byte comparison (s) |
+| --- | --- | ---: | ---: |
+| 1 | Original | 67.269 | 0.696 |
+| 2 | Reused | 17.258 | 0.349 |
+| 3 | Reused | 36.480 | 0.987 |
+| 4 | Original | 26.707 | 0.410 |
+
+All four copies matched. The faster build changed between pairs, so these samples establish no speedup. In a separate guest, qBittorrent 5.1.4 with libtorrent 2.0.12 transferred the same image in 10.458 s and compared it in 0.639 s. The WebUI timer starts at peer injection and the CLI timer includes process startup. The two runs cannot establish a client ranking.
+
 For comparative runs use identical hardware, data, peer counts and cache state. Record startup, CPU, idle memory, network and disk throughput, hash rate, lookup latency, restoration and frame time for 1, 10, 100, 1,000 and 10,000 torrents. Include multi-gigabyte data. The Linux listing benchmark reached 10,000 jobs on tmpfs. Active transfer scaling, sustained disk and network throughput, and the desktop frame-time matrix remain unmeasured.

@@ -49,6 +49,8 @@ If a refresh removes the open transfer, keyboard focus moves from its details to
 
 Choose **Actions** beside a transfer name, or press Shift+F10 with that row focused. The panel names the transfer and offers **Details**, **Pause** or **Resume** as applicable, **Recheck**, and **Remove**. These actions apply to that transfer alone, including while several transfers are selected. The panel follows the same transfer through sorting and refresh. **Close** or Escape returns focus to its Actions button if the row still matches the filter. Save or cancel any open label edits before opening Actions. On Windows, use the button or shortcut to open the panel.
 
+To change direct sources on an unfinished public TCP or uTP download, open **Files → Peers and pieces → Edit configured peers**. Enter the entire new list, then choose **Review peer list**. Check the name, ID and every endpoint before **Confirm replacement**. If the job or name changed, reopen the editor. A paused job stays paused.
+
 Open **Files** and select **Peers and pieces** for current download inventories and availability across up to 16 ranges. While seeding, this tab shows the incoming TCP and uTP connections, their IP addresses where available, protocol versions, connection ages, sent bytes and rates. **Seeding** in Transfers selects completed jobs with recent incoming connections. They remain visible under **Complete**. The graph uses the sharing daemon’s session counter when available so that closing a socket cannot add the same data twice. The tab keeps pending priority edits. Configured endpoints are shown separately. Changing views or closing the desktop leaves the daemon running.
 
 With [adaptive public seeding](protocol/adaptive-diagnostics.md) enabled,
@@ -137,11 +139,13 @@ On macOS, use Command in place of Ctrl.
 
 Activating **Remove** focuses **Cancel**. Cancelling a removal started from a row returns to **Remove** in that transfer’s Actions panel. Press Tab from **Cancel** to reach **Remove transfer**, then Enter or Space to submit the removal. Focus moves to transfer search after submission.
 
+Choose **Search** and enter the absolute path to a trusted local Torznab XML file (up to 256 KiB) and choose **Load results**. Windows requires a fixed local drive. Filter by title, sort and move through four results per page. Marked private results are excluded. Select a release you know is public and choose **Review magnet**. This opens a fresh draft with just the exact topics. Supply the connection details separately. Opening the file and reviewing the draft make no network requests.
+
 **Inspector** reads local metadata and can verify a local regular data file. Queue I/O, inspector verification and preference saves run in a scoped Blood task. Switching paths or leaving the inspector discards obsolete results. Inspector cancellation is checked between pieces, and queue cancellation is checked after the directory scan and between records. An in-progress filesystem call may still finish. A command already written to the queue can still take effect.
 
 ## Native frame verification
 
-Run `frames --subscriptions`, `frames --batch-order` and `frames --grouped-labels` to exercise feed controls, queue order and label edits with temporary queues.
+Run `frames --search-results` and `frames --peer-editor` for the local search and direct peer workflows. Use `frames --subscriptions`, `frames --batch-order` and `frames --grouped-labels` to exercise feed controls, queue order and label edits with temporary queues.
 
 Build `blood build frames.main --dev -o frames.exe` separately from the application. Run `./frames.exe` for an isolated temporary queue, or run `./frames.exe QUEUE ID` against a synthetic queue with that ID in the initial viewport. Pass a new, empty directory as a third argument to retain the four queue BMP frames. These capture file names, paths and peer information. Keep captures private.
 
