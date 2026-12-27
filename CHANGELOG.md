@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [RSS and Atom subscriptions](docs/protocol/feeds.md) can now filter release titles by episode or inclusive ranges such as `S02E03-S02E05`. Preview shows which episodes qualify before polling retrieves any enclosures.
+
 - Set both queue limits in one [WebUI request](docs/API.md#saved-bandwidth-preferences) or with `bt config rates DOWN UP`. A paired update or a restore from settings version 5 or 6 [migrates the queue](docs/protocol/settings-backup.md#compatibility-after-updating-rates). Use current clients after migration.
 
 - [Adaptive TCP seeding](docs/protocol/adaptive-choking.md) now admits sixteen candidates across public jobs. It keeps four upload permits and starts each wait when a peer becomes interested or releases its permit.

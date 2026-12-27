@@ -29,6 +29,7 @@ pub struct FeedSubscription {
     pub title_excludes: str = ""
     pub size_bounds: FeedSizeBounds = FeedSizeBounds {}
     pub start_paused: bool = false
+    pub episodes: str = ""
 }
 
 @derive(std.Json)
@@ -96,6 +97,7 @@ priv fn validate_subscription(sub: FeedSubscription) fails { Invalid } {
     validate_title_filter(sub.title_contains)?
     validate_title_filter(sub.title_excludes)?
     validate_feed_size(sub.size_bounds)?
+    let _ = feed_episode_ranges(sub.episodes)?
     if !feed_url_allowed(sub.source, false) || sub.enclosures.is_empty() || sub.enclosures.len() > 4 {
         fail Invalid {}
     }
@@ -140,10 +142,13 @@ pub fn list_feeds(root: str) -> Vec<FeedState> needs { std.sys.Fs } fails { Inva
     let bytes = read_range(fd, 0, stat.len)?
     let json = bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
     let store = std.json.decode<FeedStore>(json) catch { std.json.Bad { .. } => fail Invalid {} }
-    if (store.version != 1 && store.version != 2) || store.entries.len() > FEED_LIMIT { fail Invalid {} }
+    if store.version < 1 || store.version > 3 || store.entries.len() > FEED_LIMIT { fail Invalid {} }
+    if store.version == 3 { require_feed_episode_fields(json)? }
     let names: Vec<str> = []
+    let has_episodes = false
     for entry in store.entries {
         if store.version == 1 && entry.subscription.start_paused { fail Invalid {} }
+        if !entry.subscription.episodes.is_empty() { has_episodes = true }
         validate_subscription(entry.subscription)?
         if names.contains(entry.subscription.name) || entry.receipts.len() != entry.subscription.enclosures.len() { fail Invalid {} }
         names.push(entry.subscription.name.clone())
@@ -151,16 +156,29 @@ pub fn list_feeds(root: str) -> Vec<FeedState> needs { std.sys.Fs } fails { Inva
             if !key.is_empty() && !valid_feed_key(key) { fail Invalid {} }
         }
     }
+    if has_episodes != (store.version == 3) { fail Invalid {} }
     move store.entries
+}
+
+priv fn require_feed_episode_fields(json: str) fails { Invalid } {
+    try {
+        let entries = std.json.Cursor.new(json).field("entries")?
+        while entries.next_elem()? is .Some(entry) {
+            let _ = entry.field("subscription")?.field("episodes")?
+        }
+    } catch {
+        std.json.Bad { .. } => fail Invalid {}
+    }
 }
 
 priv fn write_feeds(root: str, entries: Vec<FeedState>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let version = 1u64
     for entry in entries {
-        if entry.subscription.start_paused {
-            version = 2
+        if !entry.subscription.episodes.is_empty() {
+            version = 3
             break
         }
+        if entry.subscription.start_paused { version = 2 }
     }
     let text = std.json.encode(FeedStore { version, entries: entries.clone() })
     if text.len() > FEED_STORE_BYTES { fail Invalid {} }
@@ -265,6 +283,20 @@ pub fn set_feed_size(root: str, name: str, bounds: FeedSizeBounds) needs { std.s
     fail Invalid {}
 }
 
+pub fn set_feed_episodes(root: str, name: str, rule: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let _ = feed_episode_ranges(rule)?
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let entries = list_feeds(root)?
+    for i in 0..entries.len() {
+        if entries[i].subscription.name != name { continue }
+        if entries[i].subscription.episodes == rule { return }
+        entries[i].subscription.episodes = rule.clone()
+        return write_feeds(root, entries)?
+    }
+    fail Invalid {}
+}
+
 pub struct FeedPoll {
     priv root: str
     priv lock: std.os.Fd
@@ -306,6 +338,8 @@ pub fn FeedPoll.record(mut poll: FeedPoll, feed: u64, result: FeedMatch) needs {
 }
 
 pub fn feed_matches(entry: FeedState, items: Vec<FeedItem>) -> Vec<FeedMatch> {
+    if entry.paused { return [] }
+    let ranges = feed_episode_ranges(entry.subscription.episodes) catch { Invalid {} => return [] }
     let matches: Vec<FeedMatch> = []
     let needle = std.text.ascii_lower_str(entry.subscription.title_contains)
     let excluded = std.text.ascii_lower_str(entry.subscription.title_excludes)
@@ -315,6 +349,7 @@ pub fn feed_matches(entry: FeedState, items: Vec<FeedItem>) -> Vec<FeedMatch> {
                 let title = std.text.ascii_lower_str(item.title)
                 if !needle.is_empty() && !title.contains(needle) { continue }
                 if !excluded.is_empty() && title.contains(excluded) { continue }
+                if !feed_episode_matches(title, ranges) { continue }
                 let identity = if item.id.is_empty() { "title:${item.title}" } else { "id:${item.id}" }
                 let key = std.enc.hex_str(std.crypto.sha256(identity))
                 if (entry.receipts.get_cloned(i) ?? "") != key {

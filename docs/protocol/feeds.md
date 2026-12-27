@@ -66,11 +66,12 @@ state, approvals, receipts and existing jobs. `list` shows the subscription's
 `start_paused` flag. It defaults to false for new subscriptions and older
 stores. Resume a paused job with `bt queue ROOT resume ID`.
 
-The store uses version two while any subscription requests paused admission.
-Older clients reject version two before polling. A version-one store can omit
-the mode or specify running, and the current client rejects version one with
-paused admission. Writes return the store to version one once every saved
-subscription uses running admission.
+With no episode rules configured, the store uses version two while any
+subscription requests paused admission. Older clients reject version two before
+polling. A version-one store can omit the mode or specify running, and the
+current client rejects version one with paused admission. Writes return the
+store to version one when all subscriptions use running admission and have
+empty episode rules.
 
 `bt feeds ./queue filter releases 'stable' --exclude-title 'preview'`
 replaces both title filters on the named subscription. Omit
@@ -110,8 +111,8 @@ Jobs already published to the queue retain their current state.
 Both title filters use literal substrings with ASCII case folding. Each filter
 allows up to 128 UTF-8 bytes and rejects control characters. Spaces, wildcards,
 and regex punctuation are literal. For each authorized enclosure URL, the first
-item in document order that passes both filters is eligible. Excluded items
-do not trigger metainfo requests or create receipts. A source
+item in document order that passes the title and episode rules is eligible.
+Excluded items do not trigger metainfo requests or create receipts. A source
 that changes the torrent behind a stable URL should put the latest matching
 item first and use a new RSS GUID or Atom ID for each release. If the ID is
 missing, the item title identifies the release.
@@ -133,6 +134,37 @@ metainfo. The poll summary counts attempted feeds, added
 jobs, existing jobs, refused torrents and operations eligible for retry.
 Successfully published jobs use the queue's regular transfer retry policy.
 Existing jobs keep their peers, labels and operator-selected state.
+
+## Select TV episodes
+
+Append `--episodes=S02E03-S02E05,S03E98-S04E02` after the enclosure URLs
+when adding a subscription. Use `bt feeds ROOT episodes NAME RULE` to
+replace the selection offline or `bt feeds ROOT episodes NAME` to clear it.
+`list` shows the saved `episodes` rule. Existing subscriptions default to
+an empty rule. An edit preserves exact approvals, title filters, size bounds,
+pause settings, receipts and existing jobs.
+
+A rule accepts at most 16 comma-separated terms with no spaces. Each term
+selects a single episode or a closed inclusive range. Endpoints have exactly
+two ASCII digits for the season and two for the episode, from 00 through 99.
+The letters are case-insensitive. A range can span seasons and compares
+season first, then episode. For example, `S03E98-S04E02` includes `S03E99`
+and `S04E00`.
+
+With the rule enabled, a title must contain exactly one complete episode
+token. The title edges, ASCII spaces, tabs, periods, hyphens, underscores
+and round or square brackets delimit tokens. For example, `Show.S02E03.1080p`
+can match. Alternate formats such as `2x03` and a pair such as
+`S02E03-S02E04` do not match. Preview and poll apply the episode rule
+alongside the existing title and receipt rules before any enclosure request.
+
+The store uses version three while at least one subscription has an episode
+rule, so older clients refuse it before polling. Clearing the last rule
+returns the store to the version appropriate for its saved admission modes.
+Every version-three subscription stores an explicit episode rule, which can
+be empty.
+See [the episode rule decision](../adr/0152-episode-rules.md) for the upstream
+scope.
 
 ## Supported inputs and limits
 
@@ -221,7 +253,7 @@ The trailing RSS connection produced the fixture's usage diagnostic and exit
 code 2, and the runner exited successfully.
 
 To run the subscription controls manually, configure the same filters on a
-fresh queue.
+fresh queue and append `--episodes=S02E05` when adding `local`.
 Pause `local`, then start `interop feed SAMPLE.torrent PORT rss-quiet` in
 another process. When it prints `Listening`, run these commands within the
 fixture's ten-second observation window. Substitute the actual IPv4 loopback
@@ -241,18 +273,25 @@ on the same port. After readiness, run these commands.
 
 ```text
 bt feeds ROOT preview local
+bt feeds ROOT poll
+bt feeds ROOT episodes local S02E03-S02E04
+bt feeds ROOT preview local
 bt feeds ROOT filter local --stable --exclude-title preview
 bt feeds ROOT preview local
 bt feeds ROOT filter local release --exclude-title preview
+bt feeds ROOT preview local
 bt feeds ROOT poll
+bt feeds ROOT episodes local
 bt feeds ROOT poll
 bt feeds ROOT preview local
 ```
 
-Assert exact preview JSON `{"paused":false,"enclosures":[0]}` before the edit and
-`{"paused":false,"enclosures":[]}` after the edit and after the two polls. Compare queue file hashes and modification
-times before and after each preview. The fixture expects five feed requests
-and one metainfo request, followed by a three-second window in which any late
+The five previews should return enclosure arrays `[]`, `[0]`, `[]`, `[0]`
+and `[]`, each with `"paused":false`. The three polls should each check one
+feed and report zero, one and zero added jobs respectively. Compare queue
+file hashes and modification times before and after each preview. The fixture
+expects six feed requests, one metainfo request and two more feed requests,
+followed by a three-second window in which any late
 connection fails it. Repeat with `atom-quiet`, `atom-controls` and `feed.atom`.
 To verify the fixture detects an extra request, repeat the active sequence
 against a fresh fixture and immediately issue another `bt feeds ROOT preview
