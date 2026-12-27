@@ -198,8 +198,26 @@ passed `bt recheck`.
 | Windows x64 | 34236 | 46728 | 44894 |
 | Debian 13 x86-64, shared KVM | 53947 | 33277 | 24708 |
 
-These trials cover an Artery queue seed on loopback. WAN behavior,
-IPv6 fragment loss and recovery with independent seeds remain unverified.
+### Persistent loss with an independent uTP seed
+
+Run `performance utp-stall BT QBIT` with absolute paths in the
+[isolated peer environment](../compatibility/ssh-gift.md). The
+[relay](../adr/0172-qbittorrent-utp-download-stall.md) orders
+downloader DATA by sequence number and decodes complete Requests,
+including split and batched frames.
+
+On Debian 13 x86-64 (shared KVM, Linux 6.12.96, 8 vCPUs, AMD EPYC
+9254), qBittorrent-nox 5.1.4 with libtorrent 2.0.12.0 seeded over
+IPv4 uTP only. Artery requested piece 0 at offset 0 on connection
+59422. After the relay observed the first Request for piece 1 it
+dropped subsequent seed DATA on that connection, including a matching
+13-byte retransmission of sequence 22530. The same downloader opened
+connection 6025 and its first Request was piece 1, offset 0. All
+8,388,621 bytes matched the source and `bt recheck` passed. Blood
+0.0.22 built the programs from tree `7f8ffa70bd5d52ade9fb7101250ec30c953e3743`.
+
+This test drops whole DATA datagrams on loopback. It supplies no
+evidence about IPv6 fragment loss or wide-area paths.
 
 ### Live IPv6 reduction to the minimum link MTU
 

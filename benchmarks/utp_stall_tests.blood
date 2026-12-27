@@ -1,0 +1,95 @@
+namespace performance
+
+test "uTP stall keeps the missing sequence dropped across identical retries" {
+    let loss = StallLoss { after: .Some(65535) }
+    assert stall_drop(mut loss, 65535, b"already acknowledged")?
+    assert loss.victim.is_none()
+    assert stall_drop(mut loss, 0, b"victim")?
+    assert loss.victim == .Some(0)
+    assert stall_drop(mut loss, 1, b"later data")?
+    assert !loss.retried
+    assert stall_drop(mut loss, 0, b"victim")?
+    assert loss.retried
+}
+
+test "uTP stall rejects changed victim bytes and aliased replacement IDs" {
+    let loss = StallLoss { after: .Some(8) }
+    assert stall_drop(mut loss, 9, b"victim")?
+    let changed: Option<bool> = try stall_drop(mut loss, 9, b"changed")
+    assert changed.is_none()
+    assert !loss.retried
+    let peer = std.sys.SocketAddr.localhost(12345)
+    let syn = StallPacket { kind: 4, id: 65535, seq: 10, ack: 0, body: 20, padded: false }
+    let trial = StallRelay { initial: .Some(syn), client: .Some(peer), loss: StallLoss { retried: true } }
+    let aliased = StallPacket { kind: 4, id: 0, seq: 11, ack: 0, body: 20, padded: false }
+    let refused: Option<()> = try stall_syn(mut trial, aliased, peer)
+    assert refused.is_none()
+    let next = StallPacket { kind: 4, id: 1, seq: 12, ack: 0, body: 20, padded: false }
+    stall_syn(mut trial, next, peer)?
+    assert trial.replacement.is_some()
+}
+
+test "uTP stall refuses malformed extension chains" {
+    let malformed: Vec<u8> = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0]
+    let result: Option<StallPacket> = try stall_packet(malformed)
+    assert result.is_none()
+}
+
+test "uTP stall arms only after acknowledged wide DATA and checks the replacement request" {
+    let request: Vec<u8> = [0, 0, 0, 13, 6, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 64, 0]
+    let packet = StallPacket { kind: 0, id: 90, seq: 6, ack: 0, body: 20, padded: false }
+    let trial = StallRelay {}
+    let too_early: Option<()> = try stall_client_data(mut trial, packet, request, false)
+    assert too_early.is_none()
+    assert trial.loss.after.is_none()
+    trial.wide = .Some(65535)
+    stall_client_data(mut trial, packet, request, false)?
+    assert trial.loss.after == .Some(0)
+    request[8] = 0
+    let wrong_piece: Option<()> = try stall_client_data(mut trial, packet, request, true)
+    assert wrong_piece.is_none()
+    assert !trial.resumed
+    request[8] = 1
+    stall_client_data(mut trial, packet, request, true)?
+    assert trial.resumed
+}
+
+priv fn stall_test_stream(piece: u8) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(19)
+    bytes.push_str("BitTorrent protocol")
+    let padding = std.bytes.Bytes.zeroed(48)
+    bytes.push_bytes(padding.view_of())
+    let frames: Vec<u8> = [0, 0, 0, 1, 2, 0, 0, 0, 13, 6, 0, 0, 0, piece, 0, 0, 0, 0, 0, 0, 64, 0]
+    bytes.push_bytes(frames)
+    bytes
+}
+
+test "uTP stall observes split batched Requests across sequence wrap and ignores duplicates" {
+    let bytes = stall_test_stream(1)
+    let syn = StallPacket { kind: 4, id: 90, seq: 65534, ack: 0, body: 20, padded: false }
+    let head = StallPacket { kind: 0, id: 91, seq: 65535, ack: 0, body: 20, padded: false }
+    let tail = StallPacket { kind: 0, id: 91, seq: 0, ack: 0, body: 20, padded: false }
+    let trial = StallRelay {}
+    let stream = StallClientStream {}
+    stall_client_stream(mut stream, mut trial, syn, tail, bytes.view_range(76, bytes.len()), true)?
+    stall_client_stream(mut stream, mut trial, syn, tail, bytes.view_range(76, bytes.len()), true)?
+    assert !trial.resumed
+    let changed: Option<()> = try stall_client_stream(mut stream, mut trial, syn, tail, b"changed", true)
+    assert changed.is_none()
+    stall_client_stream(mut stream, mut trial, syn, head, bytes.view_range(0, 76), true)?
+    assert trial.resumed
+}
+
+test "uTP stall refuses an earlier batched Request for the wrong piece" {
+    let bytes = stall_test_stream(0)
+    let later = stall_test_stream(1)
+    bytes.push_bytes(later.view_range(73, later.len()))
+    let syn = StallPacket { kind: 4, id: 90, seq: 5, ack: 0, body: 20, padded: false }
+    let packet = StallPacket { kind: 0, id: 91, seq: 6, ack: 0, body: 20, padded: false }
+    let trial = StallRelay {}
+    let stream = StallClientStream {}
+    let refused: Option<()> = try stall_client_stream(mut stream, mut trial, syn, packet, bytes, true)
+    assert refused.is_none()
+    assert !trial.resumed
+}
