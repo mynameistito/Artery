@@ -49,7 +49,14 @@ priv fn wake_job(root: str, id: str) needs { std.sys.Fs } {
 }
 
 priv struct Dispatch {
-    ready: std.VecDeque<str> = std.VecDeque.new()
+    ready: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    // Current slot and arrival slot. Reordering must never destroy FIFO recovery.
+    positions: std.BTreeMap<str, (u64, u64)> = std.BTreeMap.new()
+    ranked: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    ranks: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    ineligible: std.BTreeSet<str> = std.BTreeSet.new()
+    order_stamp: Option<std.sys.Stat> = .None
+    next_position: u64 = 0
     wanted: std.BTreeSet<str> = std.BTreeSet.new()
     serial: u64 = 0
     next_poll: u64 = 0
@@ -59,15 +66,45 @@ priv struct Dispatch {
     polling: bool = false
 }
 
+priv fn dispatch_rank(dispatch: Dispatch, id: str) -> Option<str> {
+    if dispatch.ineligible.contains(id) { return .None }
+    let .Some(rank) = dispatch.ranks.get_cloned(id) else { return .None }
+    // Stored ranks use five decimal digits. Later arrivals sort after them by ID.
+    if rank == DOWNLOAD_ORDER_LIMIT { .Some("z$id") } else { .Some("${rank + DOWNLOAD_ORDER_LIMIT}") }
+}
+
+priv fn enqueue_ready(mut dispatch: Dispatch, id: str) {
+    if dispatch.ready.is_empty() { dispatch.next_position = 0 }
+    let position = dispatch.next_position
+    dispatch.next_position += 1
+    dispatch.ready.insert(position, id.clone())
+    dispatch.positions.insert(id.clone(), (position, position))
+    if dispatch_rank(dispatch, id) is .Some(rank) { dispatch.ranked.insert(rank, position) }
+}
+
 priv fn request_job(mut s: Scheduler, id: str) {
     if s.dispatch.wanted.insert(id.clone()) && !s.active.contains(id) {
-        s.dispatch.ready.push_back(id.clone())
+        enqueue_ready(mut s.dispatch, id)
     }
 }
 
 priv fn claim_ready(mut s: Scheduler) -> Option<str> {
-    if s.stopping || s.active.len() >= s.slots { return .None }
-    let .Some(id) = s.dispatch.ready.pop_front() else { return .None }
+    if s.stopping || s.dispatch.polling || s.active.len() >= s.slots { return .None }
+    let .Some((position, first)) = s.dispatch.ready.pop_first() else { return .None }
+    let id = if dispatch_rank(s.dispatch, first) is .Some(first_rank) {
+        let .Some((_, next)) = s.dispatch.ranked.pop_first() else { return .None }
+        if next == position { move first }
+        else {
+            // Exchange two ranked slots, keeping intervening unranked work in place.
+            let .Some(chosen) = s.dispatch.ready.get_cloned(next) else { return .None }
+            s.dispatch.ready.insert(next, first.clone())
+            let .Some((_, arrival)) = s.dispatch.positions.get_cloned(first) else { return .None }
+            s.dispatch.positions.insert(first.clone(), (next, arrival))
+            s.dispatch.ranked.insert(first_rank, next)
+            move chosen
+        }
+    } else { move first }
+    let _ = s.dispatch.positions.remove(id)
     let _ = s.dispatch.wanted.remove(id)
     if !claim_job(mut s, id) { return .None }
     .Some(move id)
@@ -76,7 +113,80 @@ priv fn claim_ready(mut s: Scheduler) -> Option<str> {
 priv fn release_job(mut s: Scheduler, id: str) {
     let _ = s.active.remove(id)
     // A pause, remove or new revision can arrive while the old one drains.
-    if s.dispatch.wanted.contains(id) { s.dispatch.ready.push_back(id.clone()) }
+    if s.dispatch.wanted.contains(id) { enqueue_ready(mut s.dispatch, id) }
+}
+
+priv fn ranked_download(root: str, id: str) -> bool needs { std.sys.Fs } {
+    try {
+        let path = folder(root, id)?
+        let job = job_at(path)?
+        job.id == id && job.action == "resume" && job.private_tracker.is_none() &&
+            incomplete_download(status_at(path, id)?)
+    } catch { Invalid {} => false, std.sys.IoError { .. } => false }
+}
+
+priv fn set_rank_eligibility(mut dispatch: Dispatch, id: str, eligible: bool) {
+    if dispatch.ranks.is_empty() { return }
+    if eligible {
+        if dispatch.ranks.get_cloned(id).is_none() {
+            dispatch.ranks.insert(id.clone(), DOWNLOAD_ORDER_LIMIT)
+        }
+        let _ = dispatch.ineligible.remove(id)
+        if dispatch.positions.get_cloned(id) is .Some((position, _)) {
+            if dispatch_rank(dispatch, id) is .Some(rank) { dispatch.ranked.insert(rank, position) }
+        }
+    } else if dispatch_rank(dispatch, id) is .Some(rank) {
+        let _ = dispatch.ineligible.insert(id.clone())
+        let _ = dispatch.ranked.remove(rank)
+    }
+}
+
+priv struct DispatchOrder {
+    stamp: Option<std.sys.Stat> = .None
+    ranks: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    ineligible: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+priv fn load_dispatch_order(root: str, prior: Option<std.sys.Stat>, full: bool) -> Option<DispatchOrder> needs { std.sys.Fs } {
+    let path = std.path.join(root, DOWNLOAD_ORDER_FILE)
+    let checked: Option<Option<std.sys.Stat>> = try download_order_stamp(path)
+    let .Some(stamp) = checked else {
+        if prior.is_none() { return .None }
+        return .Some(DispatchOrder {})
+    }
+    if stamp.is_none() && prior.is_none() { return .None }
+    if !full && stamp == prior { return .None }
+    if stamp.is_none() { return .Some(DispatchOrder {}) }
+    let saved: Option<Vec<str>> = try read_download_order(path)
+    let .Some(ids) = saved else { return .Some(DispatchOrder { stamp }) }
+    let order = DispatchOrder { stamp }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        order.ranks.insert(id.clone(), i)
+        if !ranked_download(root, id) { let _ = order.ineligible.insert(id.clone()) }
+    }
+    .Some(move order)
+}
+
+priv fn apply_dispatch_order(mut dispatch: Dispatch, move order: DispatchOrder) {
+    if order.ranks.is_empty() && !dispatch.ranks.is_empty() {
+        dispatch.ready = std.BTreeMap.new()
+        for id in dispatch.positions.keys_cloned() {
+            if dispatch.positions.get_cloned(id) is .Some((_, arrival)) {
+                dispatch.ready.insert(arrival, id.clone())
+                dispatch.positions.insert(id.clone(), (arrival, arrival))
+            }
+        }
+    }
+    dispatch.order_stamp = order.stamp
+    dispatch.ranks = move order.ranks
+    dispatch.ineligible = move order.ineligible
+    dispatch.ranked = std.BTreeMap.new()
+    for id in dispatch.positions.keys_cloned() {
+        if dispatch_rank(dispatch, id) is .Some(rank) {
+            if dispatch.positions.get_cloned(id) is .Some((position, _)) { dispatch.ranked.insert(rank, position) }
+        }
+    }
 }
 
 priv fn due_retries(mut s: Scheduler, now: u64) {
@@ -163,6 +273,36 @@ priv fn wake_changes(page: WakePage, serial: u64) -> Option<Vec<str>> {
     .Some(page.jobs.slice(start, page.jobs.len()))
 }
 
+priv fn check_new_downloads(root: str, ids: Vec<str>, order: DispatchOrder, mut seen: std.BTreeSet<str>, mut eligibility: Vec<(str, bool)>) needs { std.sys.Fs } {
+    for id in ids {
+        if order.ranks.get_cloned(id).is_none() && seen.insert(id.clone()) {
+            eligibility.push((id.clone(), ranked_download(root, id)))
+        }
+    }
+}
+
+// Resolve membership outside the mutex. A fresh order must also account for
+// jobs admitted since the last edit, including those waiting on a retry.
+priv fn publish_ready(root: str, schedule: std.sync.Mutex<Scheduler>, jobs: Vec<str>, move order: Option<DispatchOrder>) needs { std.sys.Fs } {
+    let eligibility: Vec<(str, bool)> = []
+    if order is .Some(current) {
+        if !current.ranks.is_empty() {
+            let (queued, retries) = schedule.with { s => (s.dispatch.positions.keys_cloned(), s.retries.keys_cloned()) }
+            let seen: std.BTreeSet<str> = std.BTreeSet.new()
+            check_new_downloads(root, jobs, current, mut seen, mut eligibility)
+            check_new_downloads(root, queued, current, mut seen, mut eligibility)
+            check_new_downloads(root, retries, current, mut seen, mut eligibility)
+        }
+    } else if !jobs.is_empty() && schedule.with({ s => !s.dispatch.ranks.is_empty() }) {
+        for id in jobs { eligibility.push((id.clone(), ranked_download(root, id))) }
+    }
+    schedule.with { mut s =>
+        if order is .Some(updated) { apply_dispatch_order(mut s.dispatch, move updated) }
+        for (id, eligible) in eligibility { set_rank_eligibility(mut s.dispatch, id, eligible) }
+        for id in jobs { request_job(mut s, id) }
+    }
+}
+
 // A defaults edit changes no download command, so it has no per-job wake.
 priv fn share_defaults_cursor(root: str) -> Option<u64> needs { std.sys.Fs } {
     let saved: Option<ShareDefaults> = try share_defaults(root)
@@ -170,14 +310,14 @@ priv fn share_defaults_cursor(root: str) -> Option<u64> needs { std.sys.Fs } {
 }
 
 priv fn refresh_work(root: str, schedule: std.sync.Mutex<Scheduler>, now: u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    let (poll, serial, rescan, sharing, prior) = schedule.with { mut s =>
+    let (poll, serial, rescan, sharing, prior, stamp) = schedule.with { mut s =>
         due_retries(mut s, now)
         let poll = !s.dispatch.polling && now >= s.dispatch.next_poll && !s.stopping
         if poll {
             s.dispatch.polling = true
             if s.journal_pending { flush_events(root, mut s) }
         }
-        (poll, s.dispatch.serial, now >= s.dispatch.next_scan, s.sharing, s.dispatch.share_defaults_generation)
+        (poll, s.dispatch.serial, now >= s.dispatch.next_scan, s.sharing, s.dispatch.share_defaults_generation, s.dispatch.order_stamp)
     }
     if !poll { return }
     defer { schedule.with { mut s => s.dispatch.polling = false } }
@@ -193,8 +333,8 @@ priv fn refresh_work(root: str, schedule: std.sync.Mutex<Scheduler>, now: u64) n
         schedule.with { mut s => s.dispatch.next_scan = now + RESCAN_NS }
     }
     let jobs = if changes is .Some(ids) { move ids } else { pending_jobs(root, .Some(schedule), now, table)? }
+    publish_ready(root, schedule, jobs, load_dispatch_order(root, stamp, full))
     schedule.with { mut s =>
-        for id in jobs { request_job(mut s, id) }
         s.dispatch.serial = page.serial
         s.dispatch.share_defaults_generation = defaults
         s.dispatch.next_poll = now + WAKE_POLL_NS
@@ -204,7 +344,14 @@ priv fn refresh_work(root: str, schedule: std.sync.Mutex<Scheduler>, now: u64) n
 priv fn run_ready(root: str, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, received: std.sync.Atomic<u64> = std.sync.Atomic.new(std.u64.MAX)) -> bool needs { TrackerHttp, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
     refresh_work(root, schedule, std.sys.Clock.now())?
     let .Some(id) = schedule.with({ mut s => claim_ready(mut s) }) else { return false }
-    defer { schedule.with { mut s => release_job(mut s, id) } }
+    defer {
+        let ranked = schedule.with({ s => !s.dispatch.ranks.is_empty() })
+        let eligible = ranked && ranked_download(root, id)
+        schedule.with { mut s =>
+            if ranked { set_rank_eligibility(mut s.dispatch, id, eligible) }
+            release_job(mut s, id)
+        }
+    }
     process_job(root, id, schedule, filter, received)?
     true
 }

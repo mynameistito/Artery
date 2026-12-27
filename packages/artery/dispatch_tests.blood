@@ -124,3 +124,99 @@ test "dispatch reloads committed commands on startup, overflow and missed notifi
         assert status(root, id)?.phase == "removed"
     }
 }
+
+test "dispatch claims a saved public order after warm edits and restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dispatch-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let _ = order_fixture(root, dir, "one")?
+        let _ = order_fixture(root, dir, "two")?
+        let _ = order_fixture(root, dir, "three")?
+        let rows = queue_list(root)?
+        let first = rows[0].id
+        let second = rows[1].id
+        let third = rows[2].id
+        let schedule = std.sync.Mutex.new(scheduler(2))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        refresh_work(root, schedule, 0)?
+        assert schedule.with({ mut s => claim_ready(mut s) }) == .Some(first.clone())
+        move_public_download(root, third, .Top, { _ => () })?
+        refresh_work(root, schedule, WAKE_POLL_NS)?
+        assert schedule.with({ s => s.active.contains(first) })
+        assert schedule.with({ mut s => claim_ready(mut s) }) == .Some(third.clone())
+        assert schedule.with({ mut s => claim_ready(mut s) }).is_none()
+        schedule.with { mut s =>
+            release_job(mut s, first)
+            assert claim_ready(mut s) == .Some(second.clone())
+        }
+        let restarted = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move restarted) }
+        refresh_work(root, restarted, 0)?
+        assert restarted.with({ mut s => claim_ready(mut s) }) == .Some(third.clone())
+        let path = std.path.join(root, DOWNLOAD_ORDER_FILE)
+        std.sys.Fs.write_atomic(path, "[\"invalid\"]")?
+        refresh_work(root, restarted, WAKE_POLL_NS)?
+        restarted.with { mut s =>
+            release_job(mut s, third)
+            // Discarding the saved ranks restores arrival order even after a slot swap.
+            assert claim_ready(mut s) == .Some(first.clone())
+            release_job(mut s, first)
+            assert claim_ready(mut s) == .Some(second.clone())
+        }
+    }
+}
+
+test "dispatch keeps unranked slots and applies saved ranks to newly ready retries" {
+    let s = scheduler(1)
+    let order = DispatchOrder {}
+    order.ranks.insert("first", 0)
+    order.ranks.insert("second", 1)
+    apply_dispatch_order(mut s.dispatch, move order)
+    request_job(mut s, "second")
+    request_job(mut s, "unranked")
+    request_job(mut s, "private")
+    let retry = Job { id: "first", peers: "51413", revision: 1, action: "resume" }
+    assert failed_attempt(mut s, retry, 10) == "retrying"
+    due_retries(mut s, 2000000009)
+    assert s.dispatch.ready.len() == 3
+    due_retries(mut s, 2000000010)
+    assert claim_ready(mut s) == .Some("first")
+    release_job(mut s, "first")
+    assert claim_ready(mut s) == .Some("unranked")
+    release_job(mut s, "unranked")
+    assert claim_ready(mut s) == .Some("private")
+    release_job(mut s, "private")
+    assert claim_ready(mut s) == .Some("second")
+}
+
+test "dispatch actually processes the moved public download before new work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, DisabledQueueTracker, CompletionPlatform.Unavailable } {
+        let dir = std.r#test.TempDir.with_prefix("dispatch-order-run")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let _ = complete_fixture(root, dir.join("one")?, dir.join("one.torrent")?, "first payload")?
+        let _ = complete_fixture(root, dir.join("two")?, dir.join("two.torrent")?, "second payload")?
+        let rows = queue_list(root)?
+        let low = rows[0].id.clone()
+        let high = rows[1].id.clone()
+        let lease = acquire_queue(root)?
+        defer release_queue(move lease)
+        let schedule = std.sync.Mutex.new(queue_scheduler(root, 1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        refresh_work(root, schedule, 0)?
+        move_public_download(root, high, .Top, { _ => () })?
+        let added = complete_fixture(root, dir.join("added")?, dir.join("added.torrent")?, "later payload")?
+        schedule.with { mut s => s.dispatch.next_poll = 0 }
+        let filter = IpFilter.disabled()
+        assert run_ready(root, schedule, filter)?
+        assert status(root, high)?.phase == "complete"
+        assert status(root, low)?.phase == "queued" && status(root, added)?.phase == "queued"
+        assert run_ready(root, schedule, filter)?
+        assert status(root, low)?.phase == "complete" && status(root, added)?.phase == "queued"
+        assert run_ready(root, schedule, filter)?
+        assert status(root, added)?.phase == "complete"
+    }
+}
