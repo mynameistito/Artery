@@ -46,8 +46,13 @@ Expose a local queue command and a single-hash authenticated WebUI
 and audit boundary. Add no MCP capability or unauthenticated route.
 Follow the [pinned qBittorrent setter](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1638-L1658)
 and [read fields](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/serialize/serialize_torrent.cpp#L173-L178).
-Require all six fields once. Resolve exactly one public hash through the
-existing compatibility lookup, including its ambiguity checks.
+Also accept the [qBittorrent 5.1.4 setter form](https://github.com/qbittorrent/qBittorrent/blob/release-5.1.4/src/webui/api/torrentscontroller.cpp#L1085-L1098).
+Both forms require `hashes`, `ratioLimit`, `seedingTimeLimit` and
+`inactiveSeedingTimeLimit` exactly once. The six-field form also requires
+both action and mode. The four-field form saves `Default` for both, replacing
+any previously saved action and mode. Reject unknown or duplicate fields.
+Resolve exactly one public hash through the existing compatibility lookup,
+including its ambiguity checks.
 
 - `ratioLimit` accepts `-2` to inherit, or 0 through 1000 with up to three
   fractional digits. Reject the unlimited override `-1`.

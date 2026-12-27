@@ -38,11 +38,13 @@ The quota uses the larger of persisted uploaded bytes and the persisted charge, 
 
 The quota covers ordinary and adaptive TCP, verified partial uploads and queue uTP. Exhaustion stops public uploads and [completed-seed publication](queue-trackers.md#continued-seeding). Download discovery, download progress and the tracker's download `completed` event continue. Standalone transfers and dedicated private seeds use their existing policies.
 
-With `--compat --control` enabled on the [authenticated management listener](../API.md), send `POST /api/v2/torrents/setShareLimits` with an `application/x-www-form-urlencoded` body and no query parameters. Supply all six fields exactly once. For example, replace `HASH` with a public job's hash in this body.
+With `--compat --control` enabled on the [authenticated management listener](../API.md), send `POST /api/v2/torrents/setShareLimits` with an `application/x-www-form-urlencoded` body and no query parameters. Replace `HASH` with a public job's hash.
 
 ```text
 hashes=HASH&ratioLimit=1.125&seedingTimeLimit=-2&inactiveSeedingTimeLimit=-2&shareLimitAction=Stop&shareLimitsMode=MatchAll
 ```
+
+Supply each field exactly once. The qBittorrent 5.1.4 form sends only `hashes`, `ratioLimit`, `seedingTimeLimit` and `inactiveSeedingTimeLimit`. That form saves `Default` for both action and mode, replacing any previously saved values. Sending only one of the two fields returns HTTP 400.
 
 | Request field | Read field | Accepted values |
 | --- | --- | --- |
