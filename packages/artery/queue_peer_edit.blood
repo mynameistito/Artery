@@ -1,6 +1,6 @@
 namespace artery
 
-priv fn editable_peer_phase(phase: str) -> bool {
+pub fn editable_peer_phase(phase: str) -> bool {
     match phase {
         "queued" | "paused" | "checking" | "downloading" | "retrying" |
         "unavailable" | "error" | "incomplete" | "selected" | "storage-full" |
@@ -9,13 +9,8 @@ priv fn editable_peer_phase(phase: str) -> bool {
     }
 }
 
-// Replace the operator-approved direct peer list without changing the queue action.
-pub fn replace_queue_peers(root: str, id: str, peers: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    let replacement = direct_queue_targets(peers)?
-    check_root(root)?
-    let commands = command_lock(root)?
-    defer std.sys.close_quiet(move commands)
-    let path = folder(root, id)?
+// Call under the queue command lock.
+priv fn editable_peer_job(path: str, id: str) -> (Job, Vec<std.sys.SocketAddr>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let job = job_at(path)?
     if job.id != id || job.action == "remove" || job.revision == 0 { fail Invalid {} }
     if job.private_tracker.is_some() || job.tracker_approvals.is_some() || job.web_approvals.is_some() { fail Invalid {} }
@@ -28,10 +23,86 @@ pub fn replace_queue_peers(root: str, id: str, peers: str) needs { std.sys.Fs } 
     if adoption_pending(path)? || payload_move(path)?.is_some() { fail Invalid {} }
     let payload = queue_payload_stamp(path)?
     if !(payload.kind is .File) || payload.nlink != 1 { fail Invalid {} }
+    (job, previous)
+}
+
+// Replace the operator-approved direct peer list without changing the queue action.
+pub fn replace_queue_peers(root: str, id: str, peers: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let _ = write_queue_peers(root, id, peers, .None)?
+}
+
+pub struct PeerListReview {
+    pub root: std.sys.FileId
+    pub marker: std.sys.FileId
+    pub version: DisplayNameVersion
+    pub name: str
+    pub peers: str
+}
+
+pub fn replace_queue_peers_if_current(root: str, id: str, peers: str, move review: PeerListReview) -> bool
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    write_queue_peers(root, id, peers, .Some(move review))?
+}
+
+priv fn write_queue_peers(root: str, id: str, peers: str, expected: Option<PeerListReview>) -> bool
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let replacement = direct_queue_targets(peers)?
+    check_root(root)?
+    let commands = command_lock(root)?
+    defer std.sys.close_quiet(move commands)
+    let path = folder(root, id)?
+    let (job, previous) = editable_peer_job(path, id)?
+    if expected is .Some(review) {
+        let directory = std.sys.Fs.lstat(root)?
+        let marker = std.sys.Fs.lstat(std.path.join(root, "artery.queue"))?
+        if !(directory.kind is .Dir) || !(marker.kind is .File) || marker.nlink != 1 ||
+            directory.file_id() != .Some(review.root) || marker.file_id() != .Some(review.marker) ||
+            job.revision != review.version.revision || job.peers != review.peers { return false }
+        let alias = display_name_record_at(path)?
+        if alias is .Some(saved) {
+            if saved.generation != review.version.generation || saved.name != review.name { return false }
+        } else if review.version.generation != 0 || snapshot_at(path, id)?.name != review.name { return false }
+    }
     if allowed_peers(queue_filter(root)?, replacement).len() != replacement.len() { fail Invalid {} }
-    if previous == replacement { return }
+    if previous == replacement { return true }
     if job.revision == std.u64.MAX { fail Invalid {} }
     job.peers = peers.clone()
     job.revision += 1
     publish_job_command(root, path, job)?
+    true
+}
+
+pub struct PeerAppend {
+    pub requested: str
+    pub approved: str
+}
+
+pub fn append_queue_peers(root: str, id: str, change: PeerAppend, audit: () -> () fails E) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+    let targets = direct_queue_targets(change.requested)?
+    let approvals = direct_queue_targets(change.approved)?
+    for peer in targets {
+        if !approvals.contains(peer) { fail Invalid {} }
+    }
+    check_root(root)?
+    let commands = command_lock(root)?
+    defer std.sys.close_quiet(move commands)
+    let path = folder(root, id)?
+    let (job, previous) = editable_peer_job(path, id)?
+    let filter = queue_filter(root)?
+    let combined = job.peers.clone()
+    let added: u64 = 0
+    for route in change.requested.split(",") {
+        if previous.contains(endpoint(route)?) { continue }
+        combined = "$combined,$route"
+        added += 1
+    }
+    let all = direct_queue_targets(combined)?
+    if allowed_peers(filter, all).len() != all.len() { fail Invalid {} }
+    if added > 0 && job.revision == std.u64.MAX { fail Invalid {} }
+    audit()?
+    if added == 0 { return 0 }
+    job.peers = combined
+    job.revision += 1
+    publish_job_command(root, path, job)?
+    added
 }

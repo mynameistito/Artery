@@ -1,5 +1,134 @@
 namespace artery
 
+test "explicit peer append preserves route order and audits before publication" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("peer-append")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (root, id) = peer_edit_fixture(dir)?
+        set_queue_transport(root, id, "utp")?
+        std.sys.write_text(std.path.join(root, "daemon.lock"), "")?
+        let path = folder(root, id)?
+        let original = job_at(path)?
+        let refused: Option<u64> = try append_queue_peers(root, id, PeerAppend { requested: "51402", approved: "127.0.0.1:51402" }) { =>
+            assert job_at(path)?.revision == original.revision
+            fail std.tasks.Cancelled {}
+        }
+        assert refused.is_none()
+        assert configured_peers(root, id)? == "51401"
+        assert job_at(path)?.revision == original.revision
+        let audits: u64 = 0
+        let added = append_queue_peers(root, id, PeerAppend { requested: "[::1]:51403,127.0.0.1:51401,51402", approved: "127.0.0.1:51402,51401,[0:0:0:0:0:0:0:1]:51403" }) { =>
+            assert job_at(path)?.revision == original.revision
+            audits += 1
+        }?
+        assert added == 2 && audits == 1
+        assert configured_peers(root, id)? == "51401,[::1]:51403,51402"
+        let current = job_at(path)?
+        assert current.revision == original.revision + 1
+        assert current.action == "pause" && current.transport == "utp"
+        let unchanged = append_queue_peers(root, id, PeerAppend { requested: "127.0.0.1:51402", approved: "51402" }) { =>
+            audits += 1
+        }?
+        assert unchanged == 0 && audits == 2
+        assert job_at(path)?.revision == current.revision
+        assert read_wakes(root)?.serial == 1
+    }
+}
+
+test "explicit peer append preserves live partial progress through scheduling and rechecks changed data" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("peer-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let bytes = Vec.zeroed_u8(540013)
+        std.sys.Fs.write(source, bytes)?
+        create(source, meta)?
+        let torrent = load(meta)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let next = if port == 51404 { "51405" } else { "51404" }
+        queue_init(root)?
+        let id = enqueue(root, torrent, "$port")?
+        let payload = std.path.join(folder(root, id)?, "payload")
+        std.sys.Fs.write(payload, bytes.slice(0, torrent.piece))?
+        std.sys.write_text(queue_filter_path(root), "::1/128\n")?
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        scope {
+            // Wait for the first dial, leaving the receiver blocked on the handshake.
+            let running = fork {
+                let tick: Option<()> = try queue_tick(root)
+                tick.is_some()
+            }
+            let ready = std.sys.Poll.wait(mut poll, mut events, .Some(5000000000)) ?? 0
+            let snapshot: Option<Status> = try status(root, id)
+            let active = ready > 0 && snapshot is .Some(row) && row.phase == "downloading" &&
+                row.verified == 1 && row.bytes == torrent.piece
+            let audits: u64 = 0
+            let added: Option<u64> = try append_queue_peers(root, id, PeerAppend { requested: next.clone(), approved: "$next,[::1]:51403" }) { => audits += 1 }
+            assert std.tasks.Task.join_ok(move running)
+            assert active && audits == 1 && added == .Some(1)
+        }
+        assert configured_peers(root, id)? == "$port,$next"
+        let before = queue_events(root, 0)?.cursor
+        // Hold both routes at the filter while the new command rechecks the image.
+        std.sys.write_text(queue_filter_path(root), "127.0.0.1/32\n")?
+        queue_tick(root)?
+        let delta = queue_events(root, before)?
+        assert delta.events.len() == 2 && delta.events[0].phase == "checking"
+        assert delta.events[0].bytes == torrent.piece && delta.events[1].bytes == torrent.piece
+        assert status(root, id)?.verified == 1
+        std.sys.write_text(payload, "short")?
+        queue_tick(root)?
+        let changed = queue_events(root, delta.cursor)?
+        assert changed.events.len() == 2 && changed.events[0].phase == "checking"
+        assert changed.events[0].bytes == 0 && status(root, id)?.verified == 0
+    }
+}
+
+priv fn peer_append_refused(root: str, id: str, requested: str, approved: str) -> bool needs { std.sys.Fs } {
+    let result: Option<u64> = try append_queue_peers(root, id, PeerAppend { requested: requested.clone(), approved: approved.clone() }) { =>
+        assert false
+    }
+    result.is_none()
+}
+
+test "explicit peer append refuses unapproved, filtered, oversized and ineligible edits" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("peer-append-refuse")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (root, id) = peer_edit_fixture(dir)?
+        let path = folder(root, id)?
+        let job_file = std.path.join(path, "job.json")
+        let original = std.sys.Fs.read_text(job_file)?
+        for (requested, approved) in [
+            ("51402", "51403"),
+            ("51402,127.0.0.1:51402", "51402"),
+            ("51402", "51402,127.0.0.1:51402"),
+            ("51402", "51402,[ff02::1]:51403"),
+            ("51402,", "51402"),
+            ("51402,51403,51404,51405,51406,51407,51408,51409", "51402,51403,51404,51405,51406,51407,51408,51409"),
+        ] {
+            assert peer_append_refused(root, id, requested, approved)
+        }
+        std.sys.write_text(queue_filter_path(root), "::1/128\n")?
+        assert peer_append_refused(root, id, "[::1]:51403", "[::1]:51403")
+        std.sys.write_text(queue_filter_path(root), "127.0.0.1/32\n")?
+        assert peer_append_refused(root, id, "[::1]:51403", "[::1]:51403")
+        assert std.sys.Fs.read_text(job_file)? == original
+        std.sys.write_text(queue_filter_path(root), "")?
+        let job = job_at(path)?
+        job.peers = "pex=51401"
+        std.sys.Fs.write_atomic(job_file, std.json.encode(job))?
+        assert peer_append_refused(root, id, "51402", "51402")
+    }
+}
+
 priv fn peer_edit_refused(root: str, id: str, peers: str) -> bool needs { std.sys.Fs } {
     let result: Option<()> = try replace_queue_peers(root, id, peers)
     result.is_none()
@@ -14,6 +143,69 @@ priv fn peer_edit_fixture(dir: std.r#test.TempDir) -> (str, str) needs { std.sys
     queue_init(root)?
     let id = enqueue_with_picker(root, load(meta)?, "51401", QueuePickerOptions { first_last: true }, true)?
     (root, id)
+}
+
+test "peer replacement and normal completion honor the first published revision" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("peer-finish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (root, id) = peer_edit_fixture(dir)?
+        control(root, id, "resume")?
+        let path = folder(root, id)?
+        let state = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        let job = job_at(path)?
+        let row = status(root, id)?
+        row.revision = job.revision
+        row.phase = "downloading"
+        publish(path, row)?
+        std.sys.write_text(std.path.join(path, "payload"), "abc")?
+        row.phase = "complete"
+        row.bytes = row.total
+        row.verified = row.pieces
+        {
+            let lock = command_lock(root)?
+            defer std.sys.close_quiet(move lock)
+            assert !publish_current_completion(root, path, job, row, state)?
+            assert status(root, id)?.phase == "downloading"
+        }
+        replace_queue_peers(root, id, "51402")?
+        assert !publish_current_completion(root, path, job, row, state)?
+        assert status(root, id)?.phase == "downloading"
+        let current = job_at(path)?
+        row.revision = current.revision
+        assert publish_current_completion(root, path, current, row, state)?
+        assert peer_edit_refused(root, id, "51403")
+        assert job_at(path)?.revision == current.revision
+        assert status(root, id)?.phase == "complete"
+    }
+}
+
+test "reviewed peer replacement detects edit and rename reversals under the command lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("peer-review")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (root, id) = peer_edit_fixture(dir)?
+        let .Some(directory) = std.sys.Fs.lstat(root)?.file_id() else { fail Invalid {} }
+        let .Some(marker) = std.sys.Fs.lstat(std.path.join(root, "artery.queue"))?.file_id() else { fail Invalid {} }
+        for reason in ["list", "alias", "marker", "current"] {
+            let name = status(root, id)?.name
+            let review = PeerListReview {
+                root: directory, marker: if reason == "marker" { directory } else { marker },
+                peers: configured_peers(root, id)?, version: observe_display_name(root, id, name)?, name: name.clone()
+            }
+            if reason == "list" {
+                replace_queue_peers(root, id, "51402")?
+                replace_queue_peers(root, id, "51401")?
+            } else if reason == "alias" {
+                set_display_name(root, id, "changed")?
+                set_display_name(root, id, name)?
+            }
+            let saved = replace_queue_peers_if_current(root, id, "51403", move review)?
+            assert saved == (reason == "current")
+            assert configured_peers(root, id)? == (if saved { "51403" } else { "51401" })
+        }
+    }
 }
 
 test "explicit peer edit preserves paused uTP state and publishes one wake hint" {
