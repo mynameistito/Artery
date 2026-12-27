@@ -101,6 +101,8 @@ following checks in isolated loopback namespaces. Each used Blood 0.0.22
 
 ## Queue and transfer verification on 27 December 2026
 
+On tree `65e4df968ee5f112f656fc68ec0b1a68f14300b0`, Blood 0.0.22 passed check, lint with advice, all 1,300 tests and 256 VM parser cases on Windows x64 and isolated Debian 13 x86-64. Neither suite skipped or refused a test. The management fixture exercised approved multipart adds. Subsequent process runs covered stopped adds with per-file priorities and share limits, HTTP CONNECT without direct fallback, web seed filtering and [partial v2 proof recovery](docs/adr/0228-subdivide-rejected-hash-requests.md) on both platforms. The proof trials on Windows tree `635dd3ee` and Debian tree `7aec2663` recovered the exact metainfo from two peers and left no output for missing or corrupt proofs. Windows offscreen frames on `2228cbda` checked subscription rule editing and saving at 760 × 580.
+
 At `78fd3c1`, Blood 0.0.22 passed check, lint with advice, 1,246 tests and 256 VM fuzz cases on Windows x64 and isolated Debian 13 x86-64. Linux reused six results. Neither suite skipped or refused any tests. The `utp-swarm` fixture on both platforms checked fresh magnet downloads, resume and queued uTP. Windows also passed the offscreen saved-search and accessibility checks.
 
 At `18797d5`, the native peer editor showed all eight endpoints and all three review buttons at 760 × 580 and 1120 × 780 on Windows at 100% and 150%. The Linux management fixture on tree `a0d4323a136a2a43b82de53d907206b0a61dd536` exercised two approved hybrid downloads across WebUI and MCP. It checked the saved peers, pause state and redacted audit counts after adding a peer twice and refusing an unapproved one.
