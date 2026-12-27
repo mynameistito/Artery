@@ -61,6 +61,13 @@ than 3.5 seconds old, even if a background refresh is still running.
 
 Open **Pieces** in transfer details to inspect individual pieces in torrent order. **Previous pieces** and **Next pieces** show six rows at a time. With either button focused, use Left, Right, Page Up or Page Down to change pages, and Home or End to jump to either end. Each row reports verification or download state and the number of participating peers that advertise that piece when their inventories are known. Zero peers is an observation. Missing or expired observations appear as unknown. Verified states outside an active download come from the engine’s current verification record.
 
+To replace approved endpoints for a public tracker job, pause it and wait
+for **Paused**. Open **Trackers → Replace approved trackers**. Enter the
+path to a trusted local list of one to eight exact URLs, one per line.
+Check the full URLs in the file, including paths and queries hidden from
+the review. Confirm the transfer ID and proposed origins. Saving leaves
+the job paused. Resume when you want to use the new list.
+
 Select **Trackers** in the transfer details to see the torrent’s saved tracker tiers. The standalone **Inspector** also shows tiers from the selected torrent file, including the private flag. Tracker addresses show the scheme, host and explicit port. For jobs with approved trackers, this tab also shows the last recorded announce counts, failures, returned and allowed peers and interval. Older revisions are labelled. These are aggregate counters. The inspector only reads metadata. [Tracker inspection](protocol/inspection.md)
 
 To rename a public transfer, open **Transfer Details → Options**, edit
@@ -145,7 +152,7 @@ Choose **Search** and enter the absolute path to a trusted local Torznab XML fil
 
 ## Native frame verification
 
-Run `frames --search-results` and `frames --peer-editor` for the local search and direct peer workflows. Use `frames --subscriptions`, `frames --batch-order` and `frames --grouped-labels` to exercise feed controls, queue order and label edits with temporary queues.
+Run `frames --search-results`, `frames --peer-editor` and `frames --tracker-editor` for local search, direct peer edits and tracker replacement. Use `frames --subscriptions`, `frames --batch-order` and `frames --grouped-labels` to exercise feed controls, queue order and label edits with temporary queues.
 
 Build `blood build frames.main --dev -o frames.exe` separately from the application. Run `./frames.exe` for an isolated temporary queue, or run `./frames.exe QUEUE ID` against a synthetic queue with that ID in the initial viewport. Pass a new, empty directory as a third argument to retain the four queue BMP frames. These capture file names, paths and peer information. Keep captures private.
 

@@ -1,0 +1,94 @@
+namespace desktop
+
+priv fn finish_tracker_request(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, SearchVolume } {
+    let .Some(r) = std.mem.take(mut s.pending) else { return }
+    let epoch = std.sync.Atomic.new<u64>(r.epoch)
+    complete(mut s, process_tracker_edit(r, epoch), mut cmds)
+}
+
+test "desktop tracker editor applies only the confirmed review and refuses changed file contents" {
+    provide { std.sys.Host, SearchVolume } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-tracker-edit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let list = dir.join("approved")?
+        artery.queue_init(root)?
+        let id = tracker_test_job(root, dir.join("payload")?, dir.join("sample.torrent")?)?
+        artery.set_display_name(root, id, "Review fixture")?
+        let s = tracker_test_state(root, id)?
+        let cmds = ui.Cmds.new<Msg>()
+        let first = "https://First.Example/path?token=one"
+        let second = "udp://[::1]:51379/announce"
+        std.sys.write_text(list, "$first\n$second\n")?
+        update(mut s, .OpenTrackerEdit(s.tracker_edit_generation), mut cmds)
+        let draft = s.tracker_edit_generation
+        update(mut s, .EditTrackerPath(draft, list.clone()), mut cmds)
+        update(mut s, .SubmitTrackerEdit(draft, true), mut cmds)
+        assert s.pending.is_none()
+        update(mut s, .SubmitTrackerEdit(draft, false), mut cmds)
+        finish_tracker_request(mut s, mut cmds)
+        let .Some(edit) = s.queue.details.tracker_edit else { fail artery.Invalid {} }
+        let .Some(review) = edit.review else { fail artery.Invalid {} }
+        assert review.name == "Review fixture" && review.id == id && review.previous == 1
+        assert review.origins == ["https://first.example", "udp://[::1]:51379"]
+        assert artery.queue_tracker_status(root, id)?.approved == 1
+        std.sys.write_text(list, "https://First.Example/path?token=two\n$second\n")?
+        update(mut s, .SubmitTrackerEdit(s.tracker_edit_generation, true), mut cmds)
+        finish_tracker_request(mut s, mut cmds)
+        assert s.announcement == TRACKER_EDIT_STALE
+        assert artery.queue_tracker_status(root, id)?.approved == 1
+        finish_request(mut s, mut cmds)
+        update(mut s, .SubmitTrackerEdit(s.tracker_edit_generation, false), mut cmds)
+        finish_tracker_request(mut s, mut cmds)
+        update(mut s, .SubmitTrackerEdit(s.tracker_edit_generation, true), mut cmds)
+        finish_tracker_request(mut s, mut cmds)
+        assert s.announcement == "Approved trackers replaced. The transfer is paused."
+        assert artery.queue_tracker_status(root, id)?.approved == 2
+        let job = std.path.join(std.path.join(root, id), "job.json")
+        assert std.sys.Fs.read(job)?.to_str()?.contains("\"action\":\"pause\"")
+        let embedded = artery.queue_trackers(root, id)?
+        assert embedded.tiers == [["https://embedded.example"]]
+    }
+}
+
+test "desktop tracker editor excludes private and direct jobs and discards cancelled reviews" {
+    provide { std.sys.Host, SearchVolume } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-tracker-exclusions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("payload")?
+        let meta = dir.join("sample.torrent")?
+        let private_meta = dir.join("private.torrent")?
+        let list = dir.join("approved")?
+        let tracker = "https://old.example/announce"
+        artery.queue_init(root)?
+        std.sys.write_text(source, "direct fixture")?
+        artery.create(source, meta)?
+        let direct = artery.enqueue(root, artery.load(meta)?, "51401")?
+        artery.create_file(source, private_meta, artery.AuthorOptions { restricted: true, trackers: [tracker.clone()] })?
+        let restricted = artery.enqueue_private(root, private_meta, tracker)?
+        let hidden: Option<Details> = try open_details(root, restricted)
+        assert hidden.is_none()
+        let s = tracker_test_state(root, direct)?
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .OpenTrackerEdit(s.tracker_edit_generation), mut cmds)
+        assert !tracker_editable(s.queue.details) && s.queue.details.tracker_edit.is_none()
+
+        let tracked = tracker_test_job(root, source, dir.join("tracked.torrent")?)?
+        let tracked_state = tracker_test_state(root, tracked)?
+        std.sys.write_text(list, "$tracker\n")?
+        update(mut tracked_state, .OpenTrackerEdit(tracked_state.tracker_edit_generation), mut cmds)
+        let generation = tracked_state.tracker_edit_generation
+        update(mut tracked_state, .EditTrackerPath(generation, list.clone()), mut cmds)
+        update(mut tracked_state, .SubmitTrackerEdit(generation, false), mut cmds)
+        let .Some(request) = std.mem.take(mut tracked_state.pending) else { fail artery.Invalid {} }
+        let epoch = std.sync.Atomic.new<u64>(request.epoch)
+        let result = process_tracker_edit(request, epoch)
+        update(mut tracked_state, .CancelTrackerEdit(generation), mut cmds)
+        complete(mut tracked_state, move result, mut cmds)
+        epoch.store(tracked_state.epoch, .Release)
+        let superseded = process_tracker_edit(request, epoch)
+        assert superseded.outcome is .Cancelled
+        assert tracked_state.queue.details.tracker_edit.is_none() && tracked_state.active_work.is_none()
+    }
+}

@@ -27,6 +27,7 @@ priv enum Msg {
     SwitchSpeedMode,
     DisplayName(str, u64, str), SaveDisplayName(str, u64),
     OpenPeerEdit(u64), EditPeers(u64, str), ReviewPeers(u64), BackPeerEdit(u64), ConfirmPeers(u64), CancelPeerEdit(u64),
+    OpenTrackerEdit(u64), EditTrackerPath(u64, str), SubmitTrackerEdit(u64, bool), BackTrackerEdit(u64), CancelTrackerEdit(u64),
     OpenShareRatio(ShareView, bool), EditShareRatio(ShareView, str), SaveShareRatio(ShareView, str), SaveReviewedShare(ShareView, str),
     EditShareTimer(ShareView, ShareTimer, str), CycleShareMode(ShareView),
     IntakeMode(IntakeKind), IntakePath(str), MagnetUri(str), PeerMode(PeerSource), PeerList(str), Bootstrap(str), LocalInterface(str),
@@ -80,6 +81,7 @@ priv struct State {
     epoch: u64 = 0
     share_view_generation: u64 = 0
     peer_edit_generation: u64 = 0
+    tracker_edit_generation: u64 = 0
     active_work: Option<WorkKind> = .None
     pending: Option<Request> = .None
     deferred_limit_save: Option<WorkKind> = .None
@@ -244,7 +246,7 @@ priv fn schedule_refresh(s: State, mut cmds: ui.Cmds<Msg>) {
 
 priv fn watches_queue(s: State) -> bool {
     (s.screen == .Transfers && (s.queue.watching || (s.queue.opened && !s.queue.details.id.is_empty()
-        && (s.queue.details.tab == .Pieces || s.queue.details.tab == .Network))))
+        && (s.queue.details.tab == .Pieces || s.queue.details.tab == .Network || s.queue.details.tab == .Trackers))))
         || (s.queue.opened && s.screen == .Preferences)
 }
 
@@ -292,6 +294,11 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
                 peer_editor_feedback(mut s, PEER_EDIT_STALE)
                 cmds.focus(detail_tab_key(.Network))
             }
+            if s.queue.details.tracker_edit.is_some() && tracker_snapshot_changed(s, snapshot) {
+                reset_tracker_editor(mut s)
+                tracker_edit_feedback(mut s, TRACKER_EDIT_STALE)
+                cmds.focus(detail_tab_key(.Trackers))
+            }
             apply_snapshot(mut s.queue, move snapshot)
             if s.queue.details.share_draft is .Some(draft) && draft.awaiting_share &&
                 s.queue.details.options.share is .Some(latest) {
@@ -320,6 +327,7 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
         .Files(details) => {
             s.share_view_generation += 1
             reset_peer_editor(mut s)
+            reset_tracker_editor(mut s)
             s.queue.details = move details
             if s.screen == .Transfers { cmds.focus(ui.key("app").child("details").child("heading").child("back")) }
         }
@@ -347,6 +355,21 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
         .PeersSaved => {
             peer_editor_feedback(mut s, "Configured peers saved.")
             queue_request(mut s, .Refresh)
+        }
+        .TrackerEditReady(review) => {
+            if s.queue.details.tracker_edit is .Some(edit) {
+                s.tracker_edit_generation += 1
+                s.queue.details.tracker_edit = .Some(TrackerEdit { path: edit.path.clone(), review: .Some(move review) })
+                s.queue.details.tracker_note = ""
+                s.announcement = "Review every replacement tracker before confirming."
+                cmds.focus(tracker_editor_key("back"))
+            }
+        }
+        .TrackersSaved => {
+            reset_tracker_editor(mut s)
+            tracker_edit_feedback(mut s, "Approved trackers replaced. The transfer is paused.")
+            queue_request(mut s, .Refresh)
+            cmds.focus(detail_tab_key(.Trackers))
         }
         .ShareRatio(share, saved) => {
             let editor_current = current_share_editor(s, result.share_editor)
@@ -455,6 +478,9 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
                 peer_editor_feedback(mut s, note)
                 queue_request(mut s, .Refresh)
             }
+            else if result.kind == .ReviewTrackerEdit || result.kind == .ApplyTrackerEdit {
+                tracker_edit_failed(mut s, result.kind, note, mut cmds)
+            }
             else if result.kind == .Rename {
                 s.announcement = note.clone()
                 if s.queue.details.id.is_empty() { s.queue.note = move note }
@@ -526,6 +552,11 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
                     s.announcement = "Could not refresh queue limits. Wait for the queue to refresh, then enter both limits again."
                 }
                 s.queue.read_error = move note
+                if s.queue.details.tracker_edit.is_some() {
+                    reset_tracker_editor(mut s)
+                    tracker_edit_feedback(mut s, TRACKER_EDIT_STALE)
+                    cmds.focus(detail_tab_key(.Trackers))
+                }
                 if s.queue.details.peer_edit.is_some() {
                     reset_peer_editor(mut s)
                     peer_editor_feedback(mut s, PEER_EDIT_STALE)
@@ -551,6 +582,9 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
             }
         }
         .Cancelled => {
+            if result.kind == .ReviewTrackerEdit || result.kind == .ApplyTrackerEdit {
+                tracker_edit_failed(mut s, result.kind, TRACKER_EDIT_STALE, mut cmds)
+            }
             if result.kind == .GroupedLabels { grouped_labels_feedback(mut s, "Label changes were cancelled.") }
             if workflow_kind(result.kind) {
                 if result.kind == .Intake { s.intake.review = .None }
@@ -575,6 +609,7 @@ priv fn navigate(mut s: State, screen: Screen, mut cmds: ui.Cmds<Msg>) {
     if workflow_screen(screen) && (busy(s) || (screen == .AddTransfer && !s.queue.opened)) { return }
     s.share_view_generation += 1
     reset_peer_editor(mut s)
+    leave_tracker_editor(mut s)
     s.picker_requested = false
     s.picker_note = ""
     let previous = s.screen
@@ -798,6 +833,7 @@ priv fn keyboard_move(mut q: QueueView, direction: MoveRow, height: f32, row: f3
 }
 
 priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if s.active_work == .Some(.ApplyTrackerEdit) && !(msg is .Pump || msg is .DetailDeadline || msg is .WorkReady(_, _, _)) { return }
     if s.active_work == .Some(.Subscriptions) && !(msg is .Pump || msg is .DetailDeadline || msg is .WorkReady(_, _, _)) { return }
     if s.active_work == .Some(.QueueTimers) && !(msg is .Pump || msg is .DetailDeadline || msg is .WorkReady(_, _, _)) { return }
     if s.active_work == .Some(.GroupedLabels) && !(msg is .Pump || msg is .DetailDeadline || msg is .WorkReady(_, _, _)) { return }
@@ -1044,6 +1080,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
             cancel(mut s)
             reset_peer_editor(mut s)
+            reset_tracker_editor(mut s)
             reset_native_notices(mut s)
             s.queue = QueueView { root: move path, show_graph: s.prefs.show_graph, sort: s.prefs.sort, descending: s.prefs.descending }
             s.intake = IntakeForm {}
@@ -1275,6 +1312,34 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             reset_peer_editor(mut s)
             cmds.focus(peer_editor_key("edit"))
         }
+        .OpenTrackerEdit(generation) => {
+            if !can_edit_trackers(s, generation) || s.queue.details.tracker_edit.is_some() { return }
+            reset_tracker_editor(mut s)
+            s.queue.details.tracker_edit = .Some(TrackerEdit {})
+            cmds.focus(tracker_editor_key("draft"))
+        }
+        .EditTrackerPath(generation, path) => {
+            if !can_edit_trackers(s, generation) { return }
+            if s.queue.details.tracker_edit is .Some(edit) && edit.review.is_none() {
+                s.queue.details.tracker_edit = .Some(TrackerEdit { path: if path.len() <= 4096 { move path } else { "" } })
+                s.queue.details.tracker_note = ""
+            }
+        }
+        .SubmitTrackerEdit(generation, save) => submit_tracker_edit(mut s, generation, save, mut cmds)
+        .BackTrackerEdit(generation) => {
+            if !can_edit_trackers(s, generation) { return }
+            if s.queue.details.tracker_edit is .Some(edit) && edit.review.is_some() {
+                s.tracker_edit_generation += 1
+                s.queue.details.tracker_edit = .Some(TrackerEdit { path: edit.path.clone() })
+                cmds.focus(tracker_editor_key("draft"))
+            }
+        }
+        .CancelTrackerEdit(generation) => {
+            if generation != s.tracker_edit_generation || s.queue.details.tracker_edit.is_none() { return }
+            leave_tracker_editor(mut s)
+            cmds.focus(tracker_editor_key("edit"))
+            schedule_refresh(s, mut cmds)
+        }
         .OpenShareRatio(view, open) => change_share_view(mut s, view, open, mut cmds)
         .EditShareRatio(view, value) => edit_share(mut s, view, value)
         .EditShareTimer(view, timer, value) => edit_share_timer(mut s, view, timer, value)
@@ -1286,12 +1351,13 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.active_work == .Some(.ReplacePeers) { return }
             s.share_view_generation += 1
             reset_peer_editor(mut s)
+            leave_tracker_editor(mut s)
             s.queue.details.name_draft = .None
             s.queue.details.name_note = ""
             s.queue.details.tab = tab
             s.queue.details.piece_sample = PieceSample {}
             s.queue.details.adaptive = .None
-            if tab == .Pieces || tab == .Network { queue_request(mut s, .Refresh) }
+            if tab == .Pieces || tab == .Network || tab == .Trackers { queue_request(mut s, .Refresh) }
         }
         .MovePiecePage(direction) => {
             let count = s.queue.details.piece_count
@@ -1313,6 +1379,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.active_work == .Some(.ReplacePeers) { return }
             s.share_view_generation += 1
             reset_peer_editor(mut s)
+            leave_tracker_editor(mut s)
             if s.active_work is .Some(kind) && (kind == .Priorities || kind == .JobRates || kind == .Selection || kind == .Transport || kind == .FirstLastPriority || kind == .ShareRatio) {
                 cancel(mut s)
                 schedule_refresh(s, mut cmds)

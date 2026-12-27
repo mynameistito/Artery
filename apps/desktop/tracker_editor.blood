@@ -1,0 +1,137 @@
+namespace desktop
+
+priv const TRACKER_EDIT_STALE: str = "The transfer or tracker list changed. Review the replacement again."
+
+priv struct TrackerEdit {
+    path: str = ""
+    review: Option<artery.TrackerEditReview> = .None
+}
+
+priv fn tracker_editor_key(key: str) -> ui.Id {
+    let panel = ui.key("app").child("details").child("tracker-scroll").child("tracker-editor")
+    if key == "back" || key == "confirm" || key == "discard" { panel.child("actions").child(key) }
+    else { panel.child(key) }
+}
+
+priv fn tracker_editable(d: Details) -> bool {
+    !d.id.is_empty() && d.peers.is_empty() && d.options.announces.is_some()
+}
+
+priv fn can_edit_trackers(s: State, generation: u64) -> bool {
+    let d = s.queue.details
+    generation == s.tracker_edit_generation && s.screen == .Transfers && d.tab == .Trackers &&
+        tracker_editable(d) && s.queue.opened && s.queue.read_error.is_empty() &&
+        s.queue.order.identity.is_some() && !busy(s)
+}
+
+priv fn reset_tracker_editor(mut s: State) {
+    s.tracker_edit_generation += 1
+    s.queue.details.tracker_edit = .None
+    s.queue.details.tracker_note = ""
+}
+
+priv fn tracker_edit_feedback(mut s: State, note: str) {
+    s.queue.details.tracker_note = note.clone()
+    s.announcement = note.clone()
+}
+
+priv fn leave_tracker_editor(mut s: State) {
+    if s.active_work == .Some(.ReviewTrackerEdit) { cancel(mut s) }
+    reset_tracker_editor(mut s)
+}
+
+priv fn tracker_snapshot_changed(s: State, snapshot: Snapshot) -> bool {
+    let d = s.queue.details
+    if s.queue.order.identity != snapshot.order.identity { return true }
+    if d.id != snapshot.details_id { return false }
+    if snapshot.missing_details || d.name_version != snapshot.name_version { return true }
+    let .Some(previous) = d.options.announces else { return true }
+    let .Some(latest) = snapshot.options.announces else { return true }
+    previous.revision != latest.revision || previous.approved != latest.approved
+}
+
+priv fn tracker_edit_failed(mut s: State, kind: WorkKind, note: str, mut cmds: ui.Cmds<Msg>) {
+    if kind == .ApplyTrackerEdit {
+        if s.queue.details.tracker_edit is .Some(edit) {
+            s.queue.details.tracker_edit = .Some(TrackerEdit { path: edit.path.clone() })
+            s.tracker_edit_generation += 1
+        }
+        queue_request(mut s, .Refresh)
+    }
+    tracker_edit_feedback(mut s, note)
+    cmds.focus(tracker_editor_key("draft"))
+}
+
+priv fn submit_tracker_edit(mut s: State, generation: u64, save: bool, mut cmds: ui.Cmds<Msg>) {
+    if !can_edit_trackers(s, generation) { return }
+    let .Some(edit) = s.queue.details.tracker_edit else { return }
+    if save != edit.review.is_some() || edit.path.trim().is_empty() { return }
+    let d = s.queue.details
+    submit(mut s, Request { epoch: 0, kind: if save { .ApplyTrackerEdit } else { .ReviewTrackerEdit },
+        root: s.queue.root.clone(), id: d.id.clone(), path: edit.path.trim(),
+        order_identity: s.queue.order.identity, tracker_review: edit.review.clone() })
+    tracker_edit_feedback(mut s, if save { "Saving replacement trackers…" } else { "Reading the tracker list…" })
+    cmds.focus(detail_tab_key(.Trackers))
+}
+
+priv fn perform_tracker_edit(r: Request, epoch: std.sync.Atomic<u64>) -> Outcome needs { std.sys.Fs, SearchVolume } fails { artery.Invalid, std.sys.IoError, Superseded } {
+    current(epoch, r.epoch)?
+    check_local_input_path(r.path)?
+    let .Some(identity) = r.order_identity else { fail artery.Invalid {} }
+    if queue_order_identity(r.root)? != identity { return .Error(TRACKER_EDIT_STALE) }
+    if r.kind == .ReviewTrackerEdit {
+        let review = artery.review_tracker_edit(r.root, r.id, r.path)?
+        current(epoch, r.epoch)?
+        if queue_order_identity(r.root)? != identity { return .Error(TRACKER_EDIT_STALE) }
+        return .TrackerEditReady(move review)
+    }
+    let .Some(review) = r.tracker_review else { fail artery.Invalid {} }
+    current(epoch, r.epoch)?
+    if !artery.apply_tracker_edit(r.root, r.id, r.path, review)? { return .Error(TRACKER_EDIT_STALE) }
+    .TrackersSaved
+}
+
+priv fn process_tracker_edit(r: Request, epoch: std.sync.Atomic<u64>) -> Completion needs { std.sys.Fs, SearchVolume } {
+    let outcome = perform_tracker_edit(r, epoch) catch {
+        Superseded {} => .Cancelled
+        artery.Invalid {} => .Error(if r.kind == .ReviewTrackerEdit {
+            "Choose a trusted local file with 1–8 valid, unique tracker URLs, one per line."
+        } else { "Could not replace trackers. If the daemon is running, wait for the transfer to settle in Paused and review again." })
+        std.sys.IoError { .. } => .Error("Could not read the tracker list or confirm the queue state. Review again.")
+    }
+    Completion { epoch: r.epoch, kind: r.kind, outcome: move outcome }
+}
+
+priv fn draw_tracker_editor(s: State, mut v: ui.View<Msg>, ink: Ink) {
+    let d = s.queue.details
+    let generation = s.tracker_edit_generation
+    let ready = can_edit_trackers(s, generation)
+    v.col("tracker-editor", ui.Box { gap: 6.0 }) { mut v =>
+        if d.tracker_edit is .Some(edit) {
+            if edit.review is .Some(review) {
+                v.text("review-title", "Review replacement trackers", ink.body)
+                v.text("old-count", "Currently approved: ${review.previous}  ·  Proposed: ${review.origins.len()}", ink.label)
+                v.col("origins", ui.Box { gap: 0.0 }) { mut v =>
+                    for i in 0..review.origins.len() {
+                        v.text_box("origin-$i", review.origins[i], .Fill, .Hug, ink.mono)
+                    }
+                }
+                v.text_box("pause", "Replacement leaves the transfer paused. If the daemon is running, wait for the transfer to settle in Paused before confirming.", .Fill, .Hug, ink.label)
+                v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.button_styled("back", "Back to editing", ink.button, .BackTrackerEdit(generation))
+                    primary(mut v, "confirm", "Confirm replacement", ready, ink, .SubmitTrackerEdit(generation, true))
+                    v.button_styled("discard", "Cancel", ink.button, .CancelTrackerEdit(generation))
+                }
+            } else {
+                v.text_box("help", "Use a trusted local file. Inspect the full URLs in the file before approving them. Enter one URL per line, up to 8.", .Fill, .Hug, ink.label)
+                v.field("draft", "Tracker list file path", edit.path, ink.field) { move path => .EditTrackerPath(generation, move path) }
+                if !ready { v.describe(ui.DISABLED, "") }
+                primary(mut v, "review", "Review tracker list", ready && !edit.path.trim().is_empty(), ink, .SubmitTrackerEdit(generation, false))
+                v.button_styled("cancel", "Cancel", ink.button, .CancelTrackerEdit(generation))
+            }
+        } else if tracker_editable(d) {
+            primary(mut v, "edit", "Replace approved trackers", ready, ink, .OpenTrackerEdit(generation))
+        }
+        if !d.tracker_note.is_empty() { v.text_box("note", d.tracker_note, .Fill, .Hug, ink.body) }
+    }
+}
