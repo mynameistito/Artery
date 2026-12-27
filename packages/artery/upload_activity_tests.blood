@@ -5,6 +5,126 @@ priv layer UploadTestClock(ms: u64): std.sys.Clock needs { std.sys.Clock } {
     ..
 }
 
+priv layer UploadDiagnosticsClock(ms: u64): std.sys.Clock needs { std.sys.Clock } {
+    let reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn now() -> u64 {
+        if reads.fetch_add(1, .Relaxed) == 0 { return ms * 1000000 }
+        (ms + 3501) * 1000000
+    }
+    ..
+}
+
+priv layer ChangeDuringUploadMetadata(target: str, replacement: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, mode: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("meta.torrent") { std.sys.Fs.write_atomic(target, replacement)? }
+        std.sys.Fs.open(path, mode)?
+    }
+    ..
+}
+
+test "upload diagnostics projects only current public sender slots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("upload-diagnostics")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        queue_init(root)?
+        let id = enqueue(root, load(meta)?, "51378")?
+        let path = folder(root, id)?
+        let revision = job_at(path)?.revision
+        let lock = acquire_queue(root)?
+        defer release_queue(move lock)
+        let ready = activity_lock(root)?
+        defer std.sys.close_quiet(move ready)
+        let row = status(root, id)?
+        row.phase = "complete"
+        row.revision = revision
+        row.bytes = row.total
+        row.verified = row.pieces
+        publish(path, row)?
+        let run_path = std.path.join(root, "run-id")
+        let run = read_record(run_path)?
+        let sample_path = std.path.join(root, "uploads.json")
+        let status_path = std.path.join(path, "status.json")
+        let job_path = std.path.join(path, "job.json")
+        let pool = sender_fixture()
+        pool.sending[0].id = id.clone()
+        pool.sending[0].revision = revision
+        pool.sending[1].id = id.clone()
+        pool.sending[1].revision = revision
+        pool.sending[1].utp = true
+        pool.sending[2].id = id.clone()
+        pool.sending[2].revision = revision + 1
+        for lane in 1..UPLOAD_SLOTS { sent_block(mut pool, lane, lane * 10) }
+        for lane in 1..UPLOAD_SLOTS { pool.pending.push(PacedBlock { lane, size: 1 }) }
+        let sample = measure_senders(mut pool, run, 2000)
+        let original = std.json.encode(sample)
+        std.sys.Fs.write_atomic(sample_path, original)?
+        let job = read_record(job_path, 65536)?
+        let complete = read_record(status_path)?
+        provide { UploadTestClock(5500) } {
+            let .Some(counts) = upload_diagnostics(root, id)? else { fail Invalid {} }
+            assert std.json.encode(counts) == "{\"tcp\":1,\"utp\":1,\"waiting\":1,\"bytes_per_second\":10}"
+        }
+        assert read_record(sample_path)? == original
+        assert read_record(job_path, 65536)? == job && read_record(status_path)? == complete
+        let busy = decode_upload_activity(original)?
+        fill_adaptive_snapshot(mut busy)
+        let compact = encode_upload_activity(busy)?
+        assert compact.contains("\"live_v2\":")
+        std.sys.Fs.write_atomic(sample_path, compact)?
+        provide { UploadTestClock(2000) } {
+            let .Some(counts) = upload_diagnostics(root, id)? else { fail Invalid {} }
+            assert counts.tcp == 1 && counts.utp == 1 && counts.waiting == 1 && counts.bytes_per_second == 10
+        }
+        assert read_record(sample_path)? == compact
+        std.sys.Fs.write_atomic(sample_path, original)?
+        provide { UploadTestClock(1999) } { assert upload_diagnostics(root, id)?.is_none() }
+        provide { UploadTestClock(5501) } { assert upload_diagnostics(root, id)?.is_none() }
+        provide { UploadDiagnosticsClock(2000) } { assert upload_diagnostics(root, id)?.is_none() }
+        provide { UploadTestClock(2000) } {
+            row.verified = 0
+            let incomplete = std.json.encode(row)
+            provide { ChangeDuringUploadMetadata(status_path, incomplete) } {
+                assert upload_diagnostics(root, id)?.is_none()
+            }
+            assert read_record(status_path)? == incomplete
+            std.sys.Fs.write_atomic(status_path, complete)?
+            provide { ChangeDuringUploadMetadata(run_path, "aaaaaaaaaaaaaaaaaaaaaaaa") } {
+                assert upload_diagnostics(root, id)?.is_none()
+            }
+            assert upload_diagnostics(root, id)?.is_none()
+            std.sys.Fs.write_atomic(run_path, run)?
+            sample.sent = 0
+            std.sys.Fs.write_atomic(sample_path, std.json.encode(sample))?
+            assert upload_diagnostics(root, id)?.is_none()
+            sample.peers.clear()
+            sample.waiting_lanes = 0
+            std.sys.Fs.write_atomic(sample_path, std.json.encode(sample))?
+            assert upload_diagnostics(root, id)?.is_none()
+            sample.peers.push(UploadPeer {
+                id: id.clone(), revision, slot: 1, ip: .None, sent: 0,
+                bytes_per_second: 0, connected_ms: 0, v2: false, fast: false
+            })
+            std.sys.Fs.write_atomic(sample_path, std.json.encode(sample))?
+            let .Some(zero) = upload_diagnostics(root, id)? else { fail Invalid {} }
+            assert zero.tcp == 1 && zero.utp == 0 && zero.waiting == 0 && zero.bytes_per_second == 0
+            control(root, id, "pause")?
+            assert upload_diagnostics(root, id)?.is_none()
+            std.sys.Fs.write_atomic(sample_path, "{")?
+            let invalid = false
+            let _ = upload_diagnostics(root, id) catch {
+                Invalid { .. } => { invalid = true; .None },
+                _ => ?
+            }
+            assert invalid
+        }
+    }
+}
+
 priv fn sender_fixture() -> UploadBudget {
     let pool = UploadBudget {}
     let id = "ffffffffffffffffffffffffffffffffffffffff"
@@ -182,6 +302,20 @@ test "upload activity disappears on a control revision and a new daemon identity
     }
 }
 
+priv fn fill_adaptive_snapshot(mut sample: UploadActivity) {
+    let suffixes = "0123456789abcdef"
+    for i in 0..CHOKE_CANDIDATES {
+        let id = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff${suffixes[i..i + 1]}"
+        let counts = AdaptiveUploadCounts { active: 1, interested: 1, granted: if i < UPLOAD_SLOTS { 1 } else { 0 }, optimistic: i == 0 }
+        sample.adaptive_jobs.push(AdaptiveUploadJob { id: id.clone(), revision: std.u64.MAX, counts })
+        if i < UPLOAD_PROGRESS_LIMIT {
+            sample.adaptive_progress.push(AdaptiveUploadProgress {
+                id, first_at: sample.sent, handoff_at: sample.sent, fast_at: sample.sent
+            })
+        }
+    }
+}
+
 test "adaptive diagnostics rejects impossible counts and preserves the upload record bound" {
     let run = "aaaaaaaaaaaaaaaaaaaaaaaa"
     let sample = decode_upload_activity("{\"run\":\"$run\",\"sampled_ms\":8,\"sent\":0}")?
@@ -190,17 +324,9 @@ test "adaptive diagnostics rejects impossible counts and preserves the upload re
     sample.sent = std.u64.MAX
     sample.sampled_ms = std.u64.MAX
     sample.waiting_lanes = 15
-    let suffixes = "0123456789abcdef"
-    for i in 0..CHOKE_CANDIDATES {
-        let id = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff${suffixes[i..i + 1]}"
-        let counts = AdaptiveUploadCounts { active: 1, interested: 1, granted: if i < UPLOAD_SLOTS { 1 } else { 0 }, optimistic: i == 0 }
-        sample.adaptive_jobs.push(AdaptiveUploadJob { id: id.clone(), revision: std.u64.MAX, counts })
-        if i < UPLOAD_PROGRESS_LIMIT {
-            sample.adaptive_progress.push(AdaptiveUploadProgress {
-                id: id.clone(), first_at: std.u64.MAX, handoff_at: std.u64.MAX, fast_at: std.u64.MAX
-            })
-        }
-        if i >= UPLOAD_SLOTS { continue }
+    fill_adaptive_snapshot(mut sample)
+    for i in 0..UPLOAD_SLOTS {
+        let id = sample.adaptive_jobs[i].id.clone()
         sample.peers.push(UploadPeer {
             id, revision: std.u64.MAX, slot: i + 1, ip: .Some("255.255.255.255"), sent: 13421772832766,
             bytes_per_second: 13421772832766000, connected_ms: std.u64.MAX, v2: false, fast: false
@@ -321,7 +447,7 @@ test "upload activity keeps eight historical jobs while updating their Fast evid
     assert pool.adaptive_progress[7].handoff_at == CHOKE_CANDIDATES && pool.adaptive_progress[7].fast_at == CHOKE_CANDIDATES
 }
 
-test "adaptive diagnostics discards a private job forged into a compact upload record" {
+test "upload diagnostics and adaptive counts discard a private job forged into an upload record" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("adaptive-private")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -347,7 +473,7 @@ test "adaptive diagnostics discards a private job forged into a compact upload r
         assert current_upload(root, id, row.revision)?
         let run = read_record(std.path.join(root, "run-id"))?
         let sample = UploadActivityRecord {
-            run, sampled_ms: std.sys.Clock.now() / 1000000, sent: 3,
+            run: run.clone(), sampled_ms: std.sys.Clock.now() / 1000000, sent: 3,
             adaptive_progress: [AdaptiveUploadProgress { id: id.clone(), first_at: 3, fast_at: 3 }],
             live: [CompactUploadJob { i: id.clone(), r: row.revision, c: 1 }]
         }
@@ -358,6 +484,15 @@ test "adaptive diagnostics discards a private job forged into a compact upload r
         assert current.adaptive_jobs.is_empty()
         assert !std.json.encode(current).contains(id)
         assert adaptive_uploads(root, id)?.is_none()
+        let attached = UploadActivity {
+            run: sample.run.clone(), sampled_ms: sample.sampled_ms, sent: 0,
+            peers: [UploadPeer {
+                id: id.clone(), revision: row.revision, slot: 1, ip: .None, sent: 0,
+                bytes_per_second: 0, connected_ms: 0, v2: false, fast: false
+            }]
+        }
+        std.sys.Fs.write_atomic(std.path.join(root, "uploads.json"), std.json.encode(attached))?
+        assert upload_diagnostics(root, id)?.is_none()
     }
 }
 
