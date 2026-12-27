@@ -18,7 +18,7 @@ test "desktop share save repairs missing focus and respects keyboard navigation"
         let text = ui.OutlineText {}
         let save = ui.key("app").child("details").child("options").child("share-ratio").child("save")
         let nav = ui.key("app").child("nav").child("preferences")
-        let ratio = ui.key("app").child("details").child("options").child("share-ratio").child("ratio")
+        let ratio = ui.key("app").child("details").child("options").child("share-ratio").child("fields").child("ratio").child("value")
         let _ = refresh_scene.step_with(s, mut backend, text, draw)
         refresh_scene.input_with(mut s, .Focus { id: ratio }, draw, test_update)
         queue_request(mut s, .Refresh)
@@ -30,8 +30,11 @@ test "desktop share save repairs missing focus and respects keyboard navigation"
         assert refresh_scene.focused() == ratio
 
         // Start with no focus. Disabling an already focused field can preserve its ID.
-        let scene = ui.Scene.new<Msg>(760.0, 580.0)
-        for focused in [ui.Id.none(), nav] {
+        for trial in 0..3u64 {
+            let scene = ui.Scene.new<Msg>(760.0, 580.0)
+            let focused = if trial == 2 { nav } else { ui.Id.none() }
+            if trial == 1 { update(mut s, .EditShareRatio(share_view(s), "1.5"), mut open) }
+            assert s.queue.details.share_draft.is_some() == (trial > 0)
             s.active_work = .Some(.ShareRatio)
             let _ = scene.step_with(s, mut backend, text, draw)
             if !focused.is_none() { scene.input_with(mut s, .Focus { id: focused }, draw, test_update) }
@@ -40,7 +43,7 @@ test "desktop share save repairs missing focus and respects keyboard navigation"
                 outcome: .Error("Could not save the share ratio.") }
             ui.dispatch_with(mut scene, mut s, .WorkReady(move failed, 1, focused), draw, test_update)
             let _ = scene.step_with(s, mut backend, text, draw)
-            let expected = if focused.is_none() { save } else { nav }
+            let expected = if trial == 0 { ratio } else if trial == 1 { save } else { nav }
             assert scene.focused() == expected
         }
     }
@@ -119,7 +122,7 @@ test "desktop share ratio reads, validates and saves exact public limits" {
             let expected = artery.JobShareLimits { ratio_milli: ratio, seeding_time: -1, action: "Stop", mode: "MatchAll" }
             assert artery.job_share_limits(root, id)? == expected
             let .Some(saved) = s.queue.details.options.share else { fail artery.Invalid {} }
-            assert share_ratio_text(saved.ratio_milli) == value && s.announcement == "Share ratio saved."
+            assert share_ratio_text(saved.ratio_milli) == value && s.announcement == "Share limits saved."
         }
         assert artery.status(root, id)?.revision == s.queue.details.revision
     }
@@ -277,9 +280,57 @@ test "desktop public job options refuse a private queue job" {
         let public_id = artery.enqueue(root, public, "51401")?
         let base = artery.observe_job_share(root, public_id)?
         let share_write: Option<Outcome> = try save_job_share(Request { epoch: 0, kind: .ShareRatio, id: id.clone(),
-            root: root.clone(), share_base: .Some(move base), ratio_milli: 0 })
+            root: root.clone(), share_base: .Some(move base), share_limits: artery.JobShareLimits { ratio_milli: 0 } })
         assert share_write.is_none()
         assert artery.job_share_limits(root, public_id)?.ratio_milli == -2
+    }
+}
+
+test "desktop share timers save finite limits and mode, reject invalid and stale edits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-share-timers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let torrent = artery.parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let id = artery.enqueue(root, torrent, "51401")?
+        artery.set_job_share_limits(root, id, artery.JobShareLimits { action: "Stop", mode: "MatchAny" })?
+        let details = open_details(root, id)?
+        let s = State { queue: QueueView { root: root.clone(), details: move details } }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .DetailsTab(.Options), mut cmds)
+        update(mut s, .OpenShareRatio(share_view(s), true), mut cmds)
+        for text in ["", "-1", "-2", "01", "1.0", "525601"] {
+            update(mut s, .EditShareTimer(share_view(s), .Inactivity, text.clone()), mut cmds)
+            update(mut s, .SaveShareRatio(share_view(s), "inherit"), mut cmds)
+            assert s.pending.is_none() && s.announcement.starts_with("Inactivity time")
+        }
+        update(mut s, .EditShareTimer(share_view(s), .Inactivity, "0"), mut cmds)
+        update(mut s, .EditShareTimer(share_view(s), .Seeding, "525600"), mut cmds)
+        update(mut s, .CycleShareMode(share_view(s)), mut cmds)
+        update(mut s, .EditShareRatio(share_view(s), "1"), mut cmds)
+        update(mut s, .SaveShareRatio(share_view(s), "1"), mut cmds)
+        assert s.pending.is_none() && s.announcement == SHARE_MODE_HELP
+        update(mut s, .EditShareRatio(share_view(s), "inherit"), mut cmds)
+        update(mut s, .SaveShareRatio(share_view(s), "inherit"), mut cmds)
+        finish_request(mut s, mut cmds)
+        let saved = artery.JobShareLimits { seeding_time: 525600, inactive_time: 0, action: "Stop", mode: "MatchAll" }
+        assert artery.job_share_limits(root, id)? == saved
+        assert s.announcement == "Share limits saved."
+        update(mut s, .EditShareTimer(share_view(s), .Seeding, "off"), mut cmds)
+        let newer = saved.clone()
+        newer.inactive_time = 21
+        artery.set_job_share_limits(root, id, newer)?
+        update(mut s, .SaveShareRatio(share_view(s), "inherit"), mut cmds)
+        finish_request(mut s, mut cmds)
+        assert artery.job_share_limits(root, id)? == newer
+        let .Some(latest) = s.queue.details.options.share else { fail artery.Invalid {} }
+        assert latest.limits == newer && s.queue.details.share_draft.is_none() && s.announcement.contains("policy changed")
+        update(mut s, .EditShareTimer(share_view(s), .Seeding, "off"), mut cmds)
+        update(mut s, .SaveShareRatio(share_view(s), "inherit"), mut cmds)
+        finish_request(mut s, mut cmds)
+        newer.seeding_time = -1
+        assert artery.job_share_limits(root, id)? == newer
     }
 }
 
