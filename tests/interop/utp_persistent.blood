@@ -1,5 +1,14 @@
 namespace interop
 
+priv const PERSISTENT_REQUEST_PACKETS: u64 = 32
+
+priv struct PersistentRequestStream {
+    packets: Map<u16, std.bytes.Bytes> = Map.new()
+    contiguous: u64 = 0
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    cursor: u64 = 0
+}
+
 priv struct PersistentRelay {
     first: Option<ReconnectPacket> = .None
     replacement: Option<ReconnectPacket> = .None
@@ -12,6 +21,59 @@ priv struct PersistentRelay {
     replacement_hello: bool = false
     seed_hello: bool = false
     resumed: bool = false
+    request_stream: PersistentRequestStream = PersistentRequestStream {}
+}
+
+@overflow(wrap)
+priv fn persistent_stream_seq(syn: u16, index: u64) -> u16 { syn + 1 + index.to_u16() }
+
+priv fn persistent_stream_request(mut stream: PersistentRequestStream, syn: u16, seq: u16, payload: [u8], resumed: bool) -> bool fails { artery.Invalid } {
+    if stream.packets.get_view(seq) is .Some(prior) {
+        if !payload.eq(prior.view_of()) { fail artery.Invalid {} }
+        return false
+    }
+    if resumed { return false }
+    if payload.is_empty() || payload.len() > RECONNECT_BASE ||
+        reconnect_distance(seq, persistent_stream_seq(syn, 0)).to_u64() >= PERSISTENT_REQUEST_PACKETS { fail artery.Invalid {} }
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(payload)
+    stream.packets.insert(seq, move packet)
+    while stream.contiguous < PERSISTENT_REQUEST_PACKETS {
+        let next = persistent_stream_seq(syn, stream.contiguous)
+        let .Some(part) = stream.packets.get_view(next) else { break }
+        stream.bytes.push_bytes(part.view_of())
+        stream.contiguous += 1
+    }
+    let bytes = stream.bytes.view_of()
+    if stream.cursor == 0 {
+        if bytes.len() < 68 { return false }
+        if !persistent_hello(bytes[0..68]) { fail artery.Invalid {} }
+        stream.cursor = 68
+    }
+    while bytes.len() - stream.cursor >= 4 {
+        let start = stream.cursor
+        let length = std.bytes.load_u32_be(bytes, start).to_u64()
+        if length > PERSISTENT_REQUEST_PACKETS * RECONNECT_BASE - start - 4 { fail artery.Invalid {} }
+        let end = start + 4 + length
+        if end > bytes.len() { break }
+        if length > 0 && bytes[start + 4] == 6 {
+            if persistent_request(bytes[start..end]) != .Some(1) { fail artery.Invalid {} }
+            return true
+        }
+        stream.cursor = end
+    }
+    if stream.contiguous == PERSISTENT_REQUEST_PACKETS { fail artery.Invalid {} }
+    false
+}
+
+priv fn persistent_ipv6_client_data(mut trial: PersistentRelay, h: ReconnectPacket, payload: [u8]) fails { artery.Invalid } {
+    if h.padded || payload.len() > RECONNECT_BASE { fail artery.Invalid {} }
+    let .Some(syn) = trial.replacement else { fail artery.Invalid {} }
+    if persistent_stream_request(mut trial.request_stream, syn.seq, h.seq, payload, trial.resumed)? {
+        if !trial.seed_hello { fail artery.Invalid {} }
+        trial.replacement_hello = true
+        trial.resumed = true
+    }
 }
 
 priv fn persistent_hello(payload: [u8]) -> bool {
@@ -73,7 +135,7 @@ priv fn persistent_syn(mut trial: PersistentRelay, from: std.sys.SocketAddr, h: 
     trial.replacement_client = .Some(from)
 }
 
-priv fn persistent_relay(relay: std.os.Fd, seed: std.sys.SocketAddr, mut child: std.sys.IoChild, fragment: bool)
+priv fn persistent_relay(relay: std.os.Fd, seed: std.sys.SocketAddr, mut child: std.sys.IoChild, fragment: bool, ipv6: bool)
     needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let trial = PersistentRelay {}
     errdefer {
@@ -104,7 +166,7 @@ priv fn persistent_relay(relay: std.os.Fd, seed: std.sys.SocketAddr, mut child: 
         }
         packet.clear()
         let from = std.sys.Net.recv_from(relay, mut packet, 1501)?.addr
-        if from != std.sys.SocketAddr.localhost(from.port()) { continue }
+        if from != seed.with_port(from.port()) { continue }
         let from_seed = from == seed
         let h = reconnect_packet(packet)?
         if h.kind == 4 || h.kind == 3 {
@@ -139,7 +201,8 @@ priv fn persistent_relay(relay: std.os.Fd, seed: std.sys.SocketAddr, mut child: 
                 }
             } else {
                 let first = trial.interrupted.is_none()
-                persistent_client_data(mut trial, h, payload, replacement)?
+                if ipv6 && replacement { persistent_ipv6_client_data(mut trial, h, payload)? }
+                else { persistent_client_data(mut trial, h, payload, replacement)? }
                 if first && trial.interrupted.is_some() {
                     let elapsed = std.sys.Clock.now() - started
                     std.sys.Stdio.eprintln("uTP persistent interrupt request after $elapsed ns seq=${h.seq}")
@@ -159,12 +222,26 @@ priv fn persistent_relay(relay: std.os.Fd, seed: std.sys.SocketAddr, mut child: 
     fail artery.Invalid {}
 }
 
-priv fn utp_persistent_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+priv fn persistent_fragment(flag: Option<str>, linux: bool, ipv6: bool) -> bool fails { artery.Invalid } {
+    if flag.is_some() && (flag != .Some("1") || !linux || ipv6) { fail artery.Invalid {} }
+    flag.is_some()
+}
+
+priv fn persistent_ipv6_ready(seed: std.sys.SocketAddr) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..400u64 {
+        if (try std.sys.Net.connect(seed, .Some(std.os.Timespec { sec: 0, nsec: 100000000 }))) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, "uTP persistent IPv6 TCP listener")
+}
+
+priv fn utp_persistent_fixture(bt: str, daemon: str, dir: str, ipv6: bool = false) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let linux = std.os.target() is .Linux
     if !linux && !(std.os.target() is .Windows) { fail artery.Invalid {} }
-    let flag = std.sys.Env.var("ARTERY_UTP_PERSISTENT_FRAGMENT")
-    if flag.is_some() && (flag != .Some("1") || !linux) { fail artery.Invalid {} }
-    let fragment = flag.is_some()
+    let fragment = persistent_fragment(std.sys.Env.var("ARTERY_UTP_PERSISTENT_FRAGMENT"), linux, ipv6)?
     std.sys.Fs.create_dir_mode(dir, 448)?
     let source = std.path.join(dir, "source")
     let meta = std.path.join(dir, "source.torrent")
@@ -176,26 +253,32 @@ priv fn utp_persistent_fixture(bt: str, daemon: str, dir: str) needs { std.sys.H
     std.sys.Fs.write(source, data)?
     artery.create(source, meta)?
     artery.queue_init(root)?
-    let unused = storage_port()?
-    let id = artery.enqueue(root, artery.load(meta)?, "$unused")?
+    let unused = if ipv6 { sharing_port(true)? } else { storage_port()? }
+    let peer = if ipv6 { "[::1]:$unused" } else { "$unused" }
+    let id = artery.enqueue(root, artery.load(meta)?, peer)?
     artery.control(root, id, "pause")?
     let _ = storage_command(bt, ["queue", root.clone(), "adopt", id.clone(), source.clone()])?
     artery.control(root, id, "resume")?
-    let port = sharing_port()?
-    let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "4000", "--utp-seeds"], std.path.join(dir, "daemon.log"))?
+    let port = sharing_port(ipv6)?
+    let seed = if ipv6 { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
+    let bind = if ipv6 { "[::1]:$port" } else { "$port" }
+    let service = storage_child(daemon, ["queue", root.clone(), "1", bind, "4000", "--utp-seeds"], std.path.join(dir, "daemon.log"))?
     defer std.sys.IoChild.abort(move service)
-    private_wait_listener(port)?
+    if ipv6 { persistent_ipv6_ready(seed)? } else { private_wait_listener(port)? }
     storage_phase(root, id, "complete")?
-    let relay = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    let relay = std.sys.bind_udp(seed.with_port(0))?
     defer std.sys.Net.close_quiet(move relay)
     let relay_port = std.sys.Net.local_port(relay)?
-    let child = storage_child(bt, ["utp-get", meta.clone(), image.clone(), "$relay_port"], log)?
+    let target = if ipv6 { "[::1]:$relay_port" } else { "$relay_port" }
+    let child = storage_child(bt, ["utp-get", meta.clone(), image.clone(), target], log)?
     defer std.sys.IoChild.abort(move child)
-    persistent_relay(relay, std.sys.SocketAddr.localhost(port), mut child, fragment)?
+    persistent_relay(relay, seed, mut child, fragment, ipv6)?
     if !private_read_text(log)?.contains("Verified ") || std.sys.Fs.lstat(image)?.len != data.len() ||
         !data.eq(std.sys.Fs.read(image)?) { fail artery.Invalid {} }
     let _ = storage_command(bt, ["recheck", meta.clone(), move image])?
     private_stop(mut service, root)?
-    let evidence = if fragment { "kernel trial requires external fragment capture and counters" } else { "relay dropped oversized datagrams including a byte-identical retry" }
+    let evidence = if ipv6 { "IPv6 loopback relay dropped oversized UDP datagrams including a byte-identical retry" } else if fragment {
+        "kernel trial requires external fragment capture and counters"
+    } else { "relay dropped oversized datagrams including a byte-identical retry" }
     std.sys.Stdio.write_out("uTP persistent loss: verified ${data.len()} bytes and recheck after a fresh base-only connection requested piece 1 ($evidence).\n")?
 }
