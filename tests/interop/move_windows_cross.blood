@@ -1,0 +1,119 @@
+namespace interop
+
+priv fn move_windows_cross_trial(bt: str, daemon: str, dir: str, destination: str, padded: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "creating a public fixture"
+    errdefer { std.sys.Stdio.eprintln("Windows cross-volume move failed in $dir while $stage") }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    std.sys.Fs.create_dir_mode(destination, 448)?
+    let root = std.path.join(dir, "queue")
+    let image = std.path.join(dir, "original.bin")
+    let meta = std.path.join(dir, "original.torrent")
+    let target = std.path.join(destination, "relocated.bin")
+    if padded {
+        let tree = std.path.join(dir, "tree")
+        std.sys.Fs.create_dir_mode(tree, 448)?
+        move_tree_source(std.path.join(tree, "first.bin"), artery.TREE_V2_PIECE - 13, 17)?
+        move_tree_source(std.path.join(tree, "tail.bin"), artery.TREE_V2_PIECE, 113)?
+        let _ = storage_command(bt, ["create-tree-hybrid", tree, meta.clone(), image.clone()])?
+    } else {
+        move_tree_source(image, 530009, 17)?
+        let _ = storage_command(bt, ["create", image.clone(), meta.clone()])?
+    }
+    let torrent = artery.load(meta)?
+    if torrent.restricted { fail artery.Invalid {} }
+    if padded {
+        let padding = 0u64
+        for file in torrent.files {
+            if file.padding { padding += file.length }
+        }
+        if padding != 13 || torrent.files.len() != 3 { fail artery.Invalid {} }
+    }
+
+    stage = "downloading the original packed image"
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let _ = storage_command(bt, ["queue", root.clone(), "storage-budget", "${torrent.length}"])?
+    let origin_port = storage_port()?
+    let id = artery.enqueue(root, torrent, "$origin_port")?
+    let job = std.path.join(root, id)
+    let payload = std.path.join(job, "payload")
+    let origin = storage_seed(bt, image, meta, origin_port, std.path.join(dir, "origin.log"))?
+    defer std.sys.IoChild.abort(move origin)
+    let first = storage_child(daemon, ["queue", root.clone()], std.path.join(dir, "first.log"))?
+    defer std.sys.IoChild.abort(move first)
+    storage_phase(root, id, "complete")?
+    private_stop(mut first, root)?
+    if !(origin.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    source_matches(payload, image)?
+    let before = artery.status(root, id)?
+    if before.revision == std.u64.MAX { fail artery.Invalid {} }
+    move_tree_complete(before, before.revision, torrent.length, torrent.count)?
+
+    stage = "checking default refusal and preserving an occupied destination"
+    let original = std.sys.Fs.lstat(payload)?
+    let volume = std.sys.Fs.lstat(destination)?.dev
+    if original.dev == volume { fail artery.Invalid {} }
+    let receipt = std.path.join(job, "payload-moved")
+    let location = std.path.join(job, "payload-location.json")
+    let intent = std.path.join(job, "payload-copy.json")
+    let stage_record = std.path.join(job, "payload-copy-stage.json")
+    move_payload_refused(bt, root, id, target)?
+    if !std.sys.Fs.list(destination)?.is_empty() { fail artery.Invalid {} }
+    std.sys.write_text(target, "occupied")?
+    let occupied = std.sys.Fs.lstat(target)?
+    move_payload_refused(bt, root, id, target, true)?
+    move_payload_identity(target, occupied)?
+    if private_read_text(target)? != "occupied" || std.sys.Fs.list(destination)?.len() != 1 ||
+        std.sys.Fs.exists(receipt)? || std.sys.Fs.exists(location)? ||
+        std.sys.Fs.exists(intent)? || std.sys.Fs.exists(stage_record)? { fail artery.Invalid {} }
+    move_payload_identity(payload, original)?
+    source_matches(payload, image)?
+    std.sys.Fs.remove(target)?
+
+    stage = "copying explicitly and checking receipt recovery and retry"
+    let args: Vec<str> = ["queue", root.clone(), "move-payload", id.clone(), target.clone(), "--copy-across"]
+    let _ = storage_command(bt, args.clone())?
+    let published = std.sys.Fs.lstat(target)?
+    if published.dev != volume || published.len != original.len { fail artery.Invalid {} }
+    let seal = std.sys.Fs.read(receipt)?
+    if seal.is_empty() || std.sys.Fs.exists(payload)? { fail artery.Invalid {} }
+    source_matches(target, image)?
+    // Recreate the state after source removal and before the receipt was sealed.
+    std.sys.Fs.remove(receipt)?
+    for _ in 0..2u64 {
+        let _ = storage_command(bt, args.clone())?
+        if !seal.view_of().eq(std.sys.Fs.read(receipt)?) || std.sys.Fs.exists(payload)? ||
+            std.sys.Fs.list(destination)?.len() != 1 { fail artery.Invalid {} }
+        move_payload_identity(target, published)?
+        source_matches(target, image)?
+    }
+
+    stage = "rechecking and seeding from the restarted daemon"
+    let _ = storage_command(bt, ["queue", root.clone(), "recheck", id.clone()])?
+    let port = storage_port()?
+    let restarted = storage_child(daemon, ["queue", root.clone(), "1", "$port"], std.path.join(dir, "restarted.log"))?
+    defer std.sys.IoChild.abort(move restarted)
+    storage_phase(root, id, "complete", before.revision + 1)?
+    move_tree_complete(artery.status(root, id)?, before.revision + 1, torrent.length, torrent.count)?
+    move_wait_seed(port, torrent.hash)?
+    let received = std.path.join(dir, "received.bin")
+    move_client_get(bt, meta, received, port, std.path.join(dir, "get.log"))?
+    source_matches(received, image)?
+    private_stop(mut restarted, root)?
+    if std.sys.Fs.exists(payload)? { fail artery.Invalid {} }
+    move_payload_identity(target, published)?
+    source_matches(target, image)?
+    std.sys.Stdio.write_out("Copied ${torrent.length} bytes across Windows volumes (padded=$padded), recovered the receipt, and rechecked and seeded identical bytes after restart.\n")?
+}
+
+// Use fresh directories under private, stable parents on fixed local NTFS volumes.
+priv fn move_windows_cross(bt: str, daemon: str, root: str, destination: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if !std.os.windows() || std.os.host_arch_raw() != .Some(std.os.CpuArch.X86_64) ||
+        !std.path.is_fully_qualified_win(root) || !std.path.is_fully_qualified_win(destination) ||
+        std.sys.Fs.exists(root)? || std.sys.Fs.exists(destination)? { fail artery.Invalid {} }
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.Fs.create_dir_mode(destination, 448)?
+    if std.sys.Fs.lstat(root)?.dev == std.sys.Fs.lstat(destination)?.dev { fail artery.Invalid {} }
+    for name in ["single", "padded"] {
+        move_windows_cross_trial(bt, daemon, std.path.join(root, name), std.path.join(destination, name), name == "padded")?
+    }
+}
