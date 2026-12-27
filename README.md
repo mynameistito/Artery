@@ -45,7 +45,7 @@ Run the receiver from a second console in the same directory.
 
 The seed handles one peer. Start it again for the next transfer. Use `resume sample.torrent recovered.bin 51378 copy.bin` to reuse every intact piece in a new output. [Torrent creation](docs/protocol/creation.md) defaults to the name `payload.bin`. Use `--name`, `--tracker`, `--trackers-file` and `--private` after the paths to customize it. Use `create-v2` or `create-hybrid` in place of `create` for BEP 52.
 
-A port means IPv4 loopback. Explicit numeric IP endpoints such as `[::1]:51378` are also supported. For a torrent file, get and resume accept up to eight comma-separated endpoints. For a quoted magnet, `get`, `resolve` and `queue ROOT add` can try up to eight peers in order or use `--dht BOOTSTRAP` for [loopback discovery](docs/protocol/magnet-discovery.md). Use `resolve MAGNET NEW_TORRENT PEERS` to save metadata separately. Use `tracked TORRENT NEW_IMAGE TRACKER_URL` for a download with one explicitly approved tracker. Numeric UDP URLs accept either IP family, including `udp://[::1]:51383/announce`. See [interoperability](docs/INTEROPERABILITY.md) for a controlled tracker.
+A port means IPv4 loopback. Explicit numeric IP endpoints such as `[::1]:51378` are also supported. For a torrent file, `get` and `resume` accept up to sixteen comma-separated TCP endpoints. For a quoted magnet, `get`, `resolve` and `queue ROOT add` can try up to eight peers in order or use `--dht BOOTSTRAP` for [loopback discovery](docs/protocol/magnet-discovery.md). Use `resolve MAGNET NEW_TORRENT PEERS` to save metadata separately. Use `tracked TORRENT NEW_IMAGE TRACKER_URL` for a download with one explicitly approved tracker. Numeric UDP URLs accept either IP family, including `udp://[::1]:51383/announce`. See [interoperability](docs/INTEROPERABILITY.md) for a controlled tracker.
 
 Use `bt utp-seed TORRENT IMAGE BIND_ADDRESS` and `bt utp-get TORRENT NEW_IMAGE PEER` for a direct UDP transfer with a single peer. See [uTP transfers](docs/protocol/utp.md) for supported endpoints, verification and transport limits. Use `bt utp-resolve MAGNET NEW_TORRENT PEER` or `bt utp-get MAGNET NEW_IMAGE PEER` for [metadata exchange over uTP](docs/protocol/utp-metadata.md).
 
@@ -59,6 +59,8 @@ Use `bt webseed TORRENT NEW_IMAGE URL` with an explicit HTTP(S) file URL or a di
 
 For [mirror failover](docs/adr/0188-approved-web-seed-failover.md), run `bt webseed-auto TORRENT NEW_IMAGE APPROVAL_FILE`. List up to eight exact URLs, one per line. Artery uses only matching embedded URLs in approval order and retries a failed piece on the next mirror.
 
+For a resumable [web seed job](docs/adr/0202-queued-web-seeds.md), use `bt queue ROOT add-webseed TORRENT APPROVAL_FILE`. The queue saves the approved mirrors and their resolved addresses when you add the torrent. It can restart without either input file. A changed DNS address requires fresh approval. A queue IP filter blocks web seed transfers.
+
 ## DHT discovery
 
 Use `bt dht TORRENT NEW_IMAGE BOOTSTRAP_PORT` for a read-only IPv4 lookup. See the [persistent DHT guide](docs/protocol/dht.md) for `dht-node`, `dht-node-dual`, `dht-fetch`, `dht-seed`, `dht-announce` and restart testing over IPv4 or IPv6. Use `bt queue ROOT add-dht TORRENT_OR_MAGNET LOOPBACK_BOOTSTRAP` for a fresh read-only [lookup on each download attempt](docs/protocol/dht.md#persistent-queue-jobs). Serving and publication are limited to loopback. External lookup requires an operator-supplied public address for BEP 42 and remains unverified.
@@ -67,7 +69,7 @@ The [desktop](docs/desktop.md) supports creating v1, v2 and hybrid torrents from
 
 ## Queue a download
 
-The optional [RSS and Atom watcher](docs/protocol/feeds.md) can enqueue public releases from explicitly approved feed and torrent URLs. Pause a subscription without losing its history, or preview matching enclosure positions without adding jobs. [Search](docs/protocol/search.md) queries up to four explicitly selected Torznab providers without following result links. Adding a result is a separate action.
+The optional [RSS and Atom watcher](docs/protocol/feeds.md) can enqueue public releases from approved torrent URLs or exact magnet topics in a feed. Pause a subscription without losing its history, or preview matching enclosure positions without adding jobs. [Search](docs/protocol/search.md) queries up to four explicitly selected Torznab providers without following result links. Adding a result is a separate action.
 
 Start a fresh seed in another console. In a private workspace run
 

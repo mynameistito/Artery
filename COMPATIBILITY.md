@@ -101,6 +101,22 @@ following checks in isolated loopback namespaces. Each used Blood 0.0.22
 
 ## Queue and transfer verification on 27 December 2026
 
+### Sixteen-peer transfers and queue controls
+
+At tree `ca5d6ae0f4b83ac272d0b7f9e29a1d6396a1d150`, Blood 0.0.22
+with store `97d9c993` passed check, lint, 256 VM parser cases and 1,199
+tests on Windows x64 and isolated Debian 13 x86-64 KVM. Linux reused six
+cached results. Neither suite failed, skipped or refused a case.
+
+Both platforms passed independent sixteen-peer download and resume, feed
+magnet admission and mirror failover. Windows also passed the subscription
+and batch-order frames and cross-volume NTFS copies. Linux finished the
+queued mirror and packed-copy trials before the guest's time limit.
+The management and tracked and private queue trials passed on Windows
+and on a fresh Linux guest at tree `dcc93f2df92a8f952ac1f510e37a749b613271de`.
+
+### Earlier transfer and storage checks
+
 Blood 0.0.22 used store `97d9c993` on both platforms. Each run passed
 `blood check`, `blood lint`, `blood test --timeout 30` and 256 VM cases of
 `binary strings retain`. Neither run had failed, skipped or refused tests.

@@ -79,6 +79,20 @@ after the rename. [Recovery](../adr/0198-windows-payload-relocation.md)
 covers process interruption. Directory durability after power loss remains
 unverified.
 
+For a [copy across two fixed NTFS volumes](../adr/0203-windows-cross-volume-copy.md), use a new destination on the other drive.
+
+```text
+bt queue ROOT move-payload ID D:\Finished\example.bin --copy-across
+```
+
+Keep both directories private and the queue stopped. Reserve space for the
+whole packed image. Artery closes and verifies the staged copy before
+publishing it, then verifies the destination before deleting the original.
+To recover from interruption, repeat the same command. Before publication,
+use `bt queue ROOT cancel-move ID` if the original still verifies. The move
+requires NTFS support for POSIX file disposition. Power-loss recovery
+remains unverified.
+
 ## Copy a completed file across Linux filesystems
 
 For a completed public single-file or [packed multi-file image](../adr/0180-multifile-cross-device-copy.md), use a private
