@@ -2,7 +2,7 @@
 
 Artery can query an operator-controlled Torznab-compatible RSS endpoint using a
 local JSON configuration. A record authorizes one fixed endpoint. Search runs
-once against each explicitly selected provider and uses the single-hop HTTP transport
+against each explicitly selected provider and uses the single-hop HTTP transport
 and bounded feed XML parser. Results carry only BEP 9 magnet identities and
 display metadata. The configuration format accepts data records with a fixed
 schema.
@@ -29,7 +29,7 @@ bt search ./providers.json releases 'public release'
 bt search ./providers.json releases 'public release' --json
 ```
 
-Each search sends one GET with `t=search` and a UTF-8 percent-encoded `q`.
+By default, each search sends one GET per provider with `t=search` and a UTF-8 percent-encoded `q`.
 To restrict requests from one provider record, add an optional `categories`
 field such as `"categories": [1000, 7000]`. Artery sends one `cat=1000,7000`
 parameter. Omit the field or use an empty list for the provider's default.
@@ -119,7 +119,7 @@ bt search ./providers.json --providers=releases,archives 'public release' --json
 
 Each selected provider receives the same query and its own configured
 categories. Artery validates the entire selection and query before connecting.
-It makes one request per selected provider in order, with up to 40 seconds
+By default, it makes one request per selected provider in order, with up to 40 seconds
 of transport time across four providers. System DNS can extend the elapsed
 time. The per-provider limits bound aggregate RSS input to 1 MiB and output
 to at most 512 results, each with a title capped at 1,024 bytes before
@@ -147,6 +147,34 @@ magnet alone cannot establish whether the underlying torrent is public. To add
 a selected public release, explicitly pass its returned magnet and your own
 approved peers to `bt queue ROOT add MAGNET PEERS`. That command checks the
 retrieved metainfo against the magnet and refuses private torrents.
+
+## Fetch multiple pages
+
+```powershell
+bt search ./providers.json releases 'public release' --pages=3 --page-size=20
+bt search ./providers.json --providers=releases,archives 'public release' --pages=2 --page-size=32 --json --limit=10
+```
+
+Supply both flags after the query. `--pages` accepts 2 through 4 and
+`--page-size` accepts 1 through 32, using ASCII decimal digits. These bounds
+apply separately to each explicitly selected provider. Requests reuse the
+approved origin and path with the original query and categories. They append
+Torznab `limit` and `offset` parameters. Offsets start at zero and advance by
+the page size. Artery ignores server-provided paging metadata and links.
+
+A provider stops on an empty or short page, a byte-identical response, a
+repeated set of candidate identities with the same multiplicities, or an
+error. Page length counts RSS items before candidate extraction. A page with
+more items than requested is invalid RSS. A failed page discards that
+provider's batch and uses the existing request or RSS failure status. A
+successful provider's candidate count includes accepted pages before
+deduplication. First results retain precedence in provider and page order.
+`--limit` applies after local deduplication, filtering and sorting.
+
+Pagination permits up to 16 requests, 4 MiB of RSS responses and 512
+candidate rows. Each provider has a transport budget of 10 seconds per
+requested page with a 10-second maximum per request. System DNS can outlast
+the transport deadline. See [the pagination decision](../adr/0195-bounded-torznab-pagination.md).
 
 ## Loopback verification
 

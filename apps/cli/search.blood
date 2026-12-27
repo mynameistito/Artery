@@ -4,6 +4,8 @@ priv const SEARCH_USAGE: str = "bt search CONFIG --list | bt search CONFIG {PROV
 priv const SEARCH_PROVIDER_PREFIX: str = "--providers="
 priv const SEARCH_INCLUDE_PREFIX: str = "--include-title="
 priv const SEARCH_EXCLUDE_PREFIX: str = "--exclude-title="
+priv const SEARCH_PAGING_USAGE: str = "Pagination: append --pages=2..4 and --page-size=1..32 together after QUERY"
+priv const SEARCH_REQUEST_MS: u64 = 10000
 
 @derive(Copy)
 priv struct SearchRequestFailed {}
@@ -44,6 +46,8 @@ priv struct SearchOptions {
     exclude_title: Option<str> = .None
     sort: Option<artery.SearchSort> = .None
     limit: Option<u64> = .None
+    pages: Option<u64> = .None
+    page_size: Option<u64> = .None
 }
 
 priv fn search_limit(arg: str, prefix: str, previous: Option<u64>) -> Option<u64> fails { Usage } {
@@ -67,7 +71,7 @@ priv fn search_title_filter(bytes: [u8], previous: Option<str>) -> Option<str> f
 }
 
 priv fn parse_search_options(args: Vec<str>) -> SearchOptions fails { Usage } {
-    if args.len() < 4 || args.len() > 12 || args[2] == "--list" { fail Usage {} }
+    if args.len() < 4 || args.len() > 14 || args[2] == "--list" { fail Usage {} }
     let options = SearchOptions {}
     for i in 4..args.len() {
         let arg = args[i]
@@ -86,6 +90,14 @@ priv fn parse_search_options(args: Vec<str>) -> SearchOptions fails { Usage } {
         } else if arg.starts_with("--limit=") {
             options.limit = search_limit(arg, "--limit=", options.limit)?
             if (options.limit ?? 0) < 1 || (options.limit ?? 0) > 512 { fail Usage {} }
+        } else if arg.starts_with("--pages=") {
+            options.pages = search_limit(arg, "--pages=", options.pages)?
+            let pages = options.pages ?? 0
+            if pages < 2 || pages > artery.SEARCH_PAGE_LIMIT { fail Usage {} }
+        } else if arg.starts_with("--page-size=") {
+            options.page_size = search_limit(arg, "--page-size=", options.page_size)?
+            let size = options.page_size ?? 0
+            if size < 1 || size > artery.SEARCH_PAGE_SIZE_LIMIT { fail Usage {} }
         } else if options.sort.is_none() && arg.starts_with("--sort=") {
             options.sort = .Some(match arg {
                 "--sort=seeders" => .Seeders
@@ -98,6 +110,7 @@ priv fn parse_search_options(args: Vec<str>) -> SearchOptions fails { Usage } {
         }
     }
     if (options.min_bytes ?? 0) > (options.max_bytes ?? std.u64.MAX) { fail Usage {} }
+    if options.pages.is_some() != options.page_size.is_some() { fail Usage {} }
     options
 }
 
@@ -122,10 +135,10 @@ priv fn search_matches(result: artery.SearchResult, options: SearchOptions) -> b
     true
 }
 
-priv fn fetch_search(url: str) -> Vec<u8> needs { http.Client } fails { SearchRequestFailed } {
+priv fn fetch_search(url: str, total_ms: u64) -> Vec<u8> needs { http.Client } fails { SearchRequestFailed } {
     let request = http.ClientRequest.get(url)
         .with_max_response_bytes(artery.SEARCH_BYTES)
-        .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 3000, idle_ms: 2000, total_ms: 10000 })
+        .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 3000, idle_ms: 2000, total_ms })
     let identity = request.with_header("Accept-Encoding", "identity") catch { _ => fail SearchRequestFailed {} }
     let reply = http.Client.execute(identity) catch { _ => fail SearchRequestFailed {} }
     if reply.status != 200 || reply.body.len() > artery.SEARCH_BYTES || reply.headers.contains("Content-Range") {
@@ -139,21 +152,54 @@ priv fn fetch_search(url: str) -> Vec<u8> needs { http.Client } fails { SearchRe
     move reply.body
 }
 
-priv fn fetch_search_target(target: artery.SearchTarget) -> Vec<u8> needs { std.sys.Host } fails { SearchRequestFailed } {
+priv fn fetch_search_target(target: artery.SearchTarget, total_ms: u64) -> Vec<u8> needs { std.sys.Host } fails { SearchRequestFailed } {
     if target.loopback {
         provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-            fetch_search(target.url)?
+            fetch_search(target.url, total_ms)?
         }
     } else {
         provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
-            fetch_search(target.url)?
+            fetch_search(target.url, total_ms)?
         }
     }
 }
 
+priv fn fetch_search_batch(name: str, target: artery.SearchTarget, options: SearchOptions) -> artery.SearchBatch needs { std.sys.Host } fails { SearchRequestFailed, SearchResponseInvalid } {
+    let .Some(size) = options.page_size else {
+        let body = fetch_search_target(target, SEARCH_REQUEST_MS)?
+        return artery.parse_search_batch(name, body) catch { artery.Invalid {} => fail SearchResponseInvalid {} }
+    }
+    let batch = artery.empty_search_batch(name)
+    let bodies: Vec<Vec<u8>> = []
+    let identities: Vec<Vec<str>> = []
+    let pages = options.pages ?? 0
+    let started = std.sys.Clock.now()
+    let budget_ms = pages * SEARCH_REQUEST_MS
+    for index in 0..pages {
+        let request = artery.search_page_target(target, size, index) catch { artery.Invalid {} => fail SearchRequestFailed {} }
+        let now = std.sys.Clock.now()
+        if now < started { fail SearchRequestFailed {} }
+        let elapsed_ms = (now - started) / 1000000
+        if elapsed_ms >= budget_ms { fail SearchRequestFailed {} }
+        let body = fetch_search_target(request, std.num.min(SEARCH_REQUEST_MS, budget_ms - elapsed_ms))?
+        let finished = std.sys.Clock.now()
+        if finished < now || (finished - started) / 1000000 >= budget_ms { fail SearchRequestFailed {} }
+        let page = artery.parse_search_page(name, body) catch { artery.Invalid {} => fail SearchResponseInvalid {} }
+        if page.items > size { fail SearchResponseInvalid {} }
+        if page.items == 0 || bodies.contains(body) { break }
+        let magnets = artery.search_page_identities(page.batch)
+        if !magnets.is_empty() && identities.contains(magnets) { break }
+        artery.append_search_batch(mut batch, page.batch) catch { artery.Invalid {} => fail SearchResponseInvalid {} }
+        if page.items < size { break }
+        identities.push(move magnets)
+        bodies.push(move body)
+    }
+    batch
+}
+
 priv fn search_provider(provider: artery.SearchProvider, query: str, options: SearchOptions) -> SearchReport needs { std.sys.Host } fails { artery.Invalid, SearchRequestFailed, SearchResponseInvalid } {
-    let body = fetch_search_target(artery.search_target(provider, query)?)?
-    let results = artery.parse_search_results(body) catch { artery.Invalid {} => fail SearchResponseInvalid {} }
+    let batch = fetch_search_batch(provider.name, artery.search_target(provider, query)?, options)?
+    let results = artery.search_batch_results(batch)
     let filtered = results.filter { hit => search_matches(hit, options) }
     if options.sort is .Some(sort) {
         filtered.sort_by { a, b => artery.compare_search_results(sort, a, b) }
@@ -221,15 +267,13 @@ priv fn run_multi_search(args: Vec<str>, options: SearchOptions) -> u8 needs { s
     let batches: Vec<artery.SearchBatch> = []
     let exit_code: u8 = 0
     for selection in selected {
-        let body = fetch_search_target(selection.target) catch {
+        let batch = fetch_search_batch(selection.name, selection.target, options) catch {
             SearchRequestFailed {} => {
                 statuses.push(SearchProviderStatus { provider: selection.name.clone(), status: "request failed", candidates: 0 })
                 exit_code = 7
                 continue
             }
-        }
-        let batch = artery.parse_search_batch(selection.name, body) catch {
-            artery.Invalid {} => {
+            SearchResponseInvalid {} => {
                 statuses.push(SearchProviderStatus { provider: selection.name.clone(), status: "invalid RSS", candidates: 0 })
                 exit_code = 7
                 continue
@@ -272,7 +316,16 @@ priv fn run_search(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Usage, a
 
 priv fn search_main(args: Vec<str>) -> u8 needs { std.sys.Host } {
     run_search(args) catch {
-        Usage {} => { std.sys.Stdio.eprintln(SEARCH_USAGE); 2 }
+        Usage {} => {
+            std.sys.Stdio.eprintln(SEARCH_USAGE)
+            for arg in args {
+                if arg.starts_with("--pages") || arg.starts_with("--page-size") {
+                    std.sys.Stdio.eprintln(SEARCH_PAGING_USAGE)
+                    break
+                }
+            }
+            2
+        }
         artery.Invalid {} => { std.sys.Stdio.eprintln("Invalid search configuration, provider or query"); 3 }
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Search could not read configuration or write results"); 4 }
         SearchRequestFailed {} => { std.sys.Stdio.eprintln("Search request failed or returned an unsupported HTTP response"); 5 }

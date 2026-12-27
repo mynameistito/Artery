@@ -221,6 +221,62 @@ priv fn search_fixture_multi(bt: str, config: str, listener: std.os.Fd, port: u1
     }
 }
 
+priv fn search_fixture_page(listener: std.os.Fd, port: u16, categories: str, offset: u64, items: str) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    if !search_fixture_readable(listener, 6000000000)? { fail artery.Invalid {} }
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let request = read_request(peer)?
+    if !request.starts_with("GET /api?t=search&q=release%20%26q%3D%2B%25%23%3F${categories}&limit=2&offset=$offset HTTP/1.1\r\n") {
+        fail artery.Invalid {}
+    }
+    if items == "redirect" {
+        search_fixture_reply(peer, port, "redirect")?
+        return
+    }
+    let body = "<rss version=\"2.0\"><channel><link>http://127.0.0.1:$port/unapproved</link>$items</channel></rss>"
+    std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")?
+    std.sys.Net.send(peer, body)?
+}
+
+priv fn search_fixture_paging(bt: str, config: str, listener: std.os.Fd, port: u16, redirect: bool) needs { std.sys.Host, std.tasks.Tasks } fails { artery.Invalid, std.sys.IoError } {
+    let first = "<item><title>Zulu</title><link>$SEARCH_FIXTURE_MAGNET</link></item><item><title>Ignored</title></item>"
+    let duplicate = "<item><title>Aardvark</title><link>$SEARCH_FIXTURE_MAGNET</link></item>"
+    let next = "<item><title>Bravo</title><link>$SEARCH_FIXTURE_ORDERED_MAGNET</link></item>"
+    scope {
+        let server = fork {
+            let served: Option<()> = try {
+                search_fixture_page(listener, port, "", 0, first)?
+                if redirect {
+                    search_fixture_page(listener, port, "", 2, "redirect")?
+                } else {
+                    search_fixture_page(listener, port, "", 2, "$duplicate$next")?
+                    search_fixture_page(listener, port, "", 4, "$next$duplicate")?
+                }
+                search_fixture_page(listener, port, "&cat=1000,7000", 0, next)?
+            }
+            served.is_some()
+        }
+        let outcome: Result<std.sys.Output, std.sys.IoError> = try search_fixture_command(bt,
+            ["search", config.clone(), "--providers=local,scoped", "release &q=+%#?", "--pages=4", "--page-size=2",
+                "--json", "--sort=title", "--limit=1"])
+        if !std.tasks.Task.join_ok(move server) { fail artery.Invalid {} }
+        let output = outcome?
+        let .Code { code } = output.status else { fail artery.Invalid {} }
+        let expected: u8 = if redirect { 7 } else { 0 }
+        if code != expected || !output.stderr.is_empty() || search_fixture_readable(listener, 0)? { fail artery.Invalid {} }
+        let report = std.json.decode<FixtureMultiSearchReport>(output.stdout) catch { std.json.Bad { .. } => fail artery.Invalid {} }
+        if report.providers.len() != 2 || report.results.len() != 1 || report.providers[1].candidates != 1 ||
+            report.results[0].result.title != "Bravo" { fail artery.Invalid {} }
+        if redirect {
+            if report.providers[0].status != "request failed" || report.providers[0].candidates != 0 ||
+                report.results[0].providers != ["scoped"] { fail artery.Invalid {} }
+        } else {
+            if report.providers[0].status != "ok" || report.providers[0].candidates != 3 ||
+                report.results[0].providers != ["local", "scoped"] { fail artery.Invalid {} }
+        }
+    }
+}
+
 priv fn search_fixture_verify(result: std.sys.Output, mode: str) fails { artery.Invalid } {
     let .Code { code } = result.status else { fail artery.Invalid {} }
     if mode == "json" || mode == "categories" || mode == "filtered" {
@@ -296,6 +352,8 @@ priv fn search_fixture(bt: str) needs { std.sys.Host, std.tasks.Tasks } fails { 
         ["search", config.clone(), "--providers=local,scoped", "release", "--exclude-title=x", "--exclude-title=y"],
         ["search", config.clone(), "local", "release", "--sort=unknown"],
         ["search", config.clone(), "--providers=local,scoped", "release", "--limit=513"],
+        ["search", config.clone(), "local", "release", "--pages=2"],
+        ["search", config.clone(), "local", "release", "--pages=2", "--page-size=2&offset=9"],
     ]
     for args in invalid_commands {
         let refused = search_fixture_command(bt, args.clone())?
@@ -311,6 +369,8 @@ priv fn search_fixture(bt: str) needs { std.sys.Host, std.tasks.Tasks } fails { 
     search_title_trial(bt, config, listener, port, false)?
     search_title_trial(bt, config, listener, port, true)?
     search_fixture_multi(bt, config, listener, port)?
+    search_fixture_paging(bt, config, listener, port, false)?
+    search_fixture_paging(bt, config, listener, port, true)?
     let invalid = "{\"name\":\"bad\",\"kind\":\"torznab\",\"endpoint\":\"$endpoint\",\"categories\":[1000,1000]}"
     std.sys.write_text(config, "{\"version\":1,\"providers\":[$invalid]}")?
     let refused = search_fixture_command(bt, ["search", config.clone(), "bad", "release"])?
