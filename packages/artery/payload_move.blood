@@ -24,9 +24,10 @@ priv fn move_job(path: str, id: str) -> Job needs { std.sys.Fs } fails { Invalid
 priv fn require_completed_move(path: str, job: Job, t: Torrent) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     if job.action != "resume" && job.action != "recheck" { fail Invalid {} }
     let snapshot = snapshot_at(path, job.id)?
+    let total = payload_size(t)
     if snapshot.phase != "complete" || snapshot.revision != job.revision ||
-        snapshot.verified != t.count || snapshot.pieces != t.count || snapshot.bytes != t.length ||
-        snapshot.total != t.length { fail Invalid {} }
+        snapshot.verified != t.count || snapshot.pieces != t.count || snapshot.bytes != total ||
+        snapshot.total != total { fail Invalid {} }
 }
 
 priv fn move_destination(root: str, parent: str, queue: std.os.DirFd, finishing: bool) -> std.os.DirFd needs { std.os.Libc, CompletionPlatform, std.sys.Fs } fails { Invalid, std.os.Errno, std.sys.IoError } {
@@ -58,17 +59,32 @@ priv fn move_entry(job: Job, target: str, from: std.sys.Stat, to: std.sys.Stat, 
     }
 }
 
+priv fn verify_move_bytes(t: Torrent, file: std.os.Fd) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let padding = move_padding(t)?
+    recheck(t, file)?
+    for span in padding {
+        let offset = span.start
+        while offset < span.end {
+            let count = std.num.min(65536, span.end - offset)
+            let data = read_range(file, offset, count)?
+            for byte in data.view_range(0, count) { if byte != 0 { fail Invalid {} } }
+            offset += count
+        }
+    }
+}
+
 priv fn verify_move_file(t: Torrent, file: std.os.Fd, stamp: std.sys.Stat) needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
     if !(stamp.kind is .File) || stamp.len != t.length || stamp.nlink != 1 ||
         !resume_owner(file) || std.sys.Fs.stat_fd(file)? != stamp { fail Invalid {} }
-    recheck(t, file)?
+    verify_move_bytes(t, file)?
     sync_queue_image(file, stamp)?
 }
 
-priv fn finish_payload_move(path: str, source: std.os.DirFd, dest: std.os.DirFd, file: std.os.Fd, leaf: str, entry: PayloadLocation, t: Torrent, committed: bool) needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError, std.os.Errno } {
+priv fn finish_payload_move(path: str, source: std.os.DirFd, dest: std.os.DirFd, file: std.os.Fd, leaf: str, entry: PayloadLocation, t: Torrent, stamp: std.sys.Stat, committed: bool) needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError, std.os.Errno } {
     if export_stat(source, "payload")?.is_some() { fail Invalid {} }
-    let stamp = std.sys.Fs.stat_fd(file)?
     if !location_file(entry, stamp) || std.sys.stat_meta(dest.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?) != stamp { fail Invalid {} }
+    // Rename changes ctime. Bind the receipt to bytes checked under the new stamp.
+    verify_move_file(t, file, stamp)?
     CompletionPlatform.move_barrier(dest)?
     CompletionPlatform.move_barrier(source)?
     if !location_directory(std.sys.Fs.lstat(path)?, entry.dev, entry.source) ||
@@ -82,7 +98,7 @@ priv fn finish_payload_move(path: str, source: std.os.DirFd, dest: std.os.DirFd,
     // Renaming changes ctime. Rebuild the complete view from the new stamp.
     let progress = empty_progress(t)
     progress.verified = t.count
-    progress.bytes = t.length
+    progress.bytes = payload_size(t)
     save_verified_pieces(path, entry.id, stamp, progress)
 }
 
@@ -125,8 +141,8 @@ priv fn relocate_locked(root: str, path: str, job: Job, target: str, queue: std.
     }
     let held = if old.is_some() { open_export_source(source, "payload")? } else { open_export_source(dest, leaf)? }
     defer std.os.close_quiet(move held)
-    verify_move_file(t, held, stamp)?
     if old.is_some() {
+        verify_move_file(t, held, stamp)?
         if prior.is_none() {
             write_move_record(std.path.join(path, "payload-location.json"), std.json.encode(entry))?
         }
@@ -152,8 +168,9 @@ priv fn relocate_locked(root: str, path: str, job: Job, target: str, queue: std.
             }
             fail error
         }
+        stamp = std.sys.Fs.stat_fd(held)?
     }
-    finish_payload_move(path, source, dest, held, leaf, entry, t, committed)?
+    finish_payload_move(path, source, dest, held, leaf, entry, t, stamp, committed)?
 }
 
 pub fn move_payload(root: str, id: str, target: str) needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {

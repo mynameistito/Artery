@@ -1,5 +1,117 @@
 namespace artery
 
+test "payload move rejects nonzero explicit padding even when v1 hashes match" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("move-pad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let image = std.sys.Fs.open(dir.join("image")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move image)
+        for byte in [0u8, 120u8] {
+            let first = [97u8, 98u8, 99u8, byte]
+            let data = std.bytes.Bytes.new()
+            data.push_str("d4:infod5:filesld6:lengthi3e4:pathl1:aeed4:attr1:p6:lengthi1e4:pathl4:.pad1:1eed6:lengthi1e4:pathl1:beee")
+            data.push_str("4:name4:tree12:piece lengthi4e6:pieces40:")
+            data.push_bytes(std.crypto.sha1(first))
+            data.push_bytes(std.crypto.sha1("d"))
+            data.push_str("ee")
+            let t = parse(data)?
+            store(image, 0, first)?
+            store(image, 4, "d")?
+            recheck(t, image)?
+            assert movable_image(t)
+            let checked: Option<()> = try verify_move_bytes(t, image)
+            assert checked.is_some() == (byte == 0)
+            t.files[1].length = 2
+            assert !movable_image(t)
+            t.files[1].length = 1
+            t.count += 1
+            assert !movable_image(t)
+        }
+    }
+}
+
+test "offline payload move rejects a dirty v2 gap and recovers a verified rename" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !std.os.linux() || !completion_supported() { return }
+        let dir = std.r#test.TempDir.with_prefix("move-v2-gap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("files")?
+        let target = std.path.join(output, "target")
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        let fixture = std.sys.Fs.open(dir.join("fixture")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move fixture)
+        let files: Vec<FileEntry> = [
+            FileEntry { path: ["a"], offset: 0, length: 3, padding: false },
+            FileEntry { path: ["b"], offset: 0, length: 2, padding: false },
+        ]
+        let length = align_tree_v2(mut files)?
+        store(fixture, 0, "abc")?
+        store(fixture, TREE_V2_PIECE, "de")?
+        let t = parse(encode_tree_v2(fixture, files)?)?
+        let original = read_range(fixture, 0, length)?
+        let id = enqueue(root, t, "51501")?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        {
+            let image = std.sys.Fs.open(payload, .ReadWrite)?
+            defer std.sys.close_quiet(move image)
+            store(image, 0, original)?
+            store(image, TREE_V2_PIECE - 1, "x")?
+        }
+        tick_with_completion(root)?
+        let complete = status(root, id)?
+        assert complete.phase == "complete" && complete.bytes == 5 && complete.total == 5
+        assert move_refused(root, id, target)
+        assert payload_move(path)?.is_none() && !std.sys.Fs.exists(target)?
+        {
+            let image = std.sys.Fs.open(payload, .ReadWrite)?
+            defer std.sys.close_quiet(move image)
+            store(image, TREE_V2_PIECE - 1, [0u8])?
+        }
+        let identity = std.sys.Fs.lstat(payload)?.file_id()
+        provide { StopAtMove(false, std.os.EIO) } { assert move_refused(root, id, target) }
+        cancel_payload_move(root, id)?
+        assert payload_move(path)?.is_none() && std.sys.Fs.exists(payload)?
+        let before = std.sys.Fs.lstat(payload)?
+        provide { DirtyGapAtRename(target.clone()) } { assert move_refused(root, id, target) }
+        let .Some(prepared) = payload_move(path)? else { fail Invalid {} }
+        assert prepared.receipt.is_none() && !std.sys.Fs.exists(payload)?
+        assert std.sys.Fs.lstat(target)?.modified == before.modified
+        {
+            let dirty = std.sys.Fs.open(target, .ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move dirty)
+            let changed = read_range(dirty, TREE_V2_PIECE - 1, 1)?
+            assert changed.view_range(0, 1)[0] == 1
+            recheck(t, dirty)?
+        }
+        write_move_gap(target, 0)?
+        move_payload(root, id, target)?
+        assert queue_payload_stamp(path)?.file_id() == identity
+        let reopened = open_seed_payload(path, t)?
+        defer std.sys.close_quiet(move reopened)
+        assert read_range(reopened, 0, length)?.view_range(0, length).eq(original)
+    }
+}
+
+priv fn write_move_gap(target: str, byte: u8) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let file = std.sys.Fs.open(target, .ReadWriteNoFollow)?
+    defer std.sys.close_quiet(move file)
+    let stamp = std.sys.Fs.stat_fd(file)?
+    store(file, TREE_V2_PIECE - 1, [byte])?
+    std.sys.Fs.set_times_fd(file, .Omit, .At { value: stamp.modified })?
+}
+
+priv layer DirtyGapAtRename(target: str): CompletionPlatform needs { CompletionPlatform, std.sys.Fs } {
+    fn relocate(source: std.os.DirFd, destination: std.os.DirFd, leaf: str) fails { std.os.Errno } {
+        CompletionPlatform.relocate(source, destination, leaf)?
+        let dirty: Option<()> = try write_move_gap(target, 1)
+        if dirty.is_none() { fail std.os.Errno { code: std.os.EIO } }
+    }
+    ..
+}
+
 priv layer StopAtMove(after: bool, code: i32): CompletionPlatform needs { CompletionPlatform } {
     fn relocate(source: std.os.DirFd, destination: std.os.DirFd, leaf: str) fails { std.os.Errno } {
         if after { CompletionPlatform.relocate(source, destination, leaf)? }
