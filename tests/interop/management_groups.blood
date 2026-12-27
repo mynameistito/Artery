@@ -1,0 +1,65 @@
+namespace interop
+
+priv fn group_seed(listener: std.os.Fd, dir: str, number: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = mixed_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let torrent = artery.load(std.path.join(dir, "queue-order-$number.torrent"))?
+    let source = std.sys.Fs.read(std.path.join(dir, "queue-order-$number.bin"))?
+    dispatch_piece(fd, torrent, source)?
+}
+
+// Use the prior ordering trial's source files in a fresh, two-slot queue.
+priv fn management_groups(daemon: str, dir: str, key: str, key_path: str, wrong: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "stage two independent stopped downloads"
+    errdefer { std.sys.Stdio.eprintln("WebUI group control failed during $stage") }
+    let root = std.path.join(dir, "group-control")
+    artery.queue_init(root)?
+    let first = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move first)
+    let second = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move second)
+    let a = artery.enqueue(root, artery.load(std.path.join(dir, "queue-order-0.torrent"))?, "${std.sys.Net.local_port(first)?}")?
+    let b = artery.enqueue(root, artery.load(std.path.join(dir, "queue-order-1.torrent"))?, "${std.sys.Net.local_port(second)?}")?
+    let ids = [a.clone(), b.clone()]
+    for id in ids { artery.control(root, id, "pause")? }
+    let port = storage_port()?
+    let worker = storage_child(daemon, ["queue", root.clone(), "2", "--api", "$port", key_path.clone(),
+        "--compat", "--control"], "$root.log")?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(port)?
+    for id in ids { storage_phase(root, id, "paused")? }
+    let revision = artery.status(root, a)?.revision
+    if revision != artery.status(root, b)?.revision { fail artery.Invalid {} }
+    let group = "hashes=$a%7C$b"
+    stage = "refuse an unauthorized group and a rejected second member"
+    let _ = compat_exchange(port, wrong, "start", group, 401)?
+    let _ = compat_exchange(port, key, "start", "hashes=$a%7C$a", 400)?
+    let _ = compat_exchange(port, key, "start", "hashes=$a%7C0000000000000000000000000000000000000000", 400)?
+    require_quiet(first)?
+    require_quiet(second)?
+
+    stage = "deliver both requested jobs to independent peers"
+    if !compat_exchange(port, key, "start", group, 200)?.is_empty() { fail artery.Invalid {} }
+    group_seed(first, dir, 0)?
+    group_seed(second, dir, 1)?
+    for index in 0..ids.len() {
+        storage_phase(root, ids[index], "complete", revision + 1)?
+        source_matches(std.path.join(std.path.join(root, ids[index]), "payload"), std.path.join(dir, "queue-order-$index.bin"))?
+    }
+    for route in ["stop", "resume", "pause", "recheck"] {
+        stage = "observe both state transitions for $route"
+        let previous = artery.status(root, a)?.revision
+        if previous != artery.status(root, b)?.revision { fail artery.Invalid {} }
+        if !compat_exchange(port, key, route, group, 200)?.is_empty() { fail artery.Invalid {} }
+        let expected = if route == "stop" || route == "pause" { "paused" } else { "complete" }
+        for id in ids {
+            storage_phase(root, id, expected, previous + 1)?
+            if artery.status(root, id)?.revision != previous + 1 { fail artery.Invalid {} }
+        }
+    }
+    private_stop(mut worker, root)?
+    require_quiet(first)?
+    require_quiet(second)?
+    std.sys.Stdio.write_out("WebUI group start, stop, resume, pause and recheck verified two byte-identical downloads.\n")?
+}

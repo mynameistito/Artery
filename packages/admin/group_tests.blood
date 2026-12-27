@@ -1,0 +1,87 @@
+namespace admin
+
+priv fn group_with_last_audit_slot(root: str, keys: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { artery.Invalid, std.sys.IoError } {
+    artery.control_public_group(root, keys, "pause") { id =>
+        record_request(root, "pause", id, 1)?
+    }?
+}
+
+priv fn group_journal(root: str, id: str) -> str {
+    std.path.join(std.path.join(root, id), "job.json")
+}
+
+test "listener lifecycle groups validate every job and audit before publication" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("admin-lifecycle")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("payload")?
+        let meta = dir.join("v2.torrent")?
+        artery.queue_init(root)?
+        std.sys.write_text(source, "hello")?
+        artery.create_v2(source, meta, false)?
+        let one = artery.enqueue(root, artery.load(meta)?, "54101")?
+        let two = artery.enqueue(root, artery.parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?, "54101")?
+        let alias = one[0..40].clone()
+        let paths = [group_journal(root, one), group_journal(root, two)]
+        let original_one = std.sys.Fs.read(paths[0])?
+        let original_two = std.sys.Fs.read(paths[1])?
+        let logs = std.path.join(root, "audit")
+        let private_meta = dir.join("private.torrent")?
+        let tracker = "http://127.0.0.1:54102/announce"
+        artery.create_file(source, private_meta, artery.AuthorOptions { format: .Hybrid, restricted: true, trackers: [tracker.clone()] })?
+        let hidden = artery.enqueue_private(root, private_meta, tracker)?
+        let server = Server { root: root.clone(), listener: true, api: true }
+        let denied: Option<()> = try lifecycle_from_listener(server, [alias.clone(), two.clone()], "pause")
+        assert denied.is_none()
+        server.control = true
+        let missing = "0000000000000000000000000000000000000000"
+        let invalid_groups: Vec<Vec<str>> = [[two.clone(), missing], [two.clone(), hidden], [two.clone(), alias.clone(), one.clone()]]
+        for keys in invalid_groups {
+            let refused: Option<()> = try lifecycle_from_listener(server, keys, "pause")
+            assert refused.is_none()
+        }
+        assert !std.sys.Fs.exists(logs)?
+        assert std.sys.Fs.read(paths[0])? == original_one
+        assert std.sys.Fs.read(paths[1])? == original_two
+
+        std.sys.write_text(logs, "blocked")?
+        let unaudited: Option<()> = try lifecycle_from_listener(server, [alias.clone(), two.clone()], "pause")
+        assert unaudited.is_none()
+        assert std.sys.Fs.read(paths[0])? == original_one
+        assert std.sys.Fs.read(paths[1])? == original_two
+        std.sys.Fs.remove(logs)?
+
+        let exhausted: Option<()> = try group_with_last_audit_slot(root, [alias.clone(), two.clone()])
+        assert exhausted.is_none()
+        assert std.sys.Fs.list(logs)?.len() == 1
+        assert std.sys.Fs.read(paths[0])? == original_one
+        assert std.sys.Fs.read(paths[1])? == original_two
+
+        for action in ["pause", "resume", "recheck"] {
+            lifecycle_from_listener(server, [alias.clone(), two.clone()], action)?
+            for path in paths {
+                let saved = std.json.Cursor.new(std.sys.Fs.read(path)?)
+                assert saved.field("action")?.as_str()? == action
+            }
+        }
+        assert std.sys.Fs.list(logs)?.len() == 7
+        let before = std.json.Cursor.new(std.sys.Fs.read(paths[0])?).field("revision")?.as_u64()?
+        let reply = from_listener(server, "pause", "{\"id\":\"$one\"}")?
+        assert reply == "{\"accepted\":true}"
+        let saved = std.json.Cursor.new(std.sys.Fs.read(paths[0])?)
+        assert saved.field("action")?.as_str()? == "pause"
+        assert saved.field("revision")?.as_u64()? == before + 1
+        lifecycle_from_listener(server, [alias.clone()], "pause")?
+        let single = std.json.Cursor.new(std.sys.Fs.read(paths[0])?)
+        assert single.field("action")?.as_str()? == "pause"
+        assert single.field("revision")?.as_u64()? == before + 2
+        assert std.sys.Fs.list(logs)?.len() == 9
+        artery.control(root, two, "remove")?
+        let saved_one = std.sys.Fs.read(paths[0])?
+        let stale: Option<()> = try lifecycle_from_listener(server, [one.clone(), two.clone()], "resume")
+        assert stale.is_none()
+        assert std.sys.Fs.read(paths[0])? == saved_one
+        assert std.sys.Fs.list(logs)?.len() == 9
+    }
+}
