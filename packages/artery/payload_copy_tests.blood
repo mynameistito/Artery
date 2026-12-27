@@ -1,21 +1,10 @@
 namespace artery
 
-priv fn copy_test_torrent() -> Torrent fails { Invalid } {
-    let metadata = std.bytes.Bytes.new()
-    metadata.push_str("d4:infod6:lengthi3e4:name5:image12:piece lengthi4e6:pieces20:")
-    metadata.push_bytes(std.crypto.sha1("abc"))
-    metadata.push_str("ee")
-    parse(metadata)?
-}
-
-test "payload copy admits a complete single extent and rejects padding and multiple files" {
-    let torrent = copy_test_torrent()?
-    assert copyable_image(torrent)
-    assert !copyable_image(relocation_v1_fixture()?)
-    torrent.files.push(FileEntry { path: ["image"], offset: 0, length: 3, padding: false })
-    assert copyable_image(torrent)
-    torrent.files[0].padding = true
-    assert !copyable_image(torrent)
+test "payload copy admits contiguous multi-file images and reserves its stage names" {
+    let t = relocation_v1_fixture()?
+    assert copyable_image(t)
+    t.files[2].offset += 1
+    assert !copyable_image(t)
     assert !copy_target("/private/.artery-copy-reserved")
     assert copy_target("/private/image")
 }
@@ -59,6 +48,37 @@ test "payload copy journal associates both devices and the verified stage with o
     entry.dev = 7
     entry.version = 1
     assert (try decode_location(std.json.encode(entry), id)).is_err()
+}
+
+test "payload copy preserves v2 alignment bytes and rejects dirty copied padding" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("copy-v2-gap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let input = std.sys.Fs.open(dir.join("source")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move input)
+        let output = std.sys.Fs.open(dir.join("stage")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move output)
+        let files: Vec<FileEntry> = [
+            FileEntry { path: ["a"], offset: 0, length: 3, padding: false },
+            FileEntry { path: ["b"], offset: 0, length: 2, padding: false },
+        ]
+        let length = align_tree_v2(mut files)?
+        store(input, 0, "abc")?
+        store(input, TREE_V2_PIECE, "de")?
+        let t = parse(encode_tree_v2(input, files)?)?
+        assert copyable_image(t)
+        assert t.length == length && payload_size(t) == 5
+        verify_move_bytes(t, input)?
+        store(output, 3, "stale")?
+        transfer_copy_bytes(input, output, length)?
+        verify_move_bytes(t, output)?
+        assert std.sys.Fs.size(output)? == length
+        store(output, TREE_V2_PIECE - 1, "x")?
+        recheck(t, output)?
+        let dirty: Option<()> = try verify_move_bytes(t, output)
+        assert dirty.is_none()
+        verify_move_bytes(t, input)?
+    }
 }
 
 test "offline payload copy refuses a same-device destination before journaling" {
@@ -120,7 +140,8 @@ priv fn cleanup_copy_fixture(path: str) needs { std.sys.Fs } {
     let _: Option<()> = try std.sys.Fs.remove_tree(path)
 }
 
-test "offline payload copy recovers before publish with two copies and after unlink" {
+// Linux only. Requires a supported temporary volume on a different device from /dev/shm.
+test "offline contiguous payload copy recovers before publish with two copies and after unlink" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
         if !std.os.linux() || !completion_supported() { return }
         let temp = std.r#test.TempDir.with_prefix("cross-mount-copy")?
@@ -139,10 +160,13 @@ test "offline payload copy recovers before publish with two copies and after unl
         defer cleanup_copy_fixture(output)
         let root = temp.join("queue")?
         queue_init(root)?
-        let id = complete_fixture(root, temp.join("source")?, temp.join("meta.torrent")?, "abcdef")?
-        tick_with_completion(root)?
+        let t = relocation_v1_fixture()?
+        let id = enqueue(root, t, "51501")?
         let path = folder(root, id)?
         let original = std.path.join(path, "payload")
+        std.sys.write_text(original, "abcdef")?
+        tick_with_completion(root)?
+        assert status(root, id)?.phase == "complete"
         let target = std.path.join(output, "image")
         let orphan = std.path.join(output, copy_stage_name(id, 0))
         let stage = std.path.join(output, copy_stage_name(id, 1))
