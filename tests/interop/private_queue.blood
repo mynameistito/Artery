@@ -12,10 +12,14 @@ priv fn private_announce(listener: std.os.Fd, hash: [u8], event: u32, left: u64,
         std.sys.Net.send(fd, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$redirect/announce\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
         return announce_identity(got)
     }
+    private_tracker_reply(fd, seed, interval)?
+    announce_identity(got)
+}
+
+priv fn private_tracker_reply(fd: std.os.Fd, seed: u16, interval: u64) needs { std.sys.Net } fails { std.sys.IoError } {
     let body = if seed == 0 { "d8:intervali${interval}e5:peers0:e" }
         else { "d8:intervali${interval}e5:peersld2:ip9:127.0.0.14:porti${seed}eeee" }
     std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
-    announce_identity(got)
 }
 
 priv fn same_private_identity(a: FixtureIdentity, b: FixtureIdentity) fails { artery.Invalid } {
@@ -59,6 +63,54 @@ priv fn private_wait_bytes(path: str) needs { std.sys.Fs, std.sys.Clock } fails 
         std.sys.Clock.sleep(std.time.millis(5))
     }
     fail artery.Invalid {}
+}
+
+priv enum TerminalReply { Acknowledge, Silent, Pause }
+
+priv fn private_terminal_stop(bt: str, daemon: str, root: str, meta: str, approved: str, t: artery.Torrent, tracker: std.os.Fd, seed: std.os.Fd, reply: TerminalReply) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let pause = reply is .Pause
+    let silent = reply is .Silent
+    let id = artery.identifier(t)
+    artery.queue_init(root)?
+    let _ = storage_command(bt, ["queue", root.clone(), "add-private", meta.clone(), approved.clone()])?
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    std.sys.Fs.write_atomic(payload, "abc")?
+    let child = storage_child(daemon, ["queue", root.clone(), "1"], "$root.log")?
+    defer std.sys.IoChild.abort(move child)
+    let start = private_announce(tracker, t.hash, 2, 3, 0, 0, std.sys.Net.local_port(seed)?, 60)?
+    private_seed(seed, t.hash, start, 1)?
+    same_private_identity(start, private_announce(tracker, t.hash, 1, 0, 3, 0, 0, 60)?)?
+    {
+        ready_socket(tracker)?
+        let fd = std.sys.Net.accept(tracker)?
+        defer std.sys.Net.close_quiet(move fd)
+        let stop = read_http_announce(fd, t.hash)?
+        same_private_identity(start, announce_identity(stop))?
+        if stop.event != 3 || stop.left != 0 || stop.downloaded != 3 || stop.uploaded != 0 || stop.want != 0 { fail artery.Invalid {} }
+        // Hold the last response until the daemon can see both control changes.
+        if pause { artery.control(root, id, "pause")? }
+        std.sys.write_text(std.path.join(root, "stop"), "")?
+        // Keep the socket open until exit to distinguish a timeout from EOF.
+        if !silent { private_tracker_reply(fd, 0, 60)? }
+        if !(child.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    }
+    let row = artery.status(root, id)?
+    if !std.sys.Fs.read(payload)?.view_of().eq("abcdef") || (row.phase == "complete") == pause {
+        std.sys.Stdio.eprintln("Terminal stop pause=$pause phase=${row.phase} pieces=${row.verified}/${row.pieces}")
+        fail artery.Invalid {}
+    }
+    if pause {
+        let restarted = storage_child(daemon, ["queue", root.clone(), "1"], "$root-restart.log")?
+        defer std.sys.IoChild.abort(move restarted)
+        storage_phase(root, id, "paused", 2)?
+        private_stop(mut restarted, root)?
+        require_quiet(tracker)?
+    } else {
+        let .Some(last) = artery.queue_tracker_status(root, id)?.last else { fail artery.Invalid {} }
+        let acknowledgements = if silent { 0u64 } else { 1u64 }
+        if row.bytes != 6 || row.verified != 2 || last.started != 1 || last.completed != 1 || last.stopped != acknowledgements { fail artery.Invalid {} }
+    }
+    std.sys.Stdio.write_out("Verified private completion during shutdown with pause=$pause and silent=$silent.\n")?
 }
 
 priv fn private_deny_share(port: u16, hash: [u8]) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
@@ -307,5 +359,11 @@ priv fn private_queue_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Ho
     require_quiet(trap)?
     stage = "approved tracker silence"
     require_quiet(tracker)?
+    stage = "shutdown during tracker cleanup"
+    private_terminal_stop(bt, daemon, std.path.join(dir, "stop-complete"), meta, approved, torrent, tracker, seed, .Acknowledge)?
+    stage = "shutdown with silent tracker cleanup"
+    private_terminal_stop(bt, daemon, std.path.join(dir, "stop-silent"), meta, approved, torrent, tracker, seed, .Silent)?
+    stage = "pause during tracker cleanup"
+    private_terminal_stop(bt, daemon, std.path.join(dir, "stop-paused"), meta, approved, torrent, tracker, seed, .Pause)?
     std.sys.Stdio.write_out("Private queue verified ${bytes.len()} bytes across pause, restart and retry. Tracker, sharing and management privacy checks passed.\n")?
 }
