@@ -42,9 +42,65 @@ priv fn approved_download_bindings(root: str, first_id: str, first_peer: str, se
         let count = 0u64
         for entry in records {
             let record = private_read_text(std.path.join(logs, entry.name))?
+            if record.contains("127.0.0.1") || record.contains("magnet:") || record.contains(".torrent") {
+                fail artery.Invalid {}
+            }
             if record.contains("\"request\":\"add\",\"id\":\"$id\"") { count += 1 }
         }
         if count != 1 { fail artery.Invalid {} }
+    }
+}
+
+priv fn approved_download_list(daemon: str, root: str, key_path: str, key: str, approvals: Vec<str>,
+    first_id: str, first_digest: str, second_id: str, second_digest: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare a fresh queue for the WebUI list"
+    errdefer { std.sys.Stdio.eprintln("Approved download list failed during $stage") }
+    artery.queue_init(root)?
+    let prefix = "magnet%3A%3Fxt%3Durn%3A"
+    let first = "${prefix}btih%3A$first_id"
+    let alias = "${prefix}btmh%3A1220$first_digest"
+    let second = "${prefix}btih%3A$second_id"
+    let unknown = "${prefix}btih%3A0000000000000000000000000000000000000000"
+    let options = "&stopped=true&category=Media%2FTV&tags=one%2C+two&sequentialDownload=true&firstLastPiecePrio=true&dlLimit=65536&upLimit=131072"
+    {
+        let api = storage_port()?
+        let args: Vec<str> = ["queue", root.clone(), "1", "--api", "$api", key_path.clone(), "--compat", "--control"]
+        for approval in approvals { args.push(approval.clone()) }
+        let worker = storage_child(daemon, move args, "$root.log")?
+        defer std.sys.IoChild.abort(move worker)
+        private_wait_listener(api)?
+        stage = "reject a list with an unauthorized second magnet or a duplicate alias before audit"
+        for urls in ["${first}%0A$unknown", "${first}%0D%0A$alias"] {
+            let _ = compat_exchange(api, key, "add", "urls=$urls$options", 400)?
+            if !artery.queue_list(root)?.is_empty() || std.sys.Fs.exists(std.path.join(root, "audit"))?
+                || compat_exchange(api, key, "info", "", 200)? != "[]" { fail artery.Invalid {} }
+        }
+        stage = "admit two approved magnets in reverse approval order with shared settings"
+        if compat_exchange(api, key, "add", "urls=${second}%0D%0A$alias$options", 200)? != "Ok." {
+            fail artery.Invalid {}
+        }
+        stage = "check saved queue IDs and hybrid WebUI hashes"
+        approved_download_list_saved(api, key, root, first_id, approvals[1], first_digest, second_id, approvals[3], second_digest)?
+        private_stop(mut worker, root)?
+    }
+    stage = "restart with the saved jobs and verify their settings, routes and audits"
+    let api = storage_port()?
+    let worker = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$api", key_path.clone(),
+        "--compat", "--control"], "$root-restart.log")?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(api)?
+    approved_download_list_saved(api, key, root, first_id, approvals[1], first_digest, second_id, approvals[3], second_digest)?
+    private_stop(mut worker, root)?
+}
+
+priv fn approved_download_list_saved(api: u16, key: str, root: str, first_id: str, first_peer: str, first_digest: str,
+    second_id: str, second_peer: str, second_digest: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    approved_download_bindings(root, first_id, first_peer, second_id, second_peer)?
+    for (id, digest) in [(first_id.clone(), first_digest.clone()), (second_id.clone(), second_digest.clone())] {
+        if artery.status(root, id)?.phase != "paused" { fail artery.Invalid {} }
+        let rows = compat_exchange(api, key, "info?hashes=$id", "", 200)?
+        stopped_picker_row(rows, digest[0..40], "stoppedDL")?
+        if !rows.contains("\"infohash_v1\":\"$id\"") || !rows.contains("\"infohash_v2\":\"$digest\"") { fail artery.Invalid {} }
     }
 }
 
@@ -134,5 +190,9 @@ priv fn approved_downloads_fixture(bt: str, daemon: str, management: str, root: 
         approved_download_redacted(reply, first_port, second_port)?
     }
     approved_download_bindings(local_root, first_id, first_peer, second_id, second_peer)?
-    std.sys.Stdio.write_out("WebUI, connected MCP and local MCP admitted two startup-approved hybrids with distinct saved loopback peers and rejected unauthorized additions before audit.\n")?
+    stage = "exercise the WebUI magnet list and daemon restart"
+    approved_download_list(daemon, std.path.join(root, "approved-list"), key_path, key,
+        [first_meta.clone(), first_peer.clone(), second_meta.clone(), second_peer.clone()],
+        first_id, first_tree.digest, second_id, second_tree.digest)?
+    std.sys.Stdio.write_out("WebUI and MCP admitted startup-approved hybrids with distinct saved loopback peers. WebUI rejected unauthorized and duplicate list entries before audit and retained both stopped jobs across restart.\n")?
 }
