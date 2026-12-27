@@ -90,6 +90,8 @@ Following the [pinned controller](https://github.com/qbittorrent/qBittorrent/blo
 
 POST requires control permission. The default format is `application/x-www-form-urlencoded` with up to 16 fields and a 16 KiB body. Only `addTrackers` and `removeTrackers` allow 50 KiB to accommodate percent-encoded lists. Only `transfer/toggleSpeedLimitsMode` and `app/shutdown` allow a missing content type on an empty POST. The browser header restrictions still apply. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
 
+For a new job with `stopped=true`, [initial policies](adr/0226-stopped-add-policy.md) include a display-only `rename` and, with share permission, `ratioLimit`, `seedingTimeLimit`, `inactiveSeedingTimeLimit`, `shareLimitAction` and `shareLimitsMode`. A single approved magnet also accepts `filePriorities`. Give one comma-separated priority per non-padding file in metadata order. Use 0 to skip, 1 for normal and 6 or 7 for high. Select at least one file.
+
 Only `torrents/add` also accepts [multipart forms](adr/0225-approved-multipart-adds.md). Use a single `urls` field or attach one to eight files named `torrents`, each with a filename. Each file must match the exact bytes of a public startup approval and select a new job. The filename has no effect. The same add options apply to all files. Send literal UTF-8 text without percent encoding. Keep the entire request within 64 KiB, with at most 16 parts, 1 KiB of headers per part and 16 KiB of text values in total.
 
 The [pinned qBittorrent controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1574-L1633) accepts bulk writes. Artery requires one ID per write. It rejects an entire limit query if any ID is unknown, private or pending removal. `info` and `sync/maindata` include the saved `seq_dl`, `f_l_piece_prio`, `dl_limit` and `up_limit` values. Unlimited caps are zero in those views and −1 in `properties`. A committed removal hides the row immediately. The worker still announces the final removal in the event stream.
@@ -259,7 +261,7 @@ Use a returned lowercase id for per-job calls. For example, `bt rpc 51922 local.
 | trackers | id | Redacted metadata tracker tiers and private flag |
 | tracker_status | id | For approved public tracker jobs, the revision, approval count and latest announce counters without addresses or URLs |
 | transport | id | Configured peer download transport |
-| set_transport | id, transport | Saves `tcp` or `utp` and wakes the worker. Tracker and SOCKS5 jobs require TCP |
+| set_transport | id, transport | Saves `tcp` or `utp` and wakes the worker. Tracker and proxy jobs require TCP |
 | job_limits | id | Saved `download` and `upload` caps in bytes per second |
 | set_job_limits | id, download and/or upload | Returns both saved caps. Omitted directions are preserved under the command lock. Use integer zero for unlimited or 32768 through 1099511627776 |
 | job_share_limits | id | Saved public job policy with the five fields below |

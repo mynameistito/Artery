@@ -62,6 +62,7 @@ priv fn approved_download_list(daemon: str, root: str, key_path: str, key: str, 
     let second = "${prefix}btih%3A$second_id"
     let unknown = "${prefix}btih%3A0000000000000000000000000000000000000000"
     let options = "&stopped=true&category=Media%2FTV&tags=one%2C+two&sequentialDownload=true&firstLastPiecePrio=true&dlLimit=65536&upLimit=131072"
+    let grouped = "urls=${second}%0D%0A$alias"
     {
         let api = storage_port()?
         let args: Vec<str> = ["queue", root.clone(), "1", "--api", "$api", key_path.clone(), "--compat", "--control"]
@@ -69,14 +70,22 @@ priv fn approved_download_list(daemon: str, root: str, key_path: str, key: str, 
         let worker = storage_child(daemon, move args, "$root.log")?
         defer std.sys.IoChild.abort(move worker)
         private_wait_listener(api)?
-        stage = "reject a list with an unauthorized second magnet or a duplicate alias before audit"
-        for urls in ["${first}%0A$unknown", "${first}%0D%0A$alias"] {
-            let _ = compat_exchange(api, key, "add", "urls=$urls$options", 400)?
+        stage = "reject invalid magnet lists and add policies before audit"
+        for form in [
+            "urls=${first}%0A$unknown$options",
+            "urls=${first}%0D%0A$alias$options",
+            "$grouped$options&filePriorities=7",
+            "$grouped$options&rename=Bad%0AName",
+            "$grouped$options&ratioLimit=-1",
+            "urls=$first&stopped=false&rename=Approved+display"
+        ] {
+            let _ = compat_exchange(api, key, "add", form, 400)?
             if !artery.queue_list(root)?.is_empty() || std.sys.Fs.exists(std.path.join(root, "audit"))?
                 || compat_exchange(api, key, "info", "", 200)? != "[]" { fail artery.Invalid {} }
         }
         stage = "admit two approved magnets in reverse approval order with shared settings"
-        if compat_exchange(api, key, "add", "urls=${second}%0D%0A$alias$options", 200)? != "Ok." {
+        let policy = "&rename=Approved+display&ratioLimit=1.25&seedingTimeLimit=17&inactiveSeedingTimeLimit=9&shareLimitAction=Stop&shareLimitsMode=MatchAny"
+        if compat_exchange(api, key, "add", "$grouped$options$policy", 200)? != "Ok." {
             fail artery.Invalid {}
         }
         stage = "check saved queue IDs and hybrid WebUI hashes"
@@ -96,11 +105,22 @@ priv fn approved_download_list(daemon: str, root: str, key_path: str, key: str, 
 priv fn approved_download_list_saved(api: u16, key: str, root: str, first_id: str, first_peer: str, first_digest: str,
     second_id: str, second_peer: str, second_digest: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
     approved_download_bindings(root, first_id, first_peer, second_id, second_peer)?
+    let limits = artery.JobShareLimits { ratio_milli: 1250, seeding_time: 17, inactive_time: 9, action: "Stop", mode: "MatchAny" }
     for (id, digest) in [(first_id.clone(), first_digest.clone()), (second_id.clone(), second_digest.clone())] {
         if artery.status(root, id)?.phase != "paused" { fail artery.Invalid {} }
         let rows = compat_exchange(api, key, "info?hashes=$id", "", 200)?
-        stopped_picker_row(rows, digest[0..40], "stoppedDL")?
+        let hash = digest[0..40]
+        stopped_picker_row(rows, hash, "stoppedDL")?
         if !rows.contains("\"infohash_v1\":\"$id\"") || !rows.contains("\"infohash_v2\":\"$digest\"") { fail artery.Invalid {} }
+        let files = compat_exchange(api, key, "files?hash=$hash", "", 200)?
+        try {
+            let row = std.json.Cursor.new(rows).index(0)?
+            share_limit_view(row, hash, limits)?
+            if row.field("name")?.as_str()? != "Approved display"
+                || std.json.Cursor.new(files).index(0)?.field("name")?.as_str()? != "payload.bin" {
+                fail artery.Invalid {}
+            }
+        } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
     }
 }
 
@@ -148,7 +168,11 @@ priv fn approved_downloads_fixture(bt: str, daemon: str, management: str, root: 
         defer std.sys.IoChild.abort(move worker)
         private_wait_listener(api)?
         // The listener must retain the original metadata even if the source is replaced.
-        std.sys.Fs.write(second_meta, std.bytes.Bytes.into_vec(artery.metainfo(first)))?
+        stage = "replace the second approval with the first after the listener is ready"
+        let changed = artery.metainfo(first)
+        std.sys.Fs.write_atomic(second_meta, changed.view_of())?
+        if !changed.view_of().eq(std.sys.Fs.read(second_meta)?) { fail artery.Invalid {} }
+        stage = "reject unknown and mismatched approvals before audit"
         let prefix = "urls=magnet%3A%3Fxt%3Durn%3A"
         for form in [
             "${prefix}btih%3A$first_id%26xt%3Durn%3Abtmh%3A1220${second_tree.digest}",
@@ -169,17 +193,22 @@ priv fn approved_downloads_fixture(bt: str, daemon: str, management: str, root: 
         stage = "admit the second hybrid over connected MCP and the first by exact WebUI BTMH"
         let reply = approved_download_call(management, move connected, second_id, "$remote_root-mcp.log", true)?
         approved_download_redacted(reply, first_port, second_port)?
-        let form = "${prefix}btmh%3A1220${first_tree.digest}&stopped=true"
+        let form = "${prefix}btmh%3A1220${first_tree.digest}&stopped=true&filePriorities=7"
         if compat_exchange(api, key, "add", form, 200)? != "Ok." { fail artery.Invalid {} }
         approved_download_bindings(remote_root, first_id, first_peer, second_id, second_peer)?
         if artery.status(remote_root, first_id)?.phase != "paused" { fail artery.Invalid {} }
+        let files = compat_exchange(api, key, "files?hash=$first_id", "", 200)?
+        try {
+            if std.json.Cursor.new(files).index(0)?.field("priority")?.as_u64()? != 6 { fail artery.Invalid {} }
+        } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
         let peer = mixed_accept(second_listener)?
         std.sys.Net.close_quiet(move peer)
+        require_quiet(first_listener)?
         private_stop(mut worker, remote_root)?
     }
 
     stage = "apply both local MCP approvals in reverse order"
-    std.sys.Fs.write(second_meta, std.bytes.Bytes.into_vec(artery.metainfo(second)))?
+    std.sys.Fs.write_atomic(second_meta, artery.metainfo(second).view_of())?
     let local: Vec<str> = ["mcp", local_root.clone(), "--allow", "add",
         first_meta.clone(), first_peer.clone(), second_meta.clone(), second_peer.clone()]
     let rejected = approved_download_call(management, local.clone(), unknown, "$local_root-unknown.log", false)?
