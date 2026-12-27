@@ -53,6 +53,11 @@ priv fn peer_work(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress: std.sync
 }
 
 priv fn peer_work_discovery(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, lane: u64, width: u64, fast: bool, discovery: std.sync.Mutex<PexPool>, mut exchange: PexLink, fallback: bool, received: std.sync.Atomic<u64>) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    // Keep one level-triggered registration through frame reads and cancellation draining.
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    register_peer_reader(mut poller, fd)?
+    let events: Vec<std.sys.PollEvent> = []
     if fast { send_peer(fd, packet(15, 1))? }
     send_peer(fd, packet(2, 1), fallback)?
     let peer = Availability { fast }
@@ -84,7 +89,7 @@ priv fn peer_work_discovery(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress
         if !cancels.is_empty() { send_peer(fd, cancels, fallback)? }
         if stopping { fail Invalid {} }
         if done {
-            if fast { drain_cancelled(fd, t.count, mut reader, mut ledger, progress)? }
+            if fast { drain_cancelled(fd, t.count, mut poller, mut events, mut reader, mut ledger, progress)? }
             break
         }
         if verified != seen {
@@ -107,7 +112,7 @@ priv fn peer_work_discovery(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress
                     if empty { pex_reserve_replacement(mut pool, lane) }
                     else { pex_rotate_choked(mut pool, lane, progress, peer) }
                 }) {
-                    if fast { drain_cancelled(fd, t.count, mut reader, mut ledger, progress)? }
+                    if fast { drain_cancelled(fd, t.count, mut poller, mut events, mut reader, mut ledger, progress)? }
                     finish_peer(fd)?
                     fail Invalid {}
                 }
@@ -142,7 +147,7 @@ priv fn peer_work_discovery(fd: std.os.Fd, t: Torrent, file: std.os.Fd, progress
             if now - started >= PEX_SESSION { fail Invalid {} }
             pex_tick(fd, discovery, mut exchange, now)?
         }
-        let incoming = peer_frame(fd, t.count, mut reader) catch {
+        let incoming = swarm_frame(fd, t.count, mut poller, mut events, mut reader) catch {
             std.sys.IoError { kind, .. } if fallback && peer_disconnected(kind) => fail Invalid {},
             _ => ?
         }
@@ -200,7 +205,13 @@ priv fn received_response(mut ledger: Vec<BlockRequest>, m: [u8], fast: bool, pr
     request
 }
 
-priv fn drain_cancelled(fd: std.os.Fd, count: u64, mut reader: PeerReader, mut ledger: Vec<BlockRequest>, progress: std.sync.Mutex<Progress>) needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
+priv fn swarm_frame(fd: std.os.Fd, count: u64, mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut reader: PeerReader) -> Option<std.bytes.Bytes> needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
+    if reader.started is .Some(start) { let _ = remaining_time(start)? }
+    if std.sys.Poll.wait(mut poller, mut events, .Some(100000000))? == 0 { return .None }
+    read_peer_frame_part(fd, count, mut reader)?
+}
+
+priv fn drain_cancelled(fd: std.os.Fd, count: u64, mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut reader: PeerReader, mut ledger: Vec<BlockRequest>, progress: std.sync.Mutex<Progress>) needs { std.sys.Clock, std.sys.Poll, std.sys.Net } fails { Invalid, std.sys.IoError } {
     let start = std.sys.Clock.now()
     // Fast peers owe terminal replies even after a Cancel. Give them a short drain
     // before closing the socket, including for a reply already being read.
@@ -210,7 +221,7 @@ priv fn drain_cancelled(fd: std.os.Fd, count: u64, mut reader: PeerReader, mut l
             if request.size != 0 { break true }
         } else { false }
         if !pending { return }
-        let .Some(frame) = peer_frame(fd, count, mut reader)? else { continue }
+        let .Some(frame) = swarm_frame(fd, count, mut poller, mut events, mut reader)? else { continue }
         let m = frame.view_of()
         if m.len() != 0 && (m[0] == 7 || m[0] == 16) { let _ = received_response(mut ledger, m, true, progress)? }
     }
