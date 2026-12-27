@@ -1,0 +1,115 @@
+namespace daemon
+
+test "WebUI tracker list forms allow eight fully escaped URLs without extending other requests" {
+    let raw = "hash=dddddddddddddddddddddddddddddddddddddddd&urls="
+    for i in 0..8 {
+        if i != 0 { raw.push("%0D%0A%0D%0A") }
+        let prefix = "https://$i.example/"
+        raw.push(prefix)
+        for _ in prefix.len()..2048 { raw.push("%61") }
+    }
+    let add = fields(raw, "torrents/addTrackers")?
+    let tiers = web_tracker_tiers(form_value(add, "urls"))?
+    assert tiers.len() == 8 && tiers[7][0].len() == 2048
+    let remove = fields(raw.replace("%0D%0A%0D%0A", "%7C"), "torrents/removeTrackers")?
+    assert web_tracker_removals(form_value(remove, "urls"))?.len() == 8
+    let ordinary: Option<Fields> = try fields(raw, "torrents/add")
+    let query: Option<Fields> = try fields(raw)
+    assert ordinary.is_none() && query.is_none()
+    while raw.len() <= 51200 { raw.push("a") }
+    let too_big: Option<Fields> = try fields(raw, "torrents/addTrackers")
+    assert too_big.is_none()
+}
+
+test "WebUI tracker grants are exact single-link startup inputs for tracked jobs only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-grant")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("data")?
+        let meta = dir.join("tracked.torrent")?
+        let list = dir.join("approved")?
+        let old = "https://old.example/announce"
+        artery.queue_init(root)?
+        std.sys.write_text(source, "synthetic")?
+        artery.create(source, meta)?
+        let id = artery.enqueue_tracked(root, meta, [old.clone()])?
+        let plain = artery.enqueue(root, file_fixture()?, "51401")?
+        std.sys.write_text(list, "$old\n")?
+        let option = "--tracker-updates"
+        let args: Vec<str> = ["queue", root.clone(), "--control", option.clone(), id.clone(), list.clone()]
+        let native: Option<admin.Server> = try api_server(args, 2)
+        let plain_job: Option<admin.Server> = try api_server(["queue", root.clone(), "--control", option.clone(), plain, list.clone()], 2, true)
+        let missing: Option<admin.Server> = try api_server(["queue", root.clone(), "--control", option.clone(), id.clone()], 2, true)
+        let repeated: Option<admin.Server> = try api_server(["queue", root.clone(), "--control", option.clone(), id.clone(), list.clone(),
+            option.clone(), id.clone(), list.clone()], 2, true)
+        assert native.is_none() && plain_job.is_none() && missing.is_none() && repeated.is_none()
+        let both = api_server(["queue", root.clone(), "--control", option.clone(), id.clone(), list.clone(),
+            "--peer-updates", meta.clone(), "51401"], 2, true)?
+        assert both.peer_updates && both.approvals.len() == 1 && both.tracker_grants.len() == 1
+        std.sys.write_text(list, "$old\n$old\n")?
+        let duplicate: Option<admin.Server> = try api_server(args, 2, true)
+        std.sys.write_text(list, "http://127.0.0.1:51402/other\n")?
+        let unsafe_path: Option<admin.Server> = try api_server(args, 2, true)
+        assert unsafe_path.is_none()
+        std.sys.write_text(list, "$old\n")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(list), std.path.OsPath.from_str(dir.join("linked")?))?
+        let linked: Option<admin.Server> = try api_server(args, 2, true)
+        assert duplicate.is_none() && linked.is_none()
+    }
+}
+
+test "WebUI tracker forms reject ambiguous inputs and refuse changes without an audit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("api-tracker-edit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        let source = dir.join("data")?
+        let meta = dir.join("tracked.torrent")?
+        let list = dir.join("approved")?
+        let old = "https://old.example/announce"
+        let first = "https://one.example/announce"
+        let second = "https://two.example/announce"
+        artery.queue_init(root)?
+        std.sys.write_text(source, "synthetic")?
+        artery.create(source, meta)?
+        let id = artery.enqueue_tracked(root, meta, [old.clone()])?
+        artery.control(root, id, "pause")?
+        artery.queue_tick(root)?
+        std.sys.write_text(list, "$old\n$first\n$second\n")?
+        let server = api_server(["queue", root.clone(), "--control", "--tracker-updates", id.clone(), list.clone()], 2, true)?
+        std.sys.write_text(list, "https://changed.example/announce\n")?
+        let key = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let auth = "Host: 127.0.0.1:47809\r\nX-API-Key: $key\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+        let base = "/api/v2/torrents"
+        let good = "hash=$id&urls=$first%0D%0A%0D%0A$second%0D%0A"
+        let job = std.path.join(std.path.join(root, id), "job.json")
+        let initial = std.sys.Fs.read_text(job)?
+        let logs = std.path.join(root, "audit")
+        let policy = Policy { port: 47809, key: key.clone(), compat: true, server: move server }
+        provide { Gateway(move policy) } {
+            for bad in ["$good&hash=$id", "hash=all&urls=$first", "hashes=$id&urls=$first", "hash=$id&urls=$first%0D$second",
+                        "hash=$id&urls=%0A$first", "hash=$id&urls=$first%0A%0A", "hash=$id&urls=$first%0A%0A%0A$second",
+                        "hash=$id&urls=$first%0Ahttps://changed.example/announce", "hash=$id&urls=$first%0A$first"] {
+                assert http.call(.Post, "$base/addTrackers", auth, bad).status == 400
+            }
+            for bad in ["url=$old", "url=$old&tier=01", "url=$old&tier=8", "url=$old&newUrl=$first&extra=0",
+                        "url=$old&newUrl=$first%0A$second", "url=$old&newUrl=$first&newUrl=$second"] {
+                assert http.call(.Post, "$base/editTracker", auth, "hash=$id&$bad").status == 400
+            }
+            for bad in ["$old%7C", "%7C$old", "$old%0A$first", "$old%7C$old"] {
+                assert http.call(.Post, "$base/removeTrackers", auth, "hash=$id&urls=$bad").status == 400
+            }
+            assert !std.sys.Fs.exists(logs)? && std.sys.Fs.read_text(job)? == initial
+            {
+                let lock = std.sys.Fs.open(std.path.join(root, "audit.lock"), .ReadWriteCreateNoFollow)?
+                defer std.sys.close_quiet(move lock)
+                std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+                assert http.call(.Post, "$base/addTrackers", auth, good).status == 409
+                assert std.sys.Fs.read_text(job)? == initial
+            }
+            assert http.call(.Post, "$base/addTrackers", auth, good).status == 200
+            assert std.sys.Fs.read_text(job)? != initial && std.sys.Fs.list(logs)?.len() == 1
+        }
+    }
+}

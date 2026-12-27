@@ -63,6 +63,9 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | POST torrents/setShareLimits | One to 32 public jobs in `hashes` plus `ratioLimit`, `seedingTimeLimit` and `inactiveSeedingTimeLimit`. Include both `shareLimitAction` and `shareLimitsMode` or omit both to restore defaults as in the qBittorrent 5.1.4 form. See [accepted values and readback](protocol/bandwidth.md#public-job-share-limits). Timers apply to verified public completions. |
 | POST torrents/add | Supply one magnet in `urls` or a [list of two to eight distinct new jobs](adr/0220-webui-approved-magnet-lists.md) separated by LF or CRLF. Lists allow one final line ending. Each magnet must match one public torrent approved at startup. All jobs in a list share the options below and use their own approved peers. Validation and audit finish for the entire list before publication. After a storage error, check which jobs were published before retrying. A hybrid accepts its complete v1 hash, complete v2 hash or both. Duplicate, conflicting and unsupported topics fail before audit or enqueue. Only the configured peers are used. Optional `sequentialDownload` and `firstLastPiecePrio` flags accept `true`, `false`, `1` or `0`. Optional `stopped` accepts case-insensitive `true` or `false`. Any of these flags requires a new job, and omitted flags default to false. `stopped=true` publishes a paused job that waits for an explicit start. New jobs also accept [initial category, tags and limits](adr/0187-approved-add-fields.md) in `category`, `tags`, `dlLimit` and `upLimit`. Rates are zero or 32,768 through 2,147,483,646 bytes per second. Assigning a category requires share-limit authorization when category timers exist. Legacy `paused` and duplicate fields are rejected. |
 | POST torrents/addPeers | Enable [peer updates](adr/0218-approved-peer-updates.md) with `--api PORT KEYFILE --compat --control --peer-updates TORRENT PEERS`. Supply a single WebUI hash in `hashes` and one to eight distinct numeric `IP:port` or `[IPv6]:port` entries separated by a vertical bar in `peers`. Only endpoints approved for that unfinished public direct job are accepted. A rejected list changes nothing. The response counts new endpoints as `added` and existing ones as `failed` under the WebUI hash. The queue retains its transport and pause state. |
+| POST torrents/addTrackers | One public `hash` and newline-separated `urls`. Separate new tiers with a blank line. Requires a [tracker grant](#tracker-grants). |
+| POST torrents/editTracker | One public `hash`, an existing `url` and a `newUrl`, zero-based `tier` or both. |
+| POST torrents/removeTrackers | One public `hash` and one or more `urls` separated by a vertical bar. |
 | POST torrents/start, resume, stop, pause, recheck | One to 32 distinct public jobs in pipe-separated `hashes`. See [group writes](#group-writes) |
 | POST torrents/increasePrio, decreasePrio, topPrio, bottomPrio | One to 32 distinct incomplete public downloads in pipe-separated `hashes`. See [group writes](#group-writes) |
 | POST torrents/delete | One to 32 public jobs in `hashes` and explicit `deleteFiles=false`. Keeps each job directory and payload |
@@ -85,7 +88,7 @@ Following the [pinned controller](https://github.com/qbittorrent/qBittorrent/blo
 
 `transfer/info` and sync `server_state` report `dl_info_data` as the public payload bytes accepted by the current managed queue worker and `dl_info_speed` as bytes per second measured from that same counter. The total starts over when the worker restarts. Only newly received pieces that pass verification and storage count, including explicit padding bytes and skipped-file bytes received within those pieces. Synthetic padding, private transfers, recovered data and standalone fetches are excluded. Zero is a measurement. Both fields are omitted together when the observation is missing, invalid or more than 3.5 seconds old. See [public download session activity](adr/0090-public-download-session.md).
 
-POST requires control permission. Send `application/x-www-form-urlencoded` with up to 16 fields and a 16 KiB body. Only `transfer/toggleSpeedLimitsMode` and `app/shutdown` allow a missing content type on an empty POST. The browser header restrictions still apply. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
+POST requires control permission. Send `application/x-www-form-urlencoded` with up to 16 fields and a 16 KiB body. Only `addTrackers` and `removeTrackers` allow 50 KiB to accommodate percent-encoded lists. Only `transfer/toggleSpeedLimitsMode` and `app/shutdown` allow a missing content type on an empty POST. The browser header restrictions still apply. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
 
 The [pinned qBittorrent controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1574-L1633) accepts bulk writes. Artery requires one ID per write. It rejects an entire limit query if any ID is unknown, private or pending removal. `info` and `sync/maindata` include the saved `seq_dl`, `f_l_piece_prio`, `dl_limit` and `up_limit` values. Unlimited caps are zero in those views and −1 in `properties`. A committed removal hides the row immediately. The worker still announces the final removal in the event stream.
 
@@ -94,6 +97,23 @@ Tag names retain their saved spelling. [Explicit tags](adr/0184-explicit-tags.md
 The [sequential toggle](adr/0055-webui-sequential-download.md) updates the preference shown by `seq_dl`. The worker uses it on the next start or resume. Two successful toggles restore the previous mode. Read `seq_dl` after an uncertain response before deciding whether to toggle again.
 
 [File-edge priority](adr/0114-webui-file-edges.md) promotes the first and last 1% of each selected file, rounded up to whole pieces. `f_l_piece_prio` reports the saved choice. It is independent of `seq_dl` and applies on the next download attempt. Check the saved flag before retrying a toggle whose result is unknown.
+
+### Tracker grants
+
+To authorize [tracker changes](adr/0222-approved-tracker-updates.md),
+put up to eight `--tracker-updates ID FILE` pairs after `--compat --control`
+and before any peer grants. Use the full public queue ID of a tracker job
+once. Each trusted file contains one to eight distinct URLs, one per line.
+The listener reads regular single-link files at startup. A grant covers
+only those exact URLs, including the existing URL in an edit or removal.
+
+Pause the job and wait for the daemon to acknowledge the current revision
+before each change. Use the WebUI hash in the form. Adding appends tiers.
+An edit can move an entry to the next free tier. The result can contain up
+to eight URLs. Removing the last entry leaves the list cleared. A successful
+write records the operation and job ID, returns an empty 200 and leaves
+the job paused. The metadata tracker view still describes the torrent.
+Use `bt queue ROOT tracker-status ID` to check the saved approval count.
 
 ### Public display names
 

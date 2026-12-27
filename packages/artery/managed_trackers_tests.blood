@@ -1,0 +1,120 @@
+namespace artery
+
+priv fn managed_tracker_fixture(root: str, source: str, meta: str, old: Vec<str>) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    queue_init(root)?
+    std.sys.write_text(source, "managed tracker fixture")?
+    create_file(source, meta, AuthorOptions { format: .V2 })?
+    enqueue_tracked(root, meta, old)?
+}
+
+priv fn publish_tracker_phase(root: str, id: str, phase: str, revision: u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = folder(root, id)?
+    let row = snapshot_at(path, id)?
+    row.phase = phase.clone()
+    row.revision = revision
+    publish(path, row)?
+}
+
+priv fn saved_managed_tiers(root: str, id: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let job = job_at(folder(root, id)?)?
+    let .Some(policy) = job.tracker_approvals else { fail Invalid {} }
+    policy.tiers.clone()
+}
+
+test "managed trackers append tiers through the wire alias and edit or remove in order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("managed-trackers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let a = "https://old.example/a"
+        let b = "https://old.example/b"
+        let c = "https://new.example/c"
+        let d = "https://new.example/d"
+        let e = "https://new.example/e"
+        let f = "https://new.example/f"
+        let id = managed_tracker_fixture(root, dir.join("payload")?, dir.join("fixture.torrent")?, [a.clone(), b.clone()])?
+        replace_queue_trackers(root, id, [a.clone(), b.clone()])?
+        publish_tracker_phase(root, id, "paused", 2)?
+        let alias = id[0..40]
+        let grants: Vec<TrackerGrant> = [TrackerGrant { id: id.clone(), urls: [a.clone(), c.clone(), d.clone(), e.clone(), f.clone()] }]
+        edit_managed_trackers(root, alias, grants, .Add([[c.clone(), d.clone()], [e.clone()]])) { target =>
+            if target != id { fail Invalid {} }
+        }?
+        assert saved_managed_tiers(root, id)? == [[a.clone(), b.clone()], [c.clone(), d.clone()], [e.clone()]]
+        publish_tracker_phase(root, id, "paused", 3)?
+        edit_managed_trackers(root, id, grants, .Edit(c.clone(), .Some(f.clone()), .None)) { _ => () }?
+        assert saved_managed_tiers(root, id)? == [[a.clone(), b.clone()], [f.clone(), d.clone()], [e.clone()]]
+        publish_tracker_phase(root, id, "paused", 4)?
+        edit_managed_trackers(root, id, grants, .Edit(e.clone(), .None, .Some(0))) { _ => () }?
+        assert saved_managed_tiers(root, id)? == [[a.clone(), b.clone(), e.clone()], [f.clone(), d.clone()]]
+        publish_tracker_phase(root, id, "paused", 5)?
+        edit_managed_trackers(root, id, grants, .Edit(e.clone(), .None, .Some(2))) { _ => () }?
+        assert saved_managed_tiers(root, id)? == [[a.clone(), b.clone()], [f.clone(), d.clone()], [e.clone()]]
+        publish_tracker_phase(root, id, "paused", 6)?
+        edit_managed_trackers(root, id, grants, .Remove([a.clone(), f.clone(), d.clone(), e.clone()])) { _ => () }?
+        assert saved_managed_tiers(root, id)? == [[b.clone()]]
+        publish_tracker_phase(root, id, "paused", 7)?
+        edit_managed_trackers(root, id, [TrackerGrant { id: id.clone(), urls: [b.clone()] }], .Remove([b.clone()])) { _ => () }?
+        assert saved_managed_tiers(root, id)?.is_empty()
+        let job = job_at(folder(root, id)?)?
+        assert job.revision == 8 && job.action == "pause"
+    }
+}
+
+@derive(Copy)
+priv struct TrackerAuditRefused {}
+
+priv fn refuses_tracker_change(root: str, key: str, grants: Vec<TrackerGrant>, change: ManagedTrackers) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, TrackerAuditRefused } {
+    try {
+        edit_managed_trackers(root, key, grants, change) { _ => fail TrackerAuditRefused {} }?
+        false
+    } catch {
+        Invalid {} => true,
+        _ => ?,
+    }
+}
+
+test "managed trackers reject unsafe changes before audit and propagate audit failures before saving" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("managed-trackers-refused")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let a = "https://old.example/a"
+        let b = "https://old.example/b"
+        let c = "https://new.example/c"
+        let id = managed_tracker_fixture(root, dir.join("payload")?, dir.join("fixture.torrent")?, [a.clone(), b.clone()])?
+        let grant = TrackerGrant { id: id.clone(), urls: [a.clone(), c.clone()] }
+        let add = ManagedTrackers.Add([[c.clone()]])
+        assert refuses_tracker_change(root, id, [grant.clone()], add)?
+        replace_queue_trackers(root, id, [a.clone(), b.clone()])?
+        publish_tracker_phase(root, id, "downloading", 2)?
+        assert refuses_tracker_change(root, id, [grant.clone()], add)?
+        publish_tracker_phase(root, id, "paused", 1)?
+        assert refuses_tracker_change(root, id, [grant.clone()], add)?
+        publish_tracker_phase(root, id, "paused", 2)?
+        let path = std.path.join(folder(root, id)?, "job.json")
+        let before = read_record(path)?
+        let alias = id[0..40]
+        assert refuses_tracker_change(root, alias, [TrackerGrant { id: alias.clone(), urls: [c.clone()] }], add)?
+        assert refuses_tracker_change(root, id, [grant.clone(), grant.clone()], add)?
+        assert refuses_tracker_change(root, id, [TrackerGrant { id: id.clone(), urls: [c.clone(), c.clone()] }], add)?
+        assert refuses_tracker_change(root, id, [TrackerGrant { id: id.clone(), urls: [c.clone(), "https://"] }], add)?
+        for invalid in [
+            ManagedTrackers.Add([[a.clone()]]), .Add([[c.clone()], [c.clone()]]), .Add([[]]),
+            .Edit(b.clone(), .Some(c.clone()), .None), .Edit(a.clone(), .Some(b.clone()), .None),
+            .Edit(a.clone(), .None, .Some(0)), .Edit(a.clone(), .None, .Some(2)),
+            .Remove([b.clone()]), .Remove([c.clone()]), .Remove([a.clone(), a.clone()])
+        ] {
+            assert refuses_tracker_change(root, id, [grant.clone()], invalid)?
+        }
+        let audit_failed = try {
+            edit_managed_trackers(root, id, [grant.clone()], add) { _ => fail TrackerAuditRefused {} }?
+            false
+        } catch {
+            TrackerAuditRefused {} => true,
+            _ => ?,
+        }
+        assert audit_failed && read_record(path)? == before
+    }
+}
