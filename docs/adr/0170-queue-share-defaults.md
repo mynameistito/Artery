@@ -10,6 +10,20 @@ Use a canonical, bounded `share-defaults-v1` snapshot and an independent `share-
 
 ## Integration
 
-Preserve each job's configured policy. The queue will lazily stamp the defaults generation under the command lock, advance the job's share generation without changing its download revision, and prepare a duration ledger when the effective policy enables a timer. Check configured and effective policies independently. Incompatible inheritance, including an explicit ratio combined with a timer in `MatchAll`, withholds sharing.
+Preserve each job's configured policy. When an eligible public job first needs a new defaults generation, the daemon takes the command lock and records that generation alongside the configured policy. It advances the job's share generation without changing its download revision and prepares a duration ledger if needed. The resolved values live only in memory. Private, removed and SOCKS jobs skip this step. Check configured and effective policies independently. Incompatible inheritance, including an explicit ratio combined with a timer in `MatchAll`, withholds sharing.
 
-Check current defaults and revoke stale share generations immediately at every sharing and publication boundary. Stop existing daemons before upgrading a queue and serve upgraded queues only with binaries that enforce the defaults. Place authorization and audit upstream of the writer when exposing edits. This change supplies storage and policy resolution for that integration.
+Each public upload checks the share generation and, for an inheriting job, the defaults generation. New credit and previously reserved credit both require current permission. A late write still counts toward the byte total and cannot reset the old inactivity timer. Publication checks the policy again before sending. The dispatch poll detects changed defaults without per-job wake records. A separate observer freezes obsolete clocks even while the image scanner is busy. A damaged record blocks affected sharing while the ordinary download scheduler remains available.
+
+Preparation retries command-lock contention within one second, including
+when a transfer completes after dispatch saw the new generation. If a
+defaults read interrupts a tracker seed, the worker retains that failure
+even if the original file is restored before cleanup. The watcher retains
+a seed policy I/O error across the request join, including guard reads
+and descriptor errors without a path. It accounts for a late successful
+reply and its interval before withdrawing the registration. A later scan
+may retry that registration at the same generation. Other rejected jobs stay
+dormant. The final DHT and local discovery sends hold the command lock
+for a single nonblocking datagram while the upload budget is locked.
+They release both locks before waiting for a reply.
+
+Stop old daemons before upgrading a queue and serve upgraded queues only with binaries that enforce the defaults. [Web API preferences](0171-web-timer-preferences.md) authorize and audit changes before entering the writer.

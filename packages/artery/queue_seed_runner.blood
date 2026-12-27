@@ -73,7 +73,7 @@ priv fn publish_seed(mut s: Scheduler, id: str, torrent: Torrent, session: Queue
 priv fn restore_seed(root: str, id: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, pool: std.sync.Mutex<UploadBudget>) -> SeedRun needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Invalid, std.sys.IoError } {
     let path = folder(root, id)?
     let record = find_share(root, id)?
-    let job = job_at(path)?
+    let job = if sharing.private_seed.is_some() { job_at(path)? } else { prepare_share_job(root, path)? }
     if job.id != id || job.revision != record.revision || !job.peers.is_empty() ||
         (job.action != "resume" && job.action != "recheck") { fail Invalid {} }
     if sharing.private_seed is .Some(approval) {
@@ -133,11 +133,34 @@ priv fn tracker_seed_time(mut budget: UploadBudget, id: str, session: QueueTrack
     let path = session.path
     if session.seed_generation.is_none() || budget.failed || budget.closing ||
         std.sys.Fs.exists(std.path.join(session.root, "stop"))? { return false }
-    let job = job_at(path)?
+    let job = share_job_at(path)?
     if job.id != id || job.private_tracker.is_some() || !same_seed_approval(job, session) { return false }
     if !timed_share(job) { return true }
     let .Some(stamp) = session.seed_stamp else { return false }
     seed_time_allowed(mut budget, path, job, stamp)?
+}
+
+priv fn retry_seed_defaults(schedule: std.sync.Mutex<Scheduler>, id: str, session: QueueTrackerSession) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    schedule.with { mut s =>
+        retire_public_peer(mut s.seeds, id, session)
+        retry_seed_on_scan(mut s.seeds, id)
+        defer_share_scan(mut s, now)
+    }
+}
+
+priv fn maintaining_seed_job(schedule: std.sync.Mutex<Scheduler>, id: str, session: QueueTrackerSession) -> Option<Job> needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let job = job_at(session.path)?
+    if job.id != id || !same_seed_approval(job, session) { return .None }
+    if !uses_share_defaults(job) { return .Some(move job) }
+    let saved: Option<ShareDefaults> = try share_defaults(session.root)
+    let .Some(defaults) = saved else {
+        retry_seed_defaults(schedule, id, session)
+        return .None
+    }
+    if defaults.generation != job.share_defaults_generation { return .None }
+    if defaults.generation == 0 { return .Some(move job) }
+    .Some(effective_share_job(job, defaults)?)
 }
 
 priv fn update_seed_bytes(mut run: SeedRun, schedule: std.sync.Mutex<Scheduler>, id: str, restricted: bool, pool: std.sync.Mutex<UploadBudget>) -> SeedBalance needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -192,6 +215,7 @@ priv fn maintain_seed(mut run: SeedRun, id: str, sharing: Sharing, schedule: std
         run.session.report.phase = "closed"
         save_announce_status(schedule, path, run.session.report)
     }
+
     // The completing worker publishes its final status before releasing the job.
     while schedule.with({ mut s => s.active.contains(id) && !s.stopping }) {
         if !tracker_wait() { return }
@@ -210,8 +234,7 @@ priv fn maintain_seed(mut run: SeedRun, id: str, sharing: Sharing, schedule: std
     let admitted = false
     save_announce_status(schedule, path, run.session.report)
     while !schedule.with({ mut s => s.stopping }) && !std.sys.Fs.exists(std.path.join(root, "stop"))? {
-        let job = job_at(path)?
-        if job.id != id || !same_seed_approval(job, run.session) { return }
+        let .Some(job) = maintaining_seed_job(schedule, id, run.session)? else { return }
         if sharing.private_seed is .Some(selection) {
             if payload_move(path)?.is_some() { return }
             if !selected_job(selection, job) || !selected_session(selection, id, run.hash, run.session) { return }
@@ -257,6 +280,15 @@ priv fn maintain_seed(mut run: SeedRun, id: str, sharing: Sharing, schedule: std
     }
 }
 
+priv fn retry_seed_read(schedule: std.sync.Mutex<Scheduler>, root: str, id: str, path: str, busy: bool, now: u64) {
+    let soon = path == std.path.join(root, SHARE_DEFAULTS_RECORD) || path == std.path.join(root, SHARE_DEFAULTS_GUARD) ||
+        (busy && share_lock_busy(root, path))
+    schedule.with { mut s =>
+        retry_seed_on_scan(mut s.seeds, id)
+        if soon { defer_share_scan(mut s, now) }
+    }
+}
+
 priv fn run_seed_worker(root: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, pool: std.sync.Mutex<UploadBudget>) needs { std.os.Libc, TrackerHttp, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } {
     loop {
         let (stopping, request) = schedule.with { mut s => (s.stopping, next_seed(mut s)) }
@@ -269,15 +301,15 @@ priv fn run_seed_worker(root: str, sharing: Sharing, schedule: std.sync.Mutex<Sc
         let run = if work.active is .Some(existing) { move existing } else {
             restore_seed(root, work.id, sharing, schedule, pool) catch {
                 Invalid {} => continue,
-                std.sys.IoError { .. } => {
-                    schedule.with { mut s => retry_seed_on_scan(mut s.seeds, work.id) }
+                std.sys.IoError { kind, path } => {
+                    retry_seed_read(schedule, root, work.id, path, kind is .WouldBlock, std.sys.Clock.now())
                     continue
                 }
             }
         }
         maintain_seed(mut run, work.id, sharing, schedule, pool) catch {
             Invalid {} => continue,
-            std.sys.IoError { .. } => schedule.with { mut s => retry_seed_on_scan(mut s.seeds, work.id) },
+            std.sys.IoError { kind, path } => retry_seed_read(schedule, root, work.id, path, kind is .WouldBlock, std.sys.Clock.now()),
         }
     }
 }

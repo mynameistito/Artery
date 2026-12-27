@@ -1,0 +1,170 @@
+namespace artery
+
+priv fn unstamped_seed(root: str) -> (str, str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    queue_init(root)?
+    let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+    let path = folder(root, id)?
+    std.sys.write_text(std.path.join(path, "payload"), "data")?
+    (move id, move path)
+}
+
+test "a queue defaults edit revokes held credit and late activity before the next job stamp" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("inherit-credit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let pool = std.sync.Mutex.new(sender_fixture())
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        provide { std.sys.Clock.Test } {
+            let target = timed_write_target(root, pool, 4)?
+            let policy = timed_write_policy(root, target)
+            let ticket = UploadTicket {}
+            assert reserve_upload(pool, policy, mut ticket, 4)?
+            let before = job_at(target.path)?
+            assert before.share_defaults_generation == 0
+            assert share_policy_current(root, target.path, target.revision, target.share_generation)?
+            std.sys.Clock.sleep(std.time.nanos(20))
+            set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(0) })?
+            assert job_at(target.path)?.share_generation == before.share_generation
+            assert !interrupted(root, target.path, target.revision)?
+            assert interrupted(root, target.path, target.revision, target.share_generation)?
+            let granted = try { reserve_upload(pool, policy, mut ticket, 4)? } catch { Invalid {} => false, _ => ? }
+            assert !granted && ticket.reserved == 4
+            assert upload_counters(target.path)? == (0u64, 4u64)
+            // An outstanding write finished after revocation. Account its bytes but
+            // do not reset the idle deadline or forgive any of the old charge.
+            ticket.attempted = ticket.sent + 1
+            ticket.sent = ticket.attempted
+            pool.with { mut budget => public_sent_block(mut budget, policy, 1) }
+            finish_upload(pool, target.path, ticket)
+            assert upload_counters(target.path)? == (1u64, 1u64)
+            assert pool.with({ budget => budget.sent == 1 })
+            let observed = observe_seed_defaults(root, pool, .Some(0))
+            assert observed == .Some(1) && pool.with({ budget => budget.seed_clocks.is_empty() })
+            assert saved_seed_time(target.path)? == .Some(SeedTimeRecord { generation: 1, seeded: 20, idle: 20 })
+            let next = prepare_share_job(root, target.path)?
+            assert next.revision == before.revision && next.share_generation == before.share_generation + 1
+            let stamp = queue_payload_stamp(target.path)?
+            assert !pool.with({ mut budget => seed_time_allowed(mut budget, target.path, next, stamp)? })
+            assert interrupted(root, target.path, target.revision, target.share_generation)?
+        }
+    }
+}
+
+test "queue share defaults never initialize a SOCKS job on an explicit ratio edit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proxy-ratio-defaults")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue_proxy(root, one_piece_torrent(b"data")?, "51503", "51504")?
+        let path = folder(root, id)?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(1) })?
+        set_job_share_ratio(root, id, 3000)?
+        let first = job_at(path)?
+        assert first.share_defaults_generation == 0 && !first.seed_time_initialized
+        assert job_share_limits(root, id)? == JobShareLimits { ratio_milli: 3000 }
+        std.sys.write_text(std.path.join(root, SHARE_DEFAULTS_RECORD), "damaged")?
+        set_job_share_ratio(root, id, 2000)?
+        let second = job_at(path)?
+        assert second.share_defaults_generation == 0 && !second.seed_time_initialized
+        assert job_share_limits(root, id)? == JobShareLimits { ratio_milli: 2000 }
+        assert !seed_time_guarded(path)? && saved_seed_time(path)?.is_none()
+    }
+}
+
+test "the seed observer settles disabled defaults without relying on dispatch or an image scan" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("inherit-observe")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let (_, path) = unstamped_seed(root)?
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        provide { std.sys.Clock.Test } {
+            set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(2) })?
+            let first = prepare_share_job(root, path)?
+            let stamp = queue_payload_stamp(path)?
+            assert pool.with({ mut p => seed_time_allowed(mut p, path, first, stamp)? })
+            let prior = observe_seed_defaults(root, pool, .Some(0))
+            assert prior == .Some(1) && pool.with({ p => p.seed_clocks.len() == 1 })
+            std.sys.Clock.sleep(std.time.nanos(71))
+            set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(-1) })?
+            assert observe_seed_defaults(root, pool, prior) == .Some(2)
+            assert pool.with({ p => p.seed_clocks.is_empty() })
+            std.sys.Clock.sleep(std.time.nanos(2 * SEED_MINUTE_NS))
+            assert saved_seed_time(path)? == .Some(SeedTimeRecord { generation: 1, seeded: 71, idle: 71 })
+            set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(1) })?
+            let restored = prepare_share_job(root, path)?
+            assert restored.share_defaults_generation == 3 && restored.share_generation == 2
+            assert pool.with({ mut p => seed_time_allowed(mut p, path, restored, stamp)? })
+            std.sys.Clock.sleep(std.time.nanos(SEED_MINUTE_NS - 71))
+            assert !pool.with({ mut p => seed_time_current(mut p, path, restored.revision, .Some(restored.share_generation), false) })
+        }
+    }
+}
+
+test "dispatch wakes completed inherited seeds on the first defaults poll without a job wake" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("inherit-poll")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let (id, path) = unstamped_seed(root)?
+        let row = status_at(path, id)?
+        row.phase = "complete"
+        row.revision = job_at(path)?.revision
+        row.bytes = row.total
+        row.verified = row.pieces
+        publish(path, row)?
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        schedule.with { mut s => s.sharing = true }
+        refresh_work(root, schedule, 0)?
+        assert schedule.with({ s => s.time_jobs.is_empty() && s.dispatch.next_scan == RESCAN_NS })
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(1) })?
+        refresh_work(root, schedule, WAKE_POLL_NS - 1)?
+        assert job_at(path)?.share_generation == 0
+        refresh_work(root, schedule, WAKE_POLL_NS)?
+        assert schedule.with({ s => s.time_jobs.get_cloned(id) == .Some(true) && s.dispatch.serial == 0 })
+        assert job_at(path)?.share_limits == .Some(JobShareLimits {})
+        assert share_job_at(path)?.share_limits == .Some(JobShareLimits { seeding_time: -1, inactive_time: 1 })
+        assert status_at(path, id)?.revision == row.revision && seed_time_guarded(path)?
+        let _ = schedule.with { mut s => pending_seed_times(mut s) }
+        refresh_work(root, schedule, 2 * WAKE_POLL_NS)?
+        assert schedule.with({ s => s.time_jobs.is_empty() })
+    }
+}
+
+test "discovery never stamps a completed SOCKS job with public seed defaults" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("inherit-proxy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue_proxy(root, one_piece_torrent(b"data")?, "51503", "51504")?
+        let path = folder(root, id)?
+        std.sys.write_text(std.path.join(path, "payload"), "data")?
+        let row = status_at(path, id)?
+        row.phase = "complete"
+        row.revision = job_at(path)?.revision
+        row.bytes = row.total
+        row.verified = row.pieces
+        publish(path, row)?
+        let command = std.path.join(path, "job.json")
+        let saved = std.sys.Fs.read_text(command)?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(1) })?
+        let stopping = std.sync.Atomic.new(false)
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let node = std.sys.SocketAddr.localhost(51911)
+        let sharing = share_binding("51912")?
+        sharing.dht_seeds = .Some(node)
+        assert available_local_seeds(root, node, false, stopping, 0, pool)?.is_empty()
+        assert dht_seed_pass(root, sharing, node, schedule, Map.new(), stopping, pool)?.len() == 0
+        assert share_job_at(path)?.share_generation == 0
+        assert std.sys.Fs.read_text(command)? == saved
+        assert !seed_time_guarded(path)? && saved_seed_time(path)?.is_none()
+    }
+}

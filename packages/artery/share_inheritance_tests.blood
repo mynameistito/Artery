@@ -1,0 +1,140 @@
+namespace artery
+
+test "share inheritance stamps legacy jobs and retains the ledger across defaults edits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-inheritance")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51500")?
+        let path = folder(root, id)?
+        let command = std.path.join(path, "job.json")
+        let legacy = "{\"id\":\"$id\",\"peers\":\"51500\",\"action\":\"pause\",\"revision\":1}"
+        std.sys.write_text(command, legacy)?
+        assert prepare_share_job(root, path)?.share_limits.is_none()
+        assert share_job_at(path)?.share_limits.is_none()
+        set_job_share_limits(root, id, JobShareLimits {})?
+        assert std.sys.Fs.read_text(command)? == legacy
+
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(4) })?
+        let unstamped: Option<Job> = try share_job_at(path)
+        assert unstamped.is_none()
+        {
+            let lock = command_lock(root)?
+            defer std.sys.close_quiet(move lock)
+            let blocked: Option<Job> = try prepare_share_job(root, path)
+            assert blocked.is_none()
+        }
+        assert std.sys.Fs.read_text(command)? == legacy
+        let first = prepare_share_job(root, path)?
+        assert first.share_generation == 1 && first.share_defaults_generation == 1 && first.revision == 1
+        assert first.share_limits == .Some(JobShareLimits { seeding_time: 4, inactive_time: -1 })
+        assert job_at(path)?.share_limits == .Some(JobShareLimits {})
+        assert job_share_limits(root, id)? == JobShareLimits {}
+        assert seed_time_guarded(path)? && first.seed_time_initialized
+        let ledger = SeedTimeRecord { generation: 1, seeded: SEED_MINUTE_NS, idle: 10 }
+        write_seed_time(path, saved_seed_time(path)?, ledger)?
+        std.sys.write_text(std.path.join(path, "uploaded"), "2")?
+        std.sys.write_text(std.path.join(path, "upload-charge"), "3")?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(-1) })?
+        let stale: Option<Job> = try share_job_at(path)
+        assert stale.is_none()
+        let disabled = prepare_share_job(root, path)?
+        assert disabled.share_generation == 2 && !timed_share(disabled) && disabled.seed_time_initialized
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(8) })?
+        let next = prepare_share_job(root, path)?
+        assert next.share_generation == 3 && next.share_defaults_generation == 3 && next.revision == 1
+        assert next.share_limits == .Some(JobShareLimits { seeding_time: -1, inactive_time: 8 })
+        assert saved_seed_time(path)? == .Some(ledger) && upload_counters(path)? == (2, 3)
+        let written = std.sys.Fs.read_text(command)?
+        {
+            let lock = command_lock(root)?
+            defer std.sys.close_quiet(move lock)
+            assert prepare_share_job(root, path)?.share_generation == 3
+            assert share_job_at(path)?.share_limits == next.share_limits
+        }
+        std.sys.write_text(std.path.join(path, "seed-time-v1"), "damaged")?
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(9) })?
+        let broken_ledger: Option<Job> = try prepare_share_job(root, path)
+        assert broken_ledger.is_none()
+        assert std.sys.Fs.read_text(command)? == written
+    }
+}
+
+test "share inheritance validates effective edits and preserves explicit overrides" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-inheritance-edit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51500")?
+        let path = folder(root, id)?
+        let configured = JobShareLimits { ratio_milli: 1000, mode: "MatchAll" }
+        set_job_share_limits(root, id, configured)?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(4) })?
+        let rejected: Option<Job> = try prepare_share_job(root, path)
+        let bad_edit: Option<()> = try set_job_share_limits(root, id, configured)
+        assert rejected.is_none() && bad_edit.is_none() && job_at(path)?.share_generation == 1
+        set_job_share_limits(root, id, JobShareLimits { ratio_milli: 1000, mode: "MatchAny" })?
+        assert job_at(path)?.share_defaults_generation == 1
+        assert timed_share(share_job_at(path)?) && seed_time_guarded(path)?
+        let explicit = JobShareLimits { ratio_milli: 1000, seeding_time: -1, inactive_time: -1, mode: "MatchAll" }
+        set_job_share_limits(root, id, explicit)?
+        assert job_at(path)?.share_defaults_generation == 0
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(9) })?
+        assert prepare_share_job(root, path)?.share_generation == 3
+        assert share_job_at(path)?.share_limits == .Some(explicit.clone())
+        set_job_share_limits(root, id, explicit)?
+        assert job_at(path)?.share_generation == 3
+    }
+}
+
+test "share inheritance refuses damaged history, invalid stamps and exhausted generations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-inheritance-damaged")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51500")?
+        let path = folder(root, id)?
+        let command = std.path.join(path, "job.json")
+        let job = job_at(path)?
+        job.share_limits = .Some(JobShareLimits {})
+        job.share_generation = std.u64.MAX
+        std.sys.write_text(command, std.json.encode(job))?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(4) })?
+        let overflow: Option<Job> = try prepare_share_job(root, path)
+        assert overflow.is_none()
+        assert std.sys.Fs.read_text(command)? == std.json.encode(job)
+        job.share_defaults_generation = 2
+        std.sys.write_text(command, std.json.encode(job))?
+        let ahead: Option<Job> = try prepare_share_job(root, path)
+        assert ahead.is_none()
+        job.share_defaults_generation = 1
+        std.sys.write_text(command, std.json.encode(job))?
+        let unstaged: Option<Job> = try share_job_at(path)
+        assert unstaged.is_none()
+        std.sys.write_text(std.path.join(root, SHARE_DEFAULTS_RECORD), "damaged")?
+        let corrupt: Option<Job> = try share_job_at(path)
+        assert corrupt.is_none()
+
+        let duplicate = "{\"id\":\"$id\",\"peers\":\"51500\",\"action\":\"pause\",\"revision\":1,\"share_defaults_generation\":0,\"share_defaults_generation\":0}"
+        std.sys.write_text(command, duplicate)?
+        let invalid: Option<Job> = try job_at(path)
+        assert invalid.is_none()
+        job.share_limits = .Some(JobShareLimits { seeding_time: -1, inactive_time: -1 })
+        std.sys.write_text(command, std.json.encode(job))?
+        let inconsistent: Option<Job> = try job_at(path)
+        assert inconsistent.is_none()
+
+        job.share_limits = .None
+        job.share_generation = 0
+        job.share_defaults_generation = 0
+        job.private_tracker = .Some("http://127.0.0.1:51500/announce")
+        job.peers = ""
+        std.sys.write_text(command, std.json.encode(job))?
+        assert prepare_share_job(root, path)?.private_tracker == job.private_tracker
+        assert share_job_at(path)?.share_generation == 0
+        assert std.sys.Fs.read_text(command)? == std.json.encode(job)
+    }
+}

@@ -6,7 +6,7 @@ Extend [the public share policy](0144-public-job-share-limits.md) with
 whole minutes of active seeding and inactivity. Use the two existing
 timer fields. The [pinned qBittorrent policy](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/base/bittorrent/sessionimpl.cpp#L2529)
 compares elapsed whole minutes against enabled limits. Accept `-2`
-(inherit, currently disabled), `-1` (disabled) and `0` through `525600`.
+(inherit the [queue default](0170-queue-share-defaults.md)), `-1` (disabled) and `0` through `525600`.
 Zero is reached immediately. Default and `MatchAny` stop on the first
 enabled condition. `MatchAll` requires all enabled timers. No timers
 means no time-based stop. Keep the daemon ratio and explicit job ratio

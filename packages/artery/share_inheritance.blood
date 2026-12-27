@@ -1,0 +1,95 @@
+namespace artery
+
+priv fn inherits_share_defaults(limits: Option<JobShareLimits>) -> bool {
+    if limits is .Some(configured) { return configured.seeding_time == -2 || configured.inactive_time == -2 }
+    true
+}
+
+priv fn job_share_defaults(root: str, job: Job) -> ShareDefaults needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if !inherits_share_defaults(job.share_limits) { return ShareDefaults {} }
+    // Keep an unreadable defaults snapshot distinct from a rejected job.
+    // The worker may see a repaired file before it handles this failure.
+    let defaults = share_defaults(root) catch {
+        Invalid {} => fail std.sys.io(.Invalid, std.path.join(root, SHARE_DEFAULTS_RECORD)),
+        _ => ?
+    }
+    if job.share_defaults_generation > defaults.generation { fail Invalid {} }
+    defaults
+}
+
+priv fn effective_share_job(job: Job, defaults: ShareDefaults) -> Job fails { Invalid } {
+    if job.share_defaults_generation != defaults.generation { fail Invalid {} }
+    let effective = job.clone()
+    if defaults.generation != 0 {
+        let configured = job.share_limits.clone() ?? JobShareLimits {}
+        effective.share_limits = .Some(resolve_share_limits(configured, defaults)?)
+        check_job_share_limits(effective)?
+    }
+    effective
+}
+
+priv fn share_defaults_route(job: Job) -> bool {
+    job.private_tracker.is_none() && job.action != "remove" && !job.peers.starts_with(PROXY_PREFIX)
+}
+
+priv fn uses_share_defaults(job: Job) -> bool {
+    share_defaults_route(job) && inherits_share_defaults(job.share_limits)
+}
+
+priv fn share_job_at(path: str) -> Job needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let job = job_at(path)?
+    if !uses_share_defaults(job) { return job }
+    let root = std.path.parent(path) ?? "."
+    effective_share_job(job, job_share_defaults(root, job)?)?
+}
+
+priv fn prepare_share_job(root: str, path: str) -> Job needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let job = job_at(path)?
+    if !uses_share_defaults(job) { return job }
+    if folder(root, job.id)? != path || job.revision == 0 { fail Invalid {} }
+    let defaults = job_share_defaults(root, job)?
+    if job.share_defaults_generation == defaults.generation { return effective_share_job(job, defaults)? }
+
+    check_root(root)?
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let current = job_at(path)?
+    if current.id != job.id || current.revision == 0 { fail Invalid {} }
+    if !uses_share_defaults(current) { return current }
+    let latest = job_share_defaults(root, current)?
+    if latest.generation < defaults.generation || current.share_defaults_generation < job.share_defaults_generation ||
+        current.share_generation < job.share_generation || current.revision < job.revision { fail Invalid {} }
+    if current.share_defaults_generation != latest.generation {
+        let _ = load_queue_torrent(path, current)?
+        let configured = current.share_limits.clone() ?? JobShareLimits {}
+        let effective = resolve_share_limits(configured, latest)?
+        save_share_policy(path, mut current, configured, latest.generation, effective)?
+    }
+    effective_share_job(current, latest)?
+}
+
+priv fn save_share_policy(path: str, mut job: Job, limits: JobShareLimits, defaults_generation: u64, effective: JobShareLimits) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if job.share_generation == std.u64.MAX { fail Invalid {} }
+    let generation = job.share_generation + 1
+    let initialize = (effective.seeding_time >= 0 || effective.inactive_time >= 0) && !job.seed_time_initialized
+    if defaults_generation != 0 && (initialize || job.seed_time_initialized) {
+        let guarded = seed_time_guarded(path)?
+        let ledger = saved_seed_time(path)?
+        if job.seed_time_initialized {
+            let .Some(saved) = ledger else { fail Invalid {} }
+            if !guarded || saved.generation > job.share_generation { fail Invalid {} }
+        } else if guarded {
+            // A first initialization interrupted before publishing the command may be retried.
+            let .Some(saved) = ledger else { fail Invalid {} }
+            if saved.generation > generation || (saved.generation == generation && saved.seeded != 0) { fail Invalid {} }
+        }
+    }
+    job.share_generation = generation
+    job.share_defaults_generation = defaults_generation
+    job.share_limits = .Some(limits.clone())
+    if initialize { job.seed_time_initialized = true }
+    let text = std.json.encode(job)
+    if text.len() > 65536 { fail Invalid {} }
+    if initialize { initialize_seed_time(path, generation)? }
+    std.sys.Fs.write_atomic(std.path.join(path, "job.json"), text)?
+}

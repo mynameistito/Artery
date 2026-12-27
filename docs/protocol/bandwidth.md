@@ -81,13 +81,23 @@ The listener audits the write before saving and returns an empty HTTP 200 on suc
 ### Seeding and inactivity timers
 
 `bt queue jobs share-limit ID inherit 120 15 MatchAny` sets a two-hour
-seeding limit and a 15-minute inactivity limit. `-2` inherits the daemon
-setting (currently off), `-1` disables that timer and zero reaches the
+seeding limit and a 15-minute inactivity limit. `-2` inherits the queue
+default, `-1` disables that timer and zero reaches the
 limit immediately. `Default` and `MatchAny` stop on the first enabled
 condition. `MatchAll` waits for all enabled timers. Combining that mode,
 an explicit ratio and an enabled timer is invalid. The daemon and job
 ratios remain hard byte limits. Both actions stop sharing without
 changing the download or removing its files.
+
+Both [queue defaults](../API.md#saved-seeding-timers) start disabled.
+They also apply to public jobs created before timer settings existed.
+A job with both timers set to `-1` stays exempt. Changing the defaults
+revokes the old sharing permission for inheriting jobs. The daemon
+checks the effective policy before it admits a new sender or publishes
+the seed. If a newly inherited timer conflicts with an explicit ratio
+in `MatchAll`, sharing stays off until you resolve the conflict.
+The job keeps its configured values and accumulated durations.
+Private seeding and SOCKS jobs do not use the queue timers.
 
 A public job with a timer must finish and pass verification before it
 can share anything. The daemon counts eligible seeding time once per

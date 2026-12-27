@@ -5,6 +5,7 @@ namespace artery
 priv const WAKE_WINDOW: u64 = 32
 priv const WAKE_POLL_NS: u64 = 150000000
 priv const RESCAN_NS: u64 = 60000000000
+priv const SHARE_RESCAN_NS: u64 = 1000000000
 
 @derive(std.Json)
 priv struct WakePage {
@@ -52,6 +53,7 @@ priv struct Dispatch {
     wanted: std.BTreeSet<str> = std.BTreeSet.new()
     serial: u64 = 0
     next_poll: u64 = 0
+    share_defaults_generation: Option<u64> = .Some(0)
     next_scan: u64 = 0
     next_retry: u64 = std.u64.MAX
     polling: bool = false
@@ -88,22 +90,62 @@ priv fn due_retries(mut s: Scheduler, now: u64) {
     }
 }
 
-priv fn pending_jobs(root: str, publishing: Option<view std.sync.Mutex<Scheduler>> = .None, now: u64 = 0) -> Vec<str> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+priv fn defer_share_scan(mut s: Scheduler, now: u64) {
+    let due = now + std.num.min(SHARE_RESCAN_NS, std.u64.MAX - now)
+    s.dispatch.next_scan = std.num.min(s.dispatch.next_scan, due)
+}
+
+priv fn share_lock_busy(root: str, path: str) -> bool {
+    path.is_empty() || path == std.path.join(root, "commands.lock")
+}
+
+priv fn prepare_scheduled_share(root: str, job_path: str, schedule: std.sync.Mutex<Scheduler>, now: u64) -> Option<Job> needs { std.sys.Fs } {
+    let job = prepare_share_job(root, job_path) catch {
+        std.sys.IoError { kind: .WouldBlock, path } if share_lock_busy(root, path) => {
+            schedule.with { mut s => defer_share_scan(mut s, now) }
+            return .None
+        },
+        // Ineligible jobs and other I/O failures stay on the regular scan.
+        Invalid {} => return .None,
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(move job)
+}
+
+priv fn scan_share_job(root: str, path: str, job: Job, record: Status, defaults: Option<u64>, schedule: std.sync.Mutex<Scheduler>, now: u64, sharing: bool) needs { std.sys.Fs } {
+    if sharing && uses_share_defaults(job) {
+        let .Some(generation) = defaults else { return }
+        if job.share_defaults_generation != generation {
+            if job.revision != record.revision || !complete_share(record) ||
+                (job.action != "resume" && job.action != "recheck") { return }
+            let .Some(active) = prepare_scheduled_share(root, path, schedule, now) else { return }
+            schedule.with { mut s =>
+                request_seed_time(mut s, active)
+                changed_seed(mut s.seeds, active, record, .Some(now))
+            }
+            return
+        }
+    }
+    if job.tracker_approvals.is_some() || job.share_generation != 0 {
+        schedule.with { mut s =>
+            request_seed_time(mut s, job)
+            changed_seed(mut s.seeds, job, record, .Some(now))
+        }
+    }
+}
+
+priv fn pending_jobs(root: str, publishing: Option<view std.sync.Mutex<Scheduler>> = .None, now: u64 = 0, defaults: Option<u64> = .None) -> Vec<str> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let ready: Vec<str> = []
     let saved: Option<CompletionPolicy> = try queue_completion(root)
     let completion = saved ?? CompletionPolicy {}
     let jobs = queue_rows(root, false)?
+    let sharing = if publishing is .Some(schedule) { schedule.with({ s => s.sharing }) } else { false }
     for record in jobs {
         if record.phase == "damaged" { continue }
         let path = std.path.join(root, record.id)
         let command: Option<Job> = try job_at(path)
         if command is .Some(job) {
-            if (job.tracker_approvals.is_some() || job.share_generation != 0) && publishing is .Some(schedule) {
-                schedule.with { mut s =>
-                    request_seed_time(mut s, job)
-                    if job.tracker_approvals.is_some() { changed_seed(mut s.seeds, job, record, .Some(now)) }
-                }
-            }
+            if publishing is .Some(schedule) { scan_share_job(root, path, job, record, defaults, schedule, now, sharing) }
             if job.revision == record.revision && record.phase != "checking" &&
                record.phase != "downloading" && record.phase != "discovering" && record.phase != "retrying" && !completion_pending(root, record, job, completion) { continue }
         }
@@ -118,30 +160,40 @@ priv fn wake_changes(page: WakePage, serial: u64) -> Option<Vec<str>> {
     .Some(page.jobs.slice(start, page.jobs.len()))
 }
 
+// A defaults edit changes no download command, so it has no per-job wake.
+priv fn share_defaults_cursor(root: str) -> Option<u64> needs { std.sys.Fs } {
+    let saved: Option<ShareDefaults> = try share_defaults(root)
+    if saved is .Some(defaults) { .Some(defaults.generation) } else { .None }
+}
+
 priv fn refresh_work(root: str, schedule: std.sync.Mutex<Scheduler>, now: u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    let (poll, serial, rescan) = schedule.with { mut s =>
+    let (poll, serial, rescan, sharing, prior) = schedule.with { mut s =>
         due_retries(mut s, now)
         let poll = !s.dispatch.polling && now >= s.dispatch.next_poll && !s.stopping
         if poll {
             s.dispatch.polling = true
             if s.journal_pending { flush_events(root, mut s) }
         }
-        (poll, s.dispatch.serial, now >= s.dispatch.next_scan)
+        (poll, s.dispatch.serial, now >= s.dispatch.next_scan, s.sharing, s.dispatch.share_defaults_generation)
     }
     if !poll { return }
+    defer { schedule.with { mut s => s.dispatch.polling = false } }
     // Read the cursor first. A concurrent publication during the directory
     // walk will be observed again by the next poll.
     let saved: Option<WakePage> = try read_wakes(root)
     let page = if saved is .Some(snapshot) { move snapshot } else { WakePage {} }
-    let changes: Option<Vec<str>> = if rescan { .None } else { wake_changes(page, serial) }
+    let defaults = if sharing { share_defaults_cursor(root) } else { prior }
+    let changes: Option<Vec<str>> = if rescan || defaults != prior { .None } else { wake_changes(page, serial) }
     let full = changes.is_none()
-    let jobs = if changes is .Some(ids) { move ids } else { pending_jobs(root, .Some(schedule), now)? }
+    if full {
+        schedule.with { mut s => s.dispatch.next_scan = now + RESCAN_NS }
+    }
+    let jobs = if changes is .Some(ids) { move ids } else { pending_jobs(root, .Some(schedule), now, defaults)? }
     schedule.with { mut s =>
         for id in jobs { request_job(mut s, id) }
         s.dispatch.serial = page.serial
+        s.dispatch.share_defaults_generation = defaults
         s.dispatch.next_poll = now + WAKE_POLL_NS
-        if full { s.dispatch.next_scan = now + RESCAN_NS }
-        s.dispatch.polling = false
     }
 }
 

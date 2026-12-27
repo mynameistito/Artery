@@ -28,11 +28,32 @@ priv fn tracker_round_slice(now: u64, until: u64, outstanding: u64) -> Option<u6
     .Some(now + share)
 }
 
-priv fn tracker_interrupted(schedule: std.sync.Mutex<Scheduler>, attempt: QueuePeerAttempt, download: Option<view std.sync.Mutex<Progress>> = .None) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if std.tasks.scope_cancelled() || schedule.with({ mut s => s.stopping }) { return true }
+// Join the request before surfacing a transient policy error. A Started
+// reply accepted during cancellation still needs a matching Stopped.
+priv struct TrackerWatch {
+    failure: Option<std.sys.IoError> = .None
+}
+
+priv fn check_tracker_watch(watch: TrackerWatch) fails { std.sys.IoError } {
+    if watch.failure is .Some(error) { fail std.sys.io(error.kind, error.path) }
+}
+
+// A seed policy read may fail on the guard, record or an open descriptor.
+// The path alone cannot tell us whether cancellation needs a seed retry.
+priv fn tracker_policy_failure(mut watch: TrackerWatch, generation: Option<u64>, move error: std.sys.IoError) {
+    if generation.is_some() { watch.failure = .Some(move error) }
+}
+
+priv fn tracker_interrupted(mut watch: TrackerWatch, schedule: std.sync.Mutex<Scheduler>, attempt: QueuePeerAttempt, download: Option<view std.sync.Mutex<Progress>> = .None) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if watch.failure.is_some() || std.tasks.scope_cancelled() || schedule.with({ mut s => s.stopping }) { return true }
     if tracker_schedule_blocked(attempt.root, download) { return true }
-    let stopped: Option<bool> = try interrupted(attempt.root, attempt.path, attempt.revision, attempt.seed_generation)
-    stopped ?? true
+    interrupted(attempt.root, attempt.path, attempt.revision, attempt.seed_generation) catch {
+        Invalid {} => true,
+        std.sys.IoError { kind, path } => {
+            tracker_policy_failure(mut watch, attempt.seed_generation, std.sys.IoError { kind, path })
+            true
+        }
+    }
 }
 
 priv fn tracker_schedule_blocked(root: str, download: Option<view std.sync.Mutex<Progress>>) -> bool needs { std.sys.Fs, std.sys.Clock } {
@@ -42,8 +63,8 @@ priv fn tracker_schedule_blocked(root: str, download: Option<view std.sync.Mutex
 
 // This task owns only one request. Cancelling its scope must not cancel the
 // peer batch or the stopped round that runs after the request has joined.
-priv fn watched_announce(schedule: std.sync.Mutex<Scheduler>, attempt: QueuePeerAttempt, url: str, hash: [u8], id: [u8], identity: TrackerIdentity, event: TrackerEvent, stats: TrackerStats, download: Option<view std.sync.Mutex<Progress>> = .None) -> Option<TrackerReply> needs { TrackerHttp, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
-    if std.sys.Clock.now() >= stats.deadline_ns || tracker_interrupted(schedule, attempt, download) { return .None }
+priv fn watched_announce(mut watch: TrackerWatch, schedule: std.sync.Mutex<Scheduler>, attempt: QueuePeerAttempt, url: str, hash: [u8], id: [u8], identity: TrackerIdentity, event: TrackerEvent, stats: TrackerStats, download: Option<view std.sync.Mutex<Progress>> = .None) -> Option<TrackerReply> needs { TrackerHttp, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if std.sys.Clock.now() >= stats.deadline_ns || tracker_interrupted(mut watch, schedule, attempt, download) { return .None }
     let done = std.sync.Atomic.new(false)
     scope {
         let task = fork {
@@ -52,7 +73,7 @@ priv fn watched_announce(schedule: std.sync.Mutex<Scheduler>, attempt: QueuePeer
             move reply
         }
         while !done.load(.Acquire) {
-            if std.sys.Clock.now() >= stats.deadline_ns || tracker_interrupted(schedule, attempt, download) { break }
+            if std.sys.Clock.now() >= stats.deadline_ns || tracker_interrupted(mut watch, schedule, attempt, download) { break }
             std.tasks.sleep(std.time.millis(25)) catch { std.tasks.Cancelled {} => break }
         }
         // The request may have accepted a Started reply just before the stop.

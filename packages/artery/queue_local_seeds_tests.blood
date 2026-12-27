@@ -76,6 +76,17 @@ priv layer ExpireAtLocalSeedSend(advanced: std.sync.Atomic<bool>): LocalSeedSock
     }
 }
 
+priv layer ChangeDefaultsBeforeLocalSeedScan(root: str): LocalSeedSocket needs { std.sys.Net, std.sys.Fs } {
+    fn open(address: std.sys.SocketAddr) -> std.os.Fd fails { Invalid, std.sys.IoError } {
+        // Change the defaults before the scan captures the queue directory stamp.
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(2) })?
+        std.sys.Net.socket(address.family(), .Datagram)?
+    }
+    fn identity(_fd: std.os.Fd, _address: std.sys.SocketAddr) -> Option<InterfaceStamp> fails { std.sys.IoError } {
+        .None
+    }
+}
+
 priv shareable service LocalSeedPackets {
     fn count() -> u64
     fn record()
@@ -87,8 +98,9 @@ priv layer LocalSeedPackets.Counter(): LocalSeedPackets {
     fn record() { let _ = sends.fetch_add(1, .Relaxed) }
 }
 
-priv layer LocalSeedTestNet(t: Torrent, slot: u64): std.sys.Net needs { std.sys.Net, std.sys.Clock, LocalSeedPackets } {
+priv layer LocalSeedTestNet(root: str, t: Torrent, slot: u64): std.sys.Net needs { std.sys.Fs, std.sys.Net, std.sys.Clock, LocalSeedPackets } {
     fn send_to(_fd: std.os.Fd, address: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        assert_seed_publication_locked(root)?
         assert address.text() == "239.192.152.143:6771"
         assert std.sys.Clock.now() >= slot
         let message = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "local notice") }
@@ -133,7 +145,7 @@ test "local seed publication sends only a current verified share" {
         let ids = available_local_seeds(root, address, false, stopping, 0, budget)?
         assert ids.len() == 2 && ids.contains(id) && ids.contains(next_id)
         let slot = local_seed_deadline(std.sys.Clock.now(), 150000000)
-        provide { LocalSeedPackets.Counter(), LocalSeedTestNet(t, slot), LocalSeedTestSocket(root, "", false, "") } {
+        provide { LocalSeedPackets.Counter(), LocalSeedTestNet(root, t, slot), LocalSeedTestSocket(root, "", false, "") } {
             publish_local_seed(root, record, settings, address, schedule, budget, stopping, slot)?
             assert LocalSeedPackets.count() == 1
             set_job_share_limits(root, id, JobShareLimits { seeding_time: 0 })?
@@ -198,6 +210,34 @@ test "local seed publication sends only a current verified share" {
             }
             assert job_at(folder(root, id)?)?.action == "pause"
             assert LocalSeedPackets.count() == 2
+        }
+        let current = find_share(root, next_id)?
+        let path = folder(root, next_id)?
+        let generation = job_at(path)?.share_generation
+        let fresh_budget = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move fresh_budget) }
+        let next_torrent = load(next_meta)?
+        provide { LocalSeedPackets.Counter(), LocalSeedTestNet(root, next_torrent, 0) } {
+            provide { LocalSeedTestSocket(root, "", false, "") } {
+                let published: Option<()> = try publish_local_seed(root, current, settings, address, schedule, fresh_budget, stopping)
+                assert published.is_some() && LocalSeedPackets.count() == 1
+            }
+            provide { ChangeDefaultsBeforeLocalSeedScan(root) } {
+                let stale: Option<()> = try publish_local_seed(root, current, settings, address, schedule, fresh_budget, stopping)
+                assert stale.is_none() && LocalSeedPackets.count() == 1
+            }
+            assert share_defaults(root)?.inactive_time == 2
+            let unchanged = job_at(path)?
+            assert unchanged.revision == current.revision && unchanged.share_generation == generation
+            provide { LocalSeedTestSocket(root, "", false, "") } {
+                publish_local_seed(root, current, settings, address, schedule, fresh_budget, stopping)?
+                assert LocalSeedPackets.count() == 2
+            }
+            set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(0) })?
+            assert available_local_seeds(root, address, false, stopping, 0, fresh_budget)?.is_empty()
+            set_job_share_limits(root, next_id, JobShareLimits { seeding_time: -1, inactive_time: -1 })?
+            let eligible = available_local_seeds(root, address, false, stopping, 0, fresh_budget)?
+            assert eligible.len() == 1 && eligible.contains(next_id)
         }
     }
 }
