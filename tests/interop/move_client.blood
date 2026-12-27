@@ -1,0 +1,74 @@
+namespace interop
+
+priv const MOVE_CLIENT_DEADLINE_NS: u64 = 30000000000
+priv const MOVE_CLIENT_LOG_BYTES: u64 = 1024
+
+priv fn move_client_exit_error(status: Option<std.sys.Exit>) -> Option<str> {
+    match status {
+        .Some(.Code { code: 0 }) => .None,
+        .Some(.Code { code }) => .Some("exit code $code"),
+        .Some(.Signal { number }) => .Some("signal $number"),
+        .Some(.Unknown) => .Some("unknown child status"),
+        .None => .Some("30-second outer timeout"),
+    }
+}
+
+priv fn move_client_diagnostic(log: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(log, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move file)
+    let bytes = std.bytes.Bytes.new()
+    let count = std.sys.Fs.read_at(file, 0, MOVE_CLIENT_LOG_BYTES + 1, mut bytes)?
+    if count == 0 { return "(empty)" }
+    if count > MOVE_CLIENT_LOG_BYTES { return "(truncated)" }
+    let text = bytes.to_str() catch { std.Malformed { .. } => return "(unavailable)" }
+    let line = text.trim()
+    if line == "Invalid or unsupported torrent, peer, address policy or file contents" { return "invalid transfer" }
+    if !line.starts_with("I/O failure ") { return "(unrecognized)" }
+    // The CLI includes a local path. Only emit a recognized host error.
+    let known: Vec<std.sys.IoKind> = [.TimedOut, .UnexpectedEof, .BrokenPipe, .NotFound, .WouldBlock,
+        .Other { code: std.os.ECONNRESET }, .Other { code: std.os.ECONNABORTED }, .Other { code: std.os.ETIMEDOUT }]
+    for kind in known {
+        let message = kind.message()
+        if line.ends_with("($message)") { return message }
+    }
+    "other I/O error"
+}
+
+priv fn move_client_report(reason: str, elapsed_ns: u64, log: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let diagnostic = move_client_diagnostic(log) catch { std.sys.IoError { .. } => "(unavailable)" }
+    std.sys.Stdio.eprintln("Relocated bt get failed after ${elapsed_ns / 1000000}ms ($reason). Child error: $diagnostic")
+}
+
+priv fn move_client_get(bt: str, meta: str, copy: str, port: u16, log: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let cmd = std.sys.command(bt)
+    cmd.args = ["get", meta.clone(), copy.clone(), "$port"]
+    let start = std.sys.Clock.now()
+    let (status, elapsed) = {
+        // A private file keeps the wait independent of pipe capacity.
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .File { path: log.clone() }, stderr: .MergeStdout,
+            own_group: true, reset_sigpipe: true
+        }) catch {
+            std.sys.IoError { kind, .. } => {
+                move_client_report("spawn error: ${kind.message()}", std.sys.Clock.now() - start, log)
+                fail std.sys.io(kind, "relocated bt get launch")
+            },
+        }
+        defer std.sys.IoChild.abort(move child)
+        let spent = std.sys.Clock.now() - start
+        let exit: Option<std.sys.Exit> = if spent >= MOVE_CLIENT_DEADLINE_NS { .None } else {
+            child.wait_within(MOVE_CLIENT_DEADLINE_NS - spent) catch {
+                std.sys.IoError { kind, .. } => {
+                    move_client_report("wait error: ${kind.message()}", std.sys.Clock.now() - start, log)
+                    fail std.sys.io(kind, "relocated bt get wait")
+                },
+            }
+        }
+        (exit, std.sys.Clock.now() - start)
+    }
+    if move_client_exit_error(status) is .Some(reason) {
+        move_client_report(reason, elapsed, log)
+        if status.is_none() { fail std.sys.io(.TimedOut, "relocated bt get") }
+        fail artery.Invalid {}
+    }
+}
