@@ -107,6 +107,13 @@ the CLI and qBittorrent.
 
 Use the same namespace command and binaries, with `adaptive-interop` in place of `seed-interop`. This mode adopts the synthetic public v1 image and waits for queue completion before starting a fresh daemon with `--adaptive-choking`. qBittorrent uses the verified TCP-only WebUI setting and an explicitly added peer. Transmission CLI 4.1.1 uses TCP with a controlled UDP tracker referral. See the [adaptive client fixture](../docs/compatibility/adaptive-clients.md) for the pass conditions and run evidence.
 
+For [eight competing qBittorrent receivers](../docs/compatibility/adaptive-clients.md#eight-qbittorrent-receivers),
+substitute `adaptive-eight` in the same command. Reserve 192 MiB of
+temporary storage and use `timeout -k 8 320`. The fixture checks an early
+permit handoff and compares every received image and settled charge.
+For a separate proof transfer with an incomplete peer, follow the
+[partial v2 and capture instructions](../docs/protocol/bep52.md#incomplete-qbittorrent-peers).
+
 ## Independent adaptive receiver recovery
 
 Use the [independent queue seeding namespace](#independent-queue-seeding) with

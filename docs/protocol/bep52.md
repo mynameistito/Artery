@@ -43,7 +43,8 @@ A hybrid tree contained an empty file, a nested 524,297-byte file and a 3-byte f
 
 ## Incomplete qBittorrent peers
 
-The [two independent trials](../adr/0101-partial-v2-clients.md) require
+The [proof and payload trials](../adr/0101-partial-v2-clients.md) and the
+[interrupted proof trial](../adr/0161-partial-proof-churn.md) require
 absolute executable paths, Blood 0.0.22, and the [pinned qBittorrent
 packages](../compatibility/ssh-gift.md#independent-peers). Start each
 command as PID 1 with a fresh private procfs, only IPv4 and IPv6 loopback,
@@ -53,6 +54,7 @@ The helper commands alone cannot establish cross-client interoperability.
 ```sh
 "$out/performance" partial-v2 "$out/bt" "$out/interop" "$qbit" proof
 "$out/performance" partial-v2 "$out/bt" "$out/interop" "$qbit" payload
+"$out/performance" partial-v2 "$out/bt" "$out/interop" "$qbit" churn
 ```
 
 Each client uses its own temporary configuration and data directory.
@@ -71,6 +73,31 @@ exclusive end, total piece count and client state.
   pieces 16 through 32. The final piece is 13 bytes. Artery downloads a
   fresh 8,388,621-byte image over the two TCP connections. The runner
   compares it with the source and calls `bt recheck` separately.
+- In `churn`, the first peer supplies 512 hashes and disconnects during
+  the tail response. The next peer sees the tail request and rejects it.
+  With just those peers, the resolver must fail without publishing a file.
+  A fresh run adds a qBittorrent peer with only piece 512 verified. Artery
+  must reproduce the original metainfo byte for byte.
+
+On 27 December 2026 UTC, all three modes passed at `decedc9` on Debian 13
+x86-64 with Blood 0.0.22 and qBittorrent 5.1.4 (libtorrent 2.0.12.0). A second
+guest tested tree `a9ab85a954d9d1fada81f05a8862df1b106ab2fa` with
+[the offline checker](../adr/0164-proof-churn-capture.md). The qBittorrent
+inventory contained only piece 512 before and after recovery. The capture
+contained 13 packets with zero kernel drops. Artery requested only the
+tail, received the exact proof and acknowledged it. The fixture's empty
+output checks, the final byte comparison and the capture establish
+different parts of the recovery.
+
+To reproduce the capture, run the following command as the supervisor in
+the same private network namespace before starting `churn`. Stop tcpdump
+with SIGINT after the client exits, wait for it to flush, and check for
+zero dropped packets. Run the checker as the unprivileged test user.
+
+```sh
+tcpdump -p -i lo -nn -U -s 0 -c 256 -w tail.pcap 'ip and tcp port 49371'
+"$out/performance" partial-capture tail.pcap
+```
 
 Early trials that dialed as soon as the WebUI showed the expected map
 failed intermittently. In one proof trial the independent TCP listener

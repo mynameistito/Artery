@@ -69,6 +69,25 @@ and loopback alone. They cover five external clients. The
 [sixteen-peer trials](../protocol/adaptive-choking.md#sixteen-candidates)
 use Blood peers to check the individual grants.
 
+## Eight qBittorrent receivers
+
+The [eight-receiver trial](../adr/0162-adaptive-eight-receivers.md)
+starts eight independent qBittorrent 5.1.4 processes with libtorrent
+2.0.12.0, one distinct public v1 job per process. Four upload permits and
+a shared 524,288-byte/s ceiling force the jobs to wait for service.
+
+On 27 December 2026 UTC, a Debian 13 x86-64 guest ran tree
+`a9ab85a954d9d1fada81f05a8862df1b106ab2fa` with Blood 0.0.22.
+All eight jobs were interested and four held permits at 442,368 bytes
+sent. A job previously waiting wrote through a reassigned slot by
+2,162,688 bytes. All eight jobs had written by the 12,649 ms sample.
+Each receiver's 8,388,621 bytes matched its source and passed a fresh
+recheck. The settled total of 67,108,968 bytes matched the final live
+sample and each job's charge matched its completed sends.
+
+This checks contention across jobs on a shared virtual machine. It does
+not measure uncapped throughput or the capacity of a single swarm.
+
 ## Fast negotiation by receiver
 
 At `6ab0aef`, [a disposable Debian 13 x86-64 guest](ssh-gift.md) ran
