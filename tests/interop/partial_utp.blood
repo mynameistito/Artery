@@ -1,0 +1,143 @@
+namespace interop
+
+priv fn partial_utp_port() -> u16 needs { std.sys.Net, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let local = std.sys.SocketAddr.localhost(0)
+    for _ in 0..32u64 {
+        if sharing_tcp_probe(local)? is .Some(port) { return port }
+        if sharing_udp_probe(local)? is .Some(port) { return port }
+    }
+    fail std.sys.io(.TimedOut, "ephemeral TCP and UDP port for partial sharing")
+}
+
+priv fn partial_utp_greet(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, t: artery.Torrent)
+    -> UtpCacheProbe needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let syn = fixture_syn()
+    if std.sys.Net.send_to(fd, peer, syn)? != syn.len() { fail artery.Invalid {} }
+    let probe = UtpCacheProbe { ack: 0 }
+    let _ = utp_cache_receive(fd, peer, mut poll, 2, mut probe)?
+
+    let hello = choking_greeting(t.hash, 83, true)?
+    utp_cache_data(fd, peer, mut probe, hello)?
+    probe
+}
+
+priv fn partial_utp_open(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, t: artery.Torrent, index: u32)
+    -> UtpCacheProbe needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let probe = partial_utp_greet(fd, peer, mut poll, t)?
+    let reply = utp_cache_receive(fd, peer, mut poll, 0, mut probe)?
+    if !persistent_hello(reply) || !reply.view_range(20, 28).eq([0, 0, 0, 0, 0, 0, 0, 0])
+        || !reply.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+    let bits = utp_cache_receive(fd, peer, mut poll, 0, mut probe)?
+    if !bits.view_of().eq([0, 0, 0, 2, 5, 0x80u8 >> index.to_u8()]) { fail artery.Invalid {} }
+    utp_cache_data(fd, peer, mut probe, [0, 0, 0, 1, 2])?
+    if !utp_cache_receive(fd, peer, mut poll, 0, mut probe)?.view_of().eq([0, 0, 0, 1, 1]) { fail artery.Invalid {} }
+    probe
+}
+
+priv fn partial_utp_acknowledged(root: str, id: str) needs { std.sys.Clock, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < PARTIAL_REQUEST_NS {
+        if artery.uploaded(root, id)? == UTP_CACHE_BLOCK.to_u64() { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, "acknowledged partial uTP upload")
+}
+
+priv fn partial_utp_download(root: str, id: str, peer: std.sys.SocketAddr, t: artery.Torrent, data: [u8], index: u32)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "read the verified-only bitfield"
+    errdefer { std.sys.Stdio.eprintln("Partial uTP download failed during $stage") }
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let probe = partial_utp_open(fd, peer, mut poll, t, index)?
+
+    stage = "compare and acknowledge the requested block"
+    let begin = UTP_CACHE_BLOCK
+    let size = UTP_CACHE_BLOCK.to_u64()
+    utp_cache_data(fd, peer, mut probe, partial_upload_request(6, index, begin, UTP_CACHE_BLOCK))?
+    let packet = utp_cache_receive(fd, peer, mut poll, 0, mut probe)?
+    if packet.len() != 13 + size || std.bytes.load_u32_be(packet, 0).to_u64() != packet.len() - 4 { fail artery.Invalid {} }
+    let offset = index.to_u64() * t.piece + begin.to_u64()
+    partial_block(packet.view_range(4, packet.len()), index, begin, data[offset..offset + size])?
+
+    stage = "reject an in-range request for the withheld tail"
+    utp_cache_data(fd, peer, mut probe, partial_upload_request(6, 2, 0, 1))?
+    // The base protocol closes with RESET. The probe rejects any new DATA before it.
+    let _ = utp_cache_receive(fd, peer, mut poll, 3, mut probe)?
+    // Completed-job peer samples exclude partial uploads. The session settles on exit.
+    stage = "observe the acknowledged upload after reset"
+    partial_utp_acknowledged(root, id)?
+}
+
+priv fn partial_utp_pause(bt: str, root: str, id: str, peer: std.sys.SocketAddr, t: artery.Torrent, revision: u64, index: u32)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let probe = partial_utp_open(fd, peer, mut poll, t, index)?
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+    utp_cache_data(fd, peer, mut probe, partial_upload_request(6, index, 0, UTP_CACHE_BLOCK))?
+    let _ = utp_cache_receive(fd, peer, mut poll, 3, mut probe)?
+    storage_phase(root, id, "paused", revision + 1)?
+}
+
+priv fn partial_utp_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "create a synthetic public torrent"
+    errdefer { std.sys.Stdio.eprintln("Partial uTP fixture failed during $stage") }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let root = std.path.join(dir, "queue")
+    let piece = artery.TREE_V2_PIECE
+    let data = Vec.zeroed_u8(2 * piece + 1)
+    for i in 0..data.len() { data[i] = ((i % piece + i / piece) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    if t.count != 3 || t.piece != piece || t.length != data.len() { fail artery.Invalid {} }
+
+    stage = "start an explicit TCP download and withhold its pending tail"
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let seed_port = std.sys.Net.local_port(listener)?
+    artery.queue_init(root)?
+    let id = artery.enqueue(root, t, "127.0.0.1:$seed_port")?
+    let port = partial_utp_port()?
+    let peer = std.sys.SocketAddr.localhost(port)
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "127.0.0.1:$port", "--utp-seeds", "--share-verified"], std.path.join(dir, "daemon.log"))?
+    defer std.sys.IoChild.abort(move service)
+    let seed = partial_seed(listener, t, data)?
+    defer std.sys.Net.close_quiet(move seed)
+    partial_utp_verify(bt, root, id, peer, t, data, PARTIAL_VERIFIED_INDEX)?
+    private_stop(mut service, root)?
+    partial_upload_charge(root, id, UTP_CACHE_BLOCK.to_u64())?
+    partial_utp_source_trial(bt, daemon, dir, source, meta, t, data)?
+    std.sys.Stdio.write_out("Partial uTP served only the verified piece and settled 512 bytes per source transport.\n")?
+}
+
+priv fn partial_utp_verify(bt: str, root: str, id: str, peer: std.sys.SocketAddr, t: artery.Torrent, data: [u8], index: u32)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "observe one verified piece and refuse plain TCP"
+    errdefer { std.sys.Stdio.eprintln("Partial uTP verification failed during $stage") }
+    partial_progress(root, id, t.piece)?
+    let before = artery.status(root, id)?
+    if before.phase != "downloading" || before.verified != 1 || before.bytes != t.piece || before.attempt == "" { fail artery.Invalid {} }
+    let tcp = stalled_peer_socket(peer.port())?
+    defer std.sys.Net.close_quiet(move tcp)
+    std.sys.Net.send(tcp, choking_greeting(t.hash, 84, false)?)?
+    partial_upload_closed(tcp, std.sys.Clock.now())?
+
+    stage = "exercise the verified subset from a raw uTP peer"
+    partial_utp_download(root, id, peer, t, data, index)?
+    let after = artery.status(root, id)?
+    if after.phase != "downloading" || after.verified != 1 || after.bytes != t.piece
+        || after.attempt != before.attempt || after.revision != before.revision { fail artery.Invalid {} }
+
+    stage = "pause and revoke an established uTP peer"
+    partial_utp_pause(bt, root, id, peer, t, before.revision, index)?
+}
