@@ -5,9 +5,72 @@ priv struct Subscriptions {
     rows: Vec<artery.FeedOverview> = []
     note: str = ""
     action: ui.Id = ui.Id.none()
+    draft: FeedDraft = FeedDraft {}
+    creating: bool = false
+    review: Option<artery.FeedSubscription> = .None
+}
+
+@derive(Copy)
+priv enum FeedField { Name, Source, Peers, Enclosures }
+
+priv struct FeedDraft {
+    name: str = ""
+    source: str = ""
+    peers: str = ""
+    enclosures: str = ""
+}
+
+priv struct FeedDraftError { note: str }
+
+priv fn feed_creation(draft: FeedDraft) -> artery.FeedSubscription fails { FeedDraftError } {
+    let name = draft.name.trim()
+    if name.is_empty() || name.len() > 32 {
+        fail FeedDraftError { note: "Enter a subscription name of 1 to 32 characters." }
+    }
+    for b in std.bytes.of_str(name) {
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' {
+            fail FeedDraftError { note: "Use lowercase letters, digits and hyphens in the name." }
+        }
+    }
+    let source = draft.source.trim()
+    if !artery.feed_url_allowed(source, false) {
+        fail FeedDraftError { note: "Enter an exact HTTPS feed URL without credentials or a fragment." }
+    }
+    let peers = draft.peers.trim()
+    let parsed: Option<Vec<std.sys.SocketAddr>> = try artery.endpoints(peers)
+    let .Some(addresses) = parsed else {
+        fail FeedDraftError { note: "Enter up to eight distinct numeric peers separated by commas, including their ports." }
+    }
+    let endpoints = std.text.join(addresses.map { address => address.text() }, ",")
+    if peers.len() > 512 || endpoints.len() > 512 {
+        fail FeedDraftError { note: "The numeric peer list is too long." }
+    }
+    let urls = draft.enclosures.trim()
+    if urls.len() > 8195 { fail FeedDraftError { note: "The enclosure list is too long." } }
+    let enclosures: Vec<str> = []
+    for url in urls.split(" ") {
+        if url.is_empty() { continue }
+        if enclosures.len() == 4 || !artery.feed_url_allowed(url, true) || url == source || enclosures.contains(url) {
+            fail FeedDraftError { note: "Enter up to four distinct exact HTTPS torrent URLs separated by spaces." }
+        }
+        enclosures.push(url.clone())
+    }
+    if enclosures.is_empty() { fail FeedDraftError { note: "Enter at least one approved torrent URL." } }
+    artery.FeedSubscription {
+        name: name.clone(), source: source.clone(), peers: move endpoints, enclosures: move enclosures,
+        title_contains: "", labels: artery.Labels {}, start_paused: true
+    }
 }
 
 priv fn subscriptions_key() -> ui.Id { ui.key("app").child("subscriptions") }
+
+priv fn new_subscription_key() -> ui.Id { subscriptions_key().child("heading").child("new") }
+
+priv fn subscription_form_key() -> ui.Id { subscriptions_key().child("form") }
+
+priv fn saving_subscription(s: State) -> bool {
+    s.subscriptions.creating && s.active_work == .Some(.Subscriptions)
+}
 
 priv fn subscriptions_entry() -> ui.Id { ui.key("app").child("preferences").child("queue-subscriptions") }
 
@@ -47,10 +110,15 @@ priv fn subscription_rules(row: artery.FeedOverview) -> str {
 priv fn draw_subscriptions(s: State, mut v: ui.View<Msg>, ink: Ink) {
     let ready = !busy(s)
     v.scroll("subscriptions", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        if s.subscriptions.creating {
+            draw_subscription_form(s.subscriptions, ready, mut v, ink)
+            return
+        }
         v.key(.Escape, ui.Mods {}, .CloseSubscriptions)
         v.row("heading", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             v.text("title", "Subscriptions", ink.title)
             v.space()
+            primary(mut v, "new", "New subscription", ready, ink, .NewSubscription)
             primary(mut v, "reload", "Refresh", ready, ink, .ReloadSubscriptions)
             primary(mut v, "back", "Back", ready, ink, .CloseSubscriptions)
         }
@@ -69,6 +137,54 @@ priv fn draw_subscriptions(s: State, mut v: ui.View<Msg>, ink: Ink) {
                         ready, ink, .ChangeSubscription(row.name.clone(), .StartPaused(!row.start_paused)))
                 }
             }
+        }
+    }
+}
+
+priv fn draw_subscription_form(subs: Subscriptions, ready: bool, mut v: ui.View<Msg>, ink: Ink) {
+    if ready { v.key(.Escape, ui.Mods {}, .BackSubscriptionDraft) }
+    v.col("form", ui.Box { gap: 8.0 }) { mut v =>
+        if subs.review is .Some(sub) {
+            v.text("heading", "Approve subscription", ink.title)
+            v.text("name", sub.name, ink.label)
+            v.text("source-label", "Exact feed URL", ink.label)
+            draw_approval_value(mut v, "source", sub.source, ink)
+            v.text("peers-label", "Approved numeric peers", ink.label)
+            draw_approval_value(mut v, "peers", sub.peers, ink)
+            v.text("enclosures-label", "Exact torrent URLs", ink.label)
+            for i in 0..sub.enclosures.len() { draw_approval_value(mut v, "torrent-$i", sub.enclosures[i], ink) }
+            v.text("policy", "Polling is enabled. Matched transfers start paused.", ink.body)
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                primary(mut v, "edit", "Back to edit", ready, ink, .BackSubscriptionDraft)
+                primary(mut v, "confirm", "Approve and save", ready, ink, .ConfirmSubscription)
+            }
+        } else {
+            v.text("heading", "New RSS or Atom subscription", ink.title)
+            v.text("name-label", "Name", ink.label)
+            v.field("name", "Subscription name", subs.draft.name, ink.field) { move value => .EditSubscription(.Name, move value) }
+            v.text("source-label", "Exact feed URL", ink.label)
+            v.field("source", "Exact feed URL", subs.draft.source, ink.field) { move value => .EditSubscription(.Source, move value) }
+            v.text("peers-label", "Numeric peers, separated by commas", ink.label)
+            v.field("peers", "Numeric peer list", subs.draft.peers, ink.field) { move value => .EditSubscription(.Peers, move value) }
+            v.text("enclosures-label", "Exact torrent URLs, separated by spaces", ink.label)
+            v.field("enclosures", "Exact torrent URLs", subs.draft.enclosures, ink.field) { move value => .EditSubscription(.Enclosures, move value) }
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                primary(mut v, "cancel", "Cancel", ready, ink, .BackSubscriptionDraft)
+                primary(mut v, "review", "Review approvals", ready, ink, .ReviewSubscription)
+            }
+        }
+        if !subs.note.is_empty() { v.text("status", subs.note, ink.body) }
+    }
+}
+
+// URL and endpoint validation limits these approval values to ASCII.
+priv fn draw_approval_value(mut v: ui.View<Msg>, key: str, value: str, ink: Ink) {
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        let start = 0u64
+        while start < value.len() {
+            let end = std.num.min(start + 48, value.len())
+            v.text("line-$start", value[start..end].clone(), ink.body)
+            start = end
         }
     }
 }
