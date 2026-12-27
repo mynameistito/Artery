@@ -10,38 +10,60 @@ pub fn resolve_magnet(uri: str, peers: Vec<std.sys.SocketAddr>) -> Torrent needs
     resolve_magnet_by(uri, peers, HASH_LOOKUP_TIME)?
 }
 
-priv fn resolve_magnet_by(uri: str, peers: Vec<std.sys.SocketAddr>, budget: u64) -> Torrent needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+pub fn enqueue_proxy_magnet(root: str, uri: str, route: ProxyPeers) -> str needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_queue_magnet(root, uri)?
+    let peers = allowed_proxy_peers(route, queue_filter(root)?)
+    let t = resolve_magnet_by(uri, peers, HASH_LOOKUP_TIME, .Some(route.listener))?
+    let targets = peers.map { address => address.text() }
+    enqueue_proxy(root, t, std.text.join(targets, ","), route.listener.text())?
+}
+
+priv fn resolve_magnet_by(uri: str, peers: Vec<std.sys.SocketAddr>, budget: u64, proxy: Option<std.sys.SocketAddr> = .None) -> Torrent needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
     let start = std.sys.Clock.now()
-    let (fd, t, _) = connect_magnet(uri, peers, start, budget)?
+    let (fd, t, _) = connect_magnet(uri, peers, start, budget, proxy)?
     defer std.sys.Net.close_quiet(move fd)
     let _closed: Option<()> = try send_peer_by(fd, packet(3, 1), start, budget)
     t
 }
 
 pub fn fetch_magnet(uri: str, peers: Vec<std.sys.SocketAddr>, path: str) -> Torrent needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { Invalid, std.sys.IoError } {
-    let (fd, t, address) = connect_magnet(uri, peers, std.sys.Clock.now(), HASH_LOOKUP_TIME)?
+    fetch_magnet_on(uri, peers, path, .None)?
+}
+
+pub fn fetch_proxy_magnet(uri: str, route: ProxyPeers, path: str) -> Torrent needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { Invalid, std.sys.IoError } {
+    fetch_magnet_on(uri, route.peers, path, .Some(route.listener))?
+}
+
+priv fn fetch_magnet_on(uri: str, peers: Vec<std.sys.SocketAddr>, path: str, proxy: Option<std.sys.SocketAddr>) -> Torrent needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { Invalid, std.sys.IoError } {
+    let (fd, t, address) = connect_magnet(uri, peers, std.sys.Clock.now(), HASH_LOOKUP_TIME, proxy)?
     defer std.sys.Net.close_quiet(move fd)
     let dest = std.sys.Fs.open(path, .ReadWriteCreateNew)?
     defer std.sys.close_quiet(move dest)
     transfer_peer(fd, t, dest, true) catch {
         Invalid {} => {
             let fallback = peers.filter { other => other != address }
-            let _ = swarm(fallback, t, dest, recover(t, dest, dest)?)?
+            let _ = swarm_on(fallback, t, dest, recover(t, dest, dest)?, proxy)?
         }
         _ => ?
     }
     t
 }
 
-priv fn connect_magnet_peer(address: std.sys.SocketAddr, v1: str, v2: str, hash: [u8], mut plan: PendingLayers, more_peers: bool) -> (std.os.Fd, Option<Torrent>) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
-    let timeout = std.num.min(5000000000, proof_timeout(plan.lookup_until, std.sys.Clock.now())?)
-    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: (timeout / 1000000000).to_i64(), nsec: (timeout % 1000000000).to_i64() }))?
+priv fn connect_magnet_peer(address: std.sys.SocketAddr, v1: str, v2: str, hash: [u8], mut plan: PendingLayers, more_peers: bool, proxy: Option<std.sys.SocketAddr>) -> (std.os.Fd, Option<Torrent>) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let fd = if proxy is .Some(listener) {
+        proxy_connect(listener, address, plan.lookup_until)?
+    } else {
+        let timeout = std.num.min(5000000000, proof_timeout(plan.lookup_until, std.sys.Clock.now())?)
+        std.sys.Net.connect(address, .Some(std.os.Timespec { sec: (timeout / 1000000000).to_i64(), nsec: (timeout % 1000000000).to_i64() }))?
+    }
     errdefer std.sys.Net.close_quiet(move fd)
+    let until = plan.lookup_until
     let resolved = resolve_tcp_metadata(fd, v1, v2, hash, mut plan, more_peers)?
+    let _ = proof_timeout(until, std.sys.Clock.now())?
     (move fd, move resolved)
 }
 
-priv fn connect_magnet(uri: str, peers: Vec<std.sys.SocketAddr>, start: u64, budget: u64) -> (std.os.Fd, Torrent, std.sys.SocketAddr) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+priv fn connect_magnet(uri: str, peers: Vec<std.sys.SocketAddr>, start: u64, budget: u64, proxy: Option<std.sys.SocketAddr> = .None) -> (std.os.Fd, Torrent, std.sys.SocketAddr) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
     let (v1, v2) = topics(uri)?
     let hash = magnet_wire_hash(v1, v2)?
     if peers.is_empty() || peers.len() > 8 { fail Invalid {} }
@@ -54,7 +76,7 @@ priv fn connect_magnet(uri: str, peers: Vec<std.sys.SocketAddr>, start: u64, bud
     for i in 0..peers.len() {
         let address = peers[i]
         let last = i + 1 == peers.len()
-        let (fd, resolved) = connect_magnet_peer(address, v1, v2, hash, mut plan, !last) catch {
+        let (fd, resolved) = connect_magnet_peer(address, v1, v2, hash, mut plan, !last, proxy) catch {
             Invalid {} | std.sys.IoError { .. } if !last && !plan.terminal => continue,
             _ => ?
         }

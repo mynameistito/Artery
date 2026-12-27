@@ -111,25 +111,25 @@ priv fn proxy_fixture_connection(fd: std.os.Fd, target: std.sys.SocketAddr, refu
 }
 
 priv fn proxy_fixture(dir: str, mode: str, peer: str, rejected_peer: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
-    let modes: Vec<str> = ["failover", "queue", "method", "refused", "malformed", "truncated", "deadline"]
+    let modes: Vec<str> = ["failover", "queue", "magnet-get", "magnet-queue", "method", "refused", "malformed", "truncated", "deadline"]
     if !modes.contains(mode) { fail artery.Invalid {} }
     let target = proxy_target(peer)?
     let rejected: u16 = if rejected_peer == "-" { 0 } else { proxy_target(rejected_peer)?.port() }
-    let bind = if mode == "failover" { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.localhost(0) }
+    let bind = if mode == "failover" || mode == "magnet-get" { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.localhost(0) }
     let listener = std.sys.Net.listen(bind, std.sys.ListenOptions { backlog: 2 })?
     defer std.sys.Net.close_quiet(move listener)
     let address = bind.with_port(std.sys.Net.local_port(listener)?)
     std.sys.Fs.write_atomic(std.path.join(dir, "proxy.port"), address.text())?
-    let count: u64 = if mode == "failover" || mode == "queue" { 2 } else { 1 }
+    let expected: u64 = if mode == "magnet-queue" { 2 } else if mode == "failover" || mode == "queue" || mode == "magnet-get" { 1 } else { 0 }
+    let count = expected + 1
     let relayed: u64 = 0
     for n in 0..count {
         let client = mixed_accept(listener)?
         defer std.sys.Net.close_quiet(move client)
-        if mode == "queue" && n == 0 {
+        if (mode == "queue" && n == 0) || (mode == "magnet-queue" && n == 1) {
             let _ = proxy_fixture_connection(client, target, rejected, "refused")?
         } else if proxy_fixture_connection(client, target, rejected, mode)? { relayed += 1 }
     }
-    let expected: u64 = if mode == "failover" || mode == "queue" { 1 } else { 0 }
     if relayed != expected { fail artery.Invalid {} }
     std.sys.Stdio.write_out("SOCKS5 fixture $mode completed\n")?
 }
@@ -155,7 +155,10 @@ priv fn proxy_failures(bt: str, interop: str, dir: str, meta: str) needs { std.s
         let fixture = storage_child(interop, ["peer-proxy-fixture", run.clone(), mode.clone(), peer.clone(), "-"], std.path.join(run, "proxy.log"))?
         defer std.sys.IoChild.abort(move fixture)
         let proxy = source_ready(std.path.join(run, "proxy.port"), "")?
-        proxy_expect_failure(bt, ["proxy-get", meta.clone(), std.path.join(run, "output"), peer.clone(), move proxy])?
+        let output = std.path.join(run, "output")
+        let input = if mode == "refused" { "magnet:?xt=urn:btih:${artery.identifier(artery.load(meta)?)}" } else { meta.clone() }
+        proxy_expect_failure(bt, ["proxy-get", input, output.clone(), peer.clone(), move proxy])?
+        if mode == "refused" && std.sys.Fs.exists(output)? { fail artery.Invalid {} }
         if !(fixture.wait_within(5000000000)? is .Some(.Code { code: 0 })) || proxy_readable(target, 0)? { fail artery.Invalid {} }
     }
     let offline = storage_port()?
@@ -174,10 +177,26 @@ priv fn proxy_failures(bt: str, interop: str, dir: str, meta: str) needs { std.s
     std.sys.Stdio.write_out("SOCKS5 failures and IP filters made no direct connections\n")?
 }
 
+priv fn proxy_queue_payload(bt: str, run: str, root: str, id: str, source: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+    let runner = storage_child(bt, ["queue", root.clone(), "run"], std.path.join(run, "queue.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    storage_phase(root, id, "paused")?
+    let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
+    storage_phase(root, id, "complete")?
+    source_matches(std.path.join(std.path.join(root, id), "payload"), source)?
+    let _ = storage_command(bt, ["queue", root.clone(), "stop"])?
+    if !(runner.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+}
+
 priv fn proxy_transfer(bt: str, interop: str, dir: str, mode: str, meta: str, source: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
     let run = std.path.join(dir, mode)
     std.sys.Fs.create_dir_mode(run, 448)?
-    let queued = mode == "queue"
+    let queued_magnet = mode == "magnet-queue"
+    let queued = mode == "queue" || queued_magnet
+    let input = if mode == "magnet-get" { "magnet:?xt=urn:btih:${artery.identifier(artery.load(meta)?)}" }
+        else if queued_magnet { "magnet:?xt=urn:btmh:1220${artery.identifier(artery.load(meta)?)}" }
+        else { meta.clone() }
     let seed_port = if queued { source_port_v6()? } else { storage_port()? }
     let peer = if queued { "[::1]:$seed_port" } else { "$seed_port" }
     let seed_log = std.path.join(run, "seed.log")
@@ -193,24 +212,29 @@ priv fn proxy_transfer(bt: str, interop: str, dir: str, mode: str, meta: str, so
     if queued {
         let root = std.path.join(run, "jobs")
         let _ = storage_command(bt, ["queue", root.clone(), "init"])?
-        let added = storage_command(bt, ["queue", root.clone(), "add-proxy", meta.clone(), peer.clone(), move proxy])?
+        let added = storage_command(bt, ["queue", root.clone(), "add-proxy", input, peer.clone(), proxy.clone()])?
         let id = added.trim()
-        let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
-        let runner = storage_child(bt, ["queue", root.clone(), "run"], std.path.join(run, "queue.log"))?
-        defer std.sys.IoChild.abort(move runner)
-        storage_phase(root, id, "paused")?
-        let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
-        storage_phase(root, id, "complete")?
-        source_matches(std.path.join(std.path.join(root, id), "payload"), source)?
-        let _ = storage_command(bt, ["queue", root.clone(), "stop"])?
-        if !(runner.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+        if queued_magnet {
+            if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+            let stored = artery.load(std.path.join(std.path.join(root, id), "meta.torrent"))?
+            if !stored.info.view_of().eq(artery.load(meta)?.info) { fail artery.Invalid {} }
+            if artery.configured_peers(root, id)? != "socks5=$proxy;$peer" { fail artery.Invalid {} }
+            let payload_log = std.path.join(run, "payload-seed.log")
+            let payload_seed = storage_child(bt, ["seed", meta.clone(), source.clone(), peer.clone()], payload_log)?
+            defer std.sys.IoChild.abort(move payload_seed)
+            let _ = source_ready(payload_log, "Listening on")?
+            proxy_queue_payload(bt, run, root, id, source)?
+            if !(payload_seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+        } else {
+            proxy_queue_payload(bt, run, root, id, source)?
+        }
     } else {
         let output = std.path.join(run, "output")
-        let _ = storage_command(bt, ["proxy-get", meta.clone(), output.clone(), "$rejected,$peer", move proxy])?
+        let _ = storage_command(bt, ["proxy-get", input, output.clone(), "$rejected,$peer", move proxy])?
         source_matches(output, source)?
     }
     if !(fixture.wait_within(5000000000)? is .Some(.Code { code: 0 })) || proxy_readable(detector, 0)? { fail artery.Invalid {} }
-    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    if !queued_magnet && !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
     std.sys.Stdio.write_out("SOCKS5 $mode payload matched byte for byte\n")?
 }
 
@@ -221,5 +245,9 @@ priv fn proxy_matrix(bt: str, interop: str, dir: str) needs { std.sys.Host } fai
     let original = std.path.join(dir, "payload")
     proxy_transfer(bt, interop, dir, "failover", meta, original)?
     proxy_transfer(bt, interop, dir, "queue", meta, original)?
+    proxy_transfer(bt, interop, dir, "magnet-get", meta, original)?
+    let v2 = std.path.join(dir, "v2.torrent")
+    artery.create_v2(original, v2, false)?
+    proxy_transfer(bt, interop, dir, "magnet-queue", v2, original)?
     proxy_failures(bt, interop, dir, meta)?
 }
