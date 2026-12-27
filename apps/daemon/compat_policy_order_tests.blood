@@ -1,0 +1,88 @@
+namespace daemon
+
+test "saved share policy timers sort numerically and damaged values stay distinct" {
+    let row = artery.Status { id: "", name: "", phase: "queued", revision: 0, bytes: 0, total: 0, verified: 0, pieces: 0 }
+    let damaged = artery.Status { id: "", name: "", phase: "damaged", revision: 0, bytes: 0, total: 0, verified: 0, pieces: 0 }
+    let items: Vec<artery.QueueIdentity> = [
+        artery.QueueIdentity { row: row.clone(), v1: "", v2: "", share_limits: artery.JobShareLimits { seeding_time: 2, inactive_time: 10 } },
+        artery.QueueIdentity { row: row.clone(), v1: "", v2: "", share_limits: artery.JobShareLimits { seeding_time: 10, inactive_time: 2 } },
+        artery.QueueIdentity { row: move row, v1: "", v2: "" },
+        artery.QueueIdentity { row: move damaged, v1: "", v2: "" }
+    ]
+    let a = listing_row(0, "", "", artery.Labels {}, SendingRate {}, false)
+    let b = listing_row(1, "", "", artery.Labels {}, SendingRate {}, false)
+    let inherited = listing_row(2, "", "", artery.Labels {}, SendingRate {}, false)
+    let missing = listing_row(3, "", "", artery.Labels {}, SendingRate {}, false)
+    assert compare_info(.SeedingTimeLimit, items, a, b) is .Less
+    assert compare_info(.InactiveSeedingTimeLimit, items, a, b) is .Greater
+    assert compare_info(.SeedingTimeLimit, items, inherited, a) is .Less
+    for column in [InfoSort.RatioLimit, .SeedingTimeLimit, .InactiveSeedingTimeLimit, .ShareLimitAction, .ShareLimitsMode] {
+        assert compare_info(column, items, inherited, missing) is .Less
+        assert compare_info(column, items, missing, inherited) is .Greater
+        assert compare_info(column, items, missing, missing) is .Equal
+    }
+}
+
+test "authenticated WebUI listing sorts saved share policy without writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compat-policy-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let low = listing_add(root, "Low", 1, "One", "green", 0)?
+        let high = listing_add(root, "High", 2, "One", "green", 0)?
+        let inherited = listing_add(root, "Inherited", 3, "Two", "red", 0)?
+        artery.set_job_share_limits(root, low, artery.JobShareLimits {
+            ratio_milli: 250, seeding_time: -1, action: "Stop", mode: "MatchAny"
+        })?
+        artery.set_job_share_limits(root, high, artery.JobShareLimits {
+            ratio_milli: 2000, inactive_time: -1, action: "Stop", mode: "MatchAll"
+        })?
+        let commands = [
+            std.path.join(std.path.join(root, low), "job.json"),
+            std.path.join(std.path.join(root, high), "job.json"),
+            std.path.join(std.path.join(root, inherited), "job.json")
+        ]
+        let before = [std.sys.Fs.read(commands[0])?, std.sys.Fs.read(commands[1])?, std.sys.Fs.read(commands[2])?]
+        let key = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let headers = "Host: 127.0.0.1:47809\r\nX-API-Key: $key\r\n"
+        let route = "/api/v2/torrents/info"
+        let server = admin.Server { root: root.clone(), api: true, listener: true }
+        let policy = Policy { port: 47809, key: move key, server: move server, compat: true }
+        provide { Gateway(move policy) } {
+            let native = http.call(.Get, "$route?category=One", headers)
+            assert native.status == 200
+            let tied = http.call(.Get, "$route?category=One&sort=share_limit_action&reverse=true", headers)
+            assert tied.status == 200 && tied.body == native.body
+            let ratios = http.call(.Get, "$route?sort=ratio_limit", headers)
+            assert ratios.status == 200
+            let rows = std.json.Cursor.new(ratios.body.as_bytes())
+            assert rows.index(0)?.field("hash")?.as_str()? == inherited
+            assert rows.index(1)?.field("hash")?.as_str()? == low
+            assert rows.index(2)?.field("hash")?.as_str()? == high
+            for (query, expected) in [
+                ("category=One&tag=green&sort=ratio_limit&reverse=true&offset=1&limit=1", low.clone()),
+                ("sort=share_limits_mode&offset=1&limit=1", high.clone()),
+                ("sort=share_limits_mode&reverse=1&limit=1", low.clone()),
+                ("sort=share_limit_action&limit=1", inherited.clone()),
+                ("sort=seeding_time_limit&offset=-1&limit=1", low.clone()),
+                ("sort=inactive_seeding_time_limit&reverse=1&limit=1", high.clone())
+            ] {
+                let reply = http.call(.Get, "$route?$query", headers)
+                assert reply.status == 200
+                let page = std.json.Cursor.new(reply.body.as_bytes())
+                assert page.index(0)?.field("hash")?.as_str()? == expected
+                let extra: Option<std.json.Cursor> = try page.index(1)
+                assert extra.is_none()
+            }
+            let private_rows = http.call(.Get, "$route?sort=ratio_limit&private=true", headers)
+            assert private_rows.status == 200
+            assert std.text.from_utf8_slice(private_rows.body.as_bytes())? == "[]"
+            for bad in ["ratioLimit", "ratio_limit%00", "share_limits_mode&sort=ratio_limit"] {
+                assert http.call(.Get, "$route?sort=$bad", headers).status == 400
+            }
+        }
+        for i in 0..commands.len() { assert std.sys.Fs.read(commands[i])? == before[i] }
+        assert !std.sys.Fs.exists(std.path.join(root, "audit"))?
+    }
+}
