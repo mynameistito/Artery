@@ -26,6 +26,7 @@ priv enum Msg {
     OpenSchedule, CloseSchedule, EditSchedule(ScheduleField, str), SaveSchedule, DisableSchedule, ResetSchedule,
     SwitchSpeedMode,
     DisplayName(str, u64, str), SaveDisplayName(str, u64),
+    OpenPeerEdit(u64), EditPeers(u64, str), ReviewPeers(u64), BackPeerEdit(u64), ConfirmPeers(u64), CancelPeerEdit(u64),
     OpenShareRatio(ShareView, bool), EditShareRatio(ShareView, str), SaveShareRatio(ShareView, str), SaveReviewedShare(ShareView, str),
     EditShareTimer(ShareView, ShareTimer, str), CycleShareMode(ShareView),
     IntakeMode(IntakeKind), IntakePath(str), MagnetUri(str), PeerMode(PeerSource), PeerList(str), Bootstrap(str), LocalInterface(str),
@@ -78,6 +79,7 @@ priv struct State {
     inspection: Inspection = Inspection { status: "Choose a local torrent to inspect." }
     epoch: u64 = 0
     share_view_generation: u64 = 0
+    peer_edit_generation: u64 = 0
     active_work: Option<WorkKind> = .None
     pending: Option<Request> = .None
     deferred_limit_save: Option<WorkKind> = .None
@@ -282,6 +284,14 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
                 !s.schedule_open && s.queue.opened && saved_queue_rates_changed(s.queue, snapshot) {
                 s.announcement = "Saved queue limits changed. Enter both limits again to save them together."
             }
+            if s.queue.details.peer_edit.is_some() && (s.queue.order.identity != snapshot.order.identity ||
+                (s.queue.details.id == snapshot.details_id &&
+                    (snapshot.missing_details || s.queue.details.name_version != snapshot.name_version ||
+                        snapshot.peer_observation != .Some((s.queue.details.peers.clone(), true))))) {
+                reset_peer_editor(mut s)
+                peer_editor_feedback(mut s, PEER_EDIT_STALE)
+                cmds.focus(detail_tab_key(.Network))
+            }
             apply_snapshot(mut s.queue, move snapshot)
             if s.queue.details.share_draft is .Some(draft) && draft.awaiting_share &&
                 s.queue.details.options.share is .Some(latest) {
@@ -309,6 +319,7 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
         .Inspect(report) => s.inspection = move report
         .Files(details) => {
             s.share_view_generation += 1
+            reset_peer_editor(mut s)
             s.queue.details = move details
             if s.screen == .Transfers { cmds.focus(ui.key("app").child("details").child("heading").child("back")) }
         }
@@ -331,6 +342,10 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
             }
             s.queue.note = "Display name saved."
             s.announcement = s.queue.note.clone()
+            queue_request(mut s, .Refresh)
+        }
+        .PeersSaved => {
+            peer_editor_feedback(mut s, "Configured peers saved.")
             queue_request(mut s, .Refresh)
         }
         .ShareRatio(share, saved) => {
@@ -436,6 +451,10 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
                 cmds.focus(workflow_key(s.screen).child("inputs").child(field))
             }
             else if result.kind == .Priorities { s.queue.details.note = move note }
+            else if result.kind == .ReplacePeers {
+                peer_editor_feedback(mut s, note)
+                queue_request(mut s, .Refresh)
+            }
             else if result.kind == .Rename {
                 s.announcement = note.clone()
                 if s.queue.details.id.is_empty() { s.queue.note = move note }
@@ -507,6 +526,11 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
                     s.announcement = "Could not refresh queue limits. Wait for the queue to refresh, then enter both limits again."
                 }
                 s.queue.read_error = move note
+                if s.queue.details.peer_edit.is_some() {
+                    reset_peer_editor(mut s)
+                    peer_editor_feedback(mut s, PEER_EDIT_STALE)
+                    cmds.focus(detail_tab_key(.Network))
+                }
                 observe_queue_timers(mut s.queue.timers, .None)
                 require_pair_reentry(mut s.queue)
                 s.queue.details.piece_sample = PieceSample {}
@@ -546,9 +570,11 @@ priv fn complete_at(mut s: State, move result: Completion, now: u64, mut cmds: u
 
 priv fn navigate(mut s: State, screen: Screen, mut cmds: ui.Cmds<Msg>) {
     if s.screen == screen { return }
+    if s.active_work == .Some(.ReplacePeers) { return }
     if workflow_screen(s.screen) && busy(s) { return }
     if workflow_screen(screen) && (busy(s) || (screen == .AddTransfer && !s.queue.opened)) { return }
     s.share_view_generation += 1
+    reset_peer_editor(mut s)
     s.picker_requested = false
     s.picker_note = ""
     let previous = s.screen
@@ -1011,11 +1037,13 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Root(path) => {
             if s.queue.root == path { return }
+            if s.active_work == .Some(.ReplacePeers) { return }
             if s.queue.timers.dirty {
                 s.announcement = "Save or discard queue timer edits before changing queues."
                 return
             }
             cancel(mut s)
+            reset_peer_editor(mut s)
             reset_native_notices(mut s)
             s.queue = QueueView { root: move path, show_graph: s.prefs.show_graph, sort: s.prefs.sort, descending: s.prefs.descending }
             s.intake = IntakeForm {}
@@ -1216,6 +1244,37 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .SaveDisplayName(id, revision) => save_display_name(mut s, id, revision)
+        .OpenPeerEdit(generation) => {
+            if generation != s.peer_edit_generation || !can_edit_peers(s) || s.queue.details.peer_edit.is_some() { return }
+            let .Some(version) = s.queue.details.name_version else { return }
+            reset_peer_editor(mut s)
+            s.queue.details.peer_edit = .Some(PeerEdit { version, value: s.queue.details.peers.clone() })
+            cmds.focus(peer_editor_key("draft"))
+        }
+        .EditPeers(generation, value) => {
+            if generation != s.peer_edit_generation || !can_edit_peers(s) { return }
+            if s.queue.details.peer_edit is .Some(edit) && !edit.review {
+                let too_long = value.len() > 648
+                s.queue.details.peer_edit = .Some(PeerEdit { version: edit.version, value: if too_long { "" } else { move value } })
+                s.queue.details.peer_note = ""
+                if too_long { peer_editor_feedback(mut s, "The peer list is too long. Enter up to 8 endpoints.") }
+            }
+        }
+        .ReviewPeers(generation) => review_peers(mut s, generation, mut cmds)
+        .BackPeerEdit(generation) => {
+            if generation != s.peer_edit_generation { return }
+            if s.queue.details.peer_edit is .Some(edit) && edit.review {
+                s.peer_edit_generation += 1
+                s.queue.details.peer_edit = .Some(PeerEdit { version: edit.version, value: edit.value.clone() })
+                cmds.focus(peer_editor_key("draft"))
+            }
+        }
+        .ConfirmPeers(generation) => confirm_peers(mut s, generation, mut cmds)
+        .CancelPeerEdit(generation) => {
+            if generation != s.peer_edit_generation || s.queue.details.peer_edit.is_none() { return }
+            reset_peer_editor(mut s)
+            cmds.focus(peer_editor_key("edit"))
+        }
         .OpenShareRatio(view, open) => change_share_view(mut s, view, open, mut cmds)
         .EditShareRatio(view, value) => edit_share(mut s, view, value)
         .EditShareTimer(view, timer, value) => edit_share_timer(mut s, view, timer, value)
@@ -1224,7 +1283,9 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SaveReviewedShare(view, value) => save_share(mut s, view, value, true)
         .DetailsTab(tab) => {
             if s.queue.details.tab == tab { return }
+            if s.active_work == .Some(.ReplacePeers) { return }
             s.share_view_generation += 1
+            reset_peer_editor(mut s)
             s.queue.details.name_draft = .None
             s.queue.details.name_note = ""
             s.queue.details.tab = tab
@@ -1249,7 +1310,9 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         // This timer only wakes the window. Its scene clock can lag the host clock.
         .DetailDeadline => {}
         .CloseFiles(space) => {
+            if s.active_work == .Some(.ReplacePeers) { return }
             s.share_view_generation += 1
+            reset_peer_editor(mut s)
             if s.active_work is .Some(kind) && (kind == .Priorities || kind == .JobRates || kind == .Selection || kind == .Transport || kind == .FirstLastPriority || kind == .ShareRatio) {
                 cancel(mut s)
                 schedule_refresh(s, mut cmds)

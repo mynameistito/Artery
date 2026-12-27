@@ -1,0 +1,127 @@
+namespace desktop
+
+priv const PEER_EDIT_STALE: str = "The transfer changed. Reopen the peer editor to review the saved list."
+
+priv struct PeerEdit {
+    version: artery.DisplayNameVersion
+    value: str
+    review: bool = false
+}
+
+priv fn editable_peers(row: artery.Status, peers: str) -> bool {
+    if row.verified >= row.pieces { return false }
+    if !artery.editable_peer_phase(row.phase) { return false }
+    let targets: Option<Vec<std.sys.SocketAddr>> = try artery.direct_queue_targets(peers)
+    targets.is_some()
+}
+
+priv fn peer_editor_key(key: str) -> ui.Id {
+    let panel = ui.key("app").child("details").child("network").child("peer-editor")
+    if key == "back" || key == "confirm" || key == "discard" { panel.child("actions").child(key) }
+    else { panel.child(key) }
+}
+
+priv fn peer_editor_feedback(mut s: State, note: str) {
+    s.queue.details.peer_note = note.clone()
+    s.announcement = note.clone()
+}
+
+priv fn can_edit_peers(s: State) -> bool {
+    let d = s.queue.details
+    s.screen == .Transfers && d.tab == .Network && !d.id.is_empty() && !busy(s) &&
+        s.queue.opened && s.queue.read_error.is_empty() && s.queue.order.identity.is_some() &&
+        d.peers_editable && d.name_version.is_some()
+}
+
+priv fn reset_peer_editor(mut s: State) {
+    s.peer_edit_generation += 1
+    s.queue.details.peer_edit = .None
+    s.queue.details.peer_note = ""
+}
+
+priv fn save_reviewed_peers(r: Request, epoch: std.sync.Atomic<u64>) -> Outcome needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError, Superseded } {
+    let .Some(expected) = r.name_version else { fail artery.Invalid {} }
+    let .Some(identity) = r.order_identity else { fail artery.Invalid {} }
+    let review = artery.PeerListReview {
+        root: identity.root, marker: identity.marker, version: expected,
+        name: r.previous_name.clone(), peers: r.previous_peers.clone()
+    }
+    current(epoch, r.epoch)?
+    if !artery.replace_queue_peers_if_current(r.root, r.id, r.value, move review)? { return .Error(PEER_EDIT_STALE) }
+    .PeersSaved
+}
+
+priv fn review_peers(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>) {
+    if generation != s.peer_edit_generation || !can_edit_peers(s) { return }
+    let .Some(edit) = s.queue.details.peer_edit else { return }
+    if edit.review { return }
+    let proposed: Option<Vec<std.sys.SocketAddr>> = try artery.direct_queue_targets(edit.value)
+    if proposed.is_none() {
+        peer_editor_feedback(mut s, "Enter 1–8 unique numeric peer endpoints with ports 1024–65535.")
+        cmds.focus(peer_editor_key("draft"))
+        return
+    }
+    let saved: Option<Vec<std.sys.SocketAddr>> = try artery.direct_queue_targets(s.queue.details.peers)
+    if proposed == saved {
+        peer_editor_feedback(mut s, "The proposed peers already match the saved list.")
+        cmds.focus(peer_editor_key("draft"))
+        return
+    }
+    s.peer_edit_generation += 1
+    s.queue.details.peer_edit = .Some(PeerEdit { version: edit.version, value: edit.value.clone(), review: true })
+    s.queue.details.peer_note = ""
+    s.announcement = "Review the transfer and every replacement peer before confirming."
+    cmds.focus(peer_editor_key("back"))
+}
+
+priv fn confirm_peers(mut s: State, generation: u64, mut cmds: ui.Cmds<Msg>) {
+    if generation != s.peer_edit_generation || !can_edit_peers(s) { return }
+    let .Some(edit) = s.queue.details.peer_edit else { return }
+    if !edit.review || s.queue.details.name_version != .Some(edit.version) { return }
+    let d = s.queue.details
+    submit(mut s, Request { epoch: 0, kind: .ReplacePeers, root: s.queue.root.clone(), id: d.id.clone(),
+        order_identity: s.queue.order.identity, name_version: .Some(edit.version), previous_name: d.display_name.clone(),
+        previous_peers: d.peers.clone(), value: edit.value.clone() })
+    reset_peer_editor(mut s)
+    s.queue.details.peers_editable = false
+    peer_editor_feedback(mut s, "Saving replacement peers…")
+    cmds.focus(detail_tab_key(.Network))
+}
+
+priv fn draw_peer_editor(s: State, mut v: ui.View<Msg>, ink: Ink) {
+    let d = s.queue.details
+    let ready = can_edit_peers(s)
+    let generation = s.peer_edit_generation
+    if !d.peers_editable && d.peer_note.is_empty() { return }
+    v.col("peer-editor", ui.Box { gap: 8.0 }) { mut v =>
+        if d.peer_edit is .Some(edit) && edit.review {
+            v.text("review-title", "Review replacement peers", ink.body)
+            v.text_box("review-name", display_label(d.display_name), .Fill, .Hug, ink.label)
+            v.text_box("review-id", d.id, .Fill, .Hug, ink.mono)
+            v.col("review-list", ui.Box { gap: 2.0 }) { mut v =>
+                for endpoint in edit.value.split(",") {
+                    let exact = if endpoint.contains(":") { endpoint.clone() } else { "127.0.0.1:$endpoint" }
+                    v.text_box(exact, exact, .Fill, .Hug, ink.mono)
+                }
+            }
+            v.text_box("review-help", "Replace the entire saved list for this transfer.", .Fill, .Hug, ink.label)
+            v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.button_styled("back", "Back to editing", ink.button, .BackPeerEdit(generation))
+                primary(mut v, "confirm", "Confirm replacement", ready, ink, .ConfirmPeers(generation))
+                v.button_styled("discard", "Cancel peer edit", ink.button, .CancelPeerEdit(generation))
+            }
+        } else if d.peer_edit is .Some(edit) {
+            v.text_box("format", "Enter up to 8 peers separated by commas.", .Fill, .Hug, ink.label)
+            v.text_box("examples", "Use IPv4:port, [IPv6]:port or a loopback port.", .Fill, .Hug, ink.label)
+            v.field("draft", "Replacement direct peers", edit.value, ink.field) { move value => .EditPeers(generation, move value) }
+            if !ready { v.describe(ui.DISABLED, "") }
+            primary(mut v, "review", "Review peer list", ready, ink, .ReviewPeers(generation))
+            v.button_styled("cancel", "Cancel peer edit", ink.button, .CancelPeerEdit(generation))
+        } else if d.peers_editable {
+            primary(mut v, "edit", "Edit configured peers", ready, ink, .OpenPeerEdit(generation))
+        }
+        if !d.peer_note.is_empty() {
+            v.text_box("note", d.peer_note, .Fill, .Hug, ink.body)
+        }
+    }
+}

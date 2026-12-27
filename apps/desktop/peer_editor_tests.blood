@@ -1,0 +1,126 @@
+namespace desktop
+
+priv fn show_peer_test_job(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    s.queue.active = id.clone()
+    update(mut s, .Action("files"), mut cmds)
+    finish_request(mut s, mut cmds)
+    update(mut s, .DetailsTab(.Network), mut cmds)
+    finish_request(mut s, mut cmds)
+}
+
+test "desktop peer editor writes only the confirmed list to the reviewed job" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-peer-review")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let torrent = artery.parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let id = artery.enqueue_with_picker(root, torrent, "51401", artery.QueuePickerOptions {}, true)?
+        let s = State { queue: QueueView { root: root.clone() } }
+        let cmds = ui.Cmds.new<Msg>()
+        show_peer_test_job(mut s, id, mut cmds)
+        update(mut s, .OpenPeerEdit(s.peer_edit_generation), mut cmds)
+        let draft = s.peer_edit_generation
+        for invalid in ["51402,", "51402,127.0.0.1:51402", "peer.example:51402", "dht=127.0.0.1:51402"] {
+            update(mut s, .EditPeers(draft, invalid.clone()), mut cmds)
+            update(mut s, .ReviewPeers(draft), mut cmds)
+            assert s.pending.is_none() && s.announcement.contains("unique numeric")
+        }
+        let peers = "51402,[::1]:51403"
+        update(mut s, .EditPeers(draft, peers.clone()), mut cmds)
+        update(mut s, .ConfirmPeers(draft), mut cmds)
+        assert s.pending.is_none()
+        update(mut s, .ReviewPeers(draft), mut cmds)
+        let review = s.peer_edit_generation
+        assert s.pending.is_none() && artery.configured_peers(root, id)? == "51401"
+        update(mut s, .BackPeerEdit(review), mut cmds)
+        update(mut s, .ConfirmPeers(review), mut cmds)
+        assert s.pending.is_none()
+        update(mut s, .ReviewPeers(s.peer_edit_generation), mut cmds)
+        update(mut s, .ConfirmPeers(s.peer_edit_generation), mut cmds)
+        finish_request(mut s, mut cmds)
+        assert s.announcement == "Configured peers saved."
+        finish_request(mut s, mut cmds)
+        assert s.queue.details.peers == peers && artery.configured_peers(root, id)? == peers
+        assert artery.status(root, id)?.phase == "paused"
+    }
+}
+
+test "desktop peer editor rejects late confirmation after selection and changes on disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-peer-stale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let torrent = artery.parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let other = artery.parse("d4:infod6:lengthi1e4:name1:y12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let id = artery.enqueue(root, torrent, "51401")?
+        let other_id = artery.enqueue(root, other, "51407")?
+        let s = State { queue: QueueView { root: root.clone() } }
+        let cmds = ui.Cmds.new<Msg>()
+        show_peer_test_job(mut s, id, mut cmds)
+        update(mut s, .OpenPeerEdit(s.peer_edit_generation), mut cmds)
+        update(mut s, .EditPeers(s.peer_edit_generation, "51402"), mut cmds)
+        update(mut s, .ReviewPeers(s.peer_edit_generation), mut cmds)
+        let review = s.peer_edit_generation
+        update(mut s, .CloseFiles(500.0), mut cmds)
+        show_peer_test_job(mut s, other_id, mut cmds)
+        update(mut s, .ConfirmPeers(review), mut cmds)
+        assert s.pending.is_none() && artery.configured_peers(root, id)? == "51401"
+        update(mut s, .OpenPeerEdit(s.peer_edit_generation), mut cmds)
+        update(mut s, .EditPeers(s.peer_edit_generation, "51408"), mut cmds)
+        update(mut s, .ReviewPeers(s.peer_edit_generation), mut cmds)
+        artery.replace_queue_peers(root, other_id, "51409")?
+        update(mut s, .ConfirmPeers(s.peer_edit_generation), mut cmds)
+        finish_request(mut s, mut cmds)
+        assert s.announcement == PEER_EDIT_STALE
+        finish_request(mut s, mut cmds)
+        assert artery.configured_peers(root, other_id)? == "51409"
+        assert s.queue.details.peers == "51409" && s.queue.details.peer_edit.is_none()
+
+        update(mut s, .OpenPeerEdit(s.peer_edit_generation), mut cmds)
+        update(mut s, .EditPeers(s.peer_edit_generation, "51408"), mut cmds)
+        update(mut s, .ReviewPeers(s.peer_edit_generation), mut cmds)
+        let refreshed = s.peer_edit_generation
+        artery.replace_queue_peers(root, other_id, "51410")?
+        queue_request(mut s, .Refresh)
+        finish_request(mut s, mut cmds)
+        assert s.announcement == PEER_EDIT_STALE && s.queue.details.peer_edit.is_none()
+        update(mut s, .ConfirmPeers(refreshed), mut cmds)
+        assert s.pending.is_none() && s.queue.details.peers == "51410"
+    }
+}
+
+test "desktop peer editor is unavailable for discovery routes and completed jobs" {
+    let row = artery.Status { id: "fixture", name: "Fixture", phase: "queued", revision: 1, bytes: 0, total: 1, verified: 0, pieces: 1 }
+    assert editable_peers(row, "51401,[::1]:51402")
+    for route in ["", "dht=127.0.0.1:51401", "pex=51401", "local=::1", "socks5=127.0.0.1:1080;51401"] {
+        assert !editable_peers(row, route)
+    }
+    row.phase = "complete"
+    assert !editable_peers(row, "51401")
+}
+
+test "desktop peer editor delegates final filter enforcement to the queue" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-peer-filter")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let torrent = artery.parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let id = artery.enqueue(root, torrent, "51401")?
+        let s = State { queue: QueueView { root: root.clone() } }
+        let cmds = ui.Cmds.new<Msg>()
+        show_peer_test_job(mut s, id, mut cmds)
+        update(mut s, .OpenPeerEdit(s.peer_edit_generation), mut cmds)
+        update(mut s, .EditPeers(s.peer_edit_generation, "[::1]:51403"), mut cmds)
+        update(mut s, .ReviewPeers(s.peer_edit_generation), mut cmds)
+        let filter = dir.join("filter.txt")?
+        std.sys.write_text(filter, "::1/128\n")?
+        artery.import_queue_filter(root, filter)?
+        update(mut s, .ConfirmPeers(s.peer_edit_generation), mut cmds)
+        finish_request(mut s, mut cmds)
+        assert s.announcement.contains("IP filter")
+        assert artery.configured_peers(root, id)? == "51401"
+    }
+}
