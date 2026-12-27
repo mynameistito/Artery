@@ -47,6 +47,12 @@ launches qBittorrent and contacts its WebUI. The importer stays offline.
 
 ## Coverage
 
+On 27 December 2026 UTC, the driver verified both Legacy and SQLite
+display names with qBittorrent 5.1.4 and Blood 0.0.22 on an isolated Debian
+13 x86-64 guest. Tree `0250371ce81387c6c2190530ee718581b7a8bee5` checked
+the default omission, explicit import, unchanged metainfo and preservation
+of a local rename after a second import.
+
 - A clean WebUI shutdown and process exit precede copying both backups.
   qBittorrent writes schema v8 to `torrents.db` at the root of its XDG data
   profile and writes legacy files under `BT_backup`. The original importer

@@ -28,6 +28,13 @@ On Windows, use `artery-migrate.exe` and `bt.exe` for the build outputs.
 ./bt queue jobs list
 ```
 
+To copy [display names](../../docs/adr/0219-import-public-display-names.md),
+append `--display-names` to the SQLite command above or use
+`bt queue jobs migrate offline/BT_backup 51378 --display-names`.
+Names are visible to queue readers. The option applies only to new public
+jobs with full metadata. It leaves filenames untouched and preserves local
+edits on repeat imports. An invalid name rejects the affected job.
+
 The importer accepts up to 10,000 rows from the SQLite schema v8 written by
 qBittorrent 5.1.4 and schema v10 at the qBittorrent revision in
 [the migration decision](../../docs/adr/0016-qbittorrent-sqlite-import.md).
