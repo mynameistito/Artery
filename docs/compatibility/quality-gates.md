@@ -19,7 +19,7 @@ Before `blood pkg fetch`, the job builds `tools/distribution/quality.blood` in a
 
 When approving a change, review the diff first. Confirm that package sources, commit and content hashes, capabilities and FFI match the intended boundary. Confirm full commit pins and least-privilege permissions for workflow changes. Stage the reviewed text, compute its digest from the staged blob and update the corresponding `Approval` entry in `tools/distribution/quality.blood`. Add or remove an entry when adding or removing a guarded file. The scanner normalizes CRLF to LF, so give Git blobs LF line endings when refreshing a pin.
 
-The desktop manifest at `f95a5f7ea628421d2f875755d9cb480db21631dc1fe4221644619c9c3a64fa0e` adds the local `admin` package for audited queue moves. The lockfile, FFI grants and UI callbacks are unchanged.
+The desktop manifest at `c85aa66a048421693c8a451b9134f3dc5d68acc3f0d9f8131861aa8024f0a842` adds only `GetDriveTypeW` to the existing Kernel32 bindings so saved search can reject mapped drives before opening a file. Dependencies, callbacks and the lockfile are unchanged.
 
 The approved workflow digest for the public sharing gates is `1ee1a26f869a5889a15a316e89ccc600ccf4bd3151d6802271c4402c3f22eb0a`.
 
