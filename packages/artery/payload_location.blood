@@ -33,7 +33,8 @@ priv fn local_move_volume(magic: u64) -> bool {
 }
 
 priv fn relocation_target(target: str) -> bool {
-    if !target.starts_with("/") || target.len() > 1024 { return false }
+    if target.len() > 1024 || !(target.starts_with("/") ||
+        (std.os.windows() && windows_drive_absolute(target) && target.byte(2) == 47)) { return false }
     let parts = target.split("/")
     if parts.len() < 3 || parts.len() > 65 { return false }
     for i in 1..parts.len() {
@@ -80,7 +81,8 @@ priv fn movable_image(t: Torrent) -> bool {
 }
 
 priv fn location_directory(stamp: std.sys.Stat, dev: u64, inode: u64) -> bool {
-    stamp.kind is .Dir && stamp.dev == dev && stamp.inode == inode && stamp.inode_hi == 0 && stamp.mode & 511 == 448
+    stamp.kind is .Dir && stamp.dev == dev && stamp.inode == inode && stamp.inode_hi == 0 &&
+        (std.os.windows() || stamp.mode & 511 == 448)
 }
 
 priv fn location_file(entry: PayloadLocation, stamp: std.sys.Stat) -> bool {
@@ -104,7 +106,7 @@ priv fn decode_payload_receipt(text: str, journal: str) -> PayloadReceipt fails 
 }
 
 priv fn relocation_record(path: str, stamp: std.sys.Stat, limit: u64) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
-    if !(stamp.kind is .File) || stamp.nlink != 1 || stamp.mode & 63 != 0 || stamp.len > limit { fail Invalid {} }
+    if !(stamp.kind is .File) || stamp.nlink != 1 || (!std.os.windows() && stamp.mode & 63 != 0) || stamp.len > limit { fail Invalid {} }
     let text = read_record(path, limit)?
     if std.sys.Fs.lstat(path)? != stamp { fail Invalid {} }
     text
@@ -126,9 +128,11 @@ priv fn read_payload_move(path: str, intent: Option<PayloadCopyIntent>) -> Optio
         if committed.is_some() { fail Invalid {} }
         return .None
     }
-    if !std.os.linux() || !std.sys.allows_native_watch() { fail Invalid {} }
+    if !(std.os.linux() || std.os.windows()) || !std.sys.allows_native_watch() { fail Invalid {} }
     let text = relocation_record(journal, stamp, 4096)?
     let location = decode_location(text, std.path.file_name(path) ?? "")?
+    if windows_drive_absolute(location.target) != std.os.windows() ||
+        (std.os.windows() && location.version != 1) { fail Invalid {} }
     let source_dev = if intent is .Some(copy) {
         if !copy_location_matches(copy, location) { fail Invalid {} }
         let .Some(stage) = copy_stage_record(path, copy)? else { fail Invalid {} }
@@ -151,7 +155,8 @@ priv fn moved_file_stamp(path: str, state: PayloadMove) -> std.sys.Stat needs { 
     // Stamp-only consumers never open the image. Check each ancestor before
     // consulting the next component, including for piece-map display.
     let parts = state.location.target.split("/")
-    let parent = "/"
+    let parent = if std.os.windows() { "${parts[0]}/" } else { "/" }
+    if std.os.windows() && !(std.sys.Fs.lstat(parent)?.kind is .Dir) { fail Invalid {} }
     for i in 1..(parts.len() - 1) {
         parent = std.path.join(parent, parts[i])
         let dir = std.sys.Fs.lstat(parent)?
@@ -169,22 +174,29 @@ priv fn queue_payload_stamp(path: str) -> std.sys.Stat needs { std.sys.Fs } fail
 }
 
 priv fn open_moved_payload(path: str, t: Torrent, state: PayloadMove) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    // Status reads stay within Fs. Check the native ABI only on the file-opening path.
+    if std.os.windows() && !windows_move_host() { fail Invalid {} }
     if !movable_image(t) || state.location.id != identifier(t) || state.location.length != t.length { fail Invalid {} }
     if state.location.version == 2 && !copyable_image(t) { fail Invalid {} }
     let stamp = moved_file_stamp(path, state)?
     let parent = std.path.parent(state.location.target) ?? ""
     let leaf = std.path.file_name(state.location.target) ?? ""
     try {
-        let base = std.os.DirFd.open_dir_nofollow("/")?
+        let drive = if windows_move_host() {
+            let prefix = state.location.target[0..3].clone()
+            prefix.replace("/", "\\")
+        } else { "/" }
+        let base = std.os.DirFd.open_dir_nofollow(drive)?
         defer std.os.DirFd.close_quiet(move base)
-        let dir = descend_export_dir(base, parent.split("/"), 0, .None)?
+        let parts = parent.replace("\\", "/").split("/")
+        let dir = descend_export_dir(base, parts, if windows_move_host() { 1 } else { 0 }, .None)?
         defer std.os.DirFd.close_quiet(move dir)
-        if !local_move_volume(dir.linux_fs_magic()?) { fail Invalid {} }
+        if std.os.linux() && !local_move_volume(dir.linux_fs_magic()?) { fail Invalid {} }
         let dest = std.sys.stat_meta(private_export_dir(dir)?)
         if !location_directory(dest, state.location.dev, state.location.destination) { fail Invalid {} }
         let file = open_export_source(dir, leaf)?
         errdefer std.os.close_quiet(move file)
-        if std.sys.Fs.stat_fd(file)? != stamp || !resume_owner(file) { fail Invalid {} }
+        if std.sys.Fs.stat_fd(file)? != stamp || !move_file_owner(file) { fail Invalid {} }
         move file
     } catch { std.os.Errno { code } => fail std.sys.io_of(code, path), _ => ? }
 }

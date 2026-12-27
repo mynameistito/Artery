@@ -64,6 +64,7 @@ pub shareable service CompletionPlatform {
     fn cwd() -> str fails { std.os.Errno }
     fn publish(dir: std.os.DirFd, stage: str, id: str, inode: u64) fails { std.os.Errno }
     fn relocate(source: std.os.DirFd, destination: std.os.DirFd, leaf: str) fails { std.os.Errno }
+    fn relocate_windows(source: std.os.DirFd, destination: std.os.DirFd, leaf: str, stamp: std.sys.Stat) fails { std.os.Errno }
     fn move_barrier(dir: std.os.DirFd) fails { std.os.Errno }
     fn free(dir: std.os.DirFd) -> u64 fails { std.os.Errno }
     fn reserve(file: std.os.Fd, length: u64) fails { std.os.Errno }
@@ -99,8 +100,17 @@ pub layer CompletionPlatform.Native: CompletionPlatform needs { CompletionFs, st
         rename_completion_entry(source.raw_fd(), "payload", destination.raw_fd(), leaf)?
     }
     fn move_barrier(dir: std.os.DirFd) fails { std.os.Errno } {
+        if std.os.target() is .Windows {
+            // Blood's Windows directory sync has no metadata flush.
+            let _ = export_volume_name(dir, false)?
+            return
+        }
         if !local_move_volume(dir.linux_fs_magic()?) { fail std.os.Errno { code: std.os.ENOTSUP } }
         dir.sync()?
+    }
+    fn relocate_windows(source: std.os.DirFd, destination: std.os.DirFd, leaf: str, stamp: std.sys.Stat) fails { std.os.Errno } {
+        if std.os.target() is .Windows { return rename_windows_payload(source, destination, leaf, stamp)? }
+        fail std.os.Errno { code: std.os.ENOTSUP }
     }
     fn free(dir: std.os.DirFd) -> u64 fails { std.os.Errno } { volume_free(dir)? }
     fn reserve(file: std.os.Fd, length: u64) fails { std.os.Errno } { reserve_windows_image(file, length)? }
@@ -123,6 +133,7 @@ pub layer CompletionPlatform.Unavailable: CompletionPlatform {
     fn cwd() -> str fails { std.os.Errno } { fail std.os.Errno { code: std.os.ENOTSUP } }
     fn publish(_dir: std.os.DirFd, _stage: str, _id: str, _inode: u64) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ENOTSUP } }
     fn relocate(_source: std.os.DirFd, _destination: std.os.DirFd, _leaf: str) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ENOTSUP } }
+    fn relocate_windows(_source: std.os.DirFd, _destination: std.os.DirFd, _leaf: str, _stamp: std.sys.Stat) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ENOTSUP } }
     fn move_barrier(_dir: std.os.DirFd) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ENOTSUP } }
     fn free(_dir: std.os.DirFd) -> u64 fails { std.os.Errno } { fail std.os.Errno { code: std.os.ENOTSUP } }
     fn reserve(_file: std.os.Fd, _length: u64) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ENOTSUP } }
@@ -186,7 +197,7 @@ priv fn check_nt_completion(status: u32) fails { std.os.Errno } {
     }
 }
 
-priv fn open_windows_stage(parent: u64, stage: str) -> u64 needs { CompletionFs } fails { std.os.Errno } {
+priv fn open_windows_rename(parent: u64, stage: str, options: u32) -> u64 needs { CompletionFs } fails { std.os.Errno } {
     // The 16-byte UNICODE_STRING points at the 256-unit buffer in the same allocation.
     let storage = CompletionFs.allocate(0, 528)
     if storage == 0 { fail windows_export_error() }
@@ -200,26 +211,30 @@ priv fn open_windows_stage(parent: u64, stage: str) -> u64 needs { CompletionFs 
     let object = WindowsObjectAttributes { root: parent, name: storage }
     let status = WindowsIoStatus {}
     let handle: u64 = 0
-    // DELETE | READ_ATTRIBUTES | SYNCHRONIZE, share all, synchronous no-follow directory open.
-    let result = CompletionFs.open_relative(mut handle, 0x00110080, object, mut status, 7, 0x00204021)
+    // DELETE | READ_ATTRIBUTES | SYNCHRONIZE, share all.
+    let result = CompletionFs.open_relative(mut handle, 0x00110080, object, mut status, 7, options)
     check_nt_completion(result)?
     handle
 }
 
 priv fn rename_windows_stage(parent: u64, stage: str, name: [u16], inode: u64) needs { CompletionFs } fails { std.os.Errno } {
-    let writable = open_windows_stage(parent, stage)?
+    let writable = open_windows_rename(parent, stage, 0x00204021)?
     defer { let _ = CompletionFs.close_handle(writable) }
     let identity = [0u64; 3]
     // FileIdInfo returns the volume serial followed by the 128-bit file ID.
     if CompletionFs.file_information(writable, 18, mut identity, 24) == 0 { fail windows_export_error() }
     if inode == 0 || identity[1] != inode || identity[2] != 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    rename_windows_handle(writable, parent, name)?
+}
+
+priv fn rename_windows_handle(handle: u64, parent: u64, name: [u16]) needs { CompletionFs } fails { std.os.Errno } {
     let bytes = (name.len - 1) * 2
     let info = WindowsRename { root: parent, name_bytes: bytes.to_u32() }
     for i in 0..(name.len - 1) { info.name[i] = name[i] }
     // FileRenameInformation has a 20-byte header before the UTF-16 name on x86-64.
     let length = ((20 + bytes + 7) / 8) * 8
     let status = WindowsIoStatus {}
-    let result = CompletionFs.set_information(writable, mut status, info, length.to_u32(), 10)
+    let result = CompletionFs.set_information(handle, mut status, info, length.to_u32(), 10)
     check_nt_completion(result)?
 }
 

@@ -4,6 +4,22 @@ priv fn require_move_platform() needs { std.sys.Fs, CompletionPlatform } fails {
     if !std.os.linux() || !completion_supported() { fail Invalid {} }
 }
 
+priv fn require_relocation_platform() needs { std.sys.Fs, CompletionPlatform } fails { Invalid } {
+    if !(std.os.linux() || windows_move_host()) || !completion_supported() { fail Invalid {} }
+}
+
+priv fn move_file_owner(file: std.os.Fd) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if windows_move_host() { return std.sys.Fs.native_fd(file).is_some() }
+    resume_owner(file)
+}
+
+priv fn open_move_image(dir: std.os.DirFd, leaf: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if windows_move_host() {
+        return dir.open_at_bytes(leaf, std.sys.open_flags(.ReadWriteNoFollow), 0)?
+    }
+    open_export_source(dir, leaf)?
+}
+
 priv fn write_move_record(path: str, text: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     if adoption_stat(path)?.is_some() { fail Invalid {} }
     let file = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 384)?
@@ -75,7 +91,7 @@ priv fn verify_move_bytes(t: Torrent, file: std.os.Fd) needs { std.sys.Fs } fail
 
 priv fn verify_move_file(t: Torrent, file: std.os.Fd, stamp: std.sys.Stat) needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
     if !(stamp.kind is .File) || stamp.len != t.length || stamp.nlink != 1 ||
-        !resume_owner(file) || std.sys.Fs.stat_fd(file)? != stamp { fail Invalid {} }
+        !move_file_owner(file) || std.sys.Fs.stat_fd(file)? != stamp { fail Invalid {} }
     verify_move_bytes(t, file)?
     sync_queue_image(file, stamp)?
 }
@@ -139,7 +155,7 @@ priv fn relocate_locked(root: str, path: str, job: Job, target: str, queue: std.
             committed = true
         }
     }
-    let held = if old.is_some() { open_export_source(source, "payload")? } else { open_export_source(dest, leaf)? }
+    let held = if old.is_some() { open_move_image(source, "payload")? } else { open_move_image(dest, leaf)? }
     defer std.os.close_quiet(move held)
     if old.is_some() {
         verify_move_file(t, held, stamp)?
@@ -151,7 +167,10 @@ priv fn relocate_locked(root: str, path: str, job: Job, target: str, queue: std.
         if std.sys.stat_meta(source.fstatat("payload", std.os.AT_SYMLINK_NOFOLLOW)?) != stamp ||
             std.sys.Fs.stat_fd(held)? != stamp || !location_directory(std.sys.Fs.lstat(parent)?, entry.dev, entry.destination) ||
             !location_directory(std.sys.Fs.lstat(path)?, entry.dev, entry.source) { fail Invalid {} }
-        let renamed: Result<(), std.os.Errno> = try CompletionPlatform.relocate(source, dest, leaf)
+        let renamed: Result<(), std.os.Errno> = try {
+            if windows_move_host() { CompletionPlatform.relocate_windows(source, dest, leaf, stamp)? }
+            else { CompletionPlatform.relocate(source, dest, leaf)? }
+        }
         if renamed is .Err(error) {
             // Bind mounts can share a device ID and still refuse a cross-mount rename.
             // Undo only this invocation's preparation on a definitive refusal.
@@ -174,8 +193,9 @@ priv fn relocate_locked(root: str, path: str, job: Job, target: str, queue: std.
 }
 
 pub fn move_payload(root: str, id: str, target: str) needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
-    require_move_platform()?
-    if !valid_id(id) || !relocation_target(target) { fail Invalid {} }
+    require_relocation_platform()?
+    let absolute = if windows_move_host() { target.replace("\\", "/") } else { target.clone() }
+    if !valid_id(id) || !relocation_target(absolute) || windows_drive_absolute(absolute) != windows_move_host() { fail Invalid {} }
     try {
         let queue = export_dir(root)?
         defer std.os.DirFd.close_quiet(move queue)
@@ -187,12 +207,12 @@ pub fn move_payload(root: str, id: str, target: str) needs { std.sys.Fs, std.os.
         let path = folder(root, id)?
         let source = queue.open_dir_at_nofollow(id)?
         defer std.os.DirFd.close_quiet(move source)
-        relocate_locked(root, path, move_job(path, id)?, target, queue, source)?
+        relocate_locked(root, path, move_job(path, id)?, absolute, queue, source)?
     } catch { std.os.Errno { code } => fail std.sys.io_of(code, root), _ => ? }
 }
 
 pub fn cancel_payload_move(root: str, id: str) needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
-    require_move_platform()?
+    require_relocation_platform()?
     if !valid_id(id) { fail Invalid {} }
     try {
         let queue = export_dir(root)?
@@ -205,6 +225,7 @@ pub fn cancel_payload_move(root: str, id: str) needs { std.sys.Fs, std.os.Libc, 
         let path = folder(root, id)?
         let job = move_job(path, id)?
         if payload_copy_intent(path)? is .Some(intent) {
+            require_move_platform()?
             return cancel_payload_copy(root, path, job, queue, intent)?
         }
         let prior = payload_move(path)?
@@ -221,7 +242,7 @@ pub fn cancel_payload_move(root: str, id: str) needs { std.sys.Fs, std.os.Libc, 
         if prior is .Some(state) {
             if !location_directory(dir, state.location.dev, state.location.source) || !location_file(state.location, stamp) { fail Invalid {} }
         }
-        let file = open_export_source(source, "payload")?
+        let file = open_move_image(source, "payload")?
         defer std.os.close_quiet(move file)
         verify_move_file(t, file, stamp)?
         if std.sys.stat_meta(source.fstatat("payload", std.os.AT_SYMLINK_NOFOLLOW)?) != stamp { fail Invalid {} }

@@ -1,0 +1,77 @@
+namespace artery
+
+priv layer StopWindowsMove(after: bool): CompletionPlatform needs { CompletionPlatform } {
+    fn relocate_windows(source: std.os.DirFd, dest: std.os.DirFd, leaf: str, stamp: std.sys.Stat) fails { std.os.Errno } {
+        if after { CompletionPlatform.relocate_windows(source, dest, leaf, stamp)? }
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    ..
+}
+
+priv layer OccupyWindowsMove(target: str): CompletionPlatform needs { CompletionPlatform, std.sys.Fs } {
+    fn relocate_windows(source: std.os.DirFd, dest: std.os.DirFd, leaf: str, stamp: std.sys.Stat) fails { std.os.Errno } {
+        std.sys.write_text(target, "late conflict") catch {
+            std.sys.IoError { .. } => fail std.os.Errno { code: std.os.EIO }
+        }
+        CompletionPlatform.relocate_windows(source, dest, leaf, stamp)?
+    }
+    ..
+}
+
+test "Windows payload relocation preserves NTFS identity and recovers on either side of rename" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !windows_move_host() { return }
+        let dir = std.r#test.TempDir.with_prefix("windows-move")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("files")?
+        let target = std.path.join(output, "海岸.bin")
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        let id = complete_fixture(root, dir.join("src")?, dir.join("file.torrent")?, "abcdef")?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        assert move_refused(root, id, target)
+        tick_with_completion(root)?
+        assert status(root, id)?.phase == "complete"
+        assert move_refused(root, id, std.path.join(path, "inside.bin"))
+        set_queue_completion(root, output)?
+        assert move_refused(root, id, target)
+        set_queue_completion(root, "")?
+        std.sys.write_text(target, "preserve")?
+        assert move_refused(root, id, target)
+        assert std.sys.Fs.read_text(target)? == "preserve"
+        std.sys.Fs.remove(target)?
+        assert move_refused(root, id, "$target:stream")
+        std.sys.write_text(payload, "abcdeg")?
+        assert move_refused(root, id, target)
+        assert payload_move(path)?.is_none() && !std.sys.Fs.exists(target)?
+        std.sys.write_text(payload, "abcdef")?
+        let identity = std.sys.Fs.lstat(payload)?.file_id()
+        provide { OccupyWindowsMove(target.clone()) } { assert move_refused(root, id, target) }
+        assert std.sys.Fs.read_text(target)? == "late conflict"
+        assert std.sys.Fs.lstat(payload)?.file_id() == identity
+        std.sys.Fs.remove(target)?
+        cancel_payload_move(root, id)?
+        provide { StopWindowsMove(false) } { assert move_refused(root, id, target) }
+        let .Some(prepared) = payload_move(path)? else { fail Invalid {} }
+        assert prepared.receipt.is_none() && !std.sys.Fs.exists(target)?
+        assert std.sys.Fs.lstat(payload)?.file_id() == identity
+        cancel_payload_move(root, id)?
+        assert payload_move(path)?.is_none()
+        provide { StopWindowsMove(true) } { assert move_refused(root, id, target) }
+        let .Some(renamed) = payload_move(path)? else { fail Invalid {} }
+        assert renamed.receipt.is_none() && !std.sys.Fs.exists(payload)?
+        let unsealed: Option<std.sys.Stat> = try queue_payload_stamp(path)
+        let cancelled: Option<()> = try cancel_payload_move(root, id)
+        assert unsealed.is_none() && cancelled.is_none()
+        move_payload(root, id, target)?
+        assert queue_payload_stamp(path)?.file_id() == identity
+        move_payload(root, id, target)?
+        let t = load(std.path.join(path, "meta.torrent"))?
+        let reopened = open_seed_payload(path, t)?
+        defer std.sys.close_quiet(move reopened)
+        assert std.sys.Fs.stat_fd(reopened)?.file_id() == identity
+        assert std.sys.Fs.read_text(target)? == "abcdef"
+    }
+}
