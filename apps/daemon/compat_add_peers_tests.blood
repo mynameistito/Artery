@@ -1,0 +1,81 @@
+namespace daemon
+
+test "WebUI peer updates require compatibility control and nonempty approvals" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-peer-grants")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("test.torrent")?
+        std.sys.write_text(path, "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let root = dir.join("jobs")?
+        let ordinary = api_server(["queue", root.clone(), "--control", path.clone(), "51401"], 2, true)?
+        assert ordinary.control && !ordinary.peer_updates && ordinary.approvals.len() == 1
+        let args: Vec<str> = ["queue", root.clone(), "--control", "--peer-updates", path.clone(), "51401"]
+        let native: Option<admin.Server> = try api_server(args, 2)
+        let empty: Option<admin.Server> = try api_server(["queue", root.clone(), "--control", "--peer-updates"], 2, true)
+        let misplaced: Option<admin.Server> = try api_server(args, 3, true)
+        assert native.is_none() && empty.is_none() && misplaced.is_none()
+        let allowed = api_server(args, 2, true)?
+        assert allowed.control && allowed.peer_updates && allowed.approvals.len() == 1
+    }
+}
+
+test "WebUI peer updates resolve hybrid aliases and refuse mixed grants before audit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-add-peers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let source = dir.join("source")?
+        let path = dir.join("hybrid.torrent")?
+        let other = dir.join("second.torrent")?
+        std.sys.write_text(source, "data")?
+        artery.create_v2(source, path, true)?
+        std.sys.write_text(other, "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let torrent = artery.load(path)?
+        let id = artery.enqueue(root, torrent, "51401")?
+        let .Some(tree) = torrent.merkle else { fail artery.Invalid {} }
+        let full = tree.digest
+        let short = full[0..40].clone()
+        let route = "/api/v2/torrents/addPeers"
+        let key = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let headers = "Host: 127.0.0.1:47809\r\nX-API-Key: $key\r\n"
+        let form = "${headers}Content-Type: application/x-www-form-urlencoded\r\n"
+        let logs = std.path.join(root, "audit")
+        let job = std.path.join(std.path.join(root, id), "job.json")
+        let initial = std.sys.Fs.read_text(job)?
+        let good = "hashes=$short&peers=127.0.0.1%3A51402"
+        for enabled in [false, true] {
+            let server = admin.Server { root: root.clone(), api: true, listener: true, control: true, peer_updates: enabled,
+                approvals: admin.read_approvals([path.clone(), "51401,51402,[::1]:51403", other.clone(), "51404"])? }
+            let config = Policy { port: 47809, key: key.clone(), server: move server, compat: true }
+            provide { Gateway(move config) } {
+                if !enabled {
+                    assert http.call(.Post, route, form, good).status == 403
+                } else {
+                    assert http.call(.Get, route, headers).status == 404
+                    assert http.call(.Post, route, headers, good).status == 415
+                    for bad in ["hashes=all&peers=127.0.0.1:51402", "$good&hashes=$full", "$good&extra=1",
+                                "hashes=$id%7C$short&peers=127.0.0.1:51402", "peers=127.0.0.1:51402", "hashes=$id",
+                                "hashes=$id&peers=51402", "hashes=$id&peers=localhost:51402", "$good%7C127.0.0.1:51404",
+                                "$good%7C", "$good%2C127.0.0.1:51401", "$good%7C127.0.0.1:51402"] {
+                        assert http.call(.Post, route, form, bad).status == 400
+                    }
+                }
+                assert std.sys.Fs.read_text(job)? == initial && !std.sys.Fs.exists(logs)?
+                if enabled {
+                    let accepted = http.call(.Post, route, form, "hashes=$id&peers=127.0.0.1:51401%7C+127.0.0.1:51402+%7C%5B::1%5D:51403")
+                    assert accepted.status == 200
+                    assert std.text.from_utf8_slice(accepted.body.as_bytes())? == "{\"$short\":{\"added\":2,\"failed\":1}}"
+                    assert artery.configured_peers(root, id)? == "51401,127.0.0.1:51402,[::1]:51403"
+                    let saved = std.sys.Fs.read_text(job)?
+                    for alias in [short.clone(), full.clone()] {
+                        let repeat = http.call(.Post, route, form, "hashes=$alias&peers=127.0.0.1:51402")
+                        assert repeat.status == 200
+                        assert std.text.from_utf8_slice(repeat.body.as_bytes())? == "{\"$short\":{\"added\":0,\"failed\":1}}"
+                    }
+                    assert std.sys.Fs.read_text(job)? == saved && std.sys.Fs.list(logs)?.len() == 3
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,85 @@
+namespace interop
+
+priv fn approved_peers_fixture(bt: str, daemon: str, root: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare a paused public hybrid with one saved loopback peer"
+    errdefer { std.sys.Stdio.eprintln("Approved peers fixture failed during $stage") }
+    let source = std.path.join(root, "approved-peers.bin")
+    let meta = std.path.join(root, "approved-peers.torrent")
+    std.sys.write_text(source, "approved peers fixture payload")?
+    artery.create_file(source, meta, artery.AuthorOptions { format: .Hybrid })?
+    let torrent = artery.load(meta)?
+    if torrent.restricted { fail artery.Invalid {} }
+    let .Some(tree) = torrent.merkle else { fail artery.Invalid {} }
+    let compat_id = tree.digest[0..40].clone()
+
+    let first = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move first)
+    let second = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move second)
+    let unapproved = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move unapproved)
+    let first_port = std.sys.Net.local_port(first)?
+    let second_port = std.sys.Net.local_port(second)?
+    let unapproved_port = std.sys.Net.local_port(unapproved)?
+    let first_peer = "127.0.0.1:$first_port"
+    let second_peer = "127.0.0.1:$second_port"
+    let approved = "$first_peer,$second_peer"
+
+    let queue = std.path.join(root, "queue")
+    let audit = std.path.join(queue, "audit")
+    artery.queue_init(queue)?
+    let id = artery.enqueue(queue, torrent, first_peer)?
+    artery.control(queue, id, "pause")?
+    let key_path = std.path.join(root, "approved-peers.key")
+    let _ = storage_command(bt, ["keygen", key_path.clone()])?
+    let key = private_read_text(key_path)?
+
+    stage = "start the daemon with a torrent-specific peer grant"
+    let api = storage_port()?
+    let worker = storage_child(daemon, ["queue", queue.clone(), "1", "--api", "$api", key_path.clone(),
+        "--compat", "--control", "--peer-updates", meta.clone(), approved.clone()], "$queue.log")?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(api)?
+    storage_phase(queue, id, "paused")?
+
+    stage = "reject an implicit port and an unapproved endpoint without saving or auditing"
+    let form = "hashes=$id&peers="
+    let add_second = "${form}127.0.0.1%3A$second_port"
+    for rejected in ["$form$second_port", "$add_second%7C127.0.0.1%3A$unapproved_port"] {
+        let _ = compat_exchange(api, key, "addPeers", rejected, 400)?
+        if artery.configured_peers(queue, id)? != first_peer || std.sys.Fs.exists(audit)? {
+            fail artery.Invalid {}
+        }
+    }
+
+    stage = "add the approved endpoint and report a duplicate under the hybrid WebUI key"
+    if compat_exchange(api, key, "addPeers", add_second, 200)? != "{\"$compat_id\":{\"added\":1,\"failed\":0}}" {
+        fail artery.Invalid {}
+    }
+    if compat_exchange(api, key, "addPeers", add_second, 200)? != "{\"$compat_id\":{\"added\":0,\"failed\":1}}" {
+        fail artery.Invalid {}
+    }
+    if artery.status(queue, id)?.phase != "paused" { fail artery.Invalid {} }
+    private_stop(mut worker, queue)?
+
+    stage = "verify the persisted pause, peer list and two redacted audit records"
+    if artery.configured_peers(queue, id)? != approved || artery.status(queue, id)?.phase != "paused" {
+        fail artery.Invalid {}
+    }
+    let records = std.sys.Fs.list(audit)?
+    if records.len() != 2 { fail artery.Invalid {} }
+    for entry in records {
+        let record = private_read_text(std.path.join(audit, entry.name))?
+        if record.contains(key) || record.contains("127.0.0.1") || record.contains("approved-peers.torrent") {
+            fail artery.Invalid {}
+        }
+        try {
+            let audit_entry = std.json.Cursor.new(record)
+            if audit_entry.field("request")?.as_str()? != "add_peers" || audit_entry.field("id")?.as_str()? != id {
+                fail artery.Invalid {}
+            }
+        } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+    }
+    std.sys.Stdio.write_out("WebUI addPeers preserved a paused hybrid, rejected unapproved peers, reported a duplicate and saved two redacted audit records.\n")?
+}
