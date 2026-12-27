@@ -144,8 +144,46 @@ the source and passed recheck.
 | 50192 | 27137 | 53819 | 54056 | 27141 |
 | 58488 | 44217 | 57691 | 57824 | 44221 |
 
-This covers transient fragment loss on loopback. Continuous fragment
-filtering can still exhaust the original connection's deadline.
+### Persistent IPv4 fragment loss
+
+An [explicit uTP download](../adr/0158-utp-download-path-recovery.md)
+can retire a stalled connection once. After accepting in-order wide
+DATA, including a padded probe, it allows nine seconds for the current
+block request, including its ACK, status frames and piece response. The
+normal budget is ten seconds. Expiry can trigger a fresh handshake with
+the same endpoint and disjoint connection IDs. The downloader retains
+only verified, synced pieces and requests the interrupted piece from
+offset zero. A peer RESET, EOF or invalid response ends the transfer.
+The replacement skips probing and sends up to 1,024 stream bytes per
+datagram. It cannot force another implementation to reduce its replies.
+
+Run `interop utp-persistent BT DAEMON NEW_DIRECTORY` using separate
+executables. The relay withholds promoted DATA for piece 1 after piece
+0 completes. It checks the retry against the missing bytes and watches
+both directions for oversized DATA or padding on the new connection.
+
+For the kernel trial, use the isolated Linux setup above. Run the same
+command with `ARTERY_UTP_PERSISTENT_FRAGMENT=1`. At `FRAGMENT_PERSIST`,
+match the reported sequence and endpoint as above, lower the MTU to
+1,140 and drop **every** matching final fragment for that sequence.
+Require at least two first fragments, equal first, tail and drop counts,
+no capture loss, a fresh SYN, an offset-zero request for piece 1, an
+exact byte comparison and a successful recheck. Keep the packet
+capture and trace with the counters. A successful process exit alone
+does not establish fragment loss.
+
+On Debian 13 x86-64 (Linux 6.12.96, shared KVM, AMD EPYC 9254, 8 vCPUs,
+7,946 MiB visible), Blood 0.0.22 passed four relay trials and the two
+kernel trials below. Every copy matched all 700,013 bytes and passed
+`bt recheck`. Both captures reported zero kernel drops.
+
+| Initial ID | Interrupted sequence | Matching tails dropped | New ID | First replacement request |
+| ---: | ---: | ---: | ---: | --- |
+| 52119 | 28800 | 4 of 4 | 46023 | Piece 1, offset 0 |
+| 2727 | 35389 | 4 of 4 | 33903 | Piece 1, offset 0 |
+
+These trials cover an Artery queue seed on loopback. WAN behavior,
+IPv6 fragment loss and recovery with independent seeds remain unverified.
 
 ### Live IPv6 reduction to the minimum link MTU
 

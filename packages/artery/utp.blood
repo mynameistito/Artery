@@ -137,6 +137,7 @@ priv struct UtpState {
     remote_window: u64
     window_stamp: Option<u32> = .None
     payload_limit: u64 = UTP_PAYLOAD
+    wide_data: bool = false
     path_ready: bool = false
     path_seq: Option<u16> = .None
     path_promoted: bool = false
@@ -496,7 +497,10 @@ priv fn utp_pump(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poll
     if h.kind == UTP_DATA || h.kind == UTP_FIN {
         let previous = s.ack
         utp_stream_packet(mut s, h, data.view_range(h.body, data.len()))
-        if s.ack != previous { s.syn = .None }
+        if s.ack != previous {
+            s.syn = .None
+            if h.kind == UTP_DATA && data.len() > UTP_HEADER + 6 + UTP_PATH_BASE { s.wide_data = true }
+        }
         utp_state_packet(fd, peer, s, now)?
     }
 }
@@ -625,17 +629,36 @@ priv fn utp_probe(fd: std.os.Fd, peer: std.sys.SocketAddr, mut s: UtpState, rema
     0
 }
 
+@derive(Copy)
+priv struct UtpExpired {}
+
+// Leave one second before the seed's write deadline on a proven wide path.
+// A probe can be accepted while waiting for the very first block.
+priv fn utp_block_limit(s: UtpState, deadline: u64, recover: bool) -> u64 {
+    if recover && s.wide_data { return deadline - std.num.min(deadline, UTP_SECOND) }
+    deadline
+}
+
 priv fn utp_write(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, payload: [u8], fin: bool, limit: u64 = std.u64.MAX) needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+    utp_write_until(fd, peer, mut poll, mut s, payload, fin, limit, false) catch {
+        UtpExpired {} => fail Invalid {}
+        _ => ?
+    }
+}
+
+priv fn utp_write_until(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, payload: [u8], fin: bool, limit: u64, recover: bool) needs { std.sys.Clock, UtpWait } fails { UtpExpired, Invalid, std.sys.IoError } {
     let offset: u64 = 0
     let persist = UtpPersist {}
-    let until = std.num.min(limit, std.sys.Clock.now() + UTP_DEADLINE)
+    let deadline = std.num.min(limit, std.sys.Clock.now() + UTP_DEADLINE)
     if fin {
-        let _ = UtpWait.until(std.sys.Clock.now(), until)?
+        let _ = UtpWait.until(std.sys.Clock.now(), deadline)?
         utp_enqueue(fd, peer, mut s, UTP_FIN, b"", std.sys.Clock.now())?
     }
     while offset < payload.len() || !s.send.is_empty() {
         let now = std.sys.Clock.now()
-        if now >= until || (s.eof && !fin) { fail Invalid {} }
+        if s.eof && !fin { fail Invalid {} }
+        let until = utp_block_limit(s, deadline, recover)
+        if now >= until { fail UtpExpired {} }
         let poll_by = UtpWait.until(now, until)?
         let remaining = payload.len() - offset
         if utp_flow_blocked(s, remaining) {
@@ -659,10 +682,21 @@ priv fn utp_write(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Pol
 }
 
 priv fn utp_read(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, count: u64, until: u64) -> Option<std.bytes.Bytes> needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+    utp_read_until(fd, peer, mut poll, mut s, count, until, false) catch {
+        UtpExpired {} => fail Invalid {}
+        _ => ?
+    }
+}
+
+priv fn utp_read_until(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, count: u64, deadline: u64, recover: bool) -> Option<std.bytes.Bytes> needs { std.sys.Clock, UtpWait } fails { UtpExpired, Invalid, std.sys.IoError } {
     let out = std.bytes.Bytes.with_capacity(count)
     while out.len() < count {
         let now = std.sys.Clock.now()
-        if now >= until { fail Invalid {} }
+        let until = utp_block_limit(s, deadline, recover)
+        if now >= until {
+            if s.eof { fail Invalid {} }
+            fail UtpExpired {}
+        }
         let wake = UtpWait.until(now, until)?
         if utp_unread(s) == 0 {
             if s.eof {

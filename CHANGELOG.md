@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An explicit [uTP download](docs/protocol/utp-flow.md#persistent-ipv4-fragment-loss) can now reconnect once to the same peer after a large-packet path stalls. It keeps the pieces already verified and synced.
+
 - The WebUI compatibility API can replace or clear the tags on one public torrent while preserving its category. The audit log records the canonical job ID and omits tag values.
 
 - [RSS and Atom subscriptions](docs/protocol/feeds.md) can now filter release titles by episode or inclusive ranges such as `S02E03-S02E05`. Preview shows which episodes qualify before polling retrieves any enclosures.
