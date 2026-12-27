@@ -129,6 +129,52 @@ relay establishes rejection and retry of a request delivered after
 Choke. It cannot establish how the daemon treats requests already queued
 at the time of Choke.
 
+## Matching Cancel after Choke
+
+Run `performance adaptive-cancel BT DAEMON INTEROP QBIT TRANSMISSION qbit`
+inside the same isolated PID and loopback network namespaces as the
+recovery trial. Use absolute paths. Select `transmission` in place of
+`qbit` for the second client. [ADR 0166](../adr/0166-adaptive-cancel.md)
+specifies the retained Request, Reject and first Piece, plus the two
+nonblocking reads that check the order observed by the relay.
+
+On a shared Debian 13 x86-64 KVM guest (Linux 6.12.96, 8 vCPUs, 16 GiB,
+AMD EPYC 9254), the qBittorrent-nox 5.1.4 executable with an unmodified
+[libtorrent RC_2_0 snapshot](https://github.com/arvidn/libtorrent/tree/8502ff4e33b15268e406deebac381c5be0ba9dc3)
+sent a matching Cancel for piece 1, offset 0, length 13. The backup
+sent its Piece 4,397 ms after the original Request. The relay forwarded
+the Cancel to the daemon, returned the matching Reject, then delivered
+the buffered first Piece. The primary sent 16,384 bytes, the backup
+sent 13 and the contenders received 102,400. The file matched and
+passed a fresh recheck. This measures the order at the relay. It cannot
+determine when the receiver processed the Reject.
+
+The snapshot includes the upstream [endgame Cancel fix](https://github.com/arvidn/libtorrent/commit/6637a69859e0afcf50f5b045fb0cf35d6cf95632).
+Its API reported 2.0.16.0. To reproduce, check out the pinned commit
+with `deps/try_signal` at `105cce59972f925a33aa6b1c3109e4cd3caf583d`.
+Build the shared library with Clang 19 and Ninja before entering the
+namespace. The unoptimized build tested wire behavior only.
+
+```sh
+CC=clang-19 CXX=clang++-19 cmake -G Ninja -S . -B "$ltlib" \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 \
+  -DCMAKE_CXX_FLAGS_RELEASE="-DNDEBUG -O0 -g0" -DBUILD_SHARED_LIBS=ON
+cmake --build "$ltlib" -j 8
+```
+
+Prepend that build directory to the isolated child's library path.
+Verify with `ldd` that qBittorrent resolves `libtorrent-rasterbar.so.2.0`
+there. The trial used Blood 0.0.22 and Artery source tree
+`3bcb7ac069a0ac356f52b7f18795ad0ccff4099c`.
+
+Neither packaged client passed the earlier wire trial. With libtorrent
+2.0.12.0, qBittorrent requested a duplicate and received the backup
+Piece after 4,340 ms. The daemon regranted the slot before the relay
+observed a matching Cancel. Transmission CLI 4.1.1 did not request a
+duplicate before the regrant. Both failures preceded the additional
+daemon-side ordering check. The same-stream recovery results above
+are separate.
+
 ## WSL2 results
 
 Ubuntu 26.04.1 LTS x86_64 under WSL2 kernel `6.18.58.1-microsoft-standard-WSL2` ran the fixture with Blood 0.0.22 (compiler `#22a8a91f`, store `#97d9c993`). qBittorrent-nox 5.1.4 with libtorrent 2.0.12.0 and Transmission CLI 4.1.1 (`56442e2929`) each received all 1,680,021 bytes over TCP. Both files compared byte for byte, passed `bt recheck` and had SHA-256 `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`. Both daemon runs exited cleanly and settled at exactly 1,680,021 uploaded bytes with no active upload entries.

@@ -1,0 +1,322 @@
+namespace performance
+
+@derive(Copy, Eq)
+priv enum CancelPhase { Holding, RejectHeld, BackupOpen, PieceSent, Forwarded }
+
+@derive(Copy)
+priv struct CancelResult {
+    primary: u64
+    backup: u64
+    contenders: u64
+}
+
+priv fn cancel_final_rate_ok(coverage: ContentionPacing, at_piece: ContentionPacing, primary: u64, contenders: u64, elapsed_ms: u64) -> bool {
+    let total = primary + contenders
+    if coverage.last_sent >= total { return coverage.last_sent == total }
+    let pacing = at_piece
+    contention_rate_ok(mut pacing, total, elapsed_ms)
+}
+
+priv fn cancel_block() -> RecoveryBlock {
+    RecoveryBlock { index: 1, begin: 0, length: CANCEL_TAIL }
+}
+
+priv fn cancel_matches(frame: [u8], kind: u8) -> bool {
+    frame.len() == 13 && frame[0] == kind &&
+        recovery_tuple(frame, std.bytes.load_u32_be(frame, 9).to_u64()) == cancel_block()
+}
+
+priv fn cancel_piece(data: [u8]) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be((9 + CANCEL_TAIL).to_u32())
+    frame.push_byte(7)
+    frame.push_u32_be(1)
+    frame.push_u32_be(0)
+    frame.push_bytes(data[CANCEL_PIECE..CANCEL_PIECE + CANCEL_TAIL])
+    frame
+}
+
+// The caller has already checked the request and bytes against the source.
+// Keep the receiver in endgame until the Cancel crosses the primary stream.
+priv fn cancel_hold_head(mut held: std.bytes.Bytes, raw: [u8]) fails { Failure } {
+    if held.len() != 0 || raw.len() != 13 + CANCEL_PIECE || raw[4] != 7 ||
+        std.bytes.load_u32_be(raw, 0).to_u64() != 9 + CANCEL_PIECE ||
+        std.bytes.load_u32_be(raw, 5) != 0 || std.bytes.load_u32_be(raw, 9) != 0 {
+        fail rejection("Expected a single complete primary head Piece")
+    }
+    held.push_bytes(raw)
+}
+
+priv fn cancel_backup_hello(fd: std.os.Fd, hash: [u8], deadline: u64) needs { std.sys.Net, std.sys.Poll } fails { Failure, std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(19)
+    raw.push_str("BitTorrent protocol")
+    raw.push_u64_be(4)
+    raw.push_bytes(hash)
+    raw.push_str("-ARTEST-cancelbackup")
+    raw.push_bytes([0, 0, 0, 2, 5, 64])
+    recovery_forward(fd, raw, deadline)?
+}
+
+priv fn cancel_receiver(mut wire: RecoveryWire, phase: CancelPhase, raw: [u8]) -> bool fails { Failure } {
+    let frame = raw[4..raw.len()]
+    if frame.eq([2]) { wire.interested = true }
+    if frame.eq([3]) {
+        if phase == .Holding || phase == .RejectHeld || phase == .BackupOpen {
+            fail rejection("Receiver lost interest before the backup Piece")
+        }
+        wire.interested = false
+    }
+    if frame.is_empty() { return true }
+    if frame[0] == 8 {
+        if phase != .PieceSent || !cancel_matches(frame, 8) {
+            fail rejection("Unexpected receiver Cancel before the backup Piece or for a different tuple")
+        }
+        return true
+    }
+    if frame[0] != 6 { return true }
+    if cancel_matches(frame, 6) {
+        if wire.phase != .Granted { fail rejection("Duplicate or ungranted primary tail Request") }
+        wire.phase = .Held
+        wire.probe = .Some(cancel_block())
+        wire.held.push_bytes(raw)
+        return false
+    }
+    let head = RecoveryBlock { index: 0, begin: 0, length: CANCEL_PIECE }
+    if frame.len() != 13 || recovery_tuple(frame, std.bytes.load_u32_be(frame, 9).to_u64()) != head ||
+        !wire.unchoked || wire.bytes != 0 {
+        fail rejection("Unexpected primary Request outside the two-piece fixture")
+    }
+    recovery_pending(mut wire, head)?
+    true
+}
+
+// Require an unambiguous boundary on the original nonblocking stream.
+priv fn cancel_require_quiet(primary: std.os.Fd, buffered: u64) needs { std.sys.Net } fails { Failure, std.sys.IoError } {
+    if buffered != 0 { fail rejection("Partial primary frame at the Cancel ordering checkpoint") }
+    let probe = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(primary, mut probe, 1) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return,
+        _ => ?
+    }
+    fail rejection("Primary data or closure at the Cancel ordering checkpoint")
+}
+
+priv fn cancel_sample(mut observed: RecoverySample, root: str, run_id: str, f: Fixture, rival: Fixture, start_ms: u64, phase: RecoveryPhase, choke_ms: u64, sole: bool) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists("$root/uploads.json")? { return }
+    let sample = contention_sample(std.sys.Fs.read_text("$root/uploads.json")?)?
+    if sample.run != run_id { return }
+    let elapsed = sample.sampled_ms - std.num.min(sample.sampled_ms, start_ms)
+    if !contention_rate_ok(mut observed.pacing, sample.sent, elapsed) {
+        fail rejection("Adaptive cancel exceeded the aggregate upload ceiling")
+    }
+    let effective_phase = cancel_sample_phase(phase, sample.sampled_ms, choke_ms)
+    recovery_grants(mut observed, sample.adaptive_jobs, f.digest, rival.digest, effective_phase, sole)?
+}
+
+priv fn cancel_sample_phase(phase: RecoveryPhase, sampled_ms: u64, choke_ms: u64) -> RecoveryPhase {
+    if choke_ms != 0 && sampled_ms <= choke_ms { RecoveryPhase.Waiting } else { phase }
+}
+
+priv fn cancel_contender_request(mut peer: RecoveryContender, fd: std.os.Fd, i: u64, piece: u64, total: u64, deadline: u64) needs { std.sys.Net, std.sys.Poll } fails { Failure, std.sys.IoError } {
+    let offset = (peer.issued * 4 + i) * RECOVERY_BLOCK
+    let block = RecoveryBlock { index: offset / piece, begin: offset % piece, length: RECOVERY_BLOCK }
+    let _ = recovery_range(block, piece, total)?
+    let request = std.bytes.Bytes.new()
+    request.push_u32_be(13)
+    request.push_byte(6)
+    request.push_u32_be(block.index.to_u32())
+    request.push_u32_be(block.begin.to_u32())
+    request.push_u32_be(RECOVERY_BLOCK.to_u32())
+    recovery_forward(fd, request, deadline)?
+    peer.block = block
+    peer.issued += 1
+    peer.pending = true
+    peer.next_at = std.perf.now_ns() + 500000000
+}
+
+priv fn cancel_relay(primary_listener: std.os.Fd, backup_listener: std.os.Fd, root: str, f: Fixture, rival: Fixture, deadline: u64) -> CancelResult needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let torrent = artery.load(f.torrent)?
+    let rival_torrent = artery.load(rival.torrent)?
+    let data = std.sys.Fs.read(f.source)?
+    let rival_data = std.sys.Fs.read(rival.source)?
+    if torrent.piece != CANCEL_PIECE || torrent.count != 2 || data.len() != CANCEL_PIECE + CANCEL_TAIL ||
+        rival_torrent.piece < RECOVERY_BLOCK || rival_torrent.piece % RECOVERY_BLOCK != 0 {
+        fail rejection("Invalid adaptive cancel fixture geometry")
+    }
+    let sockets = Vec.new_linear<std.os.Fd>()
+    defer (move sockets).drain_with(|move fd| std.sys.Net.close_quiet(move fd))
+    let receiver = recovery_accept(primary_listener, deadline)?
+    sockets.push_linear(move receiver)
+    let upstream = recovery_connect(deadline)?
+    sockets.push_linear(move upstream)
+    output("adaptive-cancel,primary-connected")?
+    let backup = recovery_accept(backup_listener, deadline)?
+    sockets.push_linear(move backup)
+    output("adaptive-cancel,backup-connected")?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let frames: Vec<std.bytes.Bytes> = []
+    let greetings: Vec<bool> = []
+    for _ in 0..7 {
+        frames.push(std.bytes.Bytes.new())
+        greetings.push(true)
+    }
+    for i in 0..3 { recovery_poll_socket(mut poller, sockets.view_linear()[i], i)? }
+    let wire = RecoveryWire {}
+    let phase = CancelPhase.Holding
+    let rejected = std.bytes.Bytes.new()
+    let head = std.bytes.Bytes.new()
+    let request_ms: u64 = 0
+    let backup_interested = false
+    let contenders: Vec<RecoveryContender> = []
+    let sample = RecoverySample {}
+    let start_ms = std.sys.Clock.now() / 1000000
+    let last_piece_ms: u64 = 0
+    let pacing_at_piece = ContentionPacing {}
+    let run_id = std.sys.Fs.read_text("$root/run-id")?.trim()
+    let choke_ms: u64 = 0
+    let next_sample: u64 = 0
+    let frames_seen: u64 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    while std.perf.now_ns() < deadline {
+        let now = std.perf.now_ns()
+        if phase != .Forwarded && now >= next_sample {
+            next_sample = now + 50000000
+            cancel_sample(mut sample, root, run_id, f, rival, start_ms, wire.phase, choke_ms, contenders.is_empty())?
+        }
+        if contenders.is_empty() && sample.optimistic && wire.phase == .Held && wire.bytes == CANCEL_PIECE {
+            for i in 0..4 {
+                let peer = recovery_connect(deadline)?
+                sockets.push_linear(move peer)
+                recovery_poll_socket(mut poller, sockets.view_linear()[i + 3], i + 3)?
+                recovery_contender_hello(sockets.view_linear()[i + 3], rival_torrent.hash, i)?
+                contenders.push(RecoveryContender {})
+            }
+            output("adaptive-cancel,tail-request-held,contenders-admitted")?
+        }
+        let productive = contenders.len() == 4 && (for peer in contenders {
+            if peer.bytes == 0 { break false }
+        } else { true })
+        if phase == .RejectHeld && sample.replaced && productive && backup_interested {
+            let unchoke = std.bytes.Bytes.new()
+            unchoke.push_bytes([0, 0, 0, 1, 1])
+            recovery_forward(sockets.view_linear()[2], unchoke, deadline)?
+            phase = .BackupOpen
+            output("adaptive-cancel,fresh-four-grant-snapshot,backup-unchoked")?
+        }
+        if phase == .Forwarded && (for peer in contenders {
+            if peer.pending { break false }
+        } else { true }) {
+            let sent: u64 = 0
+            for peer in contenders { sent += peer.bytes }
+            if !cancel_final_rate_ok(sample.pacing, pacing_at_piece, wire.bytes, sent, last_piece_ms) {
+                fail rejection("Adaptive cancel exceeded the upload ceiling after reconciling drained Pieces")
+            }
+            return CancelResult { primary: wire.bytes, backup: CANCEL_TAIL, contenders: sent }
+        }
+        for i in 0..contenders.len() {
+            let peer = contenders[i]
+            if phase != .Forwarded && peer.ready && !peer.pending && now >= peer.next_at {
+                cancel_contender_request(mut contenders[i], sockets.view_linear()[i + 3], i, rival_torrent.piece, rival_data.len(), deadline)?
+            }
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(time_remaining(deadline, 20000000)?))?
+        for event in events {
+            let i = event.token.raw
+            let need = recovery_frame_need(frames[i].view_of(), greetings[i])?
+            let count = std.sys.Net.recv_upto(sockets.view_linear()[i], mut frames[i], need) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => continue,
+                _ => ?
+            }
+            if count == 0 { fail rejection("Adaptive cancel stream $i disconnected during ${cancel_stage(phase)}") }
+            if recovery_frame_need(frames[i].view_of(), greetings[i])? != 0 { continue }
+            frames_seen += 1
+            if frames_seen > 8192 { fail rejection("Adaptive cancel exceeded its frame budget") }
+            let raw = frames[i].view_of()
+            if greetings[i] {
+                recovery_greeting(raw, if i < 3 { torrent.hash } else { rival_torrent.hash })?
+                if i < 2 { recovery_forward(sockets.view_linear()[1 - i], frames[i], deadline)? }
+                if i == 2 { cancel_backup_hello(sockets.view_linear()[2], torrent.hash, deadline)? }
+                greetings[i] = false
+            } else {
+                let frame = raw[4..raw.len()]
+                if i == 0 {
+                    if cancel_receiver(mut wire, phase, raw)? {
+                        if cancel_matches(frame, 8) {
+                            // A queued regrant must not be overtaken by the Cancel.
+                            cancel_require_quiet(sockets.view_linear()[1], frames[1].len())?
+                        }
+                        recovery_forward(sockets.view_linear()[1], frames[i], deadline)?
+                    } else {
+                        request_ms = std.sys.Clock.now() / 1000000
+                        output("adaptive-cancel,primary-tail-request")?
+                    }
+                    if cancel_matches(frame, 8) {
+                        if head.len() != 13 + CANCEL_PIECE { fail rejection("Missing buffered primary Piece") }
+                        recovery_forward(sockets.view_linear()[0], rejected, deadline)?
+                        recovery_forward(sockets.view_linear()[0], head, deadline)?
+                        phase = .Forwarded
+                        for side in 0..3 { std.sys.Poll.deregister_fd(mut poller, sockets.view_linear()[side].borrow())? }
+                        output("adaptive-cancel,receiver-cancel-forwarded,then-reject-sent,then-head-delivered")?
+                        break
+                    }
+                } else if i == 1 {
+                    let prior = wire.phase
+                    if frame.eq([1]) && prior == .Rejected { fail rejection("Daemon regranted before the adaptive cancel proof") }
+                    recovery_daemon_frame(mut wire, frame, CANCEL_PIECE, data)?
+                    if prior == .Choked && wire.phase == .Rejected {
+                        rejected.push_bytes(raw)
+                        phase = .RejectHeld
+                        output("adaptive-cancel,matching-daemon-reject-held")?
+                    } else if !frame.is_empty() && frame[0] == 7 {
+                        cancel_hold_head(mut head, raw)?
+                        output("adaptive-cancel,verified-head-buffered")?
+                    } else {
+                        recovery_forward(sockets.view_linear()[0], frames[i], deadline)?
+                    }
+                    if prior == .Held && wire.phase == .Choked {
+                        if !sample.full || wire.bytes != CANCEL_PIECE { fail rejection("Adaptive Choke preceded the full contention and verified head checkpoint") }
+                        choke_ms = std.sys.Clock.now() / 1000000
+                        recovery_forward(sockets.view_linear()[1], wire.held, deadline)?
+                        wire.held.clear()
+                        output("adaptive-cancel,daemon-choke,held-request-forwarded")?
+                    }
+                } else if i == 2 {
+                    if frame.eq([2]) { backup_interested = true }
+                    if frame.eq([3]) { backup_interested = false }
+                    if !frame.is_empty() && frame[0] == 6 {
+                        if phase != .BackupOpen || !cancel_matches(frame, 6) {
+                            fail rejection("Backup received a premature or nonmatching duplicate Request")
+                        }
+                        cancel_require_quiet(sockets.view_linear()[0], frames[0].len())?
+                        recovery_forward(sockets.view_linear()[2], cancel_piece(data.view_of()), deadline)?
+                        phase = .PieceSent
+                        let sent_ms = std.sys.Clock.now() / 1000000
+                        if sent_ms < request_ms { fail rejection("Clock regressed during adaptive cancel") }
+                        output("adaptive-cancel,duplicate-request,backup-piece-sent,request-age-ms,${sent_ms - request_ms}")?
+                    }
+                } else {
+                    recovery_contender_frame(mut contenders[i - 3], frame, rival_torrent.piece, rival_data)?
+                }
+                if (i == 1 || i >= 3) && !frame.is_empty() && frame[0] == 7 {
+                    let piece_ms = std.sys.Clock.now() / 1000000
+                    last_piece_ms = piece_ms - std.num.min(piece_ms, start_ms)
+                    pacing_at_piece = sample.pacing
+                }
+            }
+            frames[i].clear()
+        }
+    }
+    fail rejection("Adaptive cancel timed out during ${cancel_stage(phase)} after $frames_seen frames, ${wire.bytes} primary bytes, Choke at $choke_ms, four grants ${sample.replaced}, backup interested $backup_interested")
+}
+
+priv fn cancel_stage(phase: CancelPhase) -> str {
+    match phase {
+        .Holding => "primary grant, held tail Request or Choke/Reject",
+        .RejectHeld => "fresh four-grant snapshot, productive contenders or backup interest",
+        .BackupOpen => "duplicate backup Request",
+        .PieceSent => "receiver Cancel after backup Piece",
+        .Forwarded => "contender drain"
+    }
+}

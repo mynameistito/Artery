@@ -1,0 +1,82 @@
+namespace performance
+
+test "adaptive cancel holds the original Request and accepts only the post-Piece Cancel" {
+    let wire = RecoveryWire { phase: .Granted, interested: true, unchoked: true }
+    let request = [0u8, 0, 0, 13, 6, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 13]
+    let cancel = [0u8, 0, 0, 13, 8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 13]
+    let wrong = [0u8, 0, 0, 13, 8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 13]
+    assert !cancel_receiver(mut wire, .Holding, request)?
+    assert wire.held.view_of().eq(request)
+    assert cancel_matches(request[4..17], 6)
+    assert !cancel_matches(request[4..17], 8)
+    let duplicate: Result<bool, Failure> = try cancel_receiver(mut wire, .Holding, request)
+    assert duplicate.is_err()
+    let early: Result<bool, Failure> = try cancel_receiver(mut wire, .BackupOpen, cancel)
+    assert early.is_err()
+    let mismatched: Result<bool, Failure> = try cancel_receiver(mut wire, .PieceSent, wrong)
+    assert mismatched.is_err()
+    assert cancel_receiver(mut wire, .PieceSent, cancel)?
+}
+
+priv layer QueuedPrimaryByte(queued: bool, eof: bool): std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(_fd: std.os.Fd, mut data: std.bytes.Bytes, n: u64) -> u64 fails { std.sys.IoError } {
+        assert n == 1
+        if eof { return 0 }
+        if !queued { fail std.sys.io(.WouldBlock, "primary") }
+        data.push_byte(0)
+        1
+    }
+    ..
+}
+
+test "adaptive cancel refuses queued bytes, partial frames and EOF at both ordering checkpoints" {
+    provide { std.sys.Host } {
+        let fd = std.sys.Net.socket(.V4, .Stream)?
+        defer std.sys.Net.close_quiet(move fd)
+        provide { QueuedPrimaryByte(false, false) } {
+            cancel_require_quiet(fd, 0)?
+            let partial = try { cancel_require_quiet(fd, 5)?; false } catch { Failure.Benchmark { .. } => true, _ => ? }
+            assert partial
+        }
+        provide { QueuedPrimaryByte(false, true) } {
+            let closed = try { cancel_require_quiet(fd, 0)?; false } catch { Failure.Benchmark { .. } => true, _ => ? }
+            assert closed
+        }
+        provide { QueuedPrimaryByte(true, false) } {
+            let queued = try { cancel_require_quiet(fd, 0)?; false } catch { Failure.Benchmark { .. } => true, _ => ? }
+            assert queued
+        }
+    }
+}
+
+test "adaptive cancel buffers only the complete first Piece and never replaces it" {
+    let head = std.bytes.Bytes.new()
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be((9 + CANCEL_PIECE).to_u32())
+    frame.push_byte(7)
+    frame.push_u32_be(0)
+    frame.push_u32_be(0)
+    assert (try cancel_hold_head(mut head, frame.view_of())).is_err()
+    for i in 0..CANCEL_PIECE { frame.push_byte((i % 251).to_u8()) }
+    cancel_hold_head(mut head, frame.view_of())?
+    assert (try cancel_hold_head(mut head, frame.view_of())).is_err()
+    assert head.view_of().eq(frame.view_of())
+}
+
+test "adaptive cancel requires a grant sample newer than the Choke" {
+    assert cancel_sample_phase(.Held, 10, 0) == .Held
+    assert cancel_sample_phase(.Rejected, 9, 10) == .Waiting
+    assert cancel_sample_phase(.Rejected, 10, 10) == .Waiting
+    assert cancel_sample_phase(.Rejected, 11, 10) == .Rejected
+}
+
+test "adaptive cancel accounts for drained contender upload bytes at the last Piece" {
+    let prior = ContentionPacing {}
+    assert contention_rate_ok(mut prior, 16384, 1000)
+    assert cancel_final_rate_ok(prior, prior, 16384, 98304, 1000)
+    assert !cancel_final_rate_ok(prior, prior, 16384, 102400, 1000)
+    let covered = prior
+    assert contention_rate_ok(mut covered, 118784, 1010)
+    assert cancel_final_rate_ok(covered, prior, 16384, 102400, 1000)
+    assert !cancel_final_rate_ok(covered, prior, 16384, 98304, 1000)
+}
