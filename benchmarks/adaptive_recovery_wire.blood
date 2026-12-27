@@ -1,0 +1,160 @@
+namespace performance
+
+priv const RECOVERY_FRAME_MAX: u64 = 65536
+priv const RECOVERY_OUTSTANDING_MAX: u64 = 512
+
+@derive(Copy, Eq, Hash)
+priv struct RecoveryBlock {
+    index: u64
+    begin: u64
+    length: u64
+}
+
+@derive(Copy, Eq)
+priv enum RecoveryPhase {
+    Waiting, Granted, Held, Choked, Rejected, Regranted, Recovered
+}
+
+priv struct RecoveryWire {
+    phase: RecoveryPhase = .Waiting
+    interested: bool = false
+    unchoked: bool = false
+    probe: Option<RecoveryBlock> = .None
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    pending: Map<RecoveryBlock, bool> = Map.new()
+    bytes: u64 = 0
+    cancels: u64 = 0
+    probe_cancel: bool = false
+}
+
+priv fn recovery_frame_need(data: [u8], greeting: bool) -> u64 fails { Failure } {
+    if greeting {
+        if data.len() > 68 { fail rejection("Invalid recovery greeting size") }
+        return 68 - data.len()
+    }
+    if data.len() < 4 { return 4 - data.len() }
+    let length = std.bytes.load_u32_be(data, 0).to_u64()
+    if length > RECOVERY_FRAME_MAX || data.len() > 4 + length {
+        fail rejection("Invalid recovery frame size")
+    }
+    4 + length - data.len()
+}
+
+priv fn recovery_greeting(data: [u8], hash: [u8]) -> () fails { Failure } {
+    if data.len() != 68 || data[0] != 19 || !data[1..20].eq("BitTorrent protocol") ||
+        (data[27] & 4) != 4 || !data[28..48].eq(hash) {
+        fail rejection("Recovery peer did not negotiate Fast for the expected public v1 job")
+    }
+}
+
+priv fn recovery_tuple(frame: [u8], length: u64) -> RecoveryBlock {
+    RecoveryBlock {
+        index: std.bytes.load_u32_be(frame, 1).to_u64(),
+        begin: std.bytes.load_u32_be(frame, 5).to_u64(),
+        length
+    }
+}
+
+priv fn recovery_range(block: RecoveryBlock, piece: u64, total: u64) -> u64 fails { Failure } {
+    if piece == 0 || total == 0 || block.index > (total - 1) / piece ||
+        block.length == 0 || block.length > 16384 {
+        fail rejection("Invalid recovery block")
+    }
+    let base = block.index * piece
+    let size = std.num.min(piece, total - base)
+    if block.begin >= size || block.length > size - block.begin {
+        fail rejection("Recovery block crossed a piece boundary")
+    }
+    base + block.begin
+}
+
+priv fn recovery_pending(mut wire: RecoveryWire, block: RecoveryBlock) -> () fails { Failure } {
+    if wire.pending.len() >= RECOVERY_OUTSTANDING_MAX || wire.pending.contains(block) {
+        fail rejection("Too many or duplicate outstanding recovery requests")
+    }
+    wire.pending.insert(block, wire.phase == .Regranted && wire.unchoked)
+}
+
+priv fn recovery_hold_retry(mut retry: std.bytes.Bytes, wire: RecoveryWire, raw: [u8], sampled: bool) -> bool fails { Failure } {
+    if wire.phase != .Regranted || raw.len() != 17 || (raw[4] != 6 && raw[4] != 8) { return false }
+    let frame = raw[4..17]
+    let block = recovery_tuple(frame, std.bytes.load_u32_be(frame, 9).to_u64())
+    if wire.probe != .Some(block) { return false }
+    if !retry.is_empty() { fail rejection("Receiver duplicated or cancelled the retry while awaiting the shared grant snapshot") }
+    if sampled || raw[4] == 8 { return false }
+    retry.push_bytes(raw)
+    true
+}
+
+// True means forward the complete frame unchanged.
+priv fn recovery_receiver_frame(mut wire: RecoveryWire, raw: [u8], piece: u64, total: u64) -> bool fails { Failure } {
+    let frame = raw[4..raw.len()]
+    if frame.eq([2]) { wire.interested = true }
+    if frame.eq([3]) { wire.interested = false }
+    if frame.is_empty() || (frame[0] != 6 && frame[0] != 8) { return true }
+    if frame.len() != 13 { fail rejection("Invalid receiver Request or Cancel") }
+    let block = recovery_tuple(frame, std.bytes.load_u32_be(frame, 9).to_u64())
+    let _ = recovery_range(block, piece, total)?
+    if frame[0] == 8 {
+        wire.cancels += 1
+        if wire.probe == .Some(block) {
+            if wire.phase == .Held { fail rejection("Receiver cancelled the held Request before Choke") }
+            if wire.phase == .Choked && wire.pending.contains(block) { wire.probe_cancel = true }
+        }
+        return true
+    }
+    if wire.phase == .Held && wire.probe == .Some(block) {
+        fail rejection("Receiver duplicated the held Request")
+    }
+    if wire.phase == .Granted && wire.bytes > 0 && wire.unchoked {
+        if wire.pending.contains(block) { fail rejection("Receiver duplicated an outstanding Request") }
+        wire.held.push_bytes(raw)
+        wire.probe = .Some(block)
+        wire.phase = .Held
+        return false
+    }
+    recovery_pending(mut wire, block)?
+    true
+}
+
+priv fn recovery_daemon_frame(mut wire: RecoveryWire, frame: [u8], piece: u64, data: [u8]) -> () fails { Failure } {
+    if frame.is_empty() { return }
+    if frame[0] == 0 || frame[0] == 1 {
+        if frame.len() != 1 { fail rejection("Invalid recovery Choke or Unchoke") }
+        wire.unchoked = frame[0] == 1
+        if wire.unchoked {
+            if wire.phase == .Waiting { wire.phase = .Granted }
+            if wire.phase == .Choked { fail rejection("Daemon regranted before rejecting the held Request") }
+            if wire.phase == .Rejected { wire.phase = .Regranted }
+        } else {
+            if wire.phase == .Granted { fail rejection("Receiver lost its first grant before the relay could hold a Request") }
+            if wire.phase == .Held {
+                if !wire.interested { fail rejection("Receiver withdrew interest before the contention Choke") }
+                let .Some(block) = wire.probe else { fail rejection("Missing held Request tuple") }
+                recovery_pending(mut wire, block)?
+                wire.phase = .Choked
+            }
+        }
+    } else if frame[0] == 16 {
+        if frame.len() != 13 { fail rejection("Invalid recovery Reject Request") }
+        let block = recovery_tuple(frame, std.bytes.load_u32_be(frame, 9).to_u64())
+        if wire.pending.remove(block).is_none() { fail rejection("Reject Request did not match an outstanding Request") }
+        if wire.phase == .Choked && wire.probe == .Some(block) { wire.phase = .Rejected }
+    } else if frame[0] == 7 {
+        if frame.len() <= 9 { fail rejection("Invalid recovery Piece") }
+        let block = recovery_tuple(frame, frame.len() - 9)
+        let at = recovery_range(block, piece, data.len())?
+        let .Some(after_regrant) = wire.pending.remove(block) else { fail rejection("Piece did not match an outstanding Request") }
+        if !frame[9..frame.len()].eq(data[at..at + block.length]) {
+            fail rejection("Recovery Piece bytes differed from the source")
+        }
+        if wire.phase == .Choked && wire.probe == .Some(block) {
+            fail rejection("Daemon served the held Request during Choke")
+        }
+        if wire.phase == .Regranted && after_regrant && wire.probe == .Some(block) {
+            wire.phase = .Recovered
+        }
+        if wire.bytes + block.length > 2 * data.len() { fail rejection("Receiver exceeded the recovery job byte budget") }
+        wire.bytes += block.length
+    }
+}

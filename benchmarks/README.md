@@ -97,6 +97,31 @@ the CLI and qBittorrent.
 
 Use the same namespace command and binaries, with `adaptive-interop` in place of `seed-interop`. This mode adopts the synthetic public v1 image and waits for queue completion before starting a fresh daemon with `--adaptive-choking`. qBittorrent uses the verified TCP-only WebUI setting and an explicitly added peer. Transmission CLI 4.1.1 uses TCP with a controlled UDP tracker referral. See the [adaptive client fixture](../docs/compatibility/adaptive-clients.md) for the pass conditions and run evidence.
 
+## Independent adaptive receiver recovery
+
+Use the [independent queue seeding namespace](#independent-queue-seeding) with
+`timeout -k 8 235`. Replace the invocation after the namespace setup with
+the following, and run each receiver in a fresh namespace.
+
+```sh
+"$out/performance" adaptive-recovery "$out/bt" "$out/arteryd" "$out/interop" "$qbit" "$transmission" qbit
+"$out/performance" adaptive-recovery "$out/bt" "$out/arteryd" "$out/interop" "$qbit" "$transmission" transmission
+```
+
+The real receiver uses a TCP relay at 192.0.2.20:49375. Four Blood peers
+request verified blocks from a separate completed queue job under the
+shared 524,288-byte/s upload ceiling. The relay retains one real Request
+after verifying initial payload, releases its exact bytes after observing
+the daemon's Choke, and requires a matching Reject Request, a later
+Unchoke, and verified delivery of the retried block on that stream.
+The daemon must show all four contenders holding permits during the choke
+and three holding permits alongside the recovered receiver. All four
+stay interested and request distinct blocks until recovery is verified.
+The pass row includes the tuple and settled byte counts. Genuine receiver
+Cancel observations appear separately and are optional. The receiver's
+copy must match and pass a fresh `bt recheck` after clean process exits.
+See the [relay decision](../docs/adr/0155-adaptive-receiver-recovery.md).
+
 ## Private tracker transfers
 
 Use the same namespace command as [independent queue seeding](#independent-queue-seeding), replacing `seed-interop` with `private-interop` and the outer timeout of 150 seconds with 490 seconds. Keep absolute paths and the isolated loopback routes. The suite starts with [live v1, v2 and hybrid handoffs](../docs/compatibility/private-handoff.md) between two qBittorrent processes through a single Artery daemon per trial. Select `private-handoff` with the same arguments to run only these three trials. Twelve additional cases cover daemon intake, dedicated daemon upload and standalone CLI upload for qBittorrent v1, hybrid and v2 and Transmission v1. Each receiver starts with an empty destination and a disposable profile. Transmission 4.1.1 uses [preferred_transports](https://github.com/transmission/transmission/blob/4.1.1/docs/Editing-Configuration-Files.md) to select TCP in this suite and uTP in the public one.

@@ -83,6 +83,33 @@ byte for byte, passed `bt recheck` and had SHA-256
 `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`.
 These single-receiver trials did not force a cancellation during a choke.
 
+## Recovery after an adaptive choke
+
+The [recovery relay](../adr/0155-adaptive-receiver-recovery.md) held one
+Request from each receiver and released it after Choke. In both runs the
+daemon rejected the exact tuple. Four contenders held the four permits.
+After Unchoke the relay waited for a newer sample showing the receiver
+and three contenders had grants, then forwarded the retry. The returned
+block matched the fixture on the same TCP connection.
+
+On a shared Debian 13 x86-64 KVM guest (Linux 6.12.96, AMD EPYC 9254,
+8 vCPUs, 12 GiB), Blood 0.0.22 ran each receiver in isolation. Each
+received 8,388,621 bytes, matched the source and passed `bt recheck`.
+All four contenders transferred data before withdrawing.
+
+| Receiver | First Interested | Retried piece, offset and length | Contender bytes |
+| --- | ---: | --- | ---: |
+| qBittorrent 5.1.4 / libtorrent 2.0.12 | 2 ms | 28, 65536, 16384 | 204,800 |
+| Transmission CLI 4.1.1 (`56442e2929`) | 9,094 ms | 10, 0, 16384 | 208,896 |
+
+With the former five-second cutoff, the daemon disconnected Transmission
+after Have None and before the first Interested. Its [interest update loop](https://github.com/transmission/transmission/blob/4.1.1/libtransmission/peer-mgr.cc#L2199-L2220)
+can take ten seconds. The bounded admission grace lets this receiver
+compete for a permit. Neither trial observed a receiver Cancel. The
+relay establishes rejection and retry of a request delivered after
+Choke. It cannot establish how the daemon treats requests already queued
+at the time of Choke.
+
 ## WSL2 results
 
 Ubuntu 26.04.1 LTS x86_64 under WSL2 kernel `6.18.58.1-microsoft-standard-WSL2` ran the fixture with Blood 0.0.22 (compiler `#22a8a91f`, store `#97d9c993`). qBittorrent-nox 5.1.4 with libtorrent 2.0.12.0 and Transmission CLI 4.1.1 (`56442e2929`) each received all 1,680,021 bytes over TCP. Both files compared byte for byte, passed `bt recheck` and had SHA-256 `531aa964c83e08c4b64c288c4395526899c354fcc390e8a3a9d9d62fa4d2a452`. Both daemon runs exited cleanly and settled at exactly 1,680,021 uploaded bytes with no active upload entries.

@@ -1,0 +1,119 @@
+namespace performance
+
+priv struct RecoveryJobSpec {
+    torrent: str
+    name: str
+}
+
+priv fn recovery_job(p: SeedPrograms, root: str, source: str, job: RecoveryJobSpec, deadline: u64) -> Fixture needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
+    let _ = run(command(p.bt, ["create", source.clone(), job.torrent.clone(), "--name", job.name.clone()]), deadline)?
+    let id = artery.enqueue(root, artery.load(job.torrent)?, "49374")?
+    artery.control(root, id, "pause")?
+    let _ = run(command(p.bt, ["queue", root.clone(), "adopt", id.clone(), source.clone()]), deadline)?
+    artery.control(root, id, "resume")?
+    Fixture { source: source.clone(), torrent: job.torrent.clone(), digest: id }
+}
+
+priv fn recovery_qbit(p: SeedPrograms, listener: std.os.Fd, root: str, f: Fixture, rival: Fixture, dir: str, deadline: u64, cleanup: u64) -> RecoveryResult needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let cmd = qbit_command(p.qbit, dir, PEER_PORT, WEB_PORT, "192.0.2.19")?
+    cmd.timeout_ns = time_remaining(cleanup, std.u64.MAX)?
+    let client = launch(cmd)?
+    defer client.abort()
+    contention_import(ContentionReceiver { fixture: f.clone(), dir: dir.clone(), name: "receiver.bin", web: WEB_PORT }, deadline)?
+    let key = f.digest
+    let request = qapi("torrents/addPeers", ["--data", "hashes=$key", "--data", "peers=$RECOVERY_HOST:$RECOVERY_PORT"])
+    let response = run(request, deadline)?
+    let added: Option<u64> = try { std.json.Cursor.new(response).field(key)?.field("added")?.as_u64()? }
+    if added != .Some(1) { fail rejection("qBittorrent rejected the recovery relay endpoint") }
+    let result = recovery_relay(listener, root, f, rival, "$dir/receiver.bin", deadline)?
+    qbit_wait(f, "seeding", WEB_PORT, cleanup)?
+    let _ = run(qapi("app/shutdown", ["-X", "POST"]), cleanup)?
+    if !(client.wait_within(time_remaining(cleanup, 5000000000)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("qBittorrent recovery receiver did not exit cleanly")
+    }
+    result
+}
+
+priv fn recovery_transmission(p: SeedPrograms, listener: std.os.Fd, root: str, f: Fixture, rival: Fixture, dir: str, deadline: u64, cleanup: u64) -> RecoveryResult needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let probe = peer_profile(command(p.transmission, ["--version"]), dir)
+    probe.stdout = .Capture
+    probe.stderr = .Capture
+    let version = run(probe, deadline)?.trim()
+    if !version.starts_with("transmission-cli 4.1.1 ") { fail rejection("Expected Transmission CLI 4.1.1, found $version") }
+    output("client,transmission,$version")?
+    let local = "$dir/local.torrent"
+    let referral = command(p.interop, [f.torrent.clone(), local.clone(), "$PROBE_TRACKER", "$RECOVERY_PORT", "udp-alias"])
+    referral.timeout_ns = time_remaining(deadline, DEADLINE_NS)?
+    let tracker = launch(quiet(referral, dir))?
+    defer tracker.abort()
+    let end = std.num.min(deadline, std.perf.now_ns() + DEADLINE_NS)
+    while !std.sys.Fs.exists(local)? {
+        let _ = time_remaining(end, 1)?
+        tick_before(end)
+    }
+    let client = transmission_peer(p.transmission, dir, local, false, time_remaining(cleanup, std.u64.MAX)?)?
+    defer client.abort()
+    let result = recovery_relay(listener, root, f, rival, "$dir/receiver.bin", deadline)?
+    if !(tracker.wait_within(time_remaining(cleanup, 5000000000)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("The tracker did not refer Transmission to the recovery relay")
+    }
+    let interrupt = command("/usr/bin/kill", ["-INT", "${client.pid()}"])
+    interrupt.timeout_ns = 2000000000
+    let _ = run(interrupt, cleanup)?
+    if !(client.wait_within(time_remaining(cleanup, 75000000000)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("Transmission recovery receiver did not exit cleanly")
+    }
+    result
+}
+
+priv fn adaptive_recovery(p: SeedPrograms, client: str) -> () needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    if client != "qbit" && client != "transmission" { fail rejection("Recovery receiver must be qbit or transmission") }
+    let setup = std.perf.now_ns() + 45000000000
+    let deadline = setup + 90000000000
+    let cleanup = deadline + 85000000000
+    verify_peer_isolation(p, setup)?
+    let temp = std.r#test.TempDir.with_prefix("artery-adaptive-recovery")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let base = temp.path()
+    let root = "$base/queue"
+    let dir = "$base/receiver"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    artery.queue_init(root)?
+    artery.set_upload_limit(root, "$CONTENTION_RATE")?
+    if artery.upload_limit(root)? != CONTENTION_RATE { fail rejection("Queue did not retain the recovery upload ceiling") }
+    let shared = create_fixture(base)?
+    let f = recovery_job(p, root, shared.source, RecoveryJobSpec { torrent: "$dir/source.torrent", name: "receiver.bin" }, setup)?
+    let rival = recovery_job(p, root, shared.source, RecoveryJobSpec { torrent: "$base/contender.torrent", name: "contender.bin" }, setup)?
+    if f.digest == rival.digest { fail rejection("Recovery jobs must have separate identities") }
+    {
+        let init = command(p.daemon, ["queue", root.clone(), "2"])
+        init.timeout_ns = time_remaining(setup, DEADLINE_NS)?
+        let prepare = launch(quiet(init, base))?
+        defer prepare.abort()
+        wait_seed_ready(root, f.digest, setup)?
+        wait_seed_ready(root, rival.digest, setup)?
+        stop_seed_daemon(mut prepare, root, setup)?
+    }
+    let address = std.sys.SocketAddr.parse_ip(RECOVERY_HOST, RECOVERY_PORT.to_u16())?
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let server = command(p.daemon, ["queue", root.clone(), "2", "$RECOVERY_HOST:$ARTERY_PORT", "2000", "--adaptive-choking"])
+    let _ = time_remaining(setup, 1)?
+    server.timeout_ns = time_remaining(cleanup, std.u64.MAX)?
+    let daemon = launch(quiet(server, base))?
+    defer daemon.abort()
+    wait_listening(ARTERY_PORT, "adaptive recovery seed", "140200C0", setup)?
+    let result = if client == "qbit" { recovery_qbit(p, listener, root, f, rival, dir, deadline, cleanup)? }
+        else { recovery_transmission(p, listener, root, f, rival, dir, deadline, cleanup)? }
+    stop_seed_daemon(mut daemon, root, cleanup)?
+    let target = "$dir/receiver.bin"
+    check_copy(f, target)?
+    let _ = run(command(p.bt, ["recheck", f.torrent.clone(), target]), cleanup)?
+    let receiver = artery.uploaded(root, f.digest)?
+    let contenders = artery.uploaded(root, rival.digest)?
+    if receiver != result.receiver_bytes || contenders != result.contender_bytes || artery.queue_uploads(root)?.is_some() {
+        fail rejection("Stopped recovery queue did not settle the verified wire bytes")
+    }
+    output("adaptive-recovery,pass,$client,fast,same-stream,held-through-choke,${result.block.index},${result.block.begin},${result.block.length},receiver-bytes,$receiver,productive-contenders,4,contender-bytes,$contenders")?
+    output("adaptive-recovery,receiver-cancels,${result.cancels},probe-cancel,${result.probe_cancel}")?
+}

@@ -1,0 +1,135 @@
+namespace performance
+
+test "adaptive recovery holds a real Request and verifies the same tuple after regrant" {
+    let wire = RecoveryWire { interested: true }
+    let first = [0u8, 0, 0, 13, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let held = [0u8, 0, 0, 13, 6, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]
+    let second_piece = [7u8, 0, 0, 0, 0, 0, 0, 0, 1, 43]
+    let data = [42u8, 43]
+    recovery_daemon_frame(mut wire, [1], 2, data)?
+    assert recovery_receiver_frame(mut wire, first, 2, 2)?
+    recovery_daemon_frame(mut wire, [7, 0, 0, 0, 0, 0, 0, 0, 0, 42], 2, data)?
+    let forward = recovery_receiver_frame(mut wire, held, 2, 2)?
+    assert !forward
+    assert wire.held.view_of().eq(held)
+    assert wire.pending.len() == 0
+    recovery_daemon_frame(mut wire, [0], 2, data)?
+    assert wire.pending.len() == 1
+    recovery_daemon_frame(mut wire, [16, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1], 2, data)?
+    assert wire.phase == .Rejected
+    recovery_daemon_frame(mut wire, [1], 2, data)?
+    assert wire.phase == .Regranted
+    assert recovery_receiver_frame(mut wire, held, 2, 2)?
+    recovery_daemon_frame(mut wire, second_piece, 2, data)?
+    assert wire.phase == .Recovered
+    assert wire.cancels == 0
+    assert wire.bytes == 2
+    assert wire.pending.len() == 0
+}
+
+test "adaptive recovery refuses a mismatched Reject and a corrupt Piece" {
+    let block = RecoveryBlock { index: 0, begin: 1, length: 1 }
+    let wire = RecoveryWire { phase: .Choked, probe: .Some(block) }
+    recovery_pending(mut wire, block)?
+    let wrong: Result<(), Failure> = try recovery_daemon_frame(mut wire, [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 2, [42, 43])
+    assert wrong.is_err()
+    assert wire.phase == .Choked
+    assert wire.pending.len() == 1
+    recovery_daemon_frame(mut wire, [16, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1], 2, [42, 43])?
+    recovery_daemon_frame(mut wire, [1], 2, [42, 43])?
+    recovery_pending(mut wire, block)?
+    let corrupt: Result<(), Failure> = try recovery_daemon_frame(mut wire, [7, 0, 0, 0, 0, 0, 0, 0, 1, 99], 2, [42, 43])
+    assert corrupt.is_err()
+    assert wire.phase == .Regranted
+}
+
+test "adaptive recovery bounds frames and rejects duplicate outstanding tuples" {
+    assert recovery_frame_need([0, 0], false)? == 2
+    assert recovery_frame_need([0, 0, 0, 0], false)? == 0
+    let oversized: Result<u64, Failure> = try recovery_frame_need([0, 1, 0, 1], false)
+    assert oversized.is_err()
+    let wire = RecoveryWire {}
+    let block = RecoveryBlock { index: 0, begin: 1, length: 1 }
+    recovery_pending(mut wire, block)?
+    let duplicate: Result<(), Failure> = try recovery_pending(mut wire, block)
+    assert duplicate.is_err()
+}
+
+test "adaptive recovery records a Cancel without removing the outstanding Fast tuple" {
+    let block = RecoveryBlock { index: 0, begin: 1, length: 1 }
+    let wire = RecoveryWire { phase: .Choked, probe: .Some(block) }
+    recovery_pending(mut wire, block)?
+    let cancel = [0u8, 0, 0, 13, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]
+    assert recovery_receiver_frame(mut wire, cancel, 2, 2)?
+    assert wire.cancels == 1 && wire.probe_cancel
+    assert wire.pending.len() == 1 && wire.phase == .Choked
+    recovery_daemon_frame(mut wire, [16, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1], 2, [42, 43])?
+    assert wire.phase == .Rejected && wire.pending.len() == 0
+    wire.probe_cancel = false
+    recovery_daemon_frame(mut wire, [1], 2, [42, 43])?
+    recovery_pending(mut wire, block)?
+    assert recovery_receiver_frame(mut wire, cancel, 2, 2)?
+    assert wire.cancels == 2 && !wire.probe_cancel
+    recovery_daemon_frame(mut wire, [7, 0, 0, 0, 0, 0, 0, 0, 1, 43], 2, [42, 43])?
+    assert recovery_receiver_frame(mut wire, cancel, 2, 2)?
+    assert wire.cancels == 3 && !wire.probe_cancel
+}
+
+test "adaptive recovery distinguishes full replacement from a free permit" {
+    let sample = RecoverySample {}
+    let receiver = artery.AdaptiveUploadJob { id: "receiver", revision: 1, counts: artery.AdaptiveUploadCounts { active: 1, interested: 1, granted: 1, optimistic: true } }
+    let rival = artery.AdaptiveUploadJob { id: "rival", revision: 1, counts: artery.AdaptiveUploadCounts { active: 4, interested: 4, granted: 3 } }
+    recovery_grants(mut sample, [receiver.clone(), rival.clone()], "receiver", "rival", .Held, false)?
+    assert sample.full && !sample.replaced && !sample.restored
+    receiver.counts.granted = 0
+    recovery_grants(mut sample, [receiver.clone(), rival.clone()], "receiver", "rival", .Rejected, false)?
+    assert !sample.replaced
+    rival.counts.granted = 4
+    recovery_grants(mut sample, [receiver.clone(), rival.clone()], "receiver", "rival", .Rejected, false)?
+    assert sample.replaced && !sample.restored
+    receiver.counts.granted = 1
+    rival.counts.granted = 3
+    rival.counts.interested = 3
+    recovery_grants(mut sample, [receiver.clone(), rival.clone()], "receiver", "rival", .Regranted, false)?
+    assert !sample.restored
+    rival.counts.interested = 4
+    receiver.counts.interested = 0
+    recovery_grants(mut sample, [receiver.clone(), rival.clone()], "receiver", "rival", .Regranted, false)?
+    assert !sample.restored
+    receiver.counts.interested = 1
+    recovery_grants(mut sample, [receiver, rival], "receiver", "rival", .Regranted, false)?
+    assert sample.restored
+}
+
+test "adaptive recovery waits for a newer grant sample before forwarding the exact retry" {
+    let wire = RecoveryWire { phase: .Regranted, unchoked: true, probe: .Some(RecoveryBlock { index: 0, begin: 1, length: 1 }) }
+    let raw = [0u8, 0, 0, 13, 6, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]
+    let retry = std.bytes.Bytes.new()
+    assert recovery_sample_phase(.Regranted, 10, 10) == .Waiting
+    assert recovery_sample_phase(.Regranted, 11, 10) == .Regranted
+    assert recovery_hold_retry(mut retry, wire, raw, false)?
+    assert retry.view_of().eq(raw) && wire.pending.len() == 0
+    assert (try recovery_hold_retry(mut retry, wire, raw, false)).is_err()
+    assert recovery_receiver_frame(mut wire, retry.view_of(), 2, 2)?
+    recovery_daemon_frame(mut wire, [7, 0, 0, 0, 0, 0, 0, 0, 1, 43], 2, [42, 43])?
+    assert wire.phase == .Recovered
+}
+
+test "adaptive recovery rejects duplicate grant rows for either job" {
+    let sample = RecoverySample {}
+    let rx = artery.AdaptiveUploadJob { id: "receiver", revision: 1, counts: artery.AdaptiveUploadCounts {} }
+    let rival = artery.AdaptiveUploadJob { id: "rival", revision: 1, counts: artery.AdaptiveUploadCounts {} }
+    assert (try recovery_grants(mut sample, [rx.clone(), rx], "receiver", "rival", .Regranted, false)).is_err()
+    assert (try recovery_grants(mut sample, [rival.clone(), rival], "receiver", "rival", .Regranted, false)).is_err()
+}
+
+test "adaptive recovery ties the shared snapshot and retry to a single grant" {
+    let sample = RecoverySample {}
+    assert (try recovery_grant_frame(.Rejected, sample, [1])).is_err()
+    sample.replaced = true
+    recovery_grant_frame(.Rejected, sample, [1])?
+    assert (try recovery_grant_frame(.Recovered, sample, [0])).is_err()
+    sample.restored = true
+    assert (try recovery_grant_frame(.Regranted, sample, [0])).is_err()
+    recovery_grant_frame(.Recovered, sample, [0])?
+}
