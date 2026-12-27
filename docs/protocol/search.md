@@ -62,17 +62,28 @@ an identity-only magnet, and optional size in bytes and seeder count.
 ```powershell
 bt search ./providers.json releases 'public release' --min-seeders=5 --min-bytes=1024 --max-bytes=1048576
 bt search ./providers.json --providers=releases,archives 'public release' --json --min-seeders=5
+bt search ./providers.json releases 'public release' '--include-title=1080p' '--exclude-title=preview'
+bt search ./providers.json --providers=releases,archives 'public release' --json '--include-title=release notes' --sort=title --limit=10
 ```
 
 Both output formats accept these optional flags after the query, in any order
-with `--json`. Each flag accepts one unsigned 64-bit value written with ASCII
+with `--json`. Each numeric flag accepts one unsigned 64-bit value written with ASCII
 decimal digits. The bounds are inclusive and all supplied bounds must match.
 A missing seeder count or size excludes a result when that field has a bound,
 including a minimum of zero. Duplicate flags, invalid numbers, a minimum size
 above the maximum, and flags appended to `--list` cause a usage error before
 any requests.
 
-Filtering runs after identity validation and deduplication. The first result
+`--include-title=TEXT` requires the title to contain the supplied text.
+`--exclude-title=TEXT` drops titles containing the supplied text, even if they
+match the include filter. Spaces and punctuation match literally, and case
+folding applies only to ASCII letters. Each option may appear once and requires
+1 to 128 valid UTF-8 bytes with no C0 or C1 control characters or DEL. Invalid
+values, repeated options and title filters on `--list` cause a usage error
+before any requests. The title filters combine with all numeric bounds.
+
+Filtering runs after identity validation and deduplication, before sorting and
+limiting. The first result
 in the group supplies the metadata used for filtering, even when a later
 duplicate would match. The filters leave the query, provider categories and
 request count unchanged.
