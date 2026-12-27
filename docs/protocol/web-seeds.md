@@ -7,11 +7,20 @@ bt mixed-get sample.torrent image.bin 51378 http://127.0.0.1:51379/data
 bt --ip-filter peers.filter mixed-get sample.torrent recovered.bin 51378 http://127.0.0.1:51379/data partial.bin
 ```
 
-`mixed-get` uses only the supplied endpoints. Torrent trackers and `url-list` entries have no effect on this command. A filter removes denied TCP endpoints before dialing. If every candidate is denied, the command fails before opening the destination. It accepts numeric endpoints only and rejects private torrents. The HTTP client refuses redirects and private addresses, with the existing explicit exception for `http://127.0.0.1:PORT/data` or `http://127.0.0.1:PORT/` on an unprivileged port. The TCP filter applies only to TCP peers.
+`mixed-get` uses only the supplied endpoints. Torrent trackers and `url-list` entries have no effect on this command. A filter removes denied TCP endpoints before dialing. If every TCP candidate is denied, the command fails before opening the destination. It accepts numeric endpoints only and rejects private torrents. The HTTP client refuses redirects and private addresses, with the existing explicit exception for `http://127.0.0.1:PORT/data` or `http://127.0.0.1:PORT/` on an unprivileged port.
 
 A web seed reserves one whole unverified piece at a time. TCP peers request blocks for other pieces through the existing rarest-first picker and may take over if the web seed fails. Once TCP inventories are known, the web seed prefers pieces with fewer available TCP sources. Each piece is verified against the torrent and synced before it counts. A bad range response, failed connection, or digest mismatch retires the web seed for that run. If the available sources cannot finish the image, a later run can recover intact pieces from it. The old image can contain gaps or corrupt pieces. On success the command rechecks the complete image and reports the number of pieces recovered from disk, the web seed, and TCP peers.
 
 For a single file, use its exact URL or a directory URL ending in `/`. A multi-file URL must end in `/`. The downloader appends the encoded torrent name and file paths and assembles any file ranges and padding required by a piece. Each HTTP request covers one piece or its overlap with one file. The client checks the status, exact body length, and `Content-Range`. A server can return `200` only for a complete file.
+
+## Filtered downloads
+
+```text
+bt --ip-filter peers.filter webseed sample.torrent copy.bin http://127.0.0.1:51379/data
+bt --ip-filter peers.filter webseed-auto sample.torrent copy.bin approved.txt
+```
+
+With a [filter](filtering.md), Artery validates each mirror’s full DNS answer before dropping blocked addresses. It reuses the remaining numeric addresses for all ranges from that mirror, keeping the original hostname for HTTP and TLS. DNS lookup itself is outside the filter. If no address remains, `webseed` refuses before creating the file, `webseed-auto` tries the next approved mirror and `mixed-get` continues with the allowed TCP peers. [Queued web seeds](../adr/0202-queued-web-seeds.md) still require a queue without an IP filter.
 
 ## Loopback fixture
 

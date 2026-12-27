@@ -1,6 +1,6 @@
-# TCP peer IP filtering
+# IP filtering
 
-Artery can deny TCP peer connections by numeric IP address. The filter is opt-in. A loaded list adds denials to the existing torrent privacy and peer discovery rules. It grants no new network access.
+Artery can deny peer and [standalone web seed](web-seeds.md#filtered-downloads) connections by numeric IP address. The filter is opt-in. A loaded list adds denials to the existing torrent privacy and peer discovery rules. It grants no new network access.
 
 ## Rule files
 
@@ -48,9 +48,9 @@ Filter import and removal require the runner lease. Stop the runner before chang
 
 ## Interface and protocol scope
 
-This policy covers the TCP peer paths listed above. Tracker-managed transfers, DHT commands, uTP, web seeds, the standalone JSON seeding session, and management HTTP are outside its scope. These commands reject the standalone filter prefix. Any traffic beyond the listed peer sockets follows the existing network settings.
+The filter also checks peer addresses in `utp-get`, `utp-resume`, `utp-resolve`, `utp-seed`, `pex-seed`, `dht-fetch`, `tracked-seed` and `tracked-seed-private`. [SOCKS5 downloads](peer-proxy.md) check both the listener and destinations. An installed queue filter disables queued web seeds. These controls do not filter tracker requests, name resolution, management traffic or all UDP discovery.
 
-The pinned Blood APIs support listening on a numeric local address and binding UDP sockets to a local address. They provide no interface lock or VPN state enforcement. A local address binding does not prove traffic will traverse a specific interface. Artery provides no VPN-only mode or kill switch and makes no changes to routes, firewall rules, or host interfaces.
+Use [interface selection](interface-binding.md) before `--ip-filter` to bind the process to a particular interface and address. Artery does not change host routes or firewall rules and provides no system-wide kill switch.
 
 ## Verification
 
