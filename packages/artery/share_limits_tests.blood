@@ -79,6 +79,93 @@ test "share limits preserve the queue revision and charges through reset and re-
     }
 }
 
+test "share limits compare snapshots across policy changes, queue commands and jobs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let other_root = dir.join("other-queue")?
+        let source = dir.join("source")?
+        let meta = dir.join("public.torrent")?
+        queue_init(root)?
+        queue_init(other_root)?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let torrent = load(meta)?
+        let id = enqueue(root, torrent, "51500")?
+        assert enqueue(other_root, torrent, "51500")? == id
+        let other_meta = dir.join("other.torrent")?
+        std.sys.write_text(source, "def")?
+        create(source, other_meta)?
+        let other_id = enqueue(root, load(other_meta)?, "51500")?
+        let path = folder(root, id)?
+        let command = std.path.join(path, "job.json")
+        let legacy = "{\"id\":\"$id\",\"peers\":\"51500\",\"action\":\"resume\",\"revision\":1}"
+        std.sys.write_text(command, legacy)?
+        let inherited = {
+            let lock = command_lock(root)?
+            defer std.sys.close_quiet(move lock)
+            let observed = observe_job_share(root, id)?
+            let blocked: Option<bool> = try set_job_share_ratio_if_current(root, id, 0, observed)
+            assert blocked.is_none()
+            observed
+        }
+        assert inherited.ratio_milli == -2
+        assert set_job_share_ratio_if_current(root, id, -2, inherited)?
+        assert std.sys.Fs.read_text(command)? == legacy
+        let damaged = job_at(path)?
+        damaged.action = "bogus"
+        let invalid_action = std.json.encode(damaged)
+        std.sys.write_text(command, invalid_action)?
+        let unreadable: Option<JobShareSnapshot> = try observe_job_share(root, id)
+        let refused: Option<bool> = try set_job_share_ratio_if_current(root, id, 500, inherited)
+        let edit: Option<()> = try set_job_share_ratio(root, id, 500)
+        assert unreadable.is_none() && refused.is_none() && edit.is_none()
+        assert std.sys.Fs.read_text(command)? == invalid_action
+        damaged.action = "pause"
+        std.sys.write_text(command, std.json.encode(damaged))?
+        assert !set_job_share_ratio_if_current(root, id, 500, inherited)?
+        std.sys.write_text(command, legacy)?
+        assert !set_job_share_ratio_if_current(root, other_id, 500, inherited)?
+        assert !set_job_share_ratio_if_current(other_root, id, 500, inherited)?
+        assert job_share_limits(root, other_id)?.ratio_milli == -2
+        assert job_share_limits(other_root, id)?.ratio_milli == -2
+        let invalid: Option<bool> = try set_job_share_ratio_if_current(root, id, -1, inherited)
+        assert invalid.is_none() && std.sys.Fs.read_text(command)? == legacy
+
+        let policy = JobShareLimits { ratio_milli: 1500, seeding_time: -1, inactive_time: -1, action: "Stop", mode: "MatchAll" }
+        set_job_share_limits(root, id, policy)?
+        let snapshot = observe_job_share(root, id)?
+        assert snapshot.ratio_milli == 1500
+        assert set_job_share_ratio_if_current(root, id, 2000, snapshot)?
+        let updated = JobShareLimits { ratio_milli: 2000, seeding_time: -1, inactive_time: -1, action: "Stop", mode: "MatchAll" }
+        assert job_share_limits(root, id)? == updated
+        let current = observe_job_share(root, id)?
+        let written = std.sys.Fs.read_text(command)?
+        let restored = job_at(path)?
+        restored.share_limits = .Some(policy.clone())
+        std.sys.write_text(command, std.json.encode(restored))?
+        assert !set_job_share_ratio_if_current(root, id, 3000, current)?
+        assert job_share_limits(root, id)? == policy
+        std.sys.write_text(command, written)?
+        assert !set_job_share_ratio_if_current(root, id, 2000, snapshot)?
+        assert set_job_share_ratio_if_current(root, id, 2000, current)?
+        assert std.sys.Fs.read_text(command)? == written
+        assert job_at(path)?.share_generation == 2
+        set_job_share_ratio(root, id, 1500)?
+        assert !set_job_share_ratio_if_current(root, id, 2500, snapshot)?
+        assert job_share_limits(root, id)? == policy
+        let before_pause = observe_job_share(root, id)?
+        control(root, id, "pause")?
+        assert !set_job_share_ratio_if_current(root, id, 2500, before_pause)?
+        assert job_share_limits(root, id)? == policy
+        control(root, id, "remove")?
+        let removed: Option<bool> = try set_job_share_ratio_if_current(root, id, 1500, before_pause)
+        let removed_snapshot: Option<JobShareSnapshot> = try observe_job_share(root, id)
+        assert removed.is_none() && removed_snapshot.is_none()
+    }
+}
+
 test "share limits refuse damaged, oversized, private and mismatched job records" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("share-invalid")?
@@ -90,6 +177,7 @@ test "share limits refuse damaged, oversized, private and mismatched job records
         std.sys.write_text(source, "abc")?
         create(source, meta)?
         let id = enqueue(root, load(meta)?, "51500")?
+        let expected = observe_job_share(root, id)?
         let path = folder(root, id)?
         let command = std.path.join(path, "job.json")
         let prefix = "{\"id\":\"$id\",\"peers\":\"51500\",\"action\":\"resume\",\"revision\":1"
@@ -109,6 +197,10 @@ test "share limits refuse damaged, oversized, private and mismatched job records
             std.sys.write_text(command, "$prefix$suffix")?
             let damaged: Option<Job> = try job_at(path)
             assert damaged.is_none()
+            let observation: Option<JobShareSnapshot> = try observe_job_share(root, id)
+            let update: Option<bool> = try set_job_share_ratio_if_current(root, id, 0, expected)
+            assert observation.is_none() && update.is_none()
+            assert std.sys.Fs.read_text(command)? == "$prefix$suffix"
         }
         let full = "$prefix,\"share_generation\":18446744073709551615,\"share_limits\":$encoded}"
         std.sys.write_text(command, full)?
@@ -142,6 +234,9 @@ test "share limits refuse damaged, oversized, private and mismatched job records
         assert share_remaining(private_job, 3, 1000, 1)? == 2
         let restricted: Option<()> = try set_job_share_limits(root, private_id, limits)
         assert restricted.is_none()
+        let observation: Option<JobShareSnapshot> = try observe_job_share(root, private_id)
+        let update: Option<bool> = try set_job_share_ratio_if_current(root, private_id, 0, expected)
+        assert observation.is_none() && update.is_none()
         private_job.share_generation = 1
         private_job.share_limits = .Some(limits.clone())
         std.sys.write_text(std.path.join(private_path, "job.json"), std.json.encode(private_job))?
