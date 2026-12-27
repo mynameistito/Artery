@@ -1,0 +1,78 @@
+namespace daemon
+
+test "compatibility createTags requires control and audit and publishes unassigned tags" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-create-tags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let _ = listing_add(root, "Public", 1, "", "assigned", 0)?
+        let source = dir.join("secret")?
+        let metainfo = dir.join("private.torrent")?
+        let tracker = "http://127.0.0.1:51403/announce"
+        std.sys.write_text(source, "secret")?
+        artery.create_file(source, metainfo, artery.AuthorOptions { format: .V2, trackers: [tracker.clone()], restricted: true })?
+        let hidden = artery.enqueue_private(root, metainfo, tracker)?
+        artery.set_labels(root, hidden, artery.LabelInput { category: "", tags: "private" })?
+        let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let host = "Host: 127.0.0.1:47809\r\n"
+        let auth = "${host}X-API-Key: $key\r\n"
+        let media = "Content-Type: application/x-www-form-urlencoded\r\n"
+        let form = "$auth$media"
+        let endpoint = "/api/v2/torrents/createTags"
+        let tags = "/api/v2/torrents/tags"
+        let sync = "/api/v2/sync/maindata"
+        for attempt in 0..3 {
+            let control = attempt == 1
+            let config = Policy { port: 47809, key: key.clone(), compat: true,
+                server: admin.Server { root: root.clone(), api: true, listener: true, control } }
+            provide { Gateway(move config) } {
+                assert http.call(.Post, endpoint, "$host$media", "tags=unassigned").status == 401
+                if control {
+                    for bad in ["", "tags=", "tags=%XX", "tags=a%2C", "tags=a%2CA", "tags=x&%74ags=y", "tags=x&extra=y"] {
+                        assert http.call(.Post, endpoint, form, bad).status == 400
+                    }
+                    assert !std.sys.Fs.exists(std.path.join(root, "audit"))?
+                    {
+                        let lock = std.sys.Fs.open(std.path.join(root, "audit.lock"), .ReadWriteCreateNoFollow)?
+                        defer std.sys.close_quiet(move lock)
+                        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+                        assert http.call(.Post, endpoint, form, "tags=unassigned").status == 409
+                        assert artery.explicit_tags(root)?.is_empty()
+                    }
+                    {
+                        let lock = std.sys.Fs.open(std.path.join(root, "commands.lock"), .ReadWriteCreateNoFollow)?
+                        defer std.sys.close_quiet(move lock)
+                        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+                        assert http.call(.Post, endpoint, form, "tags=unassigned").status == 409
+                        assert !std.sys.Fs.exists(std.path.join(root, "audit"))?
+                        assert artery.explicit_tags(root)?.is_empty()
+                    }
+                    let before = http.call(.Get, sync, auth)
+                    let rid = std.json.Cursor.new(before.body.as_bytes()).field("rid")?.as_u64()?
+                    let created = http.call(.Post, endpoint, form, "tags=unassigned%2C+assigned")
+                    assert created.status == 200 && created.body.is_empty()
+                    let changed = http.call(.Get, "$sync?rid=$rid", auth)
+                    let snapshot = std.json.Cursor.new(changed.body.as_bytes())
+                    assert snapshot.field("rid")?.as_u64()? != rid
+                    assert snapshot.field("tags")?.index(1)?.as_str()? == "unassigned"
+                    let audit = std.path.join(root, "audit")
+                    let records = std.sys.Fs.list(audit)?
+                    assert records.len() == 1
+                    let entry = std.json.Cursor.new(std.sys.Fs.read_text(std.path.join(audit, records[0].name))?)
+                    assert entry.field("request")?.as_str()? == "create_tags" && entry.field("id")?.as_str()? == "queue"
+                } else {
+                    assert http.call(.Post, endpoint, form, "tags=blocked").status == 403
+                }
+                let expected = if attempt == 0 { r#"["assigned"]"# } else { r#"["assigned","unassigned"]"# }
+                let listed = http.call(.Get, tags, auth)
+                assert listed.status == 200
+                assert std.text.from_utf8_slice(listed.body.as_bytes())? == expected
+                let reopened = http.call(.Get, "$sync?rid=0", auth)
+                assert reopened.status == 200
+                let payload = std.text.from_utf8_slice(reopened.body.as_bytes())?
+                assert payload.contains("\"tags\":$expected")
+            }
+        }
+    }
+}
