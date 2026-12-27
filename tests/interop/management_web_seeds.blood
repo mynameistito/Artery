@@ -1,0 +1,144 @@
+namespace interop
+
+@derive(std.Json)
+priv struct ManagementWebMirror {
+    url: str
+}
+
+priv fn management_web_state(queue: str, id: str, journal: str, revision: u64, expected: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    storage_phase(queue, id, "paused", revision)?
+    let status = artery.status(queue, id)?
+    if status.revision != revision || status.bytes != 0 || status.verified != 0 { fail artery.Invalid {} }
+    try {
+        let mirrors = std.json.Cursor.new(private_read_text(journal)?).field("web_approvals")?.decode<Vec<ManagementWebMirror>>()?
+        let urls: Vec<str> = []
+        for mirror in mirrors { urls.push(mirror.url.clone()) }
+        if urls != expected { fail artery.Invalid {} }
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn management_web_audit(audit: str, id: str, key: str)
+    needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let entries = std.sys.Fs.list(audit)?
+    let expected: Vec<str> = ["addWebSeeds", "editWebSeed", "removeWebSeeds"]
+    if entries.len() != expected.len() { fail artery.Invalid {} }
+    let seen: Vec<str> = []
+    for entry in entries {
+        let saved = private_read_text(std.path.join(audit, entry.name))?
+        if saved.contains("127.0.0.1") || saved.contains("http:") || saved.contains(key) { fail artery.Invalid {} }
+        try {
+            let record = std.json.Cursor.new(saved)
+            let op = record.field("request")?.as_str()?
+            if !expected.contains(op) || seen.contains(op) || record.field("id")?.as_str()? != id { fail artery.Invalid {} }
+            seen.push(op.clone())
+        } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+    }
+}
+
+priv fn management_web_seeds(bt: str, daemon: str, root: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare a paused web seed job"
+    errdefer { std.sys.Stdio.eprintln("Web seed edits fixture failed during $stage") }
+    std.sys.Fs.create_dir_mode(root, 448)?
+    let queue = std.path.join(root, "queue")
+    let audit = std.path.join(queue, "audit")
+    let torrent = std.path.join(root, "source.torrent")
+    let approval = std.path.join(root, "initial-mirrors.txt")
+    let grant = std.path.join(root, "approved-edits.txt")
+    let key_path = std.path.join(root, "test.artery-key")
+    let _ = storage_command(bt, ["keygen", key_path.clone()])?
+    let key = private_read_text(key_path)?
+
+    let original = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move original)
+    let added = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move added)
+    let extra = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move extra)
+    let selected = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move selected)
+    let denied = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move denied)
+    let original_url = auto_web_url(original)?
+    let added_url = auto_web_url(added)?
+    let extra_url = auto_web_url(extra)?
+    let selected_url = auto_web_url(selected)?
+    let denied_url = auto_web_url(denied)?
+    let payload = std.bytes.Bytes.with_capacity(AUTO_WEB_LENGTH)
+    for i in 0..AUTO_WEB_LENGTH { payload.push_byte((1 + i % 251).to_u8()) }
+    std.sys.Fs.write_atomic(torrent, auto_web_metainfo(payload, [original_url.clone(), added_url.clone(),
+        extra_url.clone(), selected_url.clone(), denied_url.clone()]))?
+    std.sys.Fs.write_atomic(approval, "$original_url\n")?
+    std.sys.Fs.write_atomic(grant, "$original_url\n$added_url\n$extra_url\n$selected_url\n")?
+    let id = artery.identifier(artery.load(torrent)?)
+    let job = std.path.join(queue, id)
+    let journal = std.path.join(job, "job.json")
+    let _ = storage_command(bt, ["queue", queue.clone(), "init"])?
+    let _ = storage_command(bt, ["queue", queue.clone(), "add-webseed", torrent.clone(), approval.clone()])?
+    let _ = storage_command(bt, ["queue", queue.clone(), "pause", id.clone()])?
+    let add = "hash=$id&urls=$added_url%7C$extra_url"
+
+    stage = "reject edits without a startup grant"
+    let paused: u64 = 0
+    {
+        let port = storage_port()?
+        let worker = storage_child(daemon, ["queue", queue.clone(), "1", "--api", "$port", key_path.clone(),
+            "--compat", "--control"], std.path.join(root, "no-grant.log"))?
+        defer std.sys.IoChild.abort(move worker)
+        private_wait_listener(port)?
+        storage_phase(queue, id, "paused")?
+        paused = artery.status(queue, id)?.revision
+        let before = private_read_text(journal)?
+        let rejected = compat_exchange(port, key, "addWebSeeds", add, 403)?
+        if rejected.contains("127.0.0.1") || private_read_text(journal)? != before || std.sys.Fs.exists(audit)? {
+            fail artery.Invalid {}
+        }
+        private_stop(mut worker, queue)?
+    }
+
+    stage = "reject unknown hashes, unapproved URLs and double-encoded delimiters"
+    let port = storage_port()?
+    let worker = storage_child(daemon, ["queue", queue.clone(), "1", "--api", "$port", key_path.clone(),
+        "--compat", "--control", "--webseed-updates", id.clone(), torrent.clone(), grant.clone()], std.path.join(root, "granted.log"))?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(port)?
+    management_web_state(queue, id, journal, paused, [original_url.clone()])?
+    let before = private_read_text(journal)?
+    let unknown = "0000000000000000000000000000000000000000"
+    for form in ["hash=$unknown&urls=$added_url", "hash=$id&urls=$added_url%7C$denied_url",
+        "hash=$id&urls=$added_url%257C$extra_url"] {
+        let rejected = compat_exchange(port, key, "addWebSeeds", form, 400)?
+        if rejected.contains("127.0.0.1") || private_read_text(journal)? != before || std.sys.Fs.exists(audit)? {
+            fail artery.Invalid {}
+        }
+    }
+
+    stage = "acknowledge ordered mirror edits while paused"
+    if !compat_exchange(port, key, "addWebSeeds", add, 200)?.is_empty() { fail artery.Invalid {} }
+    management_web_state(queue, id, journal, paused + 1, [original_url.clone(), added_url.clone(), extra_url.clone()])?
+    let edit = "hash=$id&origUrl=$added_url&newUrl=$selected_url"
+    if !compat_exchange(port, key, "editWebSeed", edit, 200)?.is_empty() { fail artery.Invalid {} }
+    management_web_state(queue, id, journal, paused + 2, [original_url.clone(), selected_url.clone(), extra_url.clone()])?
+    let remove = "hash=$id&urls=$original_url%7C$extra_url"
+    if !compat_exchange(port, key, "removeWebSeeds", remove, 200)?.is_empty() { fail artery.Invalid {} }
+    management_web_state(queue, id, journal, paused + 3, [selected_url.clone()])?
+    management_web_audit(audit, id, key)?
+    require_quiet(original)?
+    require_quiet(added)?
+    require_quiet(extra)?
+    require_quiet(selected)?
+    require_quiet(denied)?
+
+    stage = "resume through the selected mirror and verify the exact payload"
+    let _ = storage_command(bt, ["queue", queue.clone(), "resume", id.clone()])?
+    for index in 0..3u64 { auto_web_reply(selected, payload, index, .Good)? }
+    storage_phase(queue, id, "complete", paused + 4)?
+    private_stop(mut worker, queue)?
+    require_quiet(original)?
+    require_quiet(added)?
+    require_quiet(extra)?
+    require_quiet(selected)?
+    require_quiet(denied)?
+    if !payload.view_of().eq(std.sys.Fs.read(std.path.join(job, "payload"))?) { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("WebUI web seed edits acknowledged each paused revision, audited only the operation and job ID, and downloaded the exact payload from the selected mirror after resume.\n")?
+}

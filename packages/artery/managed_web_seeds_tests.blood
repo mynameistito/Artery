@@ -1,0 +1,169 @@
+namespace artery
+
+priv layer ManagedWebPins: QueueWebResolver {
+    fn resolve(base: str) -> Vec<str> {
+        if base == "https://second.test/data" { return ["127.0.0.2"] }
+        ["127.0.0.3"]
+    }
+}
+
+priv layer ObserveManagedWebResolution(marker: str): QueueWebResolver needs { std.sys.Fs } {
+    fn resolve(_base: str) -> Vec<str> fails { Invalid } {
+        std.sys.Fs.write_atomic(marker, "resolved") catch { _ => fail Invalid {} }
+        ["127.0.0.3"]
+    }
+}
+
+@derive(Copy)
+priv struct ManagedWebAuditRefused {}
+
+priv fn refuses_managed_web_grant(root: str, id: str, source: str, list: str) -> bool
+    needs { std.sys.Fs, QueueWebResolver } fails { std.sys.IoError } {
+    let _ = load_web_seed_grant(root, id, source, list) catch {
+        Invalid {} => return true,
+        _ => ?,
+    }
+    false
+}
+
+priv fn refuses_managed_web_edit(root: str, id: str, grants: Vec<WebSeedGrant>, change: ManagedWebSeeds) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, ManagedWebAuditRefused } {
+    edit_managed_web_seeds(root, id, grants, change) { _ => fail ManagedWebAuditRefused {} } catch {
+        Invalid {} => return true,
+        _ => ?,
+    }
+    false
+}
+
+test "managed web seeds use startup pins and preserve order and untouched pins across acknowledged edits" {
+    provide { std.sys.Host, ManagedWebPins } {
+        let dir = std.r#test.TempDir.with_prefix("managed-web-edits")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source.torrent")?
+        let list = dir.join("mirrors.txt")?
+        let a = "https://first.test/data"
+        let b = "https://second.test/data"
+        let c = "https://third.test/data"
+        queue_init(root)?
+        let payload = dir.join("payload")?
+        std.sys.Fs.write_atomic(payload, "managed web seed fixture")?
+        create_file(payload, source, AuthorOptions { format: .V2 })?
+        let meta = read_metadata(source)?
+        meta.resize(meta.len() - 1, 0)
+        meta.push_str("8:url-listl${a.len()}:${a}${b.len()}:${b}${c.len()}:${c}ee")
+        std.sys.Fs.write_atomic(source, meta)?
+        let id = provide { QueueTestResolver } { enqueue_web_seeds(root, source, [a.clone()])? }
+        assert id.len() == 64
+        let alias = id[0..40]
+        settle_web_pause(root, id)?
+        std.sys.Fs.write_atomic(list, "$a\n$b\n$c\n")?
+        let grant = load_web_seed_grant(root, id, source, list)?
+        std.sys.Fs.remove(source)?
+        std.sys.Fs.remove(list)?
+        let grants: Vec<WebSeedGrant> = [grant]
+        let path = folder(root, id)?
+        let initial = job_at(path)?
+        let snapshot = read_record(std.path.join(path, "status.json"))?
+        let add = ManagedWebSeeds.Add([b.clone()])
+        edit_managed_web_seeds(root, alias, grants, add) { audited =>
+            if audited != id { fail Invalid {} }
+        }?
+        let added = job_at(path)?
+        let .Some(mirrors) = added.web_approvals else { fail Invalid {} }
+        assert mirrors.len() == 2 && mirrors[0].url == a && mirrors[1].url == b
+        assert mirrors[0].addresses == ["1.1.1.1"] && mirrors[1].addresses == ["127.0.0.2"]
+        assert read_record(std.path.join(path, "status.json"))? == snapshot
+        assert refuses_managed_web_edit(root, id, grants, .Edit(b.clone(), c.clone()))?
+
+        publish_tracker_phase(root, id, "paused", added.revision)?
+        edit_managed_web_seeds(root, id, grants, .Edit(b.clone(), c.clone())) { _ => () }?
+        let edited = job_at(path)?
+        let .Some(mirrors) = edited.web_approvals else { fail Invalid {} }
+        assert mirrors.len() == 2 && mirrors[0].url == a && mirrors[1].url == c
+        assert mirrors[0].addresses == ["1.1.1.1"] && mirrors[1].addresses == ["127.0.0.3"]
+
+        publish_tracker_phase(root, id, "paused", edited.revision)?
+        edit_managed_web_seeds(root, id, grants, .Remove([a.clone()])) { _ => () }?
+        let removed = job_at(path)?
+        let .Some(mirrors) = removed.web_approvals else { fail Invalid {} }
+        assert mirrors.len() == 1 && mirrors[0].url == c && mirrors[0].addresses == ["127.0.0.3"]
+        assert removed.revision == initial.revision + 3 && removed.action == "pause"
+    }
+}
+
+test "managed web seeds reject unmatched startup approvals and unsettled jobs before resolution" {
+    provide { std.sys.Host, ManagedWebPins } {
+        let dir = std.r#test.TempDir.with_prefix("managed-web-startup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source.torrent")?
+        let list = dir.join("mirrors.txt")?
+        let marker = dir.join("resolved")?
+        let a = "https://first.test/data"
+        queue_init(root)?
+        std.sys.Fs.write_atomic(source, web_seed_meta("${a.len()}:$a"))?
+        let id = enqueue_web_seeds(root, source, [a.clone()])?
+        provide { ObserveManagedWebResolution(marker) } {
+            std.sys.Fs.write_atomic(list, "$a\n")?
+            assert refuses_managed_web_grant(root, id, source, list)?
+            assert !std.sys.Fs.exists(marker)?
+            settle_web_pause(root, id)?
+            std.sys.Fs.write_atomic(list, "$a\nhttps://absent.test/data\n")?
+            assert refuses_managed_web_grant(root, id, source, list)?
+            assert !std.sys.Fs.exists(marker)?
+            std.sys.Fs.write_atomic(list, "$a\n")?
+            let grant = load_web_seed_grant(root, id, source, list)?
+            assert grant.id == id && std.sys.Fs.exists(marker)?
+        }
+    }
+}
+
+test "managed web seeds refuse invalid changes, stale directory identities and blocked pins before audit" {
+    provide { std.sys.Host, ManagedWebPins } {
+        let dir = std.r#test.TempDir.with_prefix("managed-web-refused")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source.torrent")?
+        let list = dir.join("mirrors.txt")?
+        let a = "https://first.test/data"
+        let b = "https://second.test/data"
+        let c = "https://third.test/data"
+        queue_init(root)?
+        std.sys.Fs.write_atomic(source, web_seed_meta("l${a.len()}:${a}${b.len()}:${b}e"))?
+        let id = enqueue_web_seeds(root, source, [a.clone()])?
+        settle_web_pause(root, id)?
+        std.sys.Fs.write_atomic(list, "$a\n$b\n")?
+        let grant = load_web_seed_grant(root, id, source, list)?
+        let grants: Vec<WebSeedGrant> = [grant.clone()]
+        let path = folder(root, id)?
+        let job_path = std.path.join(path, "job.json")
+        let before = read_record(job_path)?
+        let add = ManagedWebSeeds.Add([b.clone()])
+        for invalid in [
+            ManagedWebSeeds.Add([b.clone(), b.clone()]), .Add([a.clone()]), .Add([c.clone()]),
+            .Edit(a.clone(), a.clone()), .Edit(b.clone(), a.clone()), .Edit(a.clone(), c.clone()),
+            .Remove([a.clone()]), .Remove([b.clone()]), .Remove([]),
+        ] {
+            assert refuses_managed_web_edit(root, id, grants, invalid)?
+        }
+        assert refuses_managed_web_edit(root, id, [grant.clone(), grant.clone()], add)?
+        std.sys.Fs.write_atomic(queue_filter_path(root), "127.0.0.2/32\n")?
+        assert refuses_managed_web_edit(root, id, grants, add)?
+        assert refuses_managed_web_grant(root, id, source, list)?
+        clear_queue_filter(root)?
+        let audited = {
+            edit_managed_web_seeds(root, id, grants, add) { _ => fail ManagedWebAuditRefused {} }?
+            false
+        } catch {
+            ManagedWebAuditRefused {} => true,
+            _ => ?,
+        }
+        assert audited && read_record(job_path)? == before
+        provide { ReplaceDirectoryDuringQueueWebDns(path) } {
+            let _ = QueueWebResolver.resolve(a)?
+        }
+        assert refuses_managed_web_edit(root, id, grants, add)?
+        assert read_record(job_path)? == before
+    }
+}

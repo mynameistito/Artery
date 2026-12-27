@@ -66,6 +66,8 @@ Each public row in `torrents/info` and `sync/maindata` includes a [magnet link](
 | POST torrents/addTrackers | One public `hash` and newline-separated `urls`. Separate new tiers with a blank line. Requires a [tracker grant](#tracker-grants). |
 | POST torrents/editTracker | One public `hash`, an existing `url` and a `newUrl`, zero-based `tier` or both. |
 | POST torrents/removeTrackers | One public `hash` and one or more `urls` separated by a vertical bar. |
+| POST torrents/addWebSeeds, torrents/removeWebSeeds | One public `hash` and a pipe-separated `urls` list. Requires a [web seed grant](#web-seed-grants). |
+| POST torrents/editWebSeed | One public `hash`, an existing `origUrl` and a distinct `newUrl` from the same grant. |
 | POST torrents/start, resume, stop, pause, recheck | One to 32 distinct public jobs in pipe-separated `hashes`. See [group writes](#group-writes) |
 | POST torrents/increasePrio, decreasePrio, topPrio, bottomPrio | One to 32 distinct incomplete public downloads in pipe-separated `hashes`. See [group writes](#group-writes) |
 | POST torrents/delete | One to 32 public jobs in `hashes` and explicit `deleteFiles=false`. Keeps each job directory and payload |
@@ -88,7 +90,7 @@ Following the [pinned controller](https://github.com/qbittorrent/qBittorrent/blo
 
 `transfer/info` and sync `server_state` report `dl_info_data` as the public payload bytes accepted by the current managed queue worker and `dl_info_speed` as bytes per second measured from that same counter. The total starts over when the worker restarts. Only newly received pieces that pass verification and storage count, including explicit padding bytes and skipped-file bytes received within those pieces. Synthetic padding, private transfers, recovered data and standalone fetches are excluded. Zero is a measurement. Both fields are omitted together when the observation is missing, invalid or more than 3.5 seconds old. See [public download session activity](adr/0090-public-download-session.md).
 
-POST requires control permission. The default format is `application/x-www-form-urlencoded` with up to 16 fields and a 16 KiB body. Only `addTrackers` and `removeTrackers` allow 50 KiB to accommodate percent-encoded lists. Only `transfer/toggleSpeedLimitsMode` and `app/shutdown` allow a missing content type on an empty POST. The browser header restrictions still apply. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
+POST requires control permission. The default format is `application/x-www-form-urlencoded` with up to 16 fields and a 16 KiB body. Only `addTrackers`, `removeTrackers`, `addWebSeeds` and `removeWebSeeds` allow 50 KiB to accommodate percent-encoded lists. Only `transfer/toggleSpeedLimitsMode` and `app/shutdown` allow a missing content type on an empty POST. The browser header restrictions still apply. Bulk mutations, ambiguous fields and skipping every file are rejected. The routes share native authorization, audit and queue locks. A successful command acknowledges publication. The worker applies pending changes asynchronously.
 
 For a new job with `stopped=true`, [initial policies](adr/0226-stopped-add-policy.md) include a display-only `rename` and, with share permission, `ratioLimit`, `seedingTimeLimit`, `inactiveSeedingTimeLimit`, `shareLimitAction` and `shareLimitsMode`. A single approved magnet also accepts `filePriorities`. Give one comma-separated priority per non-padding file in metadata order. Use 0 to skip, 1 for normal and 6 or 7 for high. Select at least one file.
 
@@ -118,6 +120,20 @@ to eight URLs. Removing the last entry leaves the list cleared. A successful
 write records the operation and job ID, returns an empty 200 and leaves
 the job paused. The metadata tracker view still describes the torrent.
 Use `bt queue ROOT tracker-status ID` to check the saved approval count.
+
+### Web seed grants
+
+With `--compat --control`, put up to eight [mirror grants](adr/0232-scoped-web-seed-edits.md)
+of the form `--webseed-updates ID TORRENT FILE` after any tracker grants
+and before any peer grants. Use the full queue ID of a paused public web
+job, its matching torrent and one to eight exact embedded URLs, one per
+line. The listener resolves and pins them at startup.
+
+Wait for the daemon to acknowledge the pause and each subsequent edit.
+Every URL in a request must be in the grant. Edits leave one to eight
+distinct mirrors and keep the job paused. The listener checks the current
+IP filter before saving the list. `torrents/webseeds` still shows only
+the origins from the original metadata.
 
 ### Public display names
 

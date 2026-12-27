@@ -58,8 +58,17 @@ priv struct WebEditVersion {
     revision: u64
 }
 
+priv fn web_edit_digest(t: Torrent) -> Option<str> {
+    if t.merkle is .Some(tree) { return .Some(tree.digest.clone()) }
+    .None
+}
+
+priv fn same_web_directory(before: WebEditVersion, after: WebEditVersion) -> bool {
+    before.root == after.root && before.marker == after.marker && before.directory == after.directory
+}
+
 // Call under the queue command lock.
-priv fn web_edit_job(root: str, path: str, id: str, supplied: Torrent) -> (WebEditVersion, Job)
+priv fn web_edit_job(root: str, path: str, id: str, digest: Option<str>) -> (WebEditVersion, Job)
     needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     check_root(root)?
     let directory = std.sys.Fs.lstat(path)?
@@ -69,19 +78,13 @@ priv fn web_edit_job(root: str, path: str, id: str, supplied: Torrent) -> (WebEd
     let .Some(marker_id) = marker.file_id() else { fail Invalid {} }
     let .Some(directory_id) = directory.file_id() else { fail Invalid {} }
     let job = job_at(path)?
-    if job.id != id || job.revision == 0 || job.action != "pause" || job.web_approvals.is_none() { fail Invalid {} }
+    if job.id != id || job.revision == 0 || job.action != "pause" || job.web_approvals.is_none() || job.private_tracker.is_some() { fail Invalid {} }
     let record = snapshot_at(path, id)?
     if record.phase != "paused" || record.revision != job.revision { fail Invalid {} }
     if adoption_pending(path)? || payload_move(path)?.is_some() { fail Invalid {} }
     let current = load_queue_torrent(path, job)?
-    if identifier(supplied) != id || record.pieces != current.count || record.total != payload_size(current) { fail Invalid {} }
-    match current.merkle {
-        .Some(tree) => {
-            let .Some(other) = supplied.merkle else { fail Invalid {} }
-            if tree.digest != other.digest { fail Invalid {} }
-        },
-        .None => { if supplied.merkle.is_some() { fail Invalid {} } },
-    }
+    if web_edit_digest(current) != digest || record.pieces != current.count || record.total != payload_size(current) { fail Invalid {} }
+    let _ = queued_web_mirrors(job, current)?
     (WebEditVersion { root: queue_id, marker: marker_id, directory: directory_id, revision: job.revision }, move job)
 }
 
@@ -90,19 +93,20 @@ pub fn replace_queue_web_seeds(root: str, id: str, source: str, approvals: Vec<s
     check_web_approvals(approvals)?
     let plan = load_approved_web_seeds(source, approvals)?
     check_root(root)?
+    if identifier(plan.torrent) != id { fail Invalid {} }
+    let digest = web_edit_digest(plan.torrent)
     let path = folder(root, id)?
     let before = {
         let lock = command_lock(root)?
         defer std.sys.close_quiet(move lock)
-        let (version, _) = web_edit_job(root, path, id, plan.torrent)?
+        let (version, _) = web_edit_job(root, path, id, digest)?
         version
     }
     let saved = resolve_queue_web_mirrors(plan.mirrors)?
     let lock = command_lock(root)?
     defer std.sys.close_quiet(move lock)
-    let (after, job) = web_edit_job(root, path, id, plan.torrent)?
-    if before.root != after.root || before.marker != after.marker || before.directory != after.directory ||
-        before.revision != after.revision { fail Invalid {} }
+    let (after, job) = web_edit_job(root, path, id, digest)?
+    if !same_web_directory(before, after) || before.revision != after.revision { fail Invalid {} }
     let .Some(previous) = job.web_approvals else { fail Invalid {} }
     check_web_pins(queue_filter(root)?, saved)?
     if same_web_mirrors(previous, saved) { return }
