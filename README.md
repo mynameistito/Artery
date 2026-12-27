@@ -139,7 +139,9 @@ Use the [standalone migration tool](tools/migrate/README.md) for SQLite backups 
 
 ## Persistent seeding
 
-To share completed queue jobs on loopback while downloading, run `arteryd queue jobs 2 51381 1000 524288`. This configures two download slots, up to four upload connections on port 51381, a per-job ratio of 1.000 and a shared upload cap of 512 KiB/s. Omit the port and later arguments to disable sharing. Ratio units are thousandths (0 means unlimited, maximum 1000000). The optional upload limit defaults to unlimited. Requests must fit the remaining quota.
+To share completed queue jobs on loopback while downloading, run `arteryd queue jobs 2 51381 1000 524288`. This configures two download slots, up to four upload connections on port 51381, a default ratio ceiling of 1.000 for each job and a shared upload cap of 512 KiB/s. Omit the port and later arguments to disable sharing. The daemon takes a ratio in thousandths (0 means unlimited, maximum 1000000). The optional upload limit defaults to unlimited. Requests must fit the remaining quota.
+
+For a public job, `bt queue jobs share-limit ID 0.5` caps uploads at half the payload size. The command takes a decimal ratio. Use `0` to stop seeding without pausing a download, or `inherit` to remove the override. The daemon ceiling still applies. Omit the value to inspect the [saved policy](docs/protocol/bandwidth.md#public-job-share-limits).
 
 Append `--announce-seeds` before any API flags to keep up to four completed [public tracker jobs](docs/protocol/queue-trackers.md) registered. For example, `arteryd queue jobs 2 51381 1000 524288 --announce-seeds` advertises each verified seed until its ratio is reached, the job changes, or the daemon stops. `bt queue jobs tracker-status ID` reports the session phase and acknowledged events.
 

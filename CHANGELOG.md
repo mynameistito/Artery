@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Set a [public job's share ratio](docs/protocol/bandwidth.md#public-job-share-limits) through `bt queue ROOT share-limit ID` or the authenticated WebUI compatibility API. Lowering the limit retires old senders and updates completed-seed discovery without interrupting the download.
+- A public sender can serve verified cached bytes after an in-place write to its original image. A replacement file or damaged move record still closes the connection.
+- Magnet handshakes, interface-bound dials, local discovery and DHT requests now recheck their time budgets after early wakeups.
+
 - A completed public single-file job can [move to a new path](docs/protocol/storage.md#move-a-completed-payload-on-linux) on the same local Linux filesystem. Restarted daemons can recheck and seed the moved file. The queue retains its storage charge after removal.
 - UDP tracker clients now recheck the retry interval after an early wake and handle readiness notifications without a datagram.
 

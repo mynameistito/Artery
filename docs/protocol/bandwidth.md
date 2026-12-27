@@ -16,11 +16,46 @@ The desktop compares its original schedule with the saved rule while holding the
 
 `bt queue ROOT job-limit ID [DOWN UP]` shows or sets the two rates for a job. Write `0 0` to clear both. All rates are bytes per second. Use `0` for unlimited or an integer from `32768` through `1099511627776`. Within a scheduled window the alternative rates replace the normal queue rates. The job cap still applies, even when the selected queue rate is unlimited.
 
-Downloads divide the selected queue cap across configured slots and apply the job cap to that slot. Downloads count requested blocks, including retries and duplicate requests. The four queue upload workers share one queue cap and one cap per job. A transfer can have previously requested blocks in flight at a boundary. Upload payload still counts toward the daemon's persistent ratio quota. Standalone transfers use their own settings.
+Downloads divide the selected queue cap across configured slots and apply the job cap to that slot. Downloads count requested blocks, including retries and duplicate requests. The four queue upload workers share one queue cap and one rate cap per job. A transfer can have previously requested blocks in flight at a boundary. Standalone transfers use their own settings.
 
 The normal download cap loads when an attempt starts. A sharing daemon loads each job's upload limits when it first starts sharing that job. Active downloads and uploads check the saved schedule on demand, caching it for up to 500 ms. TCP can have eight outstanding requests per lane at an unlimited rate. Under a cap it waits for existing requests to drain and then keeps one outstanding. Queue uTP keeps one outstanding throughout.
 
 A damaged schedule blocks new payload grants. A download that needs data enters `retrying`. The scheduler checks every 500 ms without spending a peer retry or repeatedly scanning files. Save a valid schedule or disable it with `bt queue ROOT schedule off`. The queue can resume without restarting the daemon. [Settings backups](settings-backup.md) from version 3 onward include the schedule and job limits. Version 5 adds the queue upload ceiling.
+
+## Public job share limits
+
+Use `bt queue ROOT share-limit ID` to read the saved policy of a public job. Append a decimal multiplier from `0` through `1000` with up to three fractional digits to set the ratio, or append `inherit` to use the daemon ratio alone. Existing jobs inherit by default. Reads and writes print JSON. For example, `bt queue jobs share-limit ID 1.125` prints the following for a job with default values for the other fields.
+
+```json
+{"ratio_milli":1125,"seeding_time":-2,"inactive_time":-2,"action":"Default","mode":"Default"}
+```
+
+`ratio_milli` is the configured ratio in thousandths, with `-2` for inheritance. CLI updates change only that field. Private and removed jobs are rejected.
+
+The effective quota is the smaller of the daemon's startup quota and the job's explicit quota. The daemon startup ratio of `0` means unlimited. An explicit job ratio of `0` blocks uploads. A finite quota is the torrent's total payload size multiplied by the ratio, rounded down to whole bytes. For a 1,001-byte payload, `1.125` sets a quota of 1,126 bytes if the daemon allows at least that much. If 1,000 bytes are already charged, 126 bytes of quota remain. The requested block must fit within available credit.
+
+The quota uses the larger of persisted uploaded bytes and the persisted charge, which includes reserved credit. Unused credit is released on settlement. Interrupted settlement can leave conservative charges, and policy edits keep prior charges. A malformed policy blocks sharing. A changed policy invalidates existing public upload admissions when they next check credit or prepare a write, including after pacing and during short writes or retransmissions. Bytes already handed to the socket and writes in progress can still reach the peer.
+
+The quota covers ordinary and adaptive TCP, verified partial uploads and queue uTP. Exhaustion stops public uploads and [completed-seed publication](queue-trackers.md#continued-seeding). Download discovery, download progress and the tracker's download `completed` event continue. Standalone transfers and dedicated private seeds use their existing policies.
+
+With `--compat --control` enabled on the [authenticated management listener](../API.md), send `POST /api/v2/torrents/setShareLimits` with an `application/x-www-form-urlencoded` body and no query parameters. Supply all six fields exactly once. For example, replace `HASH` with a public job's hash in this body.
+
+```text
+hashes=HASH&ratioLimit=1.125&seedingTimeLimit=-2&inactiveSeedingTimeLimit=-2&shareLimitAction=Stop&shareLimitsMode=MatchAll
+```
+
+| Request field | Read field | Accepted values |
+| --- | --- | --- |
+| `hashes` | — | One unambiguous public torrent hash in 40- or 64-digit hexadecimal form |
+| `ratioLimit` | `ratio_limit` | `-2` to inherit, or `0` through `1000` with up to three fractional digits |
+| `seedingTimeLimit` | `seeding_time_limit` | `-2` or `-1` |
+| `inactiveSeedingTimeLimit` | `inactive_seeding_time_limit` | `-2` or `-1` |
+| `shareLimitAction` | `share_limit_action` | `Default` or `Stop` |
+| `shareLimitsMode` | `share_limits_mode` | `Default`, `MatchAny` or `MatchAll` |
+
+The listener audits the write before saving and returns an empty HTTP 200 on success. Invalid requests, including multiple hashes, `all`, and an unlimited ratio override of `-1`, return HTTP 400. A listener without control permission returns HTTP 403. Read saved values from public torrent rows in `GET /api/v2/torrents/info` or `GET /api/v2/sync/maindata`. Damaged rows omit the share-limit fields. The example reads back `ratio_limit` as the JSON number `1.125`. The separate `ratio` field, when available, reports observed uploads relative to verified bytes.
+
+Artery bases the quota on total torrent payload size. qBittorrent also uses historical download totals, timers and category policies. Artery stores both timer fields for readback with either sentinel and applies no timers or category share policies. Both actions stop sharing at exhaustion and leave the download and files in place. All three matching modes apply the single ratio condition.
 
 Run `interop management BT DAEMON MANAGEMENT NEW_DIRECTORY` to exercise the [authenticated upload controls](../API.md) on a live adaptive TCP connection. The peer checks each 4 KiB block. With the Web API ceiling set to 32 KiB/s, the next 64 KiB took 2,000 ms on isolated Ubuntu x64 under WSL2. After the CLI cleared it, the same peer received 128 KiB in 6 ms. The fixture checks the settled byte count after shutdown.
 

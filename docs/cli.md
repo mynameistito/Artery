@@ -47,6 +47,14 @@ Omit the value to query the effective mode. Plain stdout contains `normal` or `a
 
 Use `normal` or `alternate` to select a profile, or `toggle` to switch from the effective mode. A saved UTC schedule is required for alternate mode and for toggling. A manual selection applies until the schedule's next UTC transition. The saved schedule and its rates remain in effect for future transitions.
 
+## Public job share limits
+
+```text
+bt queue ROOT share-limit ID [RATIO|inherit]
+```
+
+Read the configured policy as JSON, or set a decimal ratio from 0 through 1000 with up to three fractional digits. For example, `1.25` permits uploads up to 125% of the verified job's total payload size, subject to the daemon ceiling. The JSON field `ratio_milli` then reads `1250`. Set `0` to stop public sharing and `inherit` to return to the daemon policy. Neither operation resets the [charged bytes](protocol/bandwidth.md#public-job-share-limits).
+
 ## Queue picker preferences
 
 ```text
