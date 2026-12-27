@@ -1,5 +1,48 @@
 namespace artery
 
+test "public download groups move stably across both queue boundaries and survive reload" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("download-order-group")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        for name in ["one", "two", "three", "four", "five", "six", "seven", "eight"] {
+            let _ = order_fixture(root, dir, name)?
+        }
+        let catalog = public_catalog(root)?
+        let ids = ordered_public_downloads(catalog, [])
+        let path = std.path.join(root, DOWNLOAD_ORDER_FILE)
+        let keys: Vec<str> = [ids[7][0..40].clone(), ids[6].clone(), ids[4].clone(), ids[3].clone(), ids[1].clone(), ids[0].clone()]
+        let cases: Vec<(DownloadMove, Vec<u64>)> = [
+            (.Up, [0, 1, 3, 4, 2, 6, 7, 5]),
+            (.Down, [2, 0, 1, 5, 3, 4, 6, 7]),
+            (.Top, [0, 1, 3, 4, 6, 7, 2, 5]),
+            (.Bottom, [2, 5, 0, 1, 3, 4, 6, 7]),
+        ]
+        for (direction, expected) in cases {
+            std.sys.Fs.write_atomic(path, std.json.encode(ids))?
+            move_public_downloads(root, keys, direction) { targets =>
+                assert targets == [ids[0].clone(), ids[1].clone(), ids[3].clone(), ids[4].clone(), ids[6].clone(), ids[7].clone()]
+                assert read_download_order(path)? == ids
+            }?
+            let reloaded = download_priorities(root, public_catalog(root)?)?
+            for i in 0..expected.len() {
+                assert reloaded.get_cloned(ids[expected[i]]) == .Some(i + 1)
+            }
+        }
+        let before = std.sys.Fs.read(path)?
+        let cancelled: Option<()> = try move_public_downloads(root, keys, .Top) { _ => fail std.tasks.Cancelled {} }
+        assert cancelled.is_none() && std.sys.Fs.read(path)? == before
+        let duplicate: Vec<str> = [ids[0].clone(), ids[0][0..40].clone()]
+        let rejected: Option<()> = try move_public_downloads(root, duplicate, .Top) { _ => assert false }
+        assert rejected.is_none() && std.sys.Fs.read(path)? == before
+        let schedule = std.sync.Mutex.new(queue_scheduler(root, 1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        refresh_work(root, schedule, 0)?
+        assert schedule.with({ mut s => claim_ready(mut s) }) == .Some(ids[2].clone())
+    }
+}
+
 priv fn order_fixture(root: str, dir: view std.r#test.TempDir, name: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let source = dir.join(name)?
     let meta = dir.join("$name.torrent")?
@@ -169,6 +212,8 @@ test "public download order rejects malformed records and hides private and comp
         for target in [hidden, complete, "../outside"] {
             let refused: Option<()> = try move_public_download(root, target, .Top) { _ => assert false }
             assert refused.is_none()
+            let group: Option<()> = try move_public_downloads(root, [visible.clone(), target.clone()], .Top) { _ => assert false }
+            assert group.is_none() && read_download_order(path)? == mixed
         }
         let duplicate: Vec<str> = [visible.clone(), visible.clone()]
         for malformed in ["null", "[\"../outside\"]", "[] []", std.json.encode(duplicate)] {
