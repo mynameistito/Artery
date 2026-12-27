@@ -1,0 +1,143 @@
+namespace daemon
+
+test "WebUI share limits enforce authenticated single public job updates before audit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compat-share-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let id = listing_add(root, "Public", 1, "", "", 0)?
+        let removed = listing_add(root, "Removed", 2, "", "", 0)?
+        artery.control(root, removed, "remove")?
+        let source = dir.join("private-source")?
+        let metadata = dir.join("private.torrent")?
+        let tracker = "http://127.0.0.1:51403/announce?passkey=synthetic"
+        std.sys.write_text(source, "private data")?
+        artery.create_file(source, metadata, artery.AuthorOptions { trackers: [tracker.clone()], restricted: true })?
+        let hidden = artery.enqueue_private(root, metadata, tracker)?
+        let command = std.path.join(std.path.join(root, id), "job.json")
+        let private_command = std.path.join(std.path.join(root, hidden), "job.json")
+        let before = std.sys.Fs.read(command)?
+        let private_before = std.sys.Fs.read(private_command)?
+        let logs = std.path.join(root, "audit")
+        let key = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let headers = "Host: 127.0.0.1:47809\r\n"
+        let auth = "${headers}Authorization: Bearer $key\r\n"
+        let media = "Content-Type: application/x-www-form-urlencoded\r\n"
+        let form = "$auth$media"
+        let route = "/api/v2/torrents/setShareLimits"
+        let settings = "ratioLimit=0.125&seedingTimeLimit=-2&inactiveSeedingTimeLimit=-1&shareLimitAction=Stop&shareLimitsMode=MatchAll"
+        let body = "hashes=$id&$settings"
+        for control in [false, true] {
+            let server = admin.Server { root: root.clone(), api: true, listener: true, control }
+            let policy = Policy { port: 47809, key: key.clone(), server: move server, compat: true }
+            provide { Gateway(move policy) } {
+                if !control {
+                    assert http.call(.Post, route, form, body).status == 403
+                } else {
+                    assert http.call(.Post, route, "$headers$media", body).status == 401
+                    assert http.call(.Post, route, "${form}Origin: http://127.0.0.1:47809\r\n", body).status == 403
+                    assert http.call(.Post, route, auth, body).status == 415
+                    assert http.call(.Get, "$route?$body", auth).status == 404
+                    assert http.call(.Post, "$route?hashes=$id", form, body).status == 400
+                    let rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"v1.set_share_limits\",\"params\":{\"id\":\"$id\",\"ratio_milli\":125}}"
+                    let reply = http.call(.Post, "/api/v1/rpc", "${auth}Content-Type: application/json\r\n", rpc)
+                    assert reply.status == 200
+                    assert std.json.Cursor.new(reply.body.as_bytes()).field("error")?.field("code")?.as_i64()? == -32602
+                    for invalid in [
+                        settings.clone(), "hashes=all&$settings", "hashes=$id%7C$removed&$settings",
+                        "hashes=$removed&$settings", "hashes=$hidden&$settings", "$body&extra=1",
+                        "$body&ratioL%69mit=0", body.replace("&shareLimitsMode=MatchAll", ""),
+                        body.replace("0.125", "-1"), body.replace("0.125", "0.1251"),
+                        body.replace("0.125", "1000.001"), body.replace("0.125", "1e2"),
+                        body.replace("seedingTimeLimit=-2", "seedingTimeLimit=1"),
+                        body.replace("inactiveSeedingTimeLimit=-1", "inactiveSeedingTimeLimit=0"),
+                        body.replace("Stop", "RemoveWithContent"), body.replace("MatchAll", "1")
+                    ] {
+                        assert http.call(.Post, route, form, invalid).status == 400
+                    }
+                    assert !std.sys.Fs.exists(logs)?
+                    std.sys.write_text(logs, "blocked")?
+                    assert http.call(.Post, route, form, body).status == 400
+                    assert std.sys.Fs.read_text(logs)? == "blocked"
+                    std.sys.Fs.remove(logs)?
+                    let info = http.call(.Get, "/api/v2/torrents/info", auth)
+                    let sync = http.call(.Get, "/api/v2/sync/maindata", auth)
+                    assert info.status == 200 && sync.status == 200
+                    let listed = std.text.from_utf8_slice(info.body.as_bytes())?
+                    let synced = std.text.from_utf8_slice(sync.body.as_bytes())?
+                    assert !listed.contains(hidden) && !listed.contains("passkey")
+                    assert !synced.contains(hidden) && !synced.contains("passkey")
+                }
+            }
+        }
+        assert !std.sys.Fs.exists(logs)?
+        assert std.sys.Fs.read(command)? == before
+        assert std.sys.Fs.read(private_command)? == private_before
+    }
+}
+
+test "WebUI share limits persist through v2 alias and update info and sync" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compat-share-readback")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let source = dir.join("source")?
+        let metadata = dir.join("v2.torrent")?
+        std.sys.write_text(source, "data")?
+        artery.create_v2(source, metadata, false)?
+        let torrent = artery.load(metadata)?
+        let .Some(tree) = torrent.merkle else { fail artery.Invalid {} }
+        let short = tree.digest[0..40].clone()
+        let id = artery.enqueue(root, torrent, "51482")?
+        assert short != id
+        let key = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let headers = "Host: 127.0.0.1:47809\r\nX-API-Key: $key\r\n"
+        let form = "${headers}Content-Type: application/x-www-form-urlencoded\r\n"
+        let info_route = "/api/v2/torrents/info?hashes=$short"
+        let sync_route = "/api/v2/sync/maindata"
+        let rid: u64 = 0
+        let server = admin.Server { root: root.clone(), api: true, listener: true, control: true }
+        let policy = Policy { port: 47809, key: key.clone(), server: move server, compat: true }
+        provide { Gateway(move policy) } {
+            let info = http.call(.Get, info_route, headers)
+            let sync = http.call(.Get, sync_route, headers)
+            assert info.status == 200 && sync.status == 200
+            let row = std.json.Cursor.new(info.body.as_bytes()).index(0)?
+            assert row.field("ratio_limit")?.as_i64()? == -2
+            assert row.field("share_limit_action")?.as_str()? == "Default"
+            rid = std.json.Cursor.new(sync.body.as_bytes()).field("rid")?.as_u64()?
+            let body = "hashes=$short&ratioLimit=0.125&seedingTimeLimit=-2&inactiveSeedingTimeLimit=-1&shareLimitAction=Stop&shareLimitsMode=MatchAll"
+            let result = http.call(.Post, "/api/v2/torrents/setShareLimits", form, body)
+            assert result.status == 200 && result.body.is_empty()
+        }
+        let reader = admin.Server { root: root.clone(), api: true, listener: true }
+        let read_policy = Policy { port: 47809, key: move key, server: move reader, compat: true }
+        provide { Gateway(move read_policy) } {
+            let info = http.call(.Get, info_route, headers)
+            let sync = http.call(.Get, "$sync_route?rid=$rid", headers)
+            assert info.status == 200 && sync.status == 200
+            let main = std.json.Cursor.new(sync.body.as_bytes())
+            assert main.field("rid")?.as_u64()? != rid
+            let listed = std.json.Cursor.new(info.body.as_bytes()).index(0)?
+            let synced = main.field("torrents")?.field(short)?
+            for row in [listed, synced] {
+                assert row.field("hash")?.as_str()? == short
+                assert row.field("ratio")?.as_f64()? == 0.0
+                assert row.field("ratio_limit")?.as_f64()? == 0.125
+                assert row.field("seeding_time_limit")?.as_i64()? == -2
+                assert row.field("inactive_seeding_time_limit")?.as_i64()? == -1
+                assert row.field("share_limit_action")?.as_str()? == "Stop"
+                assert row.field("share_limits_mode")?.as_str()? == "MatchAll"
+            }
+        }
+        assert artery.job_share_limits(root, id)?.ratio_milli == 125
+        let logs = std.path.join(root, "audit")
+        let entries = std.sys.Fs.list(logs)?
+        assert entries.len() == 1
+        let entry = std.sys.Fs.read_text(std.path.join(logs, entries[0].name))?
+        assert entry.contains("\"request\":\"set_share_limits\",\"id\":\"$id\"")
+        assert !entry.contains("0.125") && !entry.contains("MatchAll")
+    }
+}

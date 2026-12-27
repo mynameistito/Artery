@@ -1,0 +1,102 @@
+namespace interop
+
+priv fn share_limit_view(row: std.json.Cursor, id: str, configured: bool) fails { artery.Invalid, std.json.Bad } {
+    let limit = if configured { 1.125 } else { -2.0 }
+    let action = if configured { "Stop" } else { "Default" }
+    let mode = if configured { "MatchAll" } else { "Default" }
+    if row.field("hash")?.as_str()? != id || row.field("ratio_limit")?.as_f64()? != limit
+        || row.field("share_limit_action")?.as_str()? != action || row.field("share_limits_mode")?.as_str()? != mode
+        || row.field("seeding_time_limit")?.as_i64()? != -2 || row.field("inactive_seeding_time_limit")?.as_i64()? != -2
+        || row.field("ratio")?.as_f64()? != 0.0 { fail artery.Invalid {} }
+}
+
+priv fn verify_share_limit_views(port: u16, key: str, id: str, configured: bool)
+    needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let info = compat_exchange(port, key, "info?hashes=$id", "", 200)?
+    let sync = compat_exchange(port, key, "maindata?rid=0", "", 200, "sync")?
+    try {
+        share_limit_view(std.json.Cursor.new(info).index(0)?, id, configured)?
+        share_limit_view(std.json.Cursor.new(sync).field("torrents")?.field(id)?, id, configured)?
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn management_share_limits(bt: str, daemon: str, dir: str, key: str, key_path: str, wrong: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare a paused public job in a fresh queue"
+    errdefer { std.sys.Stdio.eprintln("Management share limits failed during $stage") }
+    let root = std.path.join(dir, "share-limits")
+    let source = std.path.join(dir, "share-limits.bin")
+    let meta = std.path.join(dir, "share-limits.torrent")
+    std.sys.write_text(source, "share limit fixture payload")?
+    artery.create(source, meta)?
+    let torrent = artery.load(meta)?
+    if torrent.restricted { fail artery.Invalid {} }
+    artery.queue_init(root)?
+    let listener = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let peer = std.sys.Net.local_port(listener)?
+    let id = artery.enqueue(root, torrent, "$peer")?
+    artery.control(root, id, "pause")?
+
+    let audit = std.path.join(root, "audit")
+    let route = "setShareLimits"
+    let timers = "seedingTimeLimit=-2&inactiveSeedingTimeLimit=-2"
+    let settings = "$timers&shareLimitAction=Stop&shareLimitsMode=MatchAll"
+    let set = "hashes=$id&ratioLimit=1.125&$settings"
+    let reset = "hashes=$id&ratioLimit=-2&$timers&shareLimitAction=Default&shareLimitsMode=Default"
+    for trial in 0..3u64 {
+        stage = "start share limit daemon trial $trial"
+        let port = storage_port()?
+        let args: Vec<str> = ["queue", root.clone(), "1", "--api", "$port", key_path.clone(), "--compat"]
+        if trial != 1 { args.push("--control") }
+        let worker = storage_child(daemon, move args, "$root-$trial.log")?
+        defer std.sys.IoChild.abort(move worker)
+        private_wait_listener(port)?
+        storage_phase(root, id, "paused")?
+        if trial == 0 {
+            stage = "refuse a valid write when the audit directory is blocked"
+            std.sys.write_text(audit, "blocked")?
+            let _ = compat_exchange(port, key, route, set, 400)?
+            verify_share_limit_views(port, key, id, false)?
+            std.sys.Fs.remove(audit)?
+
+            stage = "save an authenticated ratio cap and read its audit record"
+            if !compat_exchange(port, key, route, set, 200)?.is_empty() { fail artery.Invalid {} }
+            verify_share_limit_views(port, key, id, true)?
+            let entries = std.sys.Fs.list(audit)?
+            if entries.len() != 1 { fail artery.Invalid {} }
+            let record = private_read_text(std.path.join(audit, entries[0].name))?
+            let cli = storage_command(bt, ["queue", root.clone(), "share-limit", id.clone()])?
+            try {
+                let entry = std.json.Cursor.new(record)
+                if entry.field("id")?.as_str()? != id || entry.field("request")?.as_str()?.is_empty()
+                    || record.contains(key) || record.contains("1.125")
+                    || std.json.Cursor.new(cli).field("ratio_milli")?.as_u64()? != 1125 { fail artery.Invalid {} }
+            } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+
+            stage = "preserve the saved cap across bad authentication and invalid forms"
+            let _ = compat_exchange(port, wrong, route, reset, 401)?
+            for invalid in ["hashes=$id&ratioLimit=-1&$settings", "hashes=$id&ratioLimit=1.1251&$settings",
+                "hashes=$id%7C$id&ratioLimit=0&$settings", "$reset&ratioLimit=0",
+                "hashes=$id&ratioLimit=-2&$timers&shareLimitAction=Default"] {
+                let _ = compat_exchange(port, key, route, invalid, 400)?
+            }
+            verify_share_limit_views(port, key, id, true)?
+            if std.sys.Fs.list(audit)?.len() != 1 { fail artery.Invalid {} }
+        } else if trial == 1 {
+            stage = "recover saved settings after restart and refuse a read-only reset"
+            verify_share_limit_views(port, key, id, true)?
+            let _ = compat_exchange(port, key, route, reset, 403)?
+            verify_share_limit_views(port, key, id, true)?
+            if std.sys.Fs.list(audit)?.len() != 1 { fail artery.Invalid {} }
+        } else {
+            stage = "reset the saved cap to inherit through a writable listener"
+            verify_share_limit_views(port, key, id, true)?
+            if !compat_exchange(port, key, route, reset, 200)?.is_empty() { fail artery.Invalid {} }
+            verify_share_limit_views(port, key, id, false)?
+            if std.sys.Fs.list(audit)?.len() != 2 { fail artery.Invalid {} }
+        }
+        private_stop(mut worker, root)?
+    }
+    std.sys.Stdio.write_out("WebUI share limits separated configured and observed ratios, survived restart, rejected unauthorized and invalid writes, and audited set and inherit requests.\n")?
+}
