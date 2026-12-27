@@ -1,0 +1,82 @@
+namespace interop
+
+priv fn ipv6_fixture_announce(listener: std.os.Fd, authority: str, hash: [u8], event: u32, downloaded: u64, left: u64, uploaded: u64, want: u32, referral: u16 = 0) -> FixtureIdentity needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(listener)?
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = read_request(fd)?
+    let hosts: u64 = 0
+    for line in request.split("\r\n") {
+        if std.text.ascii_lower_str(line).starts_with("host:") {
+            if line[5..line.len()].trim() != authority { fail artery.Invalid {} }
+            hosts += 1
+        }
+    }
+    if hosts != 1 { fail artery.Invalid {} }
+    let actual = parse_http_announce(request, hash)?
+    if actual.event != event || actual.downloaded != downloaded || actual.left != left
+        || actual.uploaded != uploaded || actual.want != want || actual.port < 1024 { fail artery.Invalid {} }
+    let body = std.bytes.Bytes.new()
+    body.push_str("d8:intervali300e5:peers0:")
+    if referral != 0 {
+        body.push_str("6:peers618:")
+        body.push_u64_be(0)
+        body.push_u64_be(1)
+        body.push_u16_be(referral)
+    }
+    body.push_byte('e')
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")?
+    std.sys.Net.send(fd, body)?
+    announce_identity(actual)
+}
+
+priv fn tracker_fixture_ipv6(bt: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "tracker setup"
+    errdefer { std.sys.Stdio.eprintln("IPv6 tracked seed fixture failed during $stage") }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let tracker = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move tracker)
+    let tracker_port = std.sys.Net.local_port(tracker)?
+    let port = sharing_port(true)?
+    if tracker_port < 1024 || port < 1024 { fail artery.Invalid {} }
+    let authority = "[::1]:$tracker_port"
+    let bind = "[::1]:$port"
+    let url = "http://$authority/announce"
+    let source = std.path.join(dir, "payload.bin")
+    let output = std.path.join(dir, "received.bin")
+    let meta = std.path.join(dir, "sample.torrent")
+    let approval = std.path.join(dir, "approved.list")
+    let stop = std.path.join(dir, "seed.stop")
+    let log = std.path.join(dir, "seed.log")
+    stage = "creating public metainfo and approval"
+    let torrent = tracker_fixture_metadata(meta, url, url, false)?
+    std.sys.write_text(source, "abcdef")?
+    std.sys.write_text(approval, "$url\n")?
+    stage = "rejecting private mode without a tracker connection"
+    private_rejected(bt, ["tracked-seed-private", meta.clone(), source.clone(), bind.clone(), approval.clone()], url, artery.identifier(torrent))?
+    require_quiet(tracker)?
+    stage = "registering the public seed"
+    let seed = storage_child(bt, ["tracked-seed", meta.clone(), source.clone(), bind, approval, "--until", stop.clone()], log)?
+    defer std.sys.IoChild.abort(move seed)
+    let registration = ipv6_fixture_announce(tracker, authority, torrent.hash, 2, 0, 0, 0, 8)?
+    if registration.port != port { fail artery.Invalid {} }
+    stage = "referring the receiver to the IPv6 seed"
+    let receiver = storage_child(bt, ["tiers", meta.clone(), output.clone(), url], std.path.join(dir, "receiver.log"))?
+    defer std.sys.IoChild.abort(move receiver)
+    let started = ipv6_fixture_announce(tracker, authority, torrent.hash, 2, 0, 6, 0, 8, registration.port)?
+    if started.port == registration.port || started.peer.view_of().eq(registration.peer) { fail artery.Invalid {} }
+    stage = "confirming receiver completion and withdrawal"
+    same_private_identity(started, ipv6_fixture_announce(tracker, authority, torrent.hash, 1, 6, 0, 0, 0)?)?
+    same_private_identity(started, ipv6_fixture_announce(tracker, authority, torrent.hash, 3, 6, 0, 0, 0)?)?
+    if !(receiver.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    stage = "confirming seed withdrawal and upload credit"
+    std.sys.write_text(stop, "stop")?
+    same_private_identity(registration, ipv6_fixture_announce(tracker, authority, torrent.hash, 3, 0, 0, 6, 0)?)?
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    if !private_read_text(log)?.contains("Sent 6 bytes across 1 sessions. Tracker acknowledged stop: true") { fail artery.Invalid {} }
+    stage = "comparing and rechecking transferred bytes"
+    if !std.sys.Fs.read(output)?.view_of().eq(b"abcdef") { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["recheck", meta, output])?
+    require_quiet(tracker)?
+    std.sys.Stdio.write_out("Verified an approved IPv6 HTTP tracker lifecycle, a 6-byte IPv6 peer transfer and private-mode refusal.\n")?
+}
