@@ -111,6 +111,11 @@ For [eight competing qBittorrent receivers](../docs/compatibility/adaptive-clien
 substitute `adaptive-eight` in the same command. Reserve 192 MiB of
 temporary storage and use `timeout -k 8 320`. The fixture checks an early
 permit handoff and compares every received image and settled charge.
+For [sixteen receivers](../docs/compatibility/adaptive-clients.md#sixteen-qbittorrent-receivers),
+set `ARTERY_ADAPTIVE_RECEIVERS=16` in the final process environment of the
+same `adaptive-eight` invocation. Reserve 512 MiB, ports 49380–49395 and
+use `timeout -k 8 352`. Require sixteen `adaptive-sixteen-copy` rows and a
+settled total of 134217936.
 For a separate proof transfer with an incomplete peer, follow the
 [partial v2 and capture instructions](../docs/protocol/bep52.md#incomplete-qbittorrent-peers).
 

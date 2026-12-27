@@ -88,6 +88,28 @@ sample and each job's charge matched its completed sends.
 This checks contention across jobs on a shared virtual machine. It does
 not measure uncapped throughput or the capacity of a single swarm.
 
+## Sixteen qBittorrent receivers
+
+With [sixteen receivers](../adr/0176-adaptive-sixteen.md), the same four
+upload slots share a 1,048,576-byte/s queue limit. The pacing check uses
+the measured byte count at that rate. Its 32 KiB bucket and four prepaid
+16 KiB blocks stay fixed. A single millisecond of clock rounding adds
+1,049 bytes to the allowance.
+
+On 27 December 2026 UTC, Blood 0.0.22 built tree
+`80f898b3e502fa183ce7e4a826881151cd6baef9` on a shared Debian 13 x86-64
+KVM guest with eight vCPUs, AMD EPYC 9254 and 16 GiB of RAM. Sixteen
+qBittorrent-nox 5.1.4 processes with libtorrent 2.0.12.0 used ports
+49380–49395 in a loopback-only namespace.
+
+At 720,896 aggregate bytes, sixteen jobs were interested and four held
+permits. One of the waiting jobs had written through a reused slot by
+4,390,912 bytes. The 21,231 ms sample confirmed all sixteen writers and
+all twelve handoffs. Each 8,388,621-byte file matched its source and
+passed a fresh `bt recheck`. Each job's charge matched its sends. The
+settled sum and the last accepted live sample both reported 134,217,936
+bytes. This trial covers sixteen distinct torrents on one daemon.
+
 ## Fast negotiation by receiver
 
 At `6ab0aef`, [a disposable Debian 13 x86-64 guest](ssh-gift.md) ran
