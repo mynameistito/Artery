@@ -50,9 +50,14 @@ priv fn utp_queue_session(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std
     defer { progress.with { mut state => record_inventory(mut state, lane, inventory, false) } }
     utp_write(fd, peer, mut poll, mut s, packet(2, 1), false)?
     let idle_frames: u64 = 0
+    let idle_until = std.sys.Clock.now() + UTP_DEADLINE
     while true {
+        let now = std.sys.Clock.now()
+        let between_frames = utp_unread(s) == 0 && !s.eof
         let (done, index) = progress.with { mut state =>
-            let index: Option<u64> = if inventory.ready { claim_rarest(mut state, inventory, lane) } else { .None }
+            let index: Option<u64> = if between_frames && inventory.ready && now < idle_until {
+                claim_rarest(mut state, inventory, lane)
+            } else { .None }
             (state.rarity.remaining == 0, index)
         }
         if done {
@@ -62,11 +67,19 @@ priv fn utp_queue_session(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std
         if index is .Some(next) {
             utp_queue_piece(fd, peer, mut poll, mut s, t, file, progress, lane, mut inventory, next, received)?
             idle_frames = 0
+            idle_until = std.sys.Clock.now() + UTP_DEADLINE
         } else {
-            if idle_frames == 128 { fail Invalid {} }
-            let .Some(frame) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+            if idle_frames == 128 || now >= idle_until { fail Invalid {} }
+            // Retry the picker only between frames. A partial frame keeps its original deadline.
+            if between_frames {
+                utp_pump(fd, peer, mut poll, mut s, UtpWait.until(now, idle_until)?)?
+                continue
+            }
+            let limit = std.num.max(17408, peer_frame_limit(t.count))
+            let .Some(frame) = utp_read_frame(fd, peer, mut poll, mut s, limit, idle_until)? else { fail Invalid {} }
             observe_peer(mut inventory, t.count, frame, progress, lane)?
             idle_frames += 1
+            idle_until = std.sys.Clock.now() + UTP_DEADLINE
         }
     }
 }

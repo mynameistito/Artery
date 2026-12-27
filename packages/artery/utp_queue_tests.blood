@@ -1,5 +1,66 @@
 namespace artery
 
+priv layer ReleaseUtpClaim(progress: view std.sync.Mutex<Progress>): UtpWait needs { UtpWait } {
+    fn recv(fd: std.os.Fd, mut poll: std.sys.Poller, mut data: std.bytes.Bytes, until: u64) -> Option<std.sys.SocketAddr> fails { std.sys.IoError } {
+        let from = UtpWait.recv(fd, mut poll, mut data, until)?
+        if from.is_none() {
+            progress.with { mut p =>
+                let both = lane_bit(0) | lane_bit(1)
+                if p.rarity.active & both == both && p.pieces[0] == 1 {
+                    release_rarest(mut p, 0)
+                    record_inventory(mut p, 1, Availability {}, false)
+                }
+            }
+        }
+        from
+    }
+    ..
+}
+
+test "queued uTP idle lane requests a piece after another lane releases its claim" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("utp-released-claim")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let image = dir.join("image")?
+        std.sys.write_text(source, "abc")?
+        let t = one_piece_torrent(b"abc")?
+        let file = std.sys.Fs.open(image, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move file)
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let state = empty_progress(t)
+        let other = Availability { ready: true }
+        init_rarity(mut state, 2)
+        record_inventory(mut state, 1, other, true)
+        assert claim_rarest(mut state, other, 1) == .Some(0)
+        let fd = utp_bind(peer)?
+        defer std.sys.Net.close_quiet(move fd)
+        let progress = std.sync.Mutex.new(move state)
+        scope {
+            let seed = fork { utp_seed_test(listener, t, source) ?? 0 }
+            let result: Option<()> = try {
+                let poll = std.sys.Poll.open()?
+                defer { let _ = try std.sys.Poll.close(mut poll) }
+                utp_setup(fd, mut poll)?
+                provide { QueueUtpWait(progress) } {
+                    let s = utp_connect(fd, peer, mut poll, utp_nonce()?)?
+                    utp_handshake(fd, peer, mut poll, mut s, t, true)?
+                    provide { ReleaseUtpClaim(progress) } {
+                        utp_queue_session(fd, peer, mut poll, mut s, t, file, progress, 0, std.sync.Atomic.new(std.u64.MAX))?
+                    }
+                }
+            }
+            assert std.tasks.Task.join_ok(move seed) == 3
+            assert result.is_some()
+        }
+        let result = std.sync.Mutex.into_inner(move progress)
+        assert result.verified == 1
+        recheck(t, file)?
+    }
+}
+
 test "queued uTP filters numeric IPv6 peers and resumes verified bytes on the same transport" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("queued-utp")?

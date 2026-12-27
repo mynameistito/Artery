@@ -1,0 +1,70 @@
+namespace artery
+
+pub fn utp_swarm(t: Torrent, path: str, targets: str, filter: IpFilter, resume: bool) -> u64 needs { std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    if t.restricted || targets.ends_with(",") { fail Invalid {} }
+    let peers = allowed_peers(filter, endpoints(targets)?)
+    if peers.is_empty() { fail Invalid {} }
+    let file = std.sys.Fs.open(path, if resume { .ReadWriteNoFollow } else { .ReadWriteCreateNew })?
+    defer std.sys.close_quiet(move file)
+    let state = if resume { inspect_utp_image(t, file)? } else { empty_progress(t) }
+    let reused = state.verified
+    if reused < t.count {
+        let progress = std.sync.Mutex.new(move state)
+        run_utp_swarm(peers, t, file, progress)
+        let result = std.sync.Mutex.into_inner(move progress)
+        check_storage(result)?
+        if result.verified != t.count { fail Invalid {} }
+    }
+    std.sys.Fs.sync(file, .Stable)?
+    // Pure v2 hashes exclude the alignment gaps in the packed image.
+    if t.hashes.is_empty() && t.files.len() > 1 { verify_move_bytes(t, file)? }
+    else { recheck(t, file)? }
+    reused
+}
+
+priv fn run_utp_swarm(peers: Vec<std.sys.SocketAddr>, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc } {
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let task = fork {
+            defer done.store(true, .Release)
+            utp_workers(peers, 0, t, file, progress, std.sync.Atomic.new(std.u64.MAX))
+        }
+        let completed = wait_utp_swarm(progress, done, t.count)
+        if completed {
+            // Allow the last writer's FIN linger before interrupting idle lanes.
+            let deadline = std.sys.Clock.now() + 2 * UTP_SECOND
+            while !done.load(.Acquire) && std.sys.Clock.now() < deadline {
+                std.tasks.sleep(std.time.millis(50)) catch { std.tasks.Cancelled {} => break }
+            }
+        }
+        progress.with { mut state => state.stopping = true }
+        let _ = std.tasks.Task.join_ok(move task)
+    }
+}
+
+priv fn wait_utp_swarm(progress: std.sync.Mutex<Progress>, done: std.sync.Atomic<bool>, count: u64) -> bool needs { std.tasks.Tasks } {
+    while !done.load(.Acquire) {
+        if progress.with({ mut state => state.verified == count }) { return true }
+        std.tasks.sleep(std.time.millis(50)) catch { std.tasks.Cancelled {} => return false }
+    }
+    false
+}
+
+priv fn inspect_utp_image(t: Torrent, file: std.os.Fd) -> Progress needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let stamp = std.sys.Fs.stat_fd(file)?
+    if !(stamp.kind is .File) || stamp.nlink != 1 || stamp.len > t.length { fail Invalid {} }
+    let state = empty_progress(t)
+    for index in 0..t.count {
+        let offset = index * t.piece
+        let size = piece_size(t, index)?
+        if offset > stamp.len || size > stamp.len - offset { break }
+        let data = read_range(file, offset, size)?
+        if (try verify(t, index, data)).is_ok() {
+            state.pieces[index] = 2
+            state.verified += 1
+            state.bytes += size
+        }
+    }
+    if std.sys.Fs.stat_fd(file)? != stamp { fail Invalid {} }
+    state
+}

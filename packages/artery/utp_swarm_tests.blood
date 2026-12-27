@@ -1,0 +1,125 @@
+namespace artery
+
+test "standalone uTP swarm refuses dirty v2 alignment bytes on resume" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("utp-gap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("image")?
+        let files: Vec<FileEntry> = [
+            FileEntry { path: ["a"], offset: 0, length: 3, padding: false },
+            FileEntry { path: ["b"], offset: 0, length: 2, padding: false }
+        ]
+        let length = align_tree_v2(mut files)?
+        let t = {
+            let image = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+            defer std.sys.close_quiet(move image)
+            std.sys.Fs.truncate(image, length)?
+            store(image, 0, "abc")?
+            store(image, TREE_V2_PIECE, "de")?
+            let torrent = parse(encode_tree_v2(image, files)?)?
+            store(image, TREE_V2_PIECE - 1, "x")?
+            move torrent
+        }
+        let dirty: Option<u64> = try utp_swarm(t, path, "51473", IpFilter.disabled(), true)
+        assert dirty.is_none()
+        {
+            let image = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move image)
+            store(image, TREE_V2_PIECE - 1, [0u8])?
+        }
+        assert utp_swarm(t, path, "51473", IpFilter.disabled(), true)? == 2
+    }
+}
+
+test "standalone uTP swarm rejects invalid routes before opening an image" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("utp-swarm-routes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let image = dir.join("image")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let t = load(meta)?
+        for targets in ["51378,", "51378,,51379", "51378,127.0.0.1:51378", "51378,example.org:51379", "51378,1023", "51378,51379,51380,51381,51382,51383,51384,51385,51386"] {
+            let result: Option<u64> = try utp_swarm(t, image, targets, IpFilter.disabled(), false)
+            assert result.is_none()
+        }
+        let blocked = parse_filter("127.0.0.1/32\n::1/128\n")?
+        let result: Option<u64> = try utp_swarm(t, image, "51378,[::1]:51378", blocked, false)
+        assert result.is_none()
+        let private_torrent = load(meta)?
+        private_torrent.restricted = true
+        let private_result: Option<u64> = try utp_swarm(private_torrent, image, "51378,51379", IpFilter.disabled(), false)
+        assert private_result.is_none()
+        let probe = std.sys.Fs.open(image, .ReadWriteCreateNew)?
+        std.sys.Fs.close(move probe)?
+    }
+}
+
+test "standalone uTP swarm resume reuses good pieces and replaces corrupt bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("utp-swarm-resume")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let image = dir.join("image")?
+        let bytes: Vec<u8> = []
+        for i in 0..270013u64 { bytes.push((i % 251).to_u8()) }
+        std.sys.Fs.write(source, bytes)?
+        create(source, meta)?
+        let t = load(meta)?
+        assert t.count > 1
+        let damaged = bytes.clone()
+        damaged[t.piece] = 255
+        std.sys.Fs.write(image, damaged)?
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost_v6(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost_v6(std.sys.Net.local_port(listener)?)
+        let silent = std.sys.bind_udp(std.sys.SocketAddr.localhost_v6(0))?
+        defer std.sys.Net.close_quiet(move silent)
+        let idle = std.sys.SocketAddr.localhost_v6(std.sys.Net.local_port(silent)?)
+        let filter = parse_filter("127.0.0.1/32\n")?
+        scope {
+            let seeder = fork { utp_seed_test(listener, t, source) ?? 0 }
+            let start = std.sys.Clock.now()
+            let reused: Option<u64> = try utp_swarm(t, image, "51378,${address.text()},${idle.text()}", filter, true)
+            assert std.sys.Clock.now() - start < UTP_DEADLINE
+            assert std.tasks.Task.join_ok(move seeder) == piece_size(t, 1)?
+            assert reused == .Some(t.count - 1)
+        }
+        assert std.sys.Fs.read(image)? == bytes
+        assert utp_swarm(t, image, address.text(), filter, true)? == t.count
+    }
+}
+
+test "standalone uTP swarm joins peers without treating corrupt or missing data as progress" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("utp-swarm-incomplete")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        let image = dir.join("image")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let t = load(meta)?
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let silent = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move silent)
+        let first = std.sys.Net.local_port(listener)?
+        let second = std.sys.Net.local_port(silent)?
+        scope {
+            let seeder = fork {
+                provide { StandaloneUtpWait } {
+                    let served: Option<()> = try utp_bad_seed(listener, t)
+                    served.is_some()
+                }
+            }
+            let result: Option<u64> = try utp_swarm(t, image, "$first,$second", IpFilter.disabled(), false)
+            assert std.tasks.Task.join_ok(move seeder)
+            assert result.is_none()
+        }
+        assert std.sys.Fs.read(image)?.is_empty()
+    }
+}

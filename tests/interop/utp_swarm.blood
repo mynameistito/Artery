@@ -1,0 +1,89 @@
+namespace interop
+
+// Keep each daemon downloading from a silent TCP source so the only way
+// the receiver can complete is to retrieve both verified subsets over uTP.
+priv fn swarm_partial_daemon(daemon: str, root: str, log: str, t: artery.Torrent, data: [u8], middle: bool)
+    -> (std.sys.IoChild, std.os.Fd, u16) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let seed = std.sys.Net.local_port(listener)?
+    artery.queue_init(root)?
+    let id = artery.enqueue(root, t, "127.0.0.1:$seed")?
+    let image = Vec.zeroed_u8(data.len())
+    for i in 0..data.len() {
+        if (i / t.piece == 1) == middle { image[i] = data[i] }
+    }
+    std.sys.Fs.write(std.path.join(std.path.join(root, id), "payload"), image)?
+    let port = partial_utp_port()?
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "127.0.0.1:$port", "--utp-seeds", "--share-verified"], log)?
+    errdefer std.sys.IoChild.abort(move service)
+    ready_socket(listener)?
+    let fd = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let hello = endgame_read(fd, 68, std.sys.Clock.now())?
+    if !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+    std.sys.Net.send(fd, choking_greeting(t.hash, 73, false)?)?
+    let bits: u8 = if middle { 0x20 } else { 0x40 }
+    std.sys.Net.send(fd, [0, 0, 0, 2, 5, bits, 0, 0, 0, 1, 1])?
+    if !endgame_frame(fd)?.view_of().eq([2]) { fail artery.Invalid {} }
+    let request = endgame_frame(fd)?
+    let expected = if middle { partial_upload_request(6, 2, 0, 1) } else { partial_upload_request(6, 1, 0, 16384) }
+    if !request.view_of().eq(expected.view_range(4, 17)) { fail artery.Invalid {} }
+    let row = artery.status(root, id)?
+    let verified: u64 = if middle { 1 } else { 2 }
+    if row.phase != "downloading" || row.verified != verified || row.bytes != t.piece + verified - 1 { fail artery.Invalid {} }
+    (move service, move fd, port)
+}
+
+priv fn swarm_utp_trial(bt: str, daemon: str, t: artery.Torrent, root: str, meta: str, source: str, data: [u8], resume: bool)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let mode = if resume { "utp-resume" } else { "utp-get" }
+    let stage = "starting the middle-piece peer"
+    errdefer { std.sys.Stdio.eprintln("$mode with complementary peers failed while $stage") }
+    let mid = std.path.join(root, "$mode-mid")
+    let edge = std.path.join(root, "$mode-edge")
+    let output = std.path.join(root, "$mode.bin")
+    if resume {
+        // Keep only the first piece valid. The middle is corrupt and the tail absent.
+        let damaged = std.bytes.Bytes.new()
+        damaged.push_bytes(data[0..t.piece])
+        damaged.push_bytes(Vec.zeroed_u8(t.piece))
+        std.sys.Fs.write(output, std.bytes.Bytes.into_vec(move damaged))?
+    }
+    let (a, first, p) = swarm_partial_daemon(daemon, mid, std.path.join(root, "$mode-mid.log"), t, data, true)?
+    defer std.sys.IoChild.abort(move a)
+    defer std.sys.Net.close_quiet(move first)
+    stage = "starting the edge-piece peer"
+    let (b, second, q) = swarm_partial_daemon(daemon, edge, std.path.join(root, "$mode-edge.log"), t, data, false)?
+    defer std.sys.IoChild.abort(move b)
+    defer std.sys.Net.close_quiet(move second)
+    stage = "downloading from both partial seeds"
+    let _ = storage_command(bt, [mode.clone(), meta.clone(), output.clone(), "127.0.0.1:$p,127.0.0.1:$q"])?
+    stage = "settling both upload ledgers"
+    private_stop(mut a, mid)?
+    private_stop(mut b, edge)?
+    let id = artery.identifier(t)
+    partial_upload_charge(mid, id, t.piece)?
+    let edges = if resume { 1 } else { t.piece + 1 }
+    partial_upload_charge(edge, id, edges)?
+    stage = "checking bytes and piece hashes"
+    source_matches(source, output)?
+    let _ = storage_command(bt, ["recheck", meta.clone(), move output])?
+    std.sys.Stdio.write_out("$mode matched ${t.length} bytes. The two uTP seeds sent ${t.piece} and $edges bytes.\n")?
+}
+
+priv fn swarm_utp_fixture(bt: str, daemon: str, root: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    let source = std.path.join(root, "original.bin")
+    let meta = std.path.join(root, "original.torrent")
+    let piece = artery.TREE_V2_PIECE
+    let data = Vec.zeroed_u8(2 * piece + 1)
+    for i in 0..data.len() { data[i] = (1 + (i % piece + i / piece) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    if t.count != 3 || t.piece != piece || t.length != data.len() { fail artery.Invalid {} }
+    swarm_utp_trial(bt, daemon, t, root, meta, source, data, false)?
+    swarm_utp_trial(bt, daemon, t, root, meta, source, data, true)?
+}
