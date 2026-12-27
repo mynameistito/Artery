@@ -1,0 +1,112 @@
+namespace interop
+
+priv fn wait_share_tracker_close(root: str, id: str, revision: u64, port: u16, completed: u64) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    for _ in 0..500u64 {
+        let status = artery.queue_tracker_status(root, id)?
+        if status.revision != revision { fail artery.Invalid {} }
+        if status.last is .Some(report) && report.revision == revision && report.port == port &&
+            report.phase == "closed" && report.started == 1 && report.stopped == 1 && report.completed == completed {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, "share tracker stopped acknowledgement")
+}
+
+priv fn share_tracker_wait(tracker: std.os.Fd, timeout: u64, expect: bool) needs { std.sys.Poll, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, tracker.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let until = std.sys.Clock.now() + timeout
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until {
+            if expect { fail std.sys.io(.TimedOut, "awaiting registration after recovery scan") }
+            return
+        }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(until - now))? != 0 {
+            if !expect { fail artery.Invalid {} }
+            return
+        }
+    }
+}
+
+priv fn share_tracker_fixture(bt: str, daemon: str, directory: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "setup"
+    errdefer { std.sys.Stdio.eprintln("Public share tracker failed during $stage") }
+    std.sys.Fs.create_dir_mode(directory, 448)?
+    let tracker = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move tracker)
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(tracker)?}/announce"
+    let root = std.path.join(directory, "queue")
+    let meta = std.path.join(directory, "sample.torrent")
+    let source = std.path.join(directory, "source")
+    let torrent = tracker_fixture_metadata(meta, url, url, false)?
+    let id = artery.identifier(torrent)
+    std.sys.write_text(source, "abcdef")?
+    artery.queue_init(root)?
+    let _ = storage_command(bt, ["queue", root.clone(), "add-tracked", meta.clone(), url])?
+
+    let bootstrap = storage_port()?
+    let origin = storage_seed(bt, source, meta, bootstrap, std.path.join(directory, "origin.log"))?
+    defer std.sys.IoChild.abort(move origin)
+    let port = storage_port()?
+    let (revision, previous) = {
+        let child = storage_child(daemon, ["queue", root.clone(), "1", "$port", "--announce-seeds"], std.path.join(directory, "daemon.log"))?
+        defer std.sys.IoChild.abort(move child)
+        stage = "download registration and completion"
+        let registration = daemon_announce(tracker, torrent.hash, 2, 0, 0, 6, 300, bootstrap)?
+        if registration.port != port { fail artery.Invalid {} }
+        same_private_identity(registration, daemon_announce(tracker, torrent.hash, 1, 6, 0, 0, 1)?)?
+        storage_phase(root, id, "complete")?
+        same_private_identity(registration, daemon_announce(tracker, torrent.hash, 0, 6, 0, 0, 300)?)?
+        let initial = artery.queue_tracker_status(root, id)?
+        let .Some(report) = initial.last else { fail artery.Invalid {} }
+        if report.revision != initial.revision || report.port != port || report.phase != "seeding" ||
+            report.started != 1 || report.completed != 1 || report.stopped != 0 { fail artery.Invalid {} }
+
+        stage = "verified upload and live withdrawal"
+        let copy = std.path.join(directory, "copy")
+        let _ = storage_command(bt, ["get", meta.clone(), copy.clone(), "$port"])?
+        if !std.sys.Fs.read(copy)?.view_of().eq(b"abcdef") { fail artery.Invalid {} }
+        let _ = storage_command(bt, ["queue", root.clone(), "share-limit", id.clone(), "0"])?
+        same_private_identity(registration, daemon_announce(tracker, torrent.hash, 3, 6, 6, 0, 300)?)?
+        wait_share_tracker_close(root, id, initial.revision, port, 1)?
+        private_stop(mut child, root)?
+        require_quiet(tracker)?
+        (initial.revision, move registration)
+    }
+
+    stage = "exhausted restart"
+    // A directory at the hint destination prevents atomic replacement by the CLI.
+    let wake = std.path.join(root, "wake.json")
+    if std.sys.Fs.exists(wake)? { std.sys.Fs.remove(wake)? }
+    std.sys.Fs.create_dir_mode(wake, 448)?
+    let resumed = storage_port()?
+    let cursor = artery.queue_events(root, 0)?.cursor
+    let restart = storage_child(daemon, ["queue", root.clone(), "1", "$resumed", "--announce-seeds"], std.path.join(directory, "restart.log"))?
+    defer std.sys.IoChild.abort(move restart)
+    wait_queue_started(root, cursor)?
+    private_wait_listener(resumed)?
+    share_tracker_wait(tracker, 2000000000, false)?
+
+    stage = "restoring sharing without a wake hint"
+    let _ = storage_command(bt, ["queue", root.clone(), "share-limit", id.clone(), "inherit"])?
+    if !(std.sys.Fs.lstat(wake)?.kind is .Dir) { fail artery.Invalid {} }
+    // The queue scans every 60 seconds even when no wake page is readable.
+    share_tracker_wait(tracker, 70000000000, true)?
+    let restored = daemon_announce(tracker, torrent.hash, 2, 0, 0, 0, 300)?
+    if restored.port != resumed || restored.peer.view_of().eq(previous.peer) { fail artery.Invalid {} }
+    wait_public_seed_ack(root, id, resumed)?
+    if artery.queue_tracker_status(root, id)?.revision != revision || artery.uploaded(root, id)? != 6 { fail artery.Invalid {} }
+    storage_phase(root, id, "complete", revision)?
+
+    stage = "restored registration shutdown"
+    std.sys.write_text(std.path.join(root, "stop"), "")?
+    same_private_identity(restored, daemon_announce(tracker, torrent.hash, 3, 0, 0, 0, 300)?)?
+    wait_share_tracker_close(root, id, revision, resumed, 0)?
+    if !(restart.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    require_quiet(tracker)?
+    std.sys.Stdio.write_out("Verified acknowledged tracker withdrawal, quiet exhausted restart and live recovery without a wake hint.\n")?
+}
