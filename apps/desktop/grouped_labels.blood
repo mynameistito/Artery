@@ -1,0 +1,148 @@
+namespace desktop
+
+priv struct GroupedLabels {
+    ids: Vec<str>
+    identity: QueueOrderIdentity
+    edit: artery.LabelEdit = .Category
+    text: str = ""
+    note: str = ""
+}
+
+priv fn grouped_labels_key() -> ui.Id {
+    ui.key("app").child("queue").child("grouped-labels")
+}
+
+priv fn grouped_labels_entry() -> ui.Id {
+    ui.key("app").child("queue").child("footer").child("download-order").child("labels")
+}
+
+priv fn grouped_labels_error(q: QueueView, ids: Vec<str>) -> str {
+    if ids.len() != q.selected.len() { return "Clear the selection and select the current transfers again." }
+    if ids.is_empty() { return "Select at least one public transfer to edit labels." }
+    if ids.len() > artery.LIFECYCLE_GROUP_LIMIT { return "Select at most ${artery.LIFECYCLE_GROUP_LIMIT} transfers to edit labels." }
+    if !q.opened || !q.read_error.is_empty() || q.order.identity.is_none() {
+        return "Refresh the queue before editing selected labels."
+    }
+    for id in ids {
+        let .Some(i) = find_job(q, id) else { return "Refresh and select the transfers again." }
+        if q.jobs[i].phase == "removed" || q.jobs[i].phase == "damaged" {
+            return "Select transfers with readable, current queue records."
+        }
+    }
+    ""
+}
+
+priv fn open_grouped_labels(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let q = s.queue
+    if s.screen != .Transfers || !q.selecting || busy(s) || !q.details.id.is_empty() ||
+        !q.editing.is_empty() || !q.confirm.is_empty() || q.label_picker.kind.is_some() { return }
+    let ids = target_ids(q)
+    let note = grouped_labels_error(q, ids)
+    if !note.is_empty() {
+        s.queue.note = note.clone()
+        s.announcement = move note
+        return
+    }
+    let .Some(identity) = q.order.identity else { return }
+    s.queue.grouped_labels = .Some(GroupedLabels { ids: move ids, identity })
+    cmds.focus(grouped_labels_key().child("modes").child("category"))
+}
+
+priv fn grouped_labels_feedback(mut s: State, note: str) {
+    if s.queue.grouped_labels is .Some(open) {
+        let draft = open.clone()
+        draft.note = note.clone()
+        s.queue.grouped_labels = .Some(move draft)
+    }
+    s.announcement = note.clone()
+}
+
+priv fn apply_grouped_labels(mut s: State) {
+    if busy(s) || s.screen != .Transfers || !s.queue.selecting { return }
+    let .Some(draft) = s.queue.grouped_labels else { return }
+    let ids = target_ids(s.queue)
+    let note = grouped_labels_error(s.queue, ids)
+    if !note.is_empty() { grouped_labels_feedback(mut s, note); return }
+    if s.queue.order.identity != .Some(draft.identity) || ids.len() != draft.ids.len() {
+        grouped_labels_feedback(mut s, "The selection changed. Cancel and select the transfers again.")
+        return
+    }
+    for id in ids {
+        if !draft.ids.contains(id) {
+            grouped_labels_feedback(mut s, "The selection changed. Cancel and select the transfers again.")
+            return
+        }
+    }
+    submit(mut s, Request {
+        epoch: 0, kind: .GroupedLabels, root: s.queue.root.clone(), ids: draft.ids.clone(),
+        order_identity: .Some(draft.identity), label_edit: draft.edit, value: draft.text.clone()
+    })
+}
+
+priv fn edit_grouped_labels(r: Request, epoch: std.sync.Atomic<u64>) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError, Superseded } {
+    if r.ids.is_empty() || r.ids.len() > artery.LIFECYCLE_GROUP_LIMIT { fail artery.Invalid {} }
+    current(epoch, r.epoch)?
+    artery.check_root(r.root)?
+    if r.order_identity != .Some(queue_order_identity(r.root)?) { fail artery.Invalid {} }
+    let catalog = artery.public_catalog(r.root)?
+    for id in r.ids {
+        if catalog.resolve(id) != .Some(id.clone()) { fail artery.Invalid {} }
+    }
+    // Local desktop label edits have queue authority and no management audit record.
+    // The callback runs for every resolved ID before the group publishes any writes.
+    artery.edit_public_policy_group(r.root, r.ids, .Labels(r.label_edit, r.value.clone(), true)) { id =>
+        current(epoch, r.epoch)?
+        if !r.ids.contains(id) || r.order_identity != .Some(queue_order_identity(r.root)?) { fail artery.Invalid {} }
+    }?
+}
+
+priv fn process_grouped_labels(r: Request, epoch: std.sync.Atomic<u64>) -> Completion needs { std.sys.Fs } {
+    let outcome: Outcome = try {
+        edit_grouped_labels(r, epoch)?
+        .Saved("Labels updated for ${r.ids.len()} selected transfers.")
+    } catch {
+        Superseded {} => .Cancelled
+        artery.Invalid {} => .Error("Could not apply labels. Check the selection and label values. Category edits must preserve existing timer grants.")
+        std.sys.IoError { kind, .. } => .Error("Could not confirm the label changes. Refresh to check the saved labels. ${kind.message()}")
+    }
+    Completion { epoch: r.epoch, kind: .GroupedLabels, outcome: move outcome }
+}
+
+priv fn draw_grouped_labels(s: State, draft: GroupedLabels, mut v: ui.View<Msg>, ink: Ink) {
+    let saving = s.active_work == .Some(.GroupedLabels)
+    v.col("grouped-labels", ui.Box { gap: 12.0 }) { mut v =>
+        if !saving { v.key(.Escape, ui.Mods {}, .CancelGroupedLabels) }
+        v.text("title", "Edit selected labels", ink.title)
+        v.text("targets", "${draft.ids.len()} selected public transfers", ink.body)
+        v.row("modes", ui.Box { gap: 8.0 }) { mut v =>
+            for (edit, key, label) in [(artery.LabelEdit.Category, "category", "Set category"),
+                (.AddTags, "add", "Add tags"), (.RemoveTags, "remove", "Remove tags"), (.ReplaceTags, "replace", "Replace tags")] {
+                let selected = match (draft.edit, edit) {
+                    (.Category, .Category) | (.AddTags, .AddTags) | (.RemoveTags, .RemoveTags) | (.ReplaceTags, .ReplaceTags) => true
+                    _ => false
+                }
+                v.button_styled(key, label, if saving { ink.disabled } else if selected { ink.accent } else { ink.button }, .ChooseGroupedLabelEdit(edit))
+                v.describe(ui.SELECTABLE | (if selected { ui.SELECTED } else { 0 }) | (if saving { ui.DISABLED } else { 0 }), "")
+            }
+        }
+        let hint = match draft.edit {
+            .Category => "Leave the category blank to clear it."
+            .AddTags => "Add comma-separated tags and keep the existing tags."
+            .RemoveTags => "Remove only the comma-separated tags you enter."
+            .ReplaceTags => "Replace all existing tags with this list. Leave it blank to clear all tags."
+        }
+        v.text_box("hint", hint, .Fill, .Hug, ink.label)
+        if !saving {
+            v.field("value", if draft.edit is .Category { "Category" } else { "Comma-separated tags" }, draft.text, ink.field) { move value =>
+                .GroupedLabelText(move value)
+            }
+        }
+        v.text_box("status", if saving { "Applying labels…" } else { draft.note.clone() }, .Fill, .Hug, ink.label)
+        if !saving {
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_styled("cancel", "Cancel", ink.button, .CancelGroupedLabels)
+                v.button_styled("apply", "Apply labels", ink.accent, .ApplyGroupedLabels)
+            }
+        }
+    }
+}
