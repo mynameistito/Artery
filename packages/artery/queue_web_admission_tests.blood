@@ -13,6 +13,142 @@ priv fn web_admission_refused(root: str, source: str, approvals: Vec<str>) -> bo
     false
 }
 
+priv layer RefreshedQueueWebDns: QueueWebResolver {
+    fn resolve(_base: str) -> Vec<str> { ["8.8.4.4"] }
+}
+
+priv layer ResumeDuringQueueWebDns(root: str, id: str): QueueWebResolver needs { std.sys.Fs } {
+    fn resolve(_base: str) -> Vec<str> fails { Invalid } {
+        control(root, id, "resume") catch { _ => fail Invalid {} }
+        ["8.8.4.4"]
+    }
+}
+
+priv layer ReplaceDirectoryDuringQueueWebDns(path: str): QueueWebResolver needs { std.sys.Fs } {
+    fn resolve(_base: str) -> Vec<str> fails { Invalid } {
+        {
+            let retired = "${path}.retired"
+            std.sys.Fs.rename(path, retired)?
+            std.sys.Fs.create_dir_mode(path, 448)?
+            for leaf in ["job.json", "status.json", "meta.torrent"] {
+                let bytes = std.sys.Fs.read(std.path.join(retired, leaf))?
+                std.sys.Fs.write_atomic(std.path.join(path, leaf), bytes)?
+            }
+        } catch { _ => fail Invalid {} }
+        ["8.8.4.4"]
+    }
+}
+
+priv fn settle_web_pause(root: str, id: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    control(root, id, "pause")?
+    let path = folder(root, id)?
+    let record = snapshot_at(path, id)?
+    record.phase = "paused"
+    record.revision = job_at(path)?.revision
+    publish(path, record)?
+}
+
+test "queued web replacement refreshes pinned DNS and changes only the paused job policy" {
+    provide { std.sys.Host, QueueTestResolver } {
+        let temp = std.r#test.TempDir.with_prefix("queued-web-edit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("jobs")?
+        queue_init(root)?
+        let source = temp.join("source.torrent")?
+        let a = "https://first.test/data"
+        let b = "https://second.test/data"
+        let old_meta = web_seed_meta("${a.len()}:${a}")
+        std.sys.Fs.write_atomic(source, old_meta)?
+        let id = enqueue_web_seeds(root, source, [a.clone()])?
+        let path = folder(root, id)?
+        let job_path = std.path.join(path, "job.json")
+        let snapshot_path = std.path.join(path, "status.json")
+        settle_web_pause(root, id)?
+        let before = read_record(job_path, 65536)?
+        let snapshot = read_record(snapshot_path)?
+        let revision = job_at(path)?.revision
+        replace_queue_web_seeds(root, id, source, [a.clone()])?
+        assert read_record(job_path, 65536)? == before
+        provide { RefreshedQueueWebDns } {
+            replace_queue_web_seeds(root, id, source, [a.clone()])?
+        }
+        let refreshed = job_at(path)?
+        let updated = queued_web_mirrors(refreshed, load_queue_torrent(path, refreshed)?)?
+        assert refreshed.action == "pause" && refreshed.revision == revision + 1
+        assert updated.len() == 1 && updated[0].route.url == a
+        assert updated[0].route.addresses == ["8.8.4.4"]
+        assert read_record(snapshot_path)? == snapshot
+        let pending: Option<()> = try replace_queue_web_seeds(root, id, source, [a.clone()])
+        assert pending.is_none()
+        settle_web_pause(root, id)?
+        std.sys.Fs.write_atomic(source, web_seed_meta("${b.len()}:${b}"))?
+        replace_queue_web_seeds(root, id, source, [b.clone()])?
+        let replaced = job_at(path)?
+        let current = queued_web_mirrors(replaced, load_queue_torrent(path, replaced)?)?
+        assert current.len() == 1 && current[0].route.url == b
+    }
+}
+
+test "queued web replacement refuses mismatched metadata, filters and a resume during DNS" {
+    provide { std.sys.Host, QueueTestResolver } {
+        let temp = std.r#test.TempDir.with_prefix("queued-web-stale")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("jobs")?
+        queue_init(root)?
+        let source = temp.join("source.torrent")?
+        let a = "https://first.test/data"
+        let b = "https://second.test/data"
+        std.sys.Fs.write_atomic(source, web_seed_meta("${a.len()}:${a}"))?
+        let id = enqueue_web_seeds(root, source, [a.clone()])?
+        let path = folder(root, id)?
+        settle_web_pause(root, id)?
+        let revision = job_at(path)?.revision
+        let next = web_seed_meta("${b.len()}:${b}")
+        std.sys.Fs.write_atomic(source, next.replace("56789e8:url-list", "56788e8:url-list"))?
+        provide { ResumeDuringQueueWebDns(root, id) } {
+            let mismatch: Option<()> = try replace_queue_web_seeds(root, id, source, [b.clone()])
+            assert mismatch.is_none() && job_at(path)?.revision == revision
+            std.sys.Fs.write_atomic(source, next)?
+            std.sys.Fs.write_atomic(queue_filter_path(root), "127.0.0.1/32\n")?
+            let filtered: Option<()> = try replace_queue_web_seeds(root, id, source, [b.clone()])
+            assert filtered.is_none() && job_at(path)?.revision == revision
+            clear_queue_filter(root)?
+            let stale: Option<()> = try replace_queue_web_seeds(root, id, source, [b.clone()])
+            assert stale.is_none()
+        }
+        let after = job_at(path)?
+        let mirrors = queued_web_mirrors(after, load_queue_torrent(path, after)?)?
+        assert after.action == "resume" && after.revision == revision + 1
+        assert mirrors.len() == 1 && mirrors[0].route.url == a
+        assert mirrors[0].route.addresses == ["1.1.1.1"]
+    }
+}
+
+test "queued web replacement rejects a copied job directory with the same paused revision" {
+    provide { std.sys.Host, QueueTestResolver } {
+        let temp = std.r#test.TempDir.with_prefix("queued-web-recreated")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("jobs")?
+        queue_init(root)?
+        let source = temp.join("source.torrent")?
+        let mirror = "https://first.test/data"
+        std.sys.Fs.write_atomic(source, web_seed_meta("${mirror.len()}:${mirror}"))?
+        let id = enqueue_web_seeds(root, source, [mirror.clone()])?
+        let path = folder(root, id)?
+        settle_web_pause(root, id)?
+        let before = std.sys.Fs.lstat(path)?.file_id()
+        let record = std.path.join(path, "job.json")
+        let saved = read_record(record, 65536)?
+        provide { ReplaceDirectoryDuringQueueWebDns(path) } {
+            let stale: Option<()> = try replace_queue_web_seeds(root, id, source, [mirror.clone()])
+            assert stale.is_none()
+        }
+        assert std.sys.Fs.lstat(path)?.file_id() != before
+        assert read_record(record, 65536)? == saved
+        assert read_record(std.path.join("${path}.retired", "job.json"), 65536)? == saved
+    }
+}
+
 test "queued web admission persists only approved mirrors in approval order and clears them on direct readmission" {
     provide { std.sys.Host, QueueTestResolver } {
         let temp = std.r#test.TempDir.with_prefix("queued-web-order")?
