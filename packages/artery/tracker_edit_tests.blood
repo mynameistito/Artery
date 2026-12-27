@@ -1,0 +1,117 @@
+namespace artery
+
+test "tracker edit reviews origins and saves a single ordered tier while pausing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-edit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("payload")?
+        let meta = dir.join("sample.torrent")?
+        let list = dir.join("approved")?
+        queue_init(root)?
+        std.sys.write_text(source, "synthetic")?
+        create(source, meta)?
+        let id = enqueue_tracked(root, meta, ["https://old.example/path"])?
+        set_display_name(root, id, "Display alias")?
+        let first = "https://First.Example/private/path?token=fixture"
+        let second = "udp://[::1]:51379/announce"
+        std.sys.write_text(list, "$first\n$second\n")?
+        let review = review_tracker_edit(root, id, list)?
+        assert review.id == id && review.name == "Display alias" && review.revision == 1 && review.previous == 1
+        assert review.origins == ["https://first.example", "udp://[::1]:51379"]
+        {
+            let lease = acquire_queue(root)?
+            defer release_queue(move lease)
+            let running_edit: Option<bool> = try apply_tracker_edit(root, id, list, review)
+            assert running_edit.is_none()
+        }
+        assert apply_tracker_edit(root, id, list, review)?
+        let job = job_at(folder(root, id)?)?
+        let .Some(saved) = job.tracker_approvals else { fail Invalid {} }
+        assert job.action == "pause" && job.revision == 2
+        assert saved.tiers == [[first.clone(), second.clone()]]
+        assert !apply_tracker_edit(root, id, list, review)?
+        let path = folder(root, id)?
+        let paused = snapshot_at(path, id)?
+        paused.phase = "paused"
+        paused.revision = job.revision
+        publish(path, paused)?
+        let settled = review_tracker_edit(root, id, list)?
+        {
+            let lease = acquire_queue(root)?
+            defer release_queue(move lease)
+            assert apply_tracker_edit(root, id, list, settled)?
+        }
+        let replaced = job_at(folder(root, id)?)?
+        assert replaced.action == "pause" && replaced.revision == 3
+    }
+}
+
+test "tracker edit refuses stale list policy alias and queue marker" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-edit-stale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("payload")?
+        let meta = dir.join("sample.torrent")?
+        let list = dir.join("approved")?
+        queue_init(root)?
+        std.sys.write_text(source, "synthetic")?
+        create(source, meta)?
+        let id = enqueue_tracked(root, meta, ["https://old.example/a"])?
+        set_display_name(root, id, "Alias")?
+        let record = std.path.join(folder(root, id)?, "job.json")
+        let before = read_record(record)?
+        std.sys.write_text(list, "https://next.example/a?token=one\n")?
+        let review = review_tracker_edit(root, id, list)?
+        std.sys.write_text(list, "https://next.example/a?token=two\n")?
+        assert !apply_tracker_edit(root, id, list, review)?
+        assert read_record(record)? == before
+        std.sys.write_text(list, "https://next.example/a?token=one\n")?
+        let job = job_at(folder(root, id)?)?
+        job.tracker_approvals = .Some(TrackerApprovals { tiers: [["https://old.example/b"]] })
+        let changed = std.json.encode(job)
+        std.sys.Fs.write_atomic(record, changed)?
+        assert !apply_tracker_edit(root, id, list, review)?
+        assert read_record(record)? == changed
+        std.sys.Fs.write_atomic(record, before)?
+        set_display_name(root, id, "Other")?
+        set_display_name(root, id, "Alias")?
+        assert !apply_tracker_edit(root, id, list, review)?
+        let fresh = review_tracker_edit(root, id, list)?
+        std.sys.Fs.write_atomic(std.path.join(root, "artery.queue"), "1")?
+        assert !apply_tracker_edit(root, id, list, fresh)?
+        assert read_record(record)? == before
+    }
+}
+
+test "tracker edit rejects private untracked and unsafe approvals" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tracker-edit-refusal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("payload")?
+        let meta = dir.join("sample.torrent")?
+        let private_meta = dir.join("private.torrent")?
+        let list = dir.join("approved")?
+        queue_init(root)?
+        std.sys.write_text(source, "synthetic")?
+        create(source, meta)?
+        let tracker = "https://old.example/announce"
+        create_file(source, private_meta, AuthorOptions { restricted: true, trackers: [tracker.clone()] })?
+        let private_id = enqueue_private(root, private_meta, tracker)?
+        let untracked = enqueue(root, load(meta)?, "51491")?
+        std.sys.write_text(list, "$tracker\n")?
+        let private_review: Option<TrackerEditReview> = try review_tracker_edit(root, private_id, list)
+        let untracked_review: Option<TrackerEditReview> = try review_tracker_edit(root, untracked, list)
+        assert private_review.is_none() && untracked_review.is_none()
+        std.sys.write_text(source, "different payload")?
+        create(source, dir.join("tracked.torrent")?)?
+        let tracked = enqueue_tracked(root, dir.join("tracked.torrent")?, [tracker.clone()])?
+        for invalid in ["", "https://localhost/announce\n", "$tracker\n$tracker\n"] {
+            std.sys.write_text(list, invalid)?
+            let refused: Option<TrackerEditReview> = try review_tracker_edit(root, tracked, list)
+            assert refused.is_none()
+        }
+    }
+}
