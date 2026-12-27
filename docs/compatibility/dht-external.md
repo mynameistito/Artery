@@ -62,6 +62,27 @@ These observations used qBittorrent-nox 5.1.4 and libtorrent 2.0.12 in
 separate loopback-only namespaces on a shared Debian 13 guest with six
 online CPUs and 9,950 MiB RAM. A timeout fails the combined run.
 
+### IPv6 refresh after a node restart
+
+The [restart trial](../adr/0156-ipv6-dht-refresh.md) kept a single public
+queue publisher running while the IPv6 node restarted from an empty-contact
+snapshot. On Debian 13 x86-64 (Linux 6.12.96, shared KVM, AMD EPYC 9254,
+8 vCPUs, 11,966 MiB visible) the restored node kept identity
+`b82927263047142a064d621e8dbec7d5a74573d4`. Its peer store was empty
+1.267 seconds after publisher launch. Lookups bracketed the interval
+between publications of `[::1]:49375` at 299.754794500 to 300.256167089
+seconds for v1 hash `c55b30562edd3630497dbae1862c271a7330af2e`.
+
+The Blood 0.0.22 capture checker measured **300.168932 seconds** between
+acknowledged announce requests. It also matched the receiver's lookup,
+compact peer reply and subsequent TCP SYN. The 77,230-byte capture had
+376 packets and zero reported kernel drops. Its SHA-256 was
+`2c17af16339150186460f795fb173fae18b585ab63cd3d31ce4a3977cbee249e`.
+qBittorrent 5.1.4 with libtorrent 2.0.12 received all 8,388,621 bytes.
+Both the byte comparison and a fresh Artery recheck passed. This covers
+republication after a restart. The full 30-minute expiry interval exceeds
+the lifetime of a single disposable guest.
+
 ### Receiving with two IPv4 peers on one address
 
 At `b2b27c2`, the [disposable IPv4 profile](../adr/0117-ipv4-dht-receiver.md)

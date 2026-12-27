@@ -63,6 +63,16 @@ place of `50`. Require a successful exit and exactly two rows, starting with
 `dht_lookup,1,` and `dht_lookup,2,`. Each row ends with an integer duration
 in nanoseconds.
 
+## IPv6 DHT refresh
+
+Follow the [namespace and capture procedure](../docs/adr/0156-ipv6-dht-refresh.md).
+Run `performance dht-refresh BT DAEMON INTEROP QBIT TRANSMISSION` and then
+`performance dht-capture FILE HASH NODE_ID` using the printed fixture hash
+and restored node ID. Keep the complete classic little-endian Ethernet
+pcap and the live report. The checker requires two matched announcements,
+a receiver lookup yielding the seed and a subsequent connection attempt.
+See the [observed interval](../docs/compatibility/dht-external.md#ipv6-refresh-after-a-node-restart).
+
 ## Independent queue seeding
 
 Use the same pinned qBittorrent-nox executable and an absolute path to Transmission CLI 4.1.1. Set `transmission` to that path. Use the freshly built binaries above. Build the controlled tracker fixture before entering a disposable user, PID and network namespace. The two documentation addresses belong only to its loopback device. The local routing table directs every IPv4 address back to that device. Both main route tables must remain empty.
