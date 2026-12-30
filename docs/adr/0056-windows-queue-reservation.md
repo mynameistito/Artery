@@ -1,0 +1,9 @@
+# 0056 Reserve queue images on local NTFS
+
+Use the queue's existing writable Blood filesystem descriptor and borrow its native Windows handle for the duration of the operation. Route reservation through the existing completion platform service. Require a fixed local NTFS volume and a regular, singly linked file without sparse, compressed or reparse attributes. The private queue and trusted ancestor requirements from [ADR 0025](0025-windows-completion-filesystem.md) apply.
+
+Read allocation and EOF through FileStandardInfo. Grow allocation through FileAllocationInfo before growing EOF through FileEndOfFileInfo. Preserve a larger existing EOF and never lower allocation. NTFS can release allocation beyond EOF on close, so success requires EOF to cover the reserved range and allocation to cover EOF. Flush the image before proceeding. Allocation bytes come from the filesystem. EOF is used only to size the logical image, and unwritten bytes read as zero. Verified piece accounting remains separate.
+
+Translate Windows disk-full errors to the existing storage-full result. Refuse unsupported targets and file attributes without falling back to zero writes. Actual filesystem and flush failures can leave an extended image, which the queue must still verify on recovery. Power-loss durability is outside this decision.
+
+See Microsoft's [allocation information](https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_allocation_info), [standard file information](https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_standard_info), [handle mutation API](https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle), [volume GUID lookup](https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew) and [valid data length](https://learn.microsoft.com/windows-server/administration/windows-commands/fsutil-file).

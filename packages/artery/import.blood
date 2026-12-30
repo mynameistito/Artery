@@ -1,0 +1,529 @@
+namespace artery
+
+priv struct ImportSource {
+    directory: str
+    peers: str
+    paused: bool
+    display_names: bool = false
+}
+
+@derive(std.Json, Copy)
+pub struct ImportReport {
+    pub added: u64 = 0
+    pub existing: u64 = 0
+    pub rejected: u64 = 0
+}
+
+pub const IMPORT_SHARE_INHERITANCE_NOTICE: str = "Share limit inheritance uses Artery settings. qBittorrent category and global defaults are not imported. Inherited mode is MatchAny and inherited action stops sharing."
+
+priv fn imported_share_inheritance(policy: Option<JobShareLimits>) -> bool {
+    let .Some(limits) = policy else { return true }
+    inherits_share_defaults(policy) || limits.ratio_milli == -2 || limits.mode == "Default" || limits.action == "Default"
+}
+
+priv fn check_resume_identity(t: Torrent, data: [u8]) fails { Invalid } {
+    if !t.hashes.is_empty() {
+        let h = string_field(data, "info-hash")?
+        if !data[h.start..h.end].eq(t.hash) { fail Invalid {} }
+    }
+    if t.merkle is .Some(tree) {
+        let h = string_field(data, "info-hash2")?
+        if std.enc.hex_str(data[h.start..h.end]) != tree.digest { fail Invalid {} }
+    }
+}
+
+priv fn resume_labels(data: std.bytes.Bytes) -> Labels fails { Invalid } {
+    let labels = Labels {}
+    if field(data, "qBt-category")?.is_some() {
+        let value = string_field(data, "qBt-category")?
+        labels.category = data.to_str_range(value.start, value.end) catch { std.Malformed { .. } => fail Invalid {} }
+    }
+    let bytes = data.view_of()
+    if field(data, "qBt-tags")? is .Some(tags) {
+        if bytes[tags.start] != 108 { fail Invalid {} }
+        let pos = tags.start + 1
+        while pos < tags.end - 1 {
+            let tag = blob(bytes, mut pos)?
+            if labels.tags.len() >= 16 || tag.end - tag.start > 64 { fail Invalid {} }
+            let text = data.to_str_range(tag.start, tag.end) catch { std.Malformed { .. } => fail Invalid {} }
+            labels.tags.push(move text)
+        }
+    }
+    labels
+}
+
+priv fn resume_rate(bytes: [u8], name: str) -> u64 fails { Invalid } {
+    let .Some(value) = field(bytes, name)? else { return 0 }
+    if bytes[value.start..value.end].eq(b"i-1e") { return 0 }
+    if bytes[value.start] != 105 { fail Invalid {} }
+    let pos = value.start + 1
+    let rate = number(bytes, mut pos, 101)?
+    if rate == 2147483647 { return 0 }
+    if rate > 2147483647 || !valid_rate(rate) { fail Invalid {} }
+    rate
+}
+
+pub fn qbittorrent_share_ratio(raw: i64) -> i64 fails { Invalid } {
+    if raw == -2000 { return -2 }
+    if raw < 0 || raw > 1000000 { fail Invalid {} }
+    raw
+}
+
+priv fn resume_share_integer(bytes: [u8], span: Span) -> i64 fails { Invalid } {
+    if bytes[span.start] != 105 { fail Invalid {} }
+    let pos = span.start + 1
+    let negative = bytes[pos] == 45
+    if negative { pos += 1 }
+    let n = number(bytes, mut pos, 101)?
+    if n > 1000000 { fail Invalid {} }
+    if negative { -n.to_i64() } else { n.to_i64() }
+}
+
+priv fn resume_share_minutes(bytes: [u8], value: Option<Span>) -> i64 fails { Invalid } {
+    let .Some(span) = value else { return -2 }
+    resume_share_integer(bytes, span)?
+}
+
+priv fn resume_text(bytes: [u8], value: Span, limit: u64) -> str fails { Invalid } {
+    let pos = value.start
+    let span = blob(bytes, mut pos)?
+    if span.end - span.start > limit { fail Invalid {} }
+    std.text.from_utf8_slice(bytes[span.start..span.end]) catch { std.Malformed { .. } => fail Invalid {} }
+}
+
+priv fn resume_share_limits(bytes: [u8]) -> Option<JobShareLimits> fails { Invalid } {
+    let seeding = field(bytes, "qBt-seedingTimeLimit")?
+    let inactive = field(bytes, "qBt-inactiveSeedingTimeLimit")?
+    let ratio = field(bytes, "qBt-ratioLimit")?
+    let action = field(bytes, "qBt-shareLimitAction")?
+    let mode = field(bytes, "qBt-shareLimitsMode")?
+    if seeding.is_none() && inactive.is_none() && ratio.is_none() && action.is_none() && mode.is_none() { return .None }
+    let limits = JobShareLimits {
+        seeding_time: resume_share_minutes(bytes, seeding)?,
+        inactive_time: resume_share_minutes(bytes, inactive)?,
+    }
+    if ratio is .Some(span) {
+        limits.ratio_milli = if bytes[span.start] == 105 {
+            qbittorrent_share_ratio(resume_share_integer(bytes, span)?)?
+        } else {
+            parse_share_ratio(resume_text(bytes, span, 8)?)?
+        }
+    }
+    if action is .Some(span) {
+        limits.action = resume_text(bytes, span, 7)?
+    }
+    if mode is .Some(span) {
+        limits.mode = resume_text(bytes, span, 8)?
+    }
+    check_share_limits(limits)?
+    .Some(move limits)
+}
+
+priv fn resume_options(t: Torrent, bytes: [u8], move labels: Labels) -> ImportOptions fails { Invalid } {
+    validate_labels(labels)?
+    let rates = JobRates {
+        download: resume_rate(bytes, "download_rate_limit")?,
+        upload: resume_rate(bytes, "upload_rate_limit")?
+    }
+    let options = ImportOptions { paused: true, labels: move labels, rates }
+    if field(bytes, "sequential_download")?.is_some() {
+        let flag = natural(bytes, "sequential_download")?
+        if flag > 1 { fail Invalid {} }
+        options.sequential = flag == 1
+    }
+    if field(bytes, "file_priority")? is .Some(span) {
+        if bytes[span.start] != 108 { fail Invalid {} }
+        let pos = span.start + 1
+        // Single-file v1 stores one logical rank. The only file must be wanted.
+        if t.files.is_empty() && pos < span.end - 1 {
+            if bytes[pos] != 105 { fail Invalid {} }
+            pos += 1
+            let only = number(bytes, mut pos, 101)?
+            if only == 0 || only > 7 || pos != span.end - 1 { fail Invalid {} }
+            options.ranks = if only > 4 { "2" } else { "1" }
+            return options
+        }
+        let values: Vec<u64> = []
+        while pos < span.end - 1 {
+            if values.len() == 20000 || bytes[pos] != 105 { fail Invalid {} }
+            pos += 1
+            let rank = number(bytes, mut pos, 101)?
+            if rank > 7 { fail Invalid {} }
+            values.push(rank)
+        }
+        if values.is_empty() { return options }
+        if !t.hashes.is_empty() && values.len() != t.files.len() { fail Invalid {} }
+        let slots = resume_slots(t.files, t.piece, values.len())?
+        for n in 0..slots.len() {
+            let i = slots[n]
+            if i == t.files.len() { continue }
+            let rank = values[n]
+            if rank == 0 || t.files[i].padding { options.ranks.push("0") }
+            else if rank > 4 { options.ranks.push("2") }
+            else { options.ranks.push("1") }
+        }
+        let _ = pick_order(t, options.ranks)?
+    }
+    options
+}
+
+priv fn publish_import(root: str, t: Torrent, id: str, peers: str, options: ImportOptions) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, id)
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    if std.sys.Fs.exists(path)? { return false }
+    if std.sys.Fs.list(root)?.len() >= 10000 { fail Invalid {} }
+    insert_job(path, t, id, peers, options)?
+    wake_job(root, id)
+    true
+}
+
+pub struct QbittorrentRow {
+    pub id: str
+    pub category: str
+    pub tags: str
+    pub first_last: bool = false
+    pub share_limits: Option<JobShareLimits> = .None
+}
+
+priv fn check_absent_hash(data: [u8], name: str, size: u64) fails { Invalid } {
+    if field(data, name)?.is_none() { return }
+    let h = string_field(data, name)?
+    if h.end - h.start != size { fail Invalid {} }
+    for byte in data[h.start..h.end] { if byte != 0 { fail Invalid {} } }
+}
+
+pub fn import_qbittorrent_row(root: str, peers: str, row: QbittorrentRow, metadata: [u8], resume: [u8]) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (added, _) = import_qbittorrent_row_with_policy(root, peers, row, metadata, resume, || row.share_limits.clone())?
+    added
+}
+
+pub fn import_qbittorrent_row_with_policy(root: str, peers: str, row: QbittorrentRow, metadata: [u8], resume: [u8], policy: () -> Option<JobShareLimits> fails E) -> (bool, bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+    import_qbittorrent_row_with_settings(root, peers, row, metadata, resume, || (policy()?, ""))?
+}
+
+pub fn import_qbittorrent_row_with_settings(root: str, peers: str, row: QbittorrentRow, metadata: [u8], resume: [u8], settings: () -> (Option<JobShareLimits>, str) fails E) -> (bool, bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+    check_root(root)?
+    let _ = endpoints(peers)?
+    let t = restore_metainfo(metadata, resume)?
+    if t.restricted { fail Invalid {} }
+    let id = identifier(t)
+    let expected = if t.merkle is .Some(tree) { tree.digest[0..40].clone() } else { id.clone() }
+    if row.id != expected { fail Invalid {} }
+    let format = string_field(resume, "file-format")?
+    let version = natural(resume, "file-version")?
+    if !resume[format.start..format.end].eq(b"libtorrent resume file") || (version != 1 && version != 2) || field(resume, "info")?.is_some() { fail Invalid {} }
+    if t.hashes.is_empty() { check_absent_hash(resume, "info-hash", 20)? }
+    if t.merkle.is_none() { check_absent_hash(resume, "info-hash2", 32)? }
+    check_resume_identity(t, resume)?
+    if std.sys.Fs.exists(std.path.join(root, id))? { return (false, false) }
+    if row.category.len() > 64 || row.tags.len() > 1039 { fail Invalid {} }
+    let labels = Labels { category: row.category.clone() }
+    if !row.tags.is_empty() { labels.tags = row.tags.split(",") }
+    let options = resume_options(t, resume, move labels)?
+    options.first_last = row.first_last
+    let (limits, name) = settings()?
+    options.share_limits = move limits
+    options.display_name = move name
+    let inherits = imported_share_inheritance(options.share_limits)
+    let added = publish_import(root, t, id, peers, options)?
+    (added, added && inherits)
+}
+
+priv fn import_entry(root: str, source: ImportSource, name: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (added, _) = import_entry_with_policy(root, source, name)?
+    added
+}
+
+priv fn import_watch_entry(root: str, source: ImportSource, name: str, observed: std.sys.Stat, options: ImportOptions) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if observed.nlink != 1 || observed.file_id().is_none() || observed.len > 8388608 { fail Invalid {} }
+    let path = std.path.join(source.directory, name)
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != observed { fail Invalid {} }
+    let data = read_range(fd, 0, observed.len)?
+    if std.sys.Fs.stat_fd(fd)? != observed || std.sys.Fs.lstat(path)? != observed { fail Invalid {} }
+    let t = parse(data)?
+    if t.restricted { fail Invalid {} }
+    publish_import(root, t, identifier(t), source.peers, options)?
+}
+
+priv fn import_entry_with_policy(root: str, source: ImportSource, name: str) -> (bool, bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let dir = source.directory
+    let paused = source.paused
+    if !safe_component(name) || !name.ends_with(".torrent") || name.len() <= 8 { fail Invalid {} }
+    let data = read_metadata(std.path.join(dir, name))?
+    let saved = std.bytes.Bytes.new()
+    if paused {
+        let stem = name[0..(name.len() - 8)]
+        if !safe_component(stem) { fail Invalid {} }
+        let resume = std.path.join(dir, "${stem}.fastresume")
+        if std.sys.Fs.exists(resume)? {
+            saved = read_metadata(resume)?
+            if saved.is_empty() { fail Invalid {} }
+        }
+    }
+    let t = if saved.is_empty() { parse(data)? } else { restore_metainfo(data, saved)? }
+    if t.restricted { fail Invalid {} }
+    if !saved.is_empty() { check_resume_identity(t, saved)? }
+    let id = identifier(t)
+    let path = std.path.join(root, id)
+    if std.sys.Fs.exists(path)? { return (false, false) }
+    let options = ImportOptions { paused }
+    if !saved.is_empty() {
+        options = resume_options(t, saved, resume_labels(saved)?)?
+        options.share_limits = resume_share_limits(saved)?
+        if source.display_names && field(saved, "qBt-name")? is .Some(value) {
+            options.display_name = resume_text(saved, value, 255)?
+        }
+        if field(saved, "qBt-firstLastPiecePriority")? is .Some(flag) {
+            let encoded = saved.view_range(flag.start, flag.end)
+            if !encoded.eq(b"i0e") && !encoded.eq(b"i1e") { fail Invalid {} }
+            options.first_last = encoded.eq(b"i1e")
+        }
+    }
+    let inherits = paused && imported_share_inheritance(options.share_limits)
+    let added = publish_import(root, t, id, source.peers, options)?
+    (added, added && inherits)
+}
+
+pub fn import_directory(root: str, dir: str, peers: str, paused: bool, entries: Vec<str>) -> ImportReport needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    import_directory_entries(root, ImportSource { directory: dir.clone(), peers: peers.clone(), paused }, entries)?
+}
+
+pub fn import_directory_with_display_names(root: str, dir: str, peers: str, entries: Vec<str>) -> ImportReport needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    import_directory_entries(root, ImportSource { directory: dir.clone(), peers: peers.clone(), paused: true, display_names: true }, entries)?
+}
+
+priv fn import_directory_entries(root: str, source: ImportSource, entries: Vec<str>) -> ImportReport needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let _ = endpoints(source.peers)?
+    if !(std.sys.Fs.lstat(source.directory)?.kind is .Dir) { fail Invalid {} }
+    if entries.len() > 10000 { fail Invalid {} }
+    let report = ImportReport {}
+    let inherited = false
+    for name in entries {
+        let added: Option<(bool, bool)> = try import_entry_with_policy(root, source, name)
+        match added {
+            .Some((true, inherits)) => { report.added += 1; inherited = inherited || inherits }
+            .Some((false, _)) => report.existing += 1
+            .None => report.rejected += 1
+        }
+    }
+    if inherited { std.sys.Stdio.eprintln(IMPORT_SHARE_INHERITANCE_NOTICE) }
+    report
+}
+
+// Copy verified pieces from an explicitly selected image while the queue is offline.
+pub fn adopt(root: str, id: str, source: str) -> Status needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    provide { CompletionPlatform.Unavailable } { adopt_with_platform(root, id, source)? }
+}
+
+priv fn adoption_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { Option.Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?
+    }
+}
+
+priv fn adoption_marker(marker: str, revision: u64) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let .Some(stat) = adoption_stat(marker)? else { return false }
+    if !(stat.kind is .File) || stat.nlink != 1 { fail Invalid {} }
+    let text = read_record(marker, 20)?
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(saved) = parsed else { fail Invalid {} }
+    if text != "$saved" || saved > revision { fail Invalid {} }
+    true
+}
+
+@derive(std.Json, Copy)
+priv struct AdoptionStage {
+    slot: u64
+    dev: u64
+    inode: u64
+    inode_hi: u64
+}
+
+priv fn adoption_pending(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    adoption_stat(std.path.join(path, "adopting-stage"))?.is_some() ||
+        adoption_stat(std.path.join(path, "adopting"))?.is_some()
+}
+
+priv fn adoption_identity(entry: AdoptionStage, stat: std.sys.Stat) -> bool {
+    stat.kind is .File && stat.nlink == 1 && stat.dev == entry.dev &&
+        stat.inode == entry.inode && stat.inode_hi == entry.inode_hi
+}
+
+priv fn read_adoption_journal(journal: str) -> Option<AdoptionStage> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let .Some(stat) = adoption_stat(journal)? else { return .None }
+    if !(stat.kind is .File) || stat.nlink != 1 { fail Invalid {} }
+    let text = read_record(journal, 256)?
+    let entry = std.json.decode<AdoptionStage>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if entry.slot >= 32 || (entry.inode == 0 && entry.inode_hi == 0) { fail Invalid {} }
+    .Some(entry)
+}
+
+priv fn find_adoption_stage(entry: AdoptionStage, payload: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let stage = "$payload.pending-${entry.slot}"
+    let .Some(current) = adoption_stat(stage)? else { return .None }
+    if !adoption_identity(entry, current) { fail Invalid {} }
+    .Some((move stage, current))
+}
+
+priv fn remove_adoption_journal(path: str, journal: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if adoption_stat(journal)?.is_none() { return }
+    // Persist the stage removal before dropping proof of ownership.
+    if std.os.linux() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? }
+    std.sys.Fs.remove(journal)?
+    // A new stage can reuse this slot as soon as the journal is gone.
+    if std.os.linux() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? }
+}
+
+pub fn discard_adoption(root: str, id: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let lease = acquire_queue(root)?
+    defer release_queue(move lease)
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let path = folder(root, id)?
+    let job = job_at(path)?
+    if job.id != id || job.action != "remove" { fail Invalid {} }
+    let journal = std.path.join(path, "adopting-stage")
+    let marker = std.path.join(path, "adopting")
+    let marked = adoption_marker(marker, job.revision)?
+    if read_adoption_journal(journal)? is .Some(entry) {
+        if find_adoption_stage(entry, std.path.join(path, "payload"))? is .Some((stage, _)) {
+            std.sys.Fs.remove(stage)?
+        }
+    }
+    if marked { std.sys.Fs.remove(marker)? }
+    remove_adoption_journal(path, journal)?
+}
+
+priv fn journal_adoption_stage(journal: str, payload: str, stage: str, dest: std.os.Fd) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let suffix = stage[(payload.len() + ".pending-".len())..stage.len()]
+    let slot = std.num.parse_u64(suffix) ?? 32
+    let stamp = std.sys.Fs.stat_fd(dest)?
+    if slot >= 32 || stamp.file_id().is_none() || stamp.nlink != 1 || !(stamp.kind is .File) { fail Invalid {} }
+    let entry = AdoptionStage { slot, dev: stamp.dev, inode: stamp.inode, inode_hi: stamp.inode_hi }
+    let file = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(journal), 384)?
+    let written: Result<(), std.sys.IoError> = try std.sys.AtomicFile.write_all(file, std.json.encode(entry))
+    if written is .Err(error) {
+        std.sys.AtomicFile.abort(move file)
+        fail error
+    }
+    std.sys.AtomicFile.commit_with(move file, if std.os.linux() || std.os.windows() { .Some(.Stable) } else { .None })?
+}
+
+priv fn write_adoption_record(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.linux() || std.os.windows() { std.sys.Fs.write_durable(path, text, .Stable)? }
+    else { std.sys.Fs.write_atomic(path, text)? }
+}
+
+priv fn rehash_adoption(t: Torrent, path: str, stamp: std.sys.Stat) -> Progress needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if stamp.len > t.length { fail Invalid {} }
+    let file = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close(move file)?
+    if std.sys.Fs.stat_fd(file)? != stamp { fail Invalid {} }
+    let checked = empty_progress(t)
+    for i in 0..t.count {
+        let n = piece_size(t, i)?
+        if i * t.piece + n > stamp.len { break }
+        let data = read_range(file, i * t.piece, n)?
+        if (try verify(t, i, data)).is_err() { continue }
+        checked.pieces[i] = 2
+        checked.verified += 1
+        checked.bytes += n
+    }
+    std.sys.Fs.sync(file, .Stable)?
+    if std.sys.Fs.stat_fd(file)? != stamp || std.sys.Fs.lstat(path)? != stamp { fail Invalid {} }
+    checked
+}
+
+priv fn prepare_adoption(root: str, id: str, source: str, t: Torrent, payload: str, journal: str, previous: Option<(str, std.sys.Stat)>) -> (str, Progress) needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    let input = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move input)
+    let stat = std.sys.Fs.stat_fd(input)?
+    if !(stat.kind is .File) || stat.len > t.length || stat.len == 0 { fail Invalid {} }
+    let policy = queue_storage(root)?
+    if !storage_allowed(policy, t.length) { fail Invalid {} }
+    if previous is .Some((existing, stamp)) {
+        if std.sys.Fs.lstat(existing)? != stamp { fail Invalid {} }
+        std.sys.Fs.remove(existing)?
+    }
+    remove_adoption_journal(std.path.join(root, id), journal)?
+    let promises = std.BTreeMap.new<str, u64>()
+    if !budget_fits(root, id, t.length, mut promises)? { fail Invalid {} }
+    let stage = unused_stage(payload)?
+    let dest = std.sys.Fs.open(stage, .ReadWriteCreateNew)?
+    let journaled = false
+    errdefer { if !journaled { let _ = try std.sys.Fs.remove(stage) } }
+    let copied = {
+        defer std.sys.Fs.close(move dest)?
+        journal_adoption_stage(journal, payload, stage, dest)?
+        journaled = true
+        let allocation = allocate_image(policy, dest, stage, t.length)?
+        if allocation == "storage-full" { fail std.sys.io_of(std.os.ENOSPC, stage) }
+        if allocation != "" { fail Invalid {} }
+        let recovered = recover(t, input, dest)?
+        if policy.allocation == "reserve" && recovered.verified == 0 { fail Invalid {} }
+        std.sys.Fs.sync(dest, .Stable)?
+        move recovered
+    }
+    (stage.clone(), move copied)
+}
+
+pub fn adopt_with_platform(root: str, id: str, source: str) -> Status needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { Invalid, std.sys.IoError } {
+    let lease = acquire_queue(root)?
+    defer release_queue(move lease)
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let path = folder(root, id)?
+    let job = job_at(path)?
+    if job.id != id || job.action != "pause" { fail Invalid {} }
+    if payload_move(path)?.is_some() { fail Invalid {} }
+    let t = load(std.path.join(path, "meta.torrent"))?
+    if t.restricted || identifier(t) != id { fail Invalid {} }
+    let payload = std.path.join(path, "payload")
+    let output = std.sys.Fs.lstat(payload)?
+    if !(output.kind is .File) || output.nlink != 1 || output.len > t.length { fail Invalid {} }
+    let marker = std.path.join(path, "adopting")
+    let journal = std.path.join(path, "adopting-stage")
+    let revision = "${job.revision}"
+    let marked = adoption_marker(marker, job.revision)?
+    let entry = read_adoption_journal(journal)?
+    let previous: Option<(str, std.sys.Stat)> = if entry is .Some(saved) { find_adoption_stage(saved, payload)? } else { .None }
+    let state = if output.len != 0 {
+        if entry is .Some(saved) {
+            if !adoption_identity(saved, output) || previous.is_some() { fail Invalid {} }
+        } else if !marked { fail Invalid {} }
+        let checked = rehash_adoption(t, payload, output)?
+        if entry.is_none() && checked.verified == 0 { fail Invalid {} }
+        move checked
+    } else {
+        let (stage, copied) = match previous {
+            .Some((existing, stamp)) if stamp.len != 0 => {
+                let checked = rehash_adoption(t, existing, stamp)?
+                if checked.verified == 0 {
+                    prepare_adoption(root, id, source, t, payload, journal, .Some((move existing, stamp)))?
+                } else { (move existing, move checked) }
+            },
+            remainder => prepare_adoption(root, id, source, t, payload, journal, remainder)?,
+        }
+        write_adoption_record(marker, revision)?
+        if std.sys.Fs.lstat(payload)? != output { fail Invalid {} }
+        std.sys.Fs.rename(stage, payload)?
+        copied
+    }
+    if std.os.linux() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? }
+    let record = new_status(t, id)?
+    record.phase = "paused"
+    record.revision = job.revision
+    record.verified = state.verified
+    record.bytes = state.bytes
+    let stamp: Option<std.sys.Stat> = try std.sys.Fs.lstat(payload)
+    if stamp is .Some(current) { save_verified_pieces(path, id, current, state) }
+    write_adoption_record(std.path.join(path, "status.json"), std.json.encode(record))?
+    if output.len == 0 || marked { std.sys.Fs.remove(marker)? }
+    remove_adoption_journal(path, journal)?
+    record
+}

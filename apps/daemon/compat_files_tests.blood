@@ -1,0 +1,127 @@
+namespace daemon
+
+priv fn file_fixture() -> artery.Torrent fails { artery.Invalid } {
+    let meta = std.bytes.Bytes.new()
+    meta.push_str("d4:infod5:filesl")
+    meta.push_str("d6:lengthi1e4:pathl1:aee")
+    meta.push_str("d6:lengthi6e4:pathl1:bee")
+    meta.push_str("d4:attr1:p6:lengthi1e4:pathl3:padee")
+    meta.push_str("d6:lengthi0e4:pathl5:emptyee")
+    meta.push_str("d6:lengthi2e4:pathl1:cee")
+    meta.push_str("e4:name4:demo12:piece lengthi4e6:pieces60:")
+    for part in ["abcd", "efg\x00", "hi"] { meta.push_bytes(std.crypto.sha1(part)) }
+    meta.push_str("ee")
+    artery.parse(meta)?
+}
+
+test "compatibility files filters in caller order and clips progress across shared pieces" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("webui-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let id = artery.enqueue(root, file_fixture()?, "51410")?
+        let path = std.path.join(root, id)
+        let payload = std.path.join(path, "payload")
+        std.sys.write_text(payload, "abcdxxx\x00hi")?
+        artery.control(root, id, "recheck")?
+        artery.queue_tick(root)?
+        assert artery.status(root, id)?.verified == 2
+        let policy = Policy {
+            port: 47809, key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            server: admin.Server { root: root.clone(), api: true, listener: true }, compat: true
+        }
+        let host = "Host: 127.0.0.1:47809\r\n"
+        let auth = "${host}Authorization: Bearer ${policy.key}\r\n"
+        let url = "/api/v2/torrents/files?hash=$id"
+        provide { Gateway(move policy) } {
+            let selection = "$url&indexes=1%7C4%7C1"
+            assert http.call(.Get, selection, host).status == 401
+            let selected = http.call(.Get, selection, auth)
+            assert selected.status == 200
+            let rows = std.json.Cursor.new(selected.body.as_bytes())
+            let first = rows.index(0)?
+            assert first.field("index")?.as_u64()? == 1
+            assert !first.field("is_seed")?.as_bool()?
+            assert first.field("progress")?.as_f64()? == 0.5
+            assert first.field("availability")?.as_i64()? == -1
+            assert rows.index(1)?.field("index")?.as_u64()? == 4
+            assert rows.index(1)?.field("progress")?.as_f64()? == 1.0
+            assert rows.index(1)?.get_field("is_seed")?.is_none()
+            assert rows.index(2)?.field("index")?.as_u64()? == 1
+            assert (try rows.index(3)).is_err()
+            let all = http.call(.Get, url, auth)
+            let files = std.json.Cursor.new(all.body.as_bytes())
+            assert files.index(0)?.field("progress")?.as_f64()? == 1.0
+            assert files.index(2)?.field("name")?.as_str()? == "empty"
+            assert files.index(2)?.field("progress")?.as_f64()? == 1.0
+            let empty_range = files.index(2)?.field("piece_range")?
+            assert empty_range.index(0)?.as_u64()? == 2 && empty_range.index(1)?.as_i64()? == 1
+            assert files.index(3)?.field("index")?.as_u64()? == 4
+            assert (try files.index(4)).is_err()
+            for valid in ["%2B0", "%200%20", "-0", "000"] {
+                let result = http.call(.Get, "$url&indexes=$valid", auth)
+                assert result.status == 200
+                assert std.json.Cursor.new(result.body.as_bytes()).index(0)?.field("index")?.as_u64()? == 0
+            }
+            for bad in ["", "0%7C", "1%7C%7C3", "-1", "1.2", "1%7C2", "5", "18446744073709551616", "%2B", "%2B%2B0", "%2B%200", "%20"] {
+                assert http.call(.Get, "$url&indexes=$bad", auth).status == 409
+            }
+            assert http.call(.Get, "$url&indexes=1&indexes=0", auth).status == 400
+            assert http.call(.Get, "/api/v2/torrents/properties?hash=$id&indexes=1", auth).status == 400
+            let expanded = http.call(.Get, "/api/v2/torrents/info?hashes=$id&includeFiles=true", auth)
+            let nested = std.json.Cursor.new(expanded.body.as_bytes()).index(0)?.field("files")?
+            assert nested.index(0)?.get_field("is_seed")?.is_none()
+            assert nested.index(1)?.field("progress")?.as_f64()? == 0.5
+            artery.set_priorities(root, id, "10011")?
+            artery.control(root, id, "recheck")?
+            artery.queue_tick(root)?
+            assert artery.status(root, id)?.phase == "selected"
+            let skipped = http.call(.Get, selection, auth)
+            let partial = std.json.Cursor.new(skipped.body.as_bytes()).index(0)?
+            assert partial.field("is_seed")?.as_bool()? && partial.field("progress")?.as_f64()? == 0.5
+            artery.change_priorities(root, id, [1u64], 1)?
+            let added = http.call(.Get, "$url&indexes=0", auth)
+            assert !std.json.Cursor.new(added.body.as_bytes()).index(0)?.field("is_seed")?.as_bool()?
+            artery.change_priorities(root, id, [1u64], 0)?
+            artery.control(root, id, "pause")?
+            artery.queue_tick(root)?
+            assert artery.status(root, id)?.phase == "paused"
+            let paused = http.call(.Get, selection, auth)
+            assert std.json.Cursor.new(paused.body.as_bytes()).index(0)?.field("is_seed")?.as_bool()?
+            std.sys.write_text(payload, "a")?
+            let stale = http.call(.Get, selection, auth)
+            assert std.json.Cursor.new(stale.body.as_bytes()).index(0)?.get_field("progress")?.is_none()
+            assert !std.json.Cursor.new(stale.body.as_bytes()).index(0)?.field("is_seed")?.as_bool()?
+            artery.set_priorities(root, id, "")?
+            std.sys.write_text(payload, "abcdefg\x00hi")?
+            artery.control(root, id, "recheck")?
+            artery.queue_tick(root)?
+            let complete = http.call(.Get, selection, auth)
+            let finished = std.json.Cursor.new(complete.body.as_bytes()).index(0)?
+            assert finished.field("is_seed")?.as_bool()? && finished.field("progress")?.as_f64()? == 1.0
+            let completed_url = "/api/v2/torrents/info?hashes=$id&filter=completed"
+            let saved = http.call(.Get, completed_url, auth)
+            assert std.json.Cursor.new(saved.body.as_bytes()).index(0)?.field("progress")?.as_f64()? == 1.0
+            std.sys.write_text(payload, "a")?
+            let changed = http.call(.Get, selection, auth)
+            let invalidated = std.json.Cursor.new(changed.body.as_bytes()).index(0)?
+            assert !invalidated.field("is_seed")?.as_bool()? && invalidated.get_field("progress")?.is_none()
+            let excluded = http.call(.Get, completed_url, auth)
+            assert std.text.from_utf8_slice(excluded.body.as_bytes())? == "[]"
+            let listing = http.call(.Get, "/api/v2/torrents/info?hashes=$id&includeFiles=true", auth)
+            let summary = std.json.Cursor.new(listing.body.as_bytes()).index(0)?
+            assert summary.field("state")?.as_str()? == "unknown"
+            assert summary.field("files")?.index(0)?.get_field("progress")?.is_none()
+            let sync = http.call(.Get, "/api/v2/sync/maindata?rid=0", auth)
+            let current = std.json.Cursor.new(sync.body.as_bytes()).field("torrents")?.field(id)?
+            for key in ["progress", "completed", "amount_left", "ratio"] {
+                assert summary.get_field(key)?.is_none() && current.get_field(key)?.is_none()
+            }
+            let props = http.call(.Get, "/api/v2/torrents/properties?hash=$id", auth)
+            assert std.json.Cursor.new(props.body.as_bytes()).get_field("pieces_have")?.is_none()
+            artery.control(root, id, "remove")?
+            assert http.call(.Get, selection, auth).status == 400
+        }
+    }
+}

@@ -1,0 +1,122 @@
+namespace migrate
+
+priv layer DaemonAtTimerPublication(root: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let path = to.display_safe()
+        if path.ends_with("share-defaults-v1") || path.ends_with("share-defaults-guard-v1") {
+            let blocked = try {
+                let lease = artery.acquire_queue(root)?
+                artery.release_queue(move lease)
+                false
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => true,
+                artery.Invalid {} => fail std.sys.io(.Other { code: std.os.EIO }, path),
+                _ => ?,
+            }
+            assert blocked
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "INI share defaults keep the daemon lease through publication" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("ini-share-lease")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ini = temp.join("qBittorrent.conf")?
+        let queue = temp.join("queue")?
+        artery.queue_init(queue)?
+        std.sys.write_text(ini, "[BitTorrent]\nSession\\GlobalMaxSeedingMinutes=30\nSession\\GlobalMaxInactiveSeedingMinutes=60\n")?
+        provide { DaemonAtTimerPublication(queue) } {
+            import_share_defaults(queue, ini)?
+        }
+        let lease = artery.acquire_queue(queue)?
+        defer artery.release_queue(move lease)
+        let saved = artery.share_defaults(queue)?
+        assert saved.generation == 1 && saved.seeding_time == 30 && saved.inactive_time == 60
+    }
+}
+
+test "INI share defaults apply both Qt timer values including zero and explicit disable" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("ini-share-defaults")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ini = temp.join("qBittorrent.conf")?
+        let queue = temp.join("queue")?
+        artery.queue_init(queue)?
+        artery.set_upload_limit(queue, "98304")?
+        let config = "[%42itTorrent]\r\nSession\\%U0047lobalMaxSeedingMinutes=525600\r\nSession\\GlobalMaxInactiveSeedingMinutes=0\r\nSession\\GlobalMaxRatio=-1\r\nSession\\ShareLimitsMode=MatchAny\r\nSession\\ShareLimitAction=Stop\r\nSession\\GlobalUPSpeedLimit=64\r\n[Preferences]\r\nWebUI\\Password_PBKDF2=@ByteArray(synthetic)\r\n"
+        std.sys.write_text(ini, config)?
+        assert run(["ini-share-defaults", queue.clone()])? == 2
+        assert run(["ini-share-defaults", queue.clone(), ini.clone(), "--alternate"])? == 2
+        assert artery.share_defaults(queue)?.generation == 0
+        assert run(["ini-share-defaults", queue.clone(), ini.clone()])? == 0
+        let applied = artery.share_defaults(queue)?
+        assert applied.generation == 1
+        assert applied.seeding_time == 525600 && applied.inactive_time == 0
+        assert run(["ini-share-defaults", queue.clone(), ini.clone()])? == 0
+        assert artery.share_defaults(queue)?.generation == 1
+        assert artery.upload_limit(queue)? == 98304
+        assert std.sys.Fs.read_text(ini)? == config
+        let disabled = "[BitTorrent]\nSession\\GlobalMaxSeedingMinutes=-1\nSession\\GlobalMaxInactiveSeedingMinutes=-1\nSession\\ShareLimitsMode=Default\nSession\\ShareLimitAction=Default\n"
+        std.sys.write_text(ini, disabled)?
+        assert run(["ini-share-defaults", queue.clone(), ini.clone()])? == 0
+        let cleared = artery.share_defaults(queue)?
+        assert cleared.generation == 2
+        assert cleared.seeding_time == -1 && cleared.inactive_time == -1
+        assert std.sys.Fs.read_text(ini)? == disabled
+    }
+}
+
+test "INI share defaults refuse unsafe inputs without mutating either file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("ini-share-refused")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ini = temp.join("qBittorrent.conf")?
+        let queue = temp.join("queue")?
+        artery.queue_init(queue)?
+        artery.set_share_defaults(queue, artery.ShareDefaultsPatch { seeding_time: .Some(45), inactive_time: .Some(15) })?
+        let snapshot = std.path.join(queue, "share-defaults-v1")
+        let saved = std.sys.Fs.read_text(snapshot)?
+        let first = "[BitTorrent]\nSession\\GlobalMaxSeedingMinutes=30\n"
+        let both = "${first}Session\\GlobalMaxInactiveSeedingMinutes=60\n"
+        for config in [
+            first.clone(),
+            "${first}Session\\GlobalMaxInactiveSeedingMinutes=-2",
+            "${first}Session\\GlobalMaxInactiveSeedingMinutes=525601",
+            "${first}Session\\GlobalMaxInactiveSeedingMinutes=18446744073709551616",
+            "${first}Session\\GlobalMaxInactiveSeedingMinutes=@Variant(fake)",
+            "${first}Session\\GlobalMaxInactiveSeedingMinutes=\"60\"",
+            "${both}Session\\GlobalMaxSeedingMinutes=31",
+            "${both}[General]\nBitTorrent\\Session\\%47lobalMaxInactiveSeedingMinutes=61",
+            "${both}Session\\globalmaxinactiveSeedingMinutes=61",
+            "${both}Session\\GlobalMaxRatio=1.25",
+            "${both}Session\\ShareLimitsMode=MatchAll",
+            "${both}Session\\ShareLimitAction=RemoveWithContent",
+            "${both}Session\\ShareLimitAction=EnableSuperSeeding",
+            "${both}Session\\ShareLimitAction=0",
+            "${both}Session\\ShareLimitAction=Stop\nSession\\%53hareLimitAction=Stop",
+            "${both}[Preferences",
+            "${both}Session\\Other=\"hidden\nline\"",
+            "${both}Session\\Other=continued\\\nline",
+        ] {
+            std.sys.write_text(ini, config)?
+            let refused = try { import_share_defaults(queue, ini)?; false } catch {
+                artery.Invalid {} => true
+                _ => ?,
+            }
+            assert refused
+            assert std.sys.Fs.read_text(snapshot)? == saved
+            assert std.sys.Fs.read_text(ini)? == config
+        }
+        std.sys.write_text(ini, both)?
+        let lock = std.sys.Fs.open(std.path.join(queue, "daemon.lock"), .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        assert artery.running(queue)?
+        assert run(["ini-share-defaults", queue.clone(), ini.clone()])? == 1
+        assert std.sys.Fs.read_text(snapshot)? == saved
+        assert std.sys.Fs.read_text(ini)? == both
+    }
+}

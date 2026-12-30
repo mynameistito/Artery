@@ -1,0 +1,104 @@
+namespace artery
+
+priv const WEB_SEED_COUNT: u64 = 128
+priv const WEB_SEED_URL_LIMIT: u64 = 2048
+priv const WEB_SEED_RECORD_LIMIT: u64 = 36864
+
+priv fn web_seed_origin(url: str) -> str {
+    if url.len() > WEB_SEED_URL_LIMIT { return "" }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= 32 || c == 127 || c == 92 { return "" }
+    }
+    let full = url.split_once("://") catch { std.NotFound { .. } => return "" }
+    let scheme = std.text.ascii_lower_str(full.before)
+    if scheme != "http" && scheme != "https" { return "" }
+    let end = full.after.len()
+    for i in 0..end {
+        let c = full.after.byte(i)
+        if c == 47 || c == 63 || c == 35 { end = i; break }
+    }
+    let authority = full.after[0..end]
+    if authority.contains("@") || authority.starts_with("[") { return "" }
+    let origin = tracker_origin(url)
+    if origin.is_empty() { return "" }
+    let parts = origin.split_once("://") catch { std.NotFound { .. } => return "" }
+    let host = parts.after.clone()
+    let port = ""
+    if (try parts.after.split_once(":")) is .Ok(pair) {
+        port = pair.after.clone()
+        host = pair.before.clone()
+    }
+    if host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    let suffix = ""
+    for label in host.split(".") { suffix = label.clone() }
+    if !host.contains(".") || suffix == "local" || suffix == "localhost" || suffix == "internal" || suffix == "arpa" || suffix == "lan" || suffix == "home" { return "" }
+    // Keep ASCII internationalized suffixes intact for display. Both forms
+    // exclude legacy numeric IPv4 spellings, including a hexadecimal tail.
+    if !suffix.starts_with("xn--") {
+        for c in suffix.chars() { if c < 'a' || c > 'z' { return "" } }
+    }
+    if port.is_empty() || (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+        return "$scheme://$host"
+    }
+    "$scheme://$host:$port"
+}
+
+priv fn inspect_web_seed_origins(data: [u8], restricted: bool) -> Vec<str> {
+    if restricted { return [] }
+    let .Some(span) = (field(data, "url-list") ?? .None) else { return [] }
+    let value = data[span.start..span.end]
+    let list = value[0] == 108
+    let pos: u64 = if list { 1 } else { 0 }
+    let end = if list { value.len() - 1 } else { value.len() }
+    let result: Vec<str> = []
+    let seen = std.BTreeSet.new()
+    let count: u64 = 0
+    while pos < end {
+        if count == WEB_SEED_COUNT { return [] }
+        count += 1
+        let item = blob(value, mut pos) catch { Invalid {} => return [] }
+        if item.end - item.start > WEB_SEED_URL_LIMIT { continue }
+        let url = value[item.start..item.end].to_str() catch { std.Malformed { .. } => continue }
+        let origin = web_seed_origin(url)
+        if !origin.is_empty() && seen.insert(origin.clone()) { result.push(move origin) }
+    }
+    move result
+}
+
+priv fn save_web_seed_origins(path: str, t: Torrent) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !t.restricted && !t.web_seed_origins.is_empty() {
+        std.sys.Fs.write_atomic(std.path.join(path, "webseeds.json"), std.json.encode(t.web_seed_origins))?
+    }
+}
+
+priv fn decode_web_seed_origins(text: str) -> Vec<str> fails { Invalid } {
+    let origins = std.json.decode<Vec<str>>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if origins.len() > WEB_SEED_COUNT || std.json.encode(origins) != text { fail Invalid {} }
+    let seen = std.BTreeSet.new()
+    for origin in origins {
+        if origin.is_empty() || web_seed_origin(origin) != origin || !seen.insert(origin.clone()) { fail Invalid {} }
+    }
+    move origins
+}
+
+pub fn queue_web_seed_origins(root: str, id: str) -> Vec<str> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let path = folder(root, id)?
+    let job = job_at(path)?
+    if job.id != id || job.revision == 0 || job.private_tracker.is_some() || job.action == "remove" || status(root, id)?.phase == "removed" {
+        fail Invalid {}
+    }
+    let t = load_queue_torrent(path, job)?
+    let record = std.path.join(path, "webseeds.json")
+    let fd = std.sys.Fs.open(record, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return t.web_seed_origins.clone()
+        _ => ?
+    }
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > WEB_SEED_RECORD_LIMIT { fail Invalid {} }
+    let data = read_range(fd, 0, stat.len)?
+    let text = data.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+    decode_web_seed_origins(text)?
+}

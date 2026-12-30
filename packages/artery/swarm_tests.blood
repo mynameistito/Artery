@@ -1,0 +1,96 @@
+namespace artery
+
+test "TCP swarm reader reuses its registration across partial and oversized frames" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let sender = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move sender)
+        let receiver = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move receiver)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        register_peer_reader(mut poller, receiver)?
+        let events: Vec<std.sys.PollEvent> = []
+        let reader = PeerReader {}
+        let prefix = std.bytes.Bytes.new()
+        prefix.push_byte(0)
+        send_peer(sender, prefix)?
+        assert swarm_frame(receiver, 1, mut poller, mut events, mut reader)?.is_none()
+        assert reader.bytes.len() == 1
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes([0, 0, 1, 1])
+        send_peer(sender, rest)?
+        let complete: Option<std.bytes.Bytes> = for _ in 0..4u64 {
+            if swarm_frame(receiver, 1, mut poller, mut events, mut reader)? is .Some(frame) { break .Some(move frame) }
+        } else { .None }
+        let .Some(frame) = complete else { fail Invalid {} }
+        assert frame.view_of().eq([1])
+        assert swarm_frame(receiver, 1, mut poller, mut events, mut reader)?.is_none()
+        let hostile = std.bytes.Bytes.new()
+        hostile.push_u32_be((peer_frame_limit(1) + 1).to_u32())
+        send_peer(sender, hostile)?
+        let rejected = try {
+            for _ in 0..4u64 { let _ = swarm_frame(receiver, 1, mut poller, mut events, mut reader)? }
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "bounded explicit IP endpoints reject hostnames, duplicates and privileged ports" {
+    assert endpoint("51492")? == endpoint("127.0.0.1:51492")?
+    assert endpoint("[::1]:51492")?.port() == 51492
+    assert endpoints("51492,51493")?.len() == 2
+    for bad in ["", "abc:51492", "127.0.0.1:80", "65536", "51492,127.0.0.1:51492", "1001", "2001,2002,2003,2004,2005,2006,2007,2008,2009"] {
+        assert (try endpoints(bad)).is_err()
+    }
+}
+
+test "explicit TCP downloads admit sixteen distinct peers only inside the wide picker budget" {
+    let t = one_piece_torrent("x")?
+    let eight = "2001,2002,2003,2004,2005,2006,2007,2008"
+    let nine = "$eight,2009"
+    let sixteen = "$nine,2010,2011,2012,2013,2014,2015,[::1]:2016"
+    t.piece = 8388608
+    t.count = 100000
+    assert direct_endpoints(t, sixteen)?.len() == 16
+    assert (try direct_endpoints(t, "$sixteen,2017")).is_err()
+    assert (try direct_endpoints(t, "$nine,127.0.0.1:2009")).is_err()
+    assert (try direct_endpoints(t, "$nine,localhost:2010")).is_err()
+    assert (try endpoints(nine)).is_err()
+    t.piece += 1
+    assert (try direct_endpoints(t, nine)).is_err()
+    assert direct_endpoints(t, eight)?.len() == 8
+    t.piece = 1
+    t.count += 1
+    assert (try direct_endpoints(t, nine)).is_err()
+    assert direct_endpoints(t, eight)?.len() == 8
+    t.count = 1
+    t.restricted = true
+    assert (try direct_endpoints(t, eight)).is_err()
+}
+
+test "recovery retains a verified tail after a corrupt middle piece" {
+    provide { std.sys.MemFs } {
+        let info = std.bytes.Bytes.new()
+        info.push_str("d6:lengthi8e4:name1:x12:piece lengthi3e6:pieces60:")
+        for part in ["abc", "def", "gh"] { info.push_bytes(std.crypto.sha1(part)) }
+        info.push_byte(101)
+        let t = parse(envelope(info))?
+        std.sys.write_text("old", "abcXXXgh")?
+        let old = std.sys.Fs.open("old", .Read)?
+        defer std.sys.close_quiet(move old)
+        let dest = std.sys.Fs.open("new", .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move dest)
+        let state = recover(t, old, dest)?
+        assert state.verified == 2
+        assert state.pieces[0] == 2 && state.pieces[1] == 0 && state.pieces[2] == 2
+        assert read_range(dest, 6, 2)?.to_str()? == "gh"
+        assert read_range(old, 0, 8)?.to_str()? == "abcXXXgh"
+        assert !claim(mut state, Availability {}, 2)
+        assert claim(mut state, Availability {}, 1)
+        assert !claim(mut state, Availability {}, 1)
+    }
+}

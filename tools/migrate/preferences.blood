@@ -1,0 +1,180 @@
+namespace migrate
+
+priv const INI_LIMIT: u64 = 1048576
+
+@derive(Copy)
+priv enum RatePreference { PrimaryDownload, AlternateDownload, PrimaryUpload, AlternateUpload }
+
+priv struct UtcWindow {
+    days: str
+    start: str
+    end: str
+}
+
+priv fn ini_hex(byte: u8) -> Option<u64> {
+    if byte >= 48 && byte <= 57 { return .Some((byte - 48).to_u64()) }
+    if byte >= 65 && byte <= 70 { return .Some((byte - 55).to_u64()) }
+    if byte >= 97 && byte <= 102 { return .Some((byte - 87).to_u64()) }
+    .None
+}
+
+priv fn ini_lower_ascii(byte: u64) -> u64 {
+    if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+}
+
+// Compare Qt INI spellings directly against the ASCII path being imported.
+priv fn qt_ini_key_matches(raw: str, key: str) -> bool fails { artery.Invalid } {
+    let pos: u64 = 0
+    let case_variant = false
+    for index in 0..key.len() {
+        if pos == raw.len() { return false }
+        let byte = raw.byte(pos)
+        pos += 1
+        let decoded = byte.to_u64()
+        if byte == 92 { decoded = 47 }
+        if byte == 37 {
+            let wide = pos < raw.len() && raw.byte(pos) == 85
+            if wide { pos += 1 }
+            let digits: u64 = if wide { 4 } else { 2 }
+            if raw.len() - pos < digits { return false }
+            decoded = 0
+            for offset in 0..digits {
+                let .Some(digit) = ini_hex(raw.byte(pos + offset)) else { return false }
+                decoded = decoded * 16 + digit
+            }
+            pos += digits
+        }
+        let expected = key.byte(index).to_u64()
+        if decoded != expected {
+            if ini_lower_ascii(decoded) != ini_lower_ascii(expected) { return false }
+            case_variant = true
+        }
+    }
+    if pos != raw.len() { return false }
+    // The backup's origin is unknown. Only Windows folds INI key case.
+    if case_variant { fail artery.Invalid {} }
+    true
+}
+
+priv fn read_rate_preference(source: str, preference: RatePreference, strict: bool = false) -> u64 fails { artery.Invalid } {
+    let qt_keys = strict || preference is .PrimaryUpload || preference is .AlternateUpload
+    let key = match preference {
+        RatePreference.PrimaryDownload => if strict { "BitTorrent/Session/GlobalDLSpeedLimit" } else { "Session\\GlobalDLSpeedLimit" },
+        RatePreference.AlternateDownload => if strict { "BitTorrent/Session/AlternativeGlobalDLSpeedLimit" } else { "Session\\AlternativeGlobalDLSpeedLimit" },
+        RatePreference.PrimaryUpload => "BitTorrent/Session/GlobalUPSpeedLimit",
+        RatePreference.AlternateUpload => "BitTorrent/Session/AlternativeGlobalUPSpeedLimit",
+    }
+    let .Some(value) = read_ini_value(source, key, qt_keys, strict)? else { fail artery.Invalid {} }
+    ini_rate(value)?
+}
+
+priv fn ini_rate(value: str, allow_unlimited: bool = false) -> u64 fails { artery.Invalid } {
+    if allow_unlimited && value == "0" { return 0 }
+    for ch in value.chars() { if ch < 48 || ch > 57 { fail artery.Invalid {} } }
+    let kib = std.num.parse_u64(value) catch { _ => fail artery.Invalid {} }
+    if kib < 32 || kib > 2097151 { fail artery.Invalid {} }
+    kib * 1024
+}
+
+priv fn read_ini_value(source: str, key: str, qt_keys: bool, strict: bool) -> Option<str> fails { artery.Invalid } {
+    let in_session = false
+    let section = ""
+    let selected: Option<str> = .None
+    for raw in source.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with(";") || line.starts_with("#") { continue }
+        let end = line.len()
+        while end > 0 && line.byte(end - 1) == 92 { end -= 1 }
+        if (line.len() - end) % 2 != 0 { fail artery.Invalid {} }
+        if line.starts_with("[") {
+            in_session = line == "[BitTorrent]"
+            if qt_keys {
+                let close = line.find("]") ?? line.len()
+                if strict {
+                    if close == line.len() { fail artery.Invalid {} }
+                    let rest = line[close + 1..line.len()].trim()
+                    if !rest.is_empty() && !rest.starts_with(";") { fail artery.Invalid {} }
+                }
+                section = line[1..close].trim().clone()
+                if std.text.ascii_lower_str(section) == "general" { section = "" }
+            }
+            continue
+        }
+        if !qt_keys && !in_session { continue }
+        let pos = line.find("=") ?? line.len()
+        let name = line[0..pos].trim()
+        if qt_keys {
+            // An escaped ASCII code unit takes at most six bytes (%Uxxxx).
+            if section.len() + name.len() > 6 * key.len() { continue }
+            let full = if section.is_empty() { name.clone() } else { "$section/$name" }
+            if !qt_ini_key_matches(full, key)? { continue }
+        } else if name != key { continue }
+        if pos == line.len() || selected.is_some() { fail artery.Invalid {} }
+        selected = .Some(line[pos + 1..line.len()].trim().clone())
+    }
+    selected
+}
+
+priv fn read_ini(root: str, path: str) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    artery.check_root(root)?
+    check_source_directory(root, path)?
+    let bytes = read_source(path, INI_LIMIT, false)?
+    let data = bytes.view_of()
+    let start: u64 = if data.len >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { 3 } else { 0 }
+    std.text.from_utf8_slice(data[start..data.len]) catch { std.Malformed { .. } => fail artery.Invalid {} }
+}
+
+priv fn import_preferences(root: str, path: str, preference: RatePreference = .PrimaryDownload) -> u64 needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let text = read_ini(root, path)?
+    let limit = read_rate_preference(text, preference)?
+    match preference {
+        RatePreference.PrimaryDownload | RatePreference.AlternateDownload => artery.set_download_limit(root, "$limit")?,
+        RatePreference.PrimaryUpload | RatePreference.AlternateUpload => artery.set_upload_limit(root, "$limit")?,
+    }
+    limit
+}
+
+priv fn check_ini_records(text: str, paired: bool = false) fails { artery.Invalid } {
+    if paired && text.contains("\x00") { fail artery.Invalid {} }
+    // A quoted multiline value can hide what appears to be a cap on the next line.
+    // Refuse it instead of interpreting only fragments of a Qt record.
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.contains("\r") { fail artery.Invalid {} }
+        if paired && !line.is_empty() && !line.starts_with(";") && !line.starts_with("#") && !line.starts_with("[") {
+            let eq = line.find("=") ?? line.len()
+            if eq == line.len() || line[0..eq].trim().is_empty() { fail artery.Invalid {} }
+        }
+        let quoted = false
+        let escaped = false
+        for byte in 0..line.len() {
+            let ch = line.byte(byte)
+            if ch == 0 { fail artery.Invalid {} }
+            if escaped {
+                escaped = false
+                continue
+            }
+            if ch == 59 && !quoted { break }
+            if ch == 92 { escaped = true }
+            if ch == 34 { quoted = !quoted }
+        }
+        if quoted || escaped { fail artery.Invalid {} }
+    }
+}
+
+priv fn import_rates(root: str, path: str, alternate: bool) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let text = read_ini(root, path)?
+    check_ini_records(text, true)?
+    let download = read_rate_preference(text, if alternate { .AlternateDownload } else { .PrimaryDownload }, true)?
+    let upload = read_rate_preference(text, if alternate { .AlternateUpload } else { .PrimaryUpload }, true)?
+    artery.set_queue_rates(root, artery.JobRates { download, upload }) {}?
+}
+
+priv fn import_schedule(root: str, path: str, window: UtcWindow) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let text = read_ini(root, path)?
+    check_ini_records(text)?
+    let download = read_rate_preference(text, .AlternateDownload, true)?
+    let upload = read_rate_preference(text, .AlternateUpload, true)?
+    let rule = artery.speed_schedule(window.days, window.start, window.end, artery.JobRates { download, upload })?
+    artery.set_queue_schedule(root, .Some(rule))?
+}

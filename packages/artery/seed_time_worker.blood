@@ -1,0 +1,214 @@
+namespace artery
+
+// Clock wakeups accompany the existing queue wake page. They never grant
+// permission by themselves. A full queue scan repairs a missed wake.
+priv fn request_seed_time(mut schedule: Scheduler, job: Job) {
+    if schedule.sharing && !schedule.stopping && job.share_generation > 0 &&
+        schedule.time_jobs.len() < SEED_CLOCK_LIMIT && valid_id(job.id) {
+        schedule.time_jobs.insert(job.id.clone(), true)
+    }
+}
+
+priv fn timed_completion(root: str, path: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, pool: std.sync.Mutex<UploadBudget>) -> (Job, std.sys.Stat) needs { std.sys.Fs, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let job = prepare_share_job(root, path)?
+    if !timed_share(job) || !valid_id(job.id) || job.private_tracker.is_some() || is_proxy_route(job.peers) ||
+        (job.action != "resume" && job.action != "recheck") || folder(root, job.id)? != path { fail Invalid {} }
+    let record = status_at(path, job.id)?
+    if !complete_share(record) || record.revision != job.revision { fail Invalid {} }
+    let indexed = schedule.with { s => !s.stopping && s.shares.get_cloned(job.id[0..40]) == .Some(job.id.clone()) }
+    if !indexed { fail Invalid {} }
+    let t = load_queue_torrent(path, job)?
+    if t.restricted || (sharing.adaptive && t.hashes.is_empty()) || record.total != payload_size(t) ||
+        record.pieces != t.count { fail Invalid {} }
+    let file = share_file(path, t)?
+    defer std.sys.close_quiet(move file)
+    let stamp = checked_timed_image(root, path, job.revision, t, file, pool)?
+    (move job, stamp)
+}
+
+priv fn timed_share_remaining(path: str, job: Job, sharing: Sharing, budget: UploadBudget) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (sent, charged) = upload_counters(path)?
+    let balance = public_balance(job.id, budget, sent, charged)?
+    let status = status_at(path, job.id)?
+    status.revision == job.revision && complete_share(status) &&
+        share_remaining(job, status.total, sharing.ratio_milli, balance.charged - balance.held)? != 0
+}
+
+// Metadata and file inspection happen outside both locks. Re-read the
+// command under the pool lock before changing an existing clock.
+priv fn refresh_seed_time(root: str, path: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, pool: std.sync.Mutex<UploadBudget>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let observed = pool.with { budget => budget.seed_clocks.get_cloned(path) }
+    let eligible: Option<(Job, std.sys.Stat)> = try timed_completion(root, path, sharing, schedule, pool)
+    pool.with { mut budget =>
+        if budget.seed_closed { return }
+        let keep: Option<bool> = try {
+            if eligible is .Some((job, stamp)) {
+                let current = share_job_at(path)?
+                if current.id != job.id || current.revision != job.revision || current.share_generation != job.share_generation ||
+                    current.action != job.action || queue_payload_stamp(path)? != stamp ||
+                    !timed_share_remaining(path, current, sharing, budget)? {
+                    false
+                } else {
+                    let _ = seed_time_allowed(mut budget, path, current, stamp)?
+                    true
+                }
+            } else { false }
+        }
+        if !(keep ?? false) { freeze_observed_clock(mut budget, path, observed, std.sys.Clock.now()) }
+    }
+}
+
+// The inspection can race a resume or a verified replacement. A negative
+// result belongs only to the exact clock seen before leaving the mutex.
+priv fn freeze_observed_clock(mut budget: UploadBudget, path: str, observed: Option<SeedClock>, now: u64) needs { std.sys.Fs } {
+    if observed.is_some() && budget.seed_clocks.get_cloned(path) == observed {
+        let _ = freeze_seed_time(mut budget, path, now)
+    }
+}
+
+priv fn pending_seed_times(mut s: Scheduler) -> Vec<str> {
+    let ids = s.time_jobs.keys_cloned()
+    let fresh: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    s.time_jobs = move fresh
+    ids
+}
+
+// Only this worker hashes payloads. A second job must not hold up a
+// previously admitted job's reservation or command checks.
+priv fn scan_seed_times(root: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, stopping: std.sync.Atomic<bool>, pool: std.sync.Mutex<UploadBudget>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    while !stopping.load(.Acquire) {
+        let jobs = schedule.with { mut s => pending_seed_times(mut s) }
+        for id in jobs {
+            if stopping.load(.Acquire) { return }
+            refresh_seed_time(root, std.path.join(root, id), sharing, schedule, pool)
+        }
+        std.tasks.sleep(std.time.millis(200)) catch { std.tasks.Cancelled {} => break }
+    }
+}
+
+priv fn seed_clock_command(mut budget: UploadBudget, path: str) -> Option<Job> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(clock) = budget.seed_clocks.get_cloned(path) else { return .None }
+    if clock.failed { return .None }
+    let current: Option<Job> = try share_job_at(path)
+    if current is .Some(job) && (std.path.file_name(path) ?? "") == job.id && job.revision == clock.revision &&
+        job.share_generation == clock.age.generation && timed_share(job) && job.private_tracker.is_none() &&
+        !is_proxy_route(job.peers) && (job.action == "resume" || job.action == "recheck") { return .Some(move job) }
+    let _ = freeze_seed_time(mut budget, path, std.sys.Clock.now())
+    .None
+}
+
+// Defaults have no per-job wake. Settle obsolete reservations even when the
+// image scanner cannot run and the ordinary wake page has not advanced.
+priv fn observe_seed_defaults(root: str, pool: std.sync.Mutex<UploadBudget>, prior: Option<u64>) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    if pool.with({ budget => budget.seed_clocks.is_empty() }) { return prior }
+    let current = share_defaults_cursor(root)
+    if current != prior {
+        let paths = pool.with { budget => budget.seed_clocks.keys_cloned() }
+        for path in paths {
+            pool.with { mut budget => let _ = seed_clock_command(mut budget, path) }
+        }
+    }
+    current
+}
+
+// A wake is only a hint. Lost cursor history means any resident clock
+// could have changed, including exhausted jobs awaiting removal.
+priv fn observe_seed_changes(root: str, pool: std.sync.Mutex<UploadBudget>, serial: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    if pool.with({ budget => budget.seed_clocks.is_empty() }) { return serial }
+    let saved: Option<WakePage> = try read_wakes(root)
+    let .Some(page) = saved else { return serial }
+    if page.serial == serial { return serial }
+    let paths: Vec<str> = []
+    if wake_changes(page, serial) is .Some(changes) {
+        for id in changes { paths.push(std.path.join(root, id)) }
+    } else {
+        paths = pool.with { budget => budget.seed_clocks.keys_cloned() }
+    }
+    for path in paths {
+        pool.with { mut budget => let _ = seed_clock_command(mut budget, path) }
+    }
+    page.serial
+}
+
+priv fn seed_time_renewals(pool: std.sync.Mutex<UploadBudget>, now: u64) -> Vec<str> {
+    pool.with { budget =>
+        let paths: Vec<str> = []
+        for path in budget.seed_clocks.keys_cloned() {
+            if budget.seed_clocks.get_cloned(path) is .Some(clock) && !clock.failed &&
+                (now < clock.observed || now >= clock.renewal ||
+                    (seed_time_left(clock) != 0 && now - clock.observed >= seed_time_left(clock))) {
+                paths.push(path.clone())
+            }
+        }
+        paths
+    }
+}
+
+priv fn renew_seed_times(sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, stopping: std.sync.Atomic<bool>, pool: std.sync.Mutex<UploadBudget>) needs { std.sys.Fs, std.sys.Clock } {
+    let due = seed_time_renewals(pool, std.sys.Clock.now())
+    for path in due {
+        if stopping.load(.Acquire) { return }
+        let id = std.path.file_name(path) ?? ""
+        if !valid_id(id) { continue }
+        let indexed = schedule.with { s => !s.stopping && s.shares.get_cloned(id[0..40]) == .Some(id.clone()) }
+        let check: Option<Job> = pool.with { mut budget =>
+            let .Some(job) = seed_clock_command(mut budget, path) else { return .None }
+            let .Some(clock) = budget.seed_clocks.get_cloned(path) else { return .None }
+            let now = std.sys.Clock.now()
+            if seed_time_left(clock) == 0 {
+                clock.renewal = now + std.num.min(RESCAN_NS, std.u64.MAX - now)
+                budget.seed_clocks.insert(path.clone(), clock)
+                return .None
+            }
+            let keep: Option<bool> = try {
+                indexed && clock.stamp == .Some(queue_payload_stamp(path)?) &&
+                    timed_share_remaining(path, job, sharing, budget)?
+            }
+            if keep ?? false {
+                let _ = seed_time_current(mut budget, path, job.revision, .Some(job.share_generation), false)
+                return .None
+            }
+            // A changed image must pass full verification on the scan worker.
+            if freeze_seed_time(mut budget, path, std.sys.Clock.now()) && indexed { .Some(move job) } else { .None }
+        }
+        if check is .Some(job) { schedule.with { mut s => request_seed_time(mut s, job) } }
+    }
+}
+
+priv fn run_seed_times(root: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, stopping: std.sync.Atomic<bool>, pool: std.sync.Mutex<UploadBudget>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    if sharing.private_seed.is_some() { return }
+    let marker = std.path.join(root, "stop")
+    let serial: u64 = 0
+    let defaults: Option<u64> = .Some(0)
+    let renewal: u64 = 0
+    scope {
+        let worker = fork { scan_seed_times(root, sharing, schedule, stopping, pool) }
+        while !stopping.load(.Acquire) {
+            let requested: Option<bool> = try std.sys.Fs.exists(marker)
+            if (requested ?? true) || schedule.with({ s => s.stopping }) { break }
+            defaults = observe_seed_defaults(root, pool, defaults)
+            serial = observe_seed_changes(root, pool, serial)
+            let now = std.sys.Clock.now()
+            if now >= renewal {
+                renew_seed_times(sharing, schedule, stopping, pool)
+                renewal = now + std.num.min(5000000000, std.u64.MAX - now)
+            }
+            std.tasks.sleep(std.time.millis(100)) catch { std.tasks.Cancelled {} => break }
+        }
+        stopping.store(true, .Release)
+        let _ = stop_seed_times(pool)
+        let _ = std.tasks.Task.join_ok(move worker)
+    }
+}
+
+priv fn stop_seed_times(pool: std.sync.Mutex<UploadBudget>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    pool.with { mut budget =>
+        let now = std.sys.Clock.now()
+        budget.seed_closed = true
+        let clean = true
+        for path in budget.seed_clocks.keys_cloned() {
+            if !freeze_seed_time(mut budget, path, now) { clean = false }
+        }
+        clean
+    }
+}

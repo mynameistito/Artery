@@ -1,0 +1,77 @@
+namespace artery
+
+priv layer DhtEarlyWakes(expire: bool): std.sys.Poll needs { std.sys.Poll, std.sys.Clock.TestControl } {
+    fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let remaining = timeout ?? 0
+        if remaining > 1966000000 {
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            return if remaining == 1968000000 { 1 } else { 0 }
+        }
+        assert remaining == 1966000000
+        let ready = std.sys.Poll.wait(mut poller, mut events, timeout)?
+        assert ready > 0
+        if expire { std.sys.Clock.Test.advance(std.time.millis(1966)) }
+        ready
+    }
+    ..
+}
+
+priv layer DhtSpuriousRead(start: u64): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed == 33000000 {
+            fail std.sys.io(.WouldBlock, "spurious DHT readiness")
+        }
+        assert elapsed < DHT_TIMEOUT
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    ..
+}
+
+priv fn dht_answer_probe(fd: std.os.Fd, contact: DhtContact) -> bool needs { std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let poller = dht_poll(fd)?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(DHT_TIMEOUT))? == 0 { return false }
+    let data = std.bytes.Bytes.new()
+    let sender = std.sys.Net.recv_from(fd, mut data, DHT_PACKET)?
+    let node = DhtNode { routing: dht_routing(contact, 0), secret: [] }
+    let reply = dht_answer(mut node, sender.addr, data, 0)?
+    std.sys.Net.send_to(fd, sender.addr, reply)? == reply.len()
+}
+
+priv fn dht_probe_through_wakes(expire: bool) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let contact = dht_test_contact(std.sys.Net.local_port(fd)?, 1, 1)
+    scope {
+        let responder = fork { dht_answer_probe(fd, contact) ?? false }
+        provide { std.sys.Clock.Test, DhtEarlyWakes(expire) } {
+            let start = std.sys.Clock.now()
+            provide { DhtSpuriousRead(start) } {
+                let result: Option<str> = try probe_dht(contact.address)
+                if expire {
+                    assert result.is_none()
+                    assert std.sys.Clock.now() - start == DHT_TIMEOUT
+                } else {
+                    assert result == .Some(std.enc.hex_str(contact.id))
+                }
+            }
+        }
+        assert std.tasks.Task.join_ok(move responder)
+    }
+    assert_tracker_socket_empty(fd)?
+}
+
+test "DHT probe survives empty wakes and WouldBlock with one query" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        dht_probe_through_wakes(false)?
+    }
+}
+
+test "DHT probe rejects a matching reply when readiness reaches the original deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        dht_probe_through_wakes(true)?
+    }
+}

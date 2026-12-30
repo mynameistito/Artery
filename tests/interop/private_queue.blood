@@ -1,0 +1,370 @@
+namespace interop
+
+priv fn private_announce(listener: std.os.Fd, hash: [u8], event: u32, left: u64, downloaded: u64, sharing: u16, seed: u16, interval: u64, redirect: u16 = 0) -> FixtureIdentity needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(listener)?
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = read_http_announce(fd, hash)?
+    let want: u32 = if event == 0 || event == 2 { 8 } else { 0 }
+    if got.event != event || got.left != left || got.downloaded != downloaded || got.uploaded != 0 || got.want != want
+        || got.port < 1024 || got.port == sharing { fail artery.Invalid {} }
+    if redirect != 0 {
+        std.sys.Net.send(fd, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$redirect/announce\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
+        return announce_identity(got)
+    }
+    private_tracker_reply(fd, seed, interval)?
+    announce_identity(got)
+}
+
+priv fn private_tracker_reply(fd: std.os.Fd, seed: u16, interval: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let body = if seed == 0 { "d8:intervali${interval}e5:peers0:e" }
+        else { "d8:intervali${interval}e5:peersld2:ip9:127.0.0.14:porti${seed}eeee" }
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+}
+
+priv fn same_private_identity(a: FixtureIdentity, b: FixtureIdentity) fails { artery.Invalid } {
+    if a.port != b.port || a.key != b.key || !a.peer.view_of().eq(b.peer) { fail artery.Invalid {} }
+}
+
+priv fn private_seed(seed: std.os.Fd, hash: [u8], identity: FixtureIdentity, index: u32) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(seed)?
+    let fd = std.sys.Net.accept(seed)?
+    defer std.sys.Net.close_quiet(move fd)
+    let hello = fixture_recv(fd, 68)?
+    let escaped = ""
+    std.enc.push_percent_bytes(mut escaped, hello.view_range(48, 68), .Component)
+    if !hello.view_range(28, 48).eq(hash) || !identity.peer.view_of().eq(escaped) ||
+        hello.view_of()[25] & 16 != 0 || hello.view_of()[27] & 1 != 0 { fail artery.Invalid {} }
+    let response = std.bytes.Bytes.new()
+    response.push_bytes(hello.view_range(0, 20))
+    response.push_u64_be(0x100001)
+    response.push_bytes(hash)
+    response.push_str("-ARTEST-fixture-seed")
+    std.sys.Net.send(fd, response)?
+    std.sys.Net.send(fd, b"\x00\x00\x00\x02\x05\xc0\x00\x00\x00\x01\x01")?
+    if !fixture_recv(fd, 5)?.view_of().eq(b"\x00\x00\x00\x01\x02") { fail artery.Invalid {} }
+    let request = fixture_recv(fd, 17)?
+    if !request.view_range(0, 5).eq(b"\x00\x00\x00\x0d\x06") || std.bytes.load_u32_be(request, 5) != index
+        || !request.view_range(9, 17).eq(b"\x00\x00\x00\x00\x00\x00\x00\x03") { fail artery.Invalid {} }
+    let piece = std.bytes.Bytes.new()
+    piece.push_u32_be(12)
+    piece.push_byte(7)
+    piece.push_u32_be(index)
+    piece.push_u32_be(0)
+    piece.push_str(if index == 0 { "abc" } else { "def" })
+    std.sys.Net.send(fd, piece)?
+    if index == 1 && !fixture_recv(fd, 5)?.view_of().eq(b"\x00\x00\x00\x01\x03") { fail artery.Invalid {} }
+}
+
+priv fn private_wait_bytes(path: str) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    for _ in 0..1000u64 {
+        let bytes = std.sys.Fs.read(path)?
+        if bytes.len() >= 3 && bytes[0..3].eq("abc") { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail artery.Invalid {}
+}
+
+@derive(Copy)
+priv enum TerminalReply { Acknowledge, Silent, Pause }
+
+priv fn private_terminal_stop(bt: str, daemon: str, root: str, meta: str, approved: str, t: artery.Torrent, tracker: std.os.Fd, seed: std.os.Fd, reply: TerminalReply) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let pause = reply is .Pause
+    let silent = reply is .Silent
+    let id = artery.identifier(t)
+    artery.queue_init(root)?
+    let _ = storage_command(bt, ["queue", root.clone(), "add-private", meta.clone(), approved.clone()])?
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    std.sys.Fs.write_atomic(payload, "abc")?
+    let child = storage_child(daemon, ["queue", root.clone(), "1"], "$root.log")?
+    defer std.sys.IoChild.abort(move child)
+    let start = private_announce(tracker, t.hash, 2, 3, 0, 0, std.sys.Net.local_port(seed)?, 60)?
+    private_seed(seed, t.hash, start, 1)?
+    same_private_identity(start, private_announce(tracker, t.hash, 1, 0, 3, 0, 0, 60)?)?
+    {
+        ready_socket(tracker)?
+        let fd = std.sys.Net.accept(tracker)?
+        defer std.sys.Net.close_quiet(move fd)
+        let stop = read_http_announce(fd, t.hash)?
+        same_private_identity(start, announce_identity(stop))?
+        if stop.event != 3 || stop.left != 0 || stop.downloaded != 3 || stop.uploaded != 0 || stop.want != 0 { fail artery.Invalid {} }
+        // Hold the last response until the daemon can see both control changes.
+        if pause { artery.control(root, id, "pause")? }
+        std.sys.write_text(std.path.join(root, "stop"), "")?
+        // Keep the socket open until exit to distinguish a timeout from EOF.
+        if !silent { private_tracker_reply(fd, 0, 60)? }
+        if !(child.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    }
+    let row = artery.status(root, id)?
+    if !std.sys.Fs.read(payload)?.view_of().eq("abcdef") || (row.phase == "complete") == pause {
+        std.sys.Stdio.eprintln("Terminal stop pause=$pause phase=${row.phase} pieces=${row.verified}/${row.pieces}")
+        fail artery.Invalid {}
+    }
+    if pause {
+        let restarted = storage_child(daemon, ["queue", root.clone(), "1"], "$root-restart.log")?
+        defer std.sys.IoChild.abort(move restarted)
+        storage_phase(root, id, "paused", 2)?
+        private_stop(mut restarted, root)?
+        require_quiet(tracker)?
+    } else {
+        let .Some(last) = artery.queue_tracker_status(root, id)?.last else { fail artery.Invalid {} }
+        let acknowledgements = if silent { 0u64 } else { 1u64 }
+        if row.bytes != 6 || row.verified != 2 || last.started != 1 || last.completed != 1 || last.stopped != acknowledgements { fail artery.Invalid {} }
+    }
+    std.sys.Stdio.write_out("Verified private completion during shutdown with pause=$pause and silent=$silent.\n")?
+}
+
+priv fn private_deny_share(port: u16, hash: [u8]) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(19)
+    hello.push_str("BitTorrent protocol")
+    hello.push_u64_be(0x100000)
+    hello.push_bytes(hash)
+    hello.push_str("-ARTEST-fixture-prob")
+    std.sys.Net.send(fd, hello)?
+    require_disconnected(fd)?
+}
+
+priv fn require_disconnected(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(fd)?
+    let reply = std.bytes.Bytes.new()
+    let received = std.sys.Net.recv_upto(fd, mut reply, 68) catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNRESET => 0u64,
+        _ => ?,
+    }
+    if received != 0 { fail artery.Invalid {} }
+}
+
+priv fn child_observation(exit: Option<std.sys.Exit>) -> str {
+    match exit {
+        .Some(.Code { code }) => "exit code $code",
+        .Some(.Signal { number }) => "signal $number",
+        .Some(.Unknown) => "unknown child status",
+        .None => "still running",
+    }
+}
+
+priv fn observe_child(mut child: std.sys.IoChild) -> str {
+    let exit = child.try_wait() catch { std.sys.IoError { .. } => return "unavailable" }
+    child_observation(exit)
+}
+
+priv fn stop_exit_error(exit: Option<std.sys.Exit>) -> Option<str> {
+    if exit is .Some(.Code { code: 0 }) { return .None }
+    if exit.is_none() { return .Some("five-second exit timeout") }
+    .Some(child_observation(exit))
+}
+
+priv fn stop_observation(root: str, marker: str) -> str needs { std.sys.Fs } {
+    let exists: Option<bool> = try std.sys.Fs.exists(marker)
+    let state = match exists {
+        .Some(true) => "present",
+        .Some(false) => "absent",
+        .None => "unreadable",
+    }
+    let page: Option<artery.EventPage> = try artery.queue_events(root, 0)
+    let last = "unavailable"
+    if page is .Some(journal) && !journal.events.is_empty() {
+        last = if journal.events[journal.events.len() - 1].phase == "stopped" { "stopped" } else { "other" }
+    }
+    "marker=$state last-event=$last"
+}
+
+priv fn private_stop(mut child: std.sys.IoChild, root: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let marker = std.path.join(root, "stop")
+    let since = std.sys.Clock.now()
+    let stage = "creating the stop marker"
+    errdefer {
+        let ms = (std.sys.Clock.now() - since) / 1000000
+        let status = observe_child(mut child)
+        std.sys.Stdio.eprintln("Queue shutdown failed during $stage after ${ms}ms (${stop_observation(root, marker)} child=$status)")
+    }
+    let file = std.sys.Fs.open(marker, .CreateNew)?
+    std.sys.close_quiet(move file)
+    stage = "waiting for the daemon"
+    if stop_exit_error(child.wait_within(5000000000)?) is .Some(reason) {
+        stage = reason
+        fail artery.Invalid {}
+    }
+    stage = "checking stop marker consumption"
+    if std.sys.Fs.exists(marker)? { fail artery.Invalid {} }
+}
+
+priv fn private_read_text(path: str) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn private_wait_listener(port: u16) needs { std.sys.Clock, std.sys.Net } fails { artery.Invalid } {
+    for _ in 0..400u64 {
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 100000000 }))) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail artery.Invalid {}
+}
+
+priv fn private_rejected(bt: str, move args: Vec<str>, secret: str, id: str) needs { std.sys.Process } fails { artery.Invalid, std.sys.IoError } {
+    let cmd = std.sys.command(bt)
+    cmd.args = move args
+    std.sys.timeout(mut cmd, 8000000000)
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code } && code != 0) || result.stdout.contains(secret) || result.stderr.contains(secret)
+        || result.stdout.contains(id) || result.stderr.contains(id) { fail artery.Invalid {} }
+}
+
+priv fn private_queue_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "queue setup"
+    errdefer { std.sys.Stdio.eprintln("Private queue fixture failed during $stage") }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let seed = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move seed)
+    let trap = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+    defer std.sys.Net.close_quiet(move trap)
+    let dht = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move dht)
+    let tracker = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+    defer std.sys.Net.close_quiet(move tracker)
+    let seed_port = std.sys.Net.local_port(seed)?
+    let trap_port = std.sys.Net.local_port(trap)?
+    let approved = "http://127.0.0.1:${std.sys.Net.local_port(tracker)?}/announce"
+    let other = "http://127.0.0.1:$trap_port/announce"
+    let root = std.path.join(dir, "queue")
+    let meta = std.path.join(dir, "sample.torrent")
+    let torrent = tracker_fixture_metadata(meta, other, approved, true)?
+    let id = artery.identifier(torrent)
+    let hash = torrent.hash
+    let path = std.path.join(root, id)
+    let payload = std.path.join(path, "payload")
+    let job = std.path.join(path, "job.json")
+    let reference = std.path.join(dir, "reference")
+    std.sys.write_text(reference, "abcdef")?
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let exports = std.path.join(dir, "exports")
+    std.sys.Fs.create_dir_mode(exports, 448)?
+    if std.os.linux() || std.os.windows() {
+        let _ = storage_command(bt, ["queue", root.clone(), "completion", exports.clone()])?
+    }
+    private_rejected(bt, ["queue", root.clone(), "add-tracked", meta.clone(), approved.clone()], approved, id)?
+    private_rejected(bt, ["queue", root.clone(), "add-private", meta.clone(), approved.clone(), other.clone()], approved, id)?
+    let _ = storage_command(bt, ["queue", root.clone(), "add-private", meta.clone(), approved.clone()])?
+    private_rejected(bt, ["queue", root.clone(), "add", "magnet:?xt=urn:btih:$id", "$trap_port"], approved, id)?
+    private_rejected(bt, ["queue", root.clone(), "add", "magnet:?xt=urn:btih:$id", "--dht", "${std.sys.Net.local_port(dht)?}"], approved, id)?
+    private_rejected(bt, ["queue", root.clone(), "add-proxy", meta.clone(), "$seed_port", "$trap_port"], approved, id)?
+    private_rejected(bt, ["queue", root.clone(), "trackers-replace", id.clone(), other.clone()], approved, id)?
+    {
+        let sharing = storage_port()?
+        let child = storage_child(daemon, ["queue", root.clone(), "1", "$sharing"], std.path.join(dir, "first.log"))?
+        defer std.sys.IoChild.abort(move child)
+        stage = "initial registration"
+        let start = private_announce(tracker, hash, 2, 6, 0, sharing, seed_port, 60)?
+        private_seed(seed, hash, start, 0)?
+        private_wait_bytes(payload)?
+        stage = "pause and stopped announce"
+        let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+        same_private_identity(start, private_announce(tracker, hash, 3, 3, 3, sharing, 0, 60)?)?
+        storage_phase(root, id, "paused")?
+        private_deny_share(sharing, hash)?
+        private_stop(mut child, root)?
+    }
+    stage = "restart with a mismatched tracker"
+    let saved = private_read_text(job)?
+    std.sys.Fs.write_atomic(job, saved.replace(approved, other))?
+    let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
+    let sharing = storage_port()?
+    let api = storage_port()?
+    let key = std.path.join(dir, "fixture-key")
+    let _ = storage_command(bt, ["keygen", key.clone()])?
+    let log = std.path.join(dir, "restarted.log")
+    let child = storage_child(daemon, ["queue", root.clone(), "1", "$sharing", "--api", "$api", key.clone(), "--compat", "--control"], log)?
+    defer std.sys.IoChild.abort(move child)
+    storage_phase(root, id, "error")?
+    require_quiet(trap)?
+    require_quiet(tracker)?
+    stage = "restore approved tracker and resume"
+    std.sys.Fs.write_atomic(job, saved)?
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+    let _ = storage_command(bt, ["queue", root.clone(), "resume", id.clone()])?
+    stage = "restart and tracker retry"
+    let interrupted = private_announce(tracker, hash, 2, 3, 0, sharing, 0, 1)?
+    same_private_identity(interrupted, private_announce(tracker, hash, 0, 3, 0, sharing, 0, 1, trap_port)?)?
+    same_private_identity(interrupted, private_announce(tracker, hash, 3, 3, 0, sharing, 0, 1)?)?
+    let restarted = private_announce(tracker, hash, 2, 3, 0, sharing, seed_port, 60)?
+    if interrupted.peer.view_of().eq(restarted.peer) { fail artery.Invalid {} }
+    private_seed(seed, hash, restarted, 1)?
+    same_private_identity(restarted, private_announce(tracker, hash, 1, 0, 3, sharing, 0, 60)?)?
+    same_private_identity(restarted, private_announce(tracker, hash, 3, 0, 3, sharing, 0, 60)?)?
+    storage_phase(root, id, "complete")?
+    let bytes = std.sys.Fs.read(payload)?
+    if !bytes.view_of().eq(std.sys.Fs.read(reference)?) { fail artery.Invalid {} }
+    private_deny_share(sharing, hash)?
+    stage = "private RPC list exclusion"
+    let list = storage_command(bt, ["rpc", "$api", key.clone(), "list"])?
+    if !list.contains("\"result\":[]") { fail artery.Invalid {} }
+    stage = "private event exclusion"
+    let events = storage_command(bt, ["rpc", "$api", key.clone(), "events"])?
+    if events.contains(id) { fail artery.Invalid {} }
+    stage = "tracker status redaction"
+    let inspect = storage_command(bt, ["queue", root.clone(), "tracker-status", id.clone()])?
+    if inspect.contains(approved) || inspect.contains(other) { fail artery.Invalid {} }
+    for op in ["status", "trackers", "tracker_status", "job_limits", "transport", "pause", "live", "upload_diagnostics"] {
+        stage = "private RPC denial for $op"
+        private_rejected(bt, ["rpc", "$api", key.clone(), op.clone(), "{\"id\":\"$id\"}"], approved, id)?
+    }
+    for entry in ["live.json", "live-pieces", "verified-pieces"] {
+        stage = "private record exclusion for $entry"
+        if std.sys.Fs.exists(std.path.join(path, entry))? { fail artery.Invalid {} }
+    }
+    stage = "private audit exclusion"
+    if std.sys.Fs.exists(std.path.join(root, "audit"))? { fail artery.Invalid {} }
+    stage = "private piece report exclusion"
+    let private_view: Option<Vec<u8>> = try artery.piece_report(root, id, .States)
+    if private_view.is_some() { fail artery.Invalid {} }
+    stage = "private WebUI torrent count exclusion"
+    let token = private_read_text(key)?
+    if compat_exchange(api, token, "count", "", 200)? != "0" { fail artery.Invalid {} }
+    stage = "private session counter exclusion"
+    settled_downloads(api, token, 0, true)?
+    std.sys.Stdio.write_out("Private downloads contributed to neither the WebUI torrent count nor the session counters.\n")?
+    stage = "management shutdown"
+    private_stop(mut child, root)?
+    stage = "log privacy check"
+    let output = private_read_text(log)?
+    if output.contains(approved) || output.contains(other) || output.contains(id) { fail artery.Invalid {} }
+    {
+        stage = "completed queue restart"
+        let restored_port = storage_port()?
+        let restored = storage_child(daemon, ["queue", root.clone(), "1", "$restored_port", "--announce-seeds"], std.path.join(dir, "complete.log"))?
+        defer std.sys.IoChild.abort(move restored)
+        private_wait_listener(restored_port)?
+        stage = "unapproved share denial"
+        private_deny_share(restored_port, hash)?
+        stage = "completed queue shutdown"
+        private_stop(mut restored, root)?
+    }
+    stage = "completion export exclusion"
+    let state = artery.completion_status(root, id)?
+    if state.phase != "disabled" || !state.destination.is_empty() || !std.sys.Fs.list(exports)?.is_empty() { fail artery.Invalid {} }
+    if std.sys.Fs.exists(std.path.join(path, "completion.json"))? { fail artery.Invalid {} }
+    stage = "settings backup"
+    let backup = std.path.join(dir, "settings.json")
+    let _ = storage_command(bt, ["queue", root.clone(), "backup", backup.clone()])?
+    let settings = private_read_text(backup)?
+    if settings.contains(id) || settings.contains(approved) || settings.contains(other) { fail artery.Invalid {} }
+    stage = "DHT silence"
+    require_quiet(dht)?
+    stage = "unapproved tracker silence"
+    require_quiet(trap)?
+    stage = "approved tracker silence"
+    require_quiet(tracker)?
+    stage = "shutdown during tracker cleanup"
+    private_terminal_stop(bt, daemon, std.path.join(dir, "stop-complete"), meta, approved, torrent, tracker, seed, .Acknowledge)?
+    stage = "shutdown with silent tracker cleanup"
+    private_terminal_stop(bt, daemon, std.path.join(dir, "stop-silent"), meta, approved, torrent, tracker, seed, .Silent)?
+    stage = "pause during tracker cleanup"
+    private_terminal_stop(bt, daemon, std.path.join(dir, "stop-paused"), meta, approved, torrent, tracker, seed, .Pause)?
+    std.sys.Stdio.write_out("Private queue verified ${bytes.len()} bytes across pause, restart and retry. Tracker, sharing and management privacy checks passed.\n")?
+}

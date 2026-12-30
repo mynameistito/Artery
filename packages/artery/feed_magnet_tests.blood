@@ -1,0 +1,93 @@
+namespace artery
+
+test "feed magnet resolver verifies v2 and hybrid metadata from an approved peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("feed-magnet-v2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let source = dir.join("source")?
+        let data = Vec.zeroed_u8(524289)
+        data[524288] = 17
+        std.sys.Fs.write(source, data)?
+        for hybrid in [false, true] {
+            let path = dir.join(if hybrid { "hybrid.torrent" } else { "v2.torrent" })?
+            create_v2(source, path, hybrid)?
+            let t = load(path)?
+            let .Some(tree) = t.merkle else { fail Invalid {} }
+            let v1 = if hybrid { "xt=urn:btih:${identifier(t)}&" } else { "" }
+            let uri = "magnet:?${v1}xt=urn:btmh:1220${tree.digest}"
+            let peer = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move peer)
+            let port = std.sys.Net.local_port(peer)?
+            let sub = test_subscription()
+            sub.peers = "$port"
+            sub.enclosures = [uri]
+            scope {
+                let offer = fork {
+                    let result: Option<()> = try seed_once(peer, source, t)
+                    result
+                }
+                let actual: Option<Torrent> = try resolve_feed_magnet(root, sub, 0)
+                assert std.tasks.Task.join_ok(move offer).is_some()
+                let .Some(resolved) = actual else { fail Invalid {} }
+                assert identifier(resolved) == identifier(t)
+                assert metainfo(resolved).view_of().eq(metainfo(t))
+            }
+        }
+    }
+}
+
+test "feed magnet resolver refuses private metadata and a conflicting full secondary identity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("feed-magnet-metadata")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        for restricted in [true, false] {
+            let info = test_magnet_info(restricted)
+            let hash = std.crypto.sha1(info)
+            let v1 = "magnet:?xt=urn:btih:${std.enc.hex_str(hash)}"
+            let uri = if restricted { v1.clone() } else { "$v1&xt=urn:btmh:1220${std.text.repeat("1", 64)}" }
+            let peer = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move peer)
+            let port = std.sys.Net.local_port(peer)?
+            let sub = test_subscription()
+            sub.peers = "$port"
+            sub.enclosures = [uri]
+            scope {
+                let offer = fork {
+                    let result: Option<()> = try test_magnet_offer(peer, hash, info, false)
+                    result
+                }
+                let result: Option<Torrent> = try resolve_feed_magnet(root, sub, 0)
+                assert std.tasks.Task.join_ok(move offer).is_some()
+                assert result.is_none()
+            }
+        }
+    }
+}
+
+test "feed magnet resolver applies the saved queue filter before connecting" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-magnet-filter")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let filter = dir.join("deny-loopback.txt")?
+        std.sys.write_text(filter, "127.0.0.1/32\n")?
+        import_queue_filter(root, filter)?
+        let peer = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move peer)
+        let port = std.sys.Net.local_port(peer)?
+        let sub = test_subscription()
+        sub.peers = "$port"
+        sub.enclosures = ["magnet:?xt=urn:btih:${std.text.repeat("0", 40)}"]
+        let result: Option<Torrent> = try resolve_feed_magnet(root, sub, 0)
+        assert result.is_none()
+        let poller = dht_poll(peer)?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(1000000))? == 0
+    }
+}

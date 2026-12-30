@@ -1,0 +1,182 @@
+namespace artery
+
+priv const DHT_SEED_LIMIT: u64 = 8
+priv const DHT_SEED_REFRESH: u64 = 300000000000
+priv const DHT_SEED_RETRY: u64 = 30000000000
+
+priv fn check_dht_seed_binding(sharing: Sharing, bootstrap: std.sys.SocketAddr, filter: IpFilter) -> std.sys.SocketAddr fails { Invalid } {
+    if sharing.dht_seeds != .Some(bootstrap) || sharing.bind.is_none() || sharing.private_seed.is_some() || sharing.utp { fail Invalid {} }
+    let peer = share_address(sharing, filter)?
+    if !udp_tracker_loopback(peer) || !dht_scope(bootstrap, peer) || !allowed_dial(filter, bootstrap) { fail Invalid {} }
+    peer
+}
+
+priv fn dht_seed_route(job: Job, bootstrap: std.sys.SocketAddr) -> bool fails { Invalid } {
+    job.private_tracker.is_none() && job.tracker_approvals.is_none() && job.transport == "tcp" &&
+        (job.action == "resume" || job.action == "recheck") && queued_dht(job.peers)? == .Some(bootstrap)
+}
+
+priv struct DhtSeedImage {
+    id: str
+    share_generation: u64
+    payload: std.sys.Stat
+    metadata: std.sys.Stat
+    wire: str
+    alias: str
+    size: u64
+}
+
+priv fn check_dht_seed_current(lease: LookupLease, image: DhtSeedImage, bootstrap: std.sys.SocketAddr, ratio: u64) -> Job needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = lease.path
+    if std.sys.Fs.exists(std.path.join(lease.root, "stop"))? { fail Invalid {} }
+    let job = share_job_at(path)?
+    if job.id != image.id || job.revision != lease.revision || job.share_generation != image.share_generation ||
+        !dht_seed_route(job, bootstrap)? ||
+        find_share(lease.root, image.id)?.revision != lease.revision ||
+        queue_payload_stamp(path)? != image.payload ||
+        std.sys.Fs.lstat(std.path.join(path, "meta.torrent"))? != image.metadata { fail Invalid {} }
+    check_queue_topics(lease.root, image.wire, image.alias)?
+    let (_, charged) = upload_counters(path)?
+    if share_remaining(job, image.size, ratio, charged)? == 0 { fail Invalid {} }
+    move job
+}
+
+priv layer DhtSeedNet(lease: LookupLease, image: DhtSeedImage, bootstrap: std.sys.SocketAddr, ratio: u64, stopping: std.sync.Atomic<bool>, pool: std.sync.Mutex<UploadBudget>): std.sys.Net needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    fn send_to(fd: std.os.Fd, address: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if address != bootstrap || stopping.load(.Acquire) { fail std.sys.io(.Invalid, lease.path) }
+        std.sys.Net.set_nonblocking(fd, true)?
+        pool.with { mut budget =>
+            if budget.failed || budget.closing { fail std.sys.io(.Invalid, lease.path) }
+            // Keep policy changes ordered with the single nonblocking datagram.
+            let lock = command_lock(lease.root)?
+            defer std.sys.close_quiet(move lock)
+            let allowed = {
+                let job = check_dht_seed_current(lease, image, bootstrap, ratio)?
+                seed_time_allowed(mut budget, lease.path, job, image.payload)?
+            } catch { Invalid {} => fail std.sys.io(.Invalid, lease.path), _ => ? }
+            if !allowed { fail std.sys.io(.Invalid, lease.path) }
+            if stopping.load(.Acquire) { fail std.sys.io(.Invalid, lease.path) }
+            std.sys.Net.send_to(fd, address, bytes)?
+        }
+    }
+    ..
+}
+
+priv fn publish_queue_dht_seed(root: str, id: str, sharing: Sharing, bootstrap: std.sys.SocketAddr, schedule: std.sync.Mutex<Scheduler>, filter: IpFilter, stopping: std.sync.Atomic<bool>, pool: std.sync.Mutex<UploadBudget>) -> () needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let peer = check_dht_seed_binding(sharing, bootstrap, filter)?
+    let record = find_share(root, id)?
+    let path = folder(root, id)?
+    let job = prepare_share_job(root, path)?
+    if schedule.with({ mut s => s.stopping }) || job.revision != record.revision ||
+        job.id != id || !dht_seed_route(job, bootstrap)? { fail Invalid {} }
+    if timed_share(job) && pool.with({ budget => discovery_seed_time_blocked(path, job, budget) }) { fail Invalid {} }
+    let meta_path = std.path.join(path, "meta.torrent")
+    let metadata = std.sys.Fs.lstat(meta_path)?
+    let t = load_queue_torrent(path, job)?
+    if sharing.adaptive && t.hashes.is_empty() { fail Invalid {} }
+    let wire = std.enc.hex_str(t.hash)
+    if schedule.with({ mut s => s.shares.get_cloned(wire) }) != .Some(id.clone()) { fail Invalid {} }
+    let alias = if t.merkle is .Some(tree) && id.len() == 40 { tree.digest.clone() } else { "" }
+    let file = share_file(path, t)?
+    defer std.sys.close_quiet(move file)
+    let image = DhtSeedImage {
+        id: id.clone(), share_generation: job.share_generation, payload: std.sys.Fs.stat_fd(file)?,
+        metadata, wire, alias, size: payload_size(t)
+    }
+    if image.payload.nlink != 1 || image.payload.len != t.length { fail Invalid {} }
+    let lease = LookupLease { root: root.clone(), path: path.clone(), revision: job.revision, started: std.sys.Clock.now() }
+    let _ = check_dht_seed_current(lease, image, bootstrap, sharing.ratio_milli)?
+    let progress = empty_progress(t)
+    if !inspect_image(root, path, job.revision, t, file, image.payload, mut progress, false)? ||
+        progress.verified != t.count { fail Invalid {} }
+    pool.with { mut budget =>
+        if budget.failed || budget.closing || stopping.load(.Acquire) { fail Invalid {} }
+        let lock = command_lock(root)?
+        defer std.sys.close_quiet(move lock)
+        let current = check_dht_seed_current(lease, image, bootstrap, sharing.ratio_milli)?
+        if !seed_time_allowed(mut budget, path, current, image.payload)? { fail Invalid {} }
+    }
+    lease.started = std.sys.Clock.now()
+    provide { QueueLookupNet(lease), QueueLookupPoll(lease), DhtSeedNet(lease, image, bootstrap, sharing.ratio_milli, stopping, pool) } {
+        publish_dht_to_bootstrap(t, peer, bootstrap, filter)?
+    }
+}
+
+@derive(Copy)
+priv struct DhtSeedDue {
+    revision: u64
+    at: u64
+}
+
+priv fn dht_seed_ready(due: DhtSeedDue, revision: u64, now: u64) -> bool {
+    revision != due.revision || now >= due.at
+}
+
+priv fn next_dht_seed_due(revision: u64, now: u64, published: bool) -> DhtSeedDue {
+    let interval = if published { DHT_SEED_REFRESH } else { DHT_SEED_RETRY }
+    DhtSeedDue { revision, at: now + std.num.min(interval, std.u64.MAX - now) }
+}
+
+// Discovery can exclude exhausted jobs without admitting an unverified image.
+// The saved record may include unused reservations while a live clock exists.
+priv fn discovery_seed_time_blocked(path: str, job: Job, budget: UploadBudget) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let eligible: Option<bool> = try {
+        let age: Option<SeedTimeRecord> = if budget.seed_clocks.get_cloned(path) is .Some(prior) {
+            let clock = prior
+            if clock.failed || clock.revision > job.revision || clock.age.generation > job.share_generation { fail Invalid {} }
+            // Project the held clock without spending credit or touching the ledger.
+            let _ = advance_seed_time(mut clock, now, false)
+            if clock.failed { fail Invalid {} }
+            .Some(clock.age)
+        } else {
+            if !seed_time_guarded(path)? { fail Invalid {} }
+            saved_seed_time(path)?
+        }
+        seed_time_left(start_seed_clock(job, age, now)?) != 0
+    }
+    !(eligible ?? false)
+}
+
+priv fn dht_seed_pass(root: str, sharing: Sharing, bootstrap: std.sys.SocketAddr, schedule: std.sync.Mutex<Scheduler>, previous: Map<str, DhtSeedDue>, stopping: std.sync.Atomic<bool>, pool: std.sync.Mutex<UploadBudget>) -> Map<str, DhtSeedDue> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let next: Map<str, DhtSeedDue> = Map.new()
+    let filter = queue_filter(root)?
+    for record in queue_rows(root, false)? {
+        if next.len() == DHT_SEED_LIMIT || schedule.with({ mut s => s.stopping }) || std.sys.Fs.exists(std.path.join(root, "stop"))? { break }
+        if record.phase != "complete" { continue }
+        // Only v1 and hybrid jobs have a 40-digit queue ID the adaptive listener can serve.
+        if sharing.adaptive && record.id.len() != 40 { continue }
+        let now = std.sys.Clock.now()
+        let credit: Option<(u64, u64)> = try {
+            let path = folder(root, record.id)?
+            let job = prepare_share_job(root, path)?
+            if job.id != record.id || job.revision != record.revision || !dht_seed_route(job, bootstrap)? { fail Invalid {} }
+            let (sent, charged) = pool.with { budget =>
+                if timed_share(job) && discovery_seed_time_blocked(path, job, budget) { fail Invalid {} }
+                upload_counters(path)?
+            }
+            (share_remaining(job, record.total, sharing.ratio_milli, charged)?,
+                share_remaining(job, record.total, sharing.ratio_milli, sent)?)
+        }
+        let .Some((remaining, settled)) = credit else { continue }
+        if settled == 0 { continue }
+        // A live reservation may release credit before this registration needs a refresh.
+        if previous.get_cloned(record.id) is .Some(due) && !dht_seed_ready(due, record.revision, now) {
+            next.insert(record.id.clone(), due)
+            continue
+        }
+        if remaining == 0 { continue }
+        let done: Option<()> = try publish_queue_dht_seed(root, record.id, sharing, bootstrap, schedule, filter, stopping, pool)
+        next.insert(record.id.clone(), next_dht_seed_due(record.revision, now, done.is_some()))
+    }
+    move next
+}
+
+priv fn run_dht_seeds(root: str, sharing: Sharing, bootstrap: std.sys.SocketAddr, schedule: std.sync.Mutex<Scheduler>, stopping: std.sync.Atomic<bool>, pool: std.sync.Mutex<UploadBudget>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let due: Map<str, DhtSeedDue> = Map.new()
+    while !schedule.with({ mut s => s.stopping }) {
+        let next: Option<Map<str, DhtSeedDue>> = try dht_seed_pass(root, sharing, bootstrap, schedule, due, stopping, pool)
+        if next is .Some(current) { due = move current }
+        std.tasks.sleep(std.time.millis(1000)) catch { std.tasks.Cancelled {} => return }
+    }
+}

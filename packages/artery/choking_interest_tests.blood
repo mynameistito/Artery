@@ -1,0 +1,168 @@
+namespace artery
+
+priv fn initial_interest_frame(t: Torrent, mut peer: ChokeCandidate, mut availability: Availability, m: [u8], now: u64) fails { Invalid } {
+    let _ = choke_frame(t, mut availability, m)?
+    if choke_interest_message(m) is .Some(message) {
+        if !choke_track_interest(mut peer, message, now) { fail Invalid {} }
+    }
+}
+
+test "adaptive first interest accepts a delayed Fast peer up to the exact admission limit" {
+    let t = one_piece_torrent(b"interest")?
+    let start = 100u64
+    let limit = start + 12000000000
+    let peer = ChokeCandidate { progress: start, waiting_since: start }
+    let availability = Availability { fast: true }
+    initial_interest_frame(t, mut peer, mut availability, [15], start + 4999999999)?
+    assert !choke_expired(peer, start + 5000000000)
+    assert !choke_expired(peer, limit - 1)
+    assert choke_expired(peer, limit)
+    assert !choke_track_interest(mut peer, 2, limit)
+    assert !peer.interested && peer.waiting_since == start
+    initial_interest_frame(t, mut peer, mut availability, [2], limit - 1)?
+    assert peer.interested && peer.waiting_since == limit - 1
+    assert !choke_expired(peer, limit - 1 + 29999999999)
+    assert choke_expired(peer, limit - 1 + 30000000000)
+}
+
+test "adaptive first interest requires timely negotiated Have None" {
+    let t = one_piece_torrent(b"interest")?
+    let start = 700u64
+    let limit = start + 5000000000
+    let peer = ChokeCandidate { progress: start }
+    let silent = Availability { fast: true }
+    assert !choke_expired(peer, limit - 1)
+    assert choke_expired(peer, limit)
+    assert (try initial_interest_frame(t, mut peer, mut silent, [15], limit)).is_err()
+    let malformed = Availability { fast: true }
+    assert (try initial_interest_frame(t, mut peer, mut malformed, [15, 0], limit - 1)).is_err()
+    let base = Availability {}
+    assert (try initial_interest_frame(t, mut peer, mut base, [15], limit - 1)).is_err()
+    assert (try initial_interest_frame(t, mut peer, mut base, [2], limit)).is_err()
+    let other = Availability { fast: true }
+    initial_interest_frame(t, mut peer, mut other, [14], start + 1)?
+    for _ in 0..3u64 {
+        initial_interest_frame(t, mut peer, mut other, [], limit - 1)?
+        initial_interest_frame(t, mut peer, mut other, [1], limit - 1)?
+    }
+    assert choke_expired(peer, limit)
+}
+
+test "adaptive first interest cannot be renewed by control traffic or withdrawal" {
+    let t = one_piece_torrent(b"interest")?
+    let start = 1000u64
+    let interest = start + 9104000000
+    let peer = ChokeCandidate { progress: start }
+    let availability = Availability { fast: true }
+    initial_interest_frame(t, mut peer, mut availability, [15], start + 1)?
+    initial_interest_frame(t, mut peer, mut availability, [], interest - 1)?
+    initial_interest_frame(t, mut peer, mut availability, [17, 0, 0, 0, 0], interest - 1)?
+    assert (try initial_interest_frame(t, mut peer, mut availability, [15], interest - 1)).is_err()
+    assert choke_expired(peer, start + 12000000000)
+    initial_interest_frame(t, mut peer, mut availability, [2], interest)?
+    initial_interest_frame(t, mut peer, mut availability, [2], interest + 1)?
+    assert peer.waiting_since == interest
+    initial_interest_frame(t, mut peer, mut availability, [3], interest + 2)?
+    assert choke_expired(peer, interest + 2)
+    assert (try initial_interest_frame(t, mut peer, mut availability, [2], interest + 3)).is_err()
+    assert !peer.interested && peer.progress == start
+}
+
+test "adaptive first interest allowance ends even when the first interest message withdraws" {
+    let t = one_piece_torrent(b"interest")?
+    let peer = ChokeCandidate { progress: 100 }
+    let availability = Availability { fast: true }
+    initial_interest_frame(t, mut peer, mut availability, [15], 101)?
+    initial_interest_frame(t, mut peer, mut availability, [3], 102)?
+    assert !choke_expired(peer, 5000000099)
+    assert choke_expired(peer, 5000000100)
+}
+
+priv layer InterestDeadlineWake: std.sys.Poll needs { std.sys.Poll, std.sys.Clock.TestControl } {
+    fn wait(mut _poller: std.sys.Poller, mut _events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        assert timeout == .Some(1000000)
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        1
+    }
+    ..
+}
+
+test "adaptive first interest discards a metadata frame that completes at expiry" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        provide { std.sys.Clock.Test, OrdinaryUpload } {
+            let t = one_piece_torrent(b"interest")?
+            let peers: std.sync.Mutex<Vec<ChokeCandidate>> = std.sync.Mutex.new([ChokeCandidate { progress: std.sys.Clock.now() }])
+            defer { let _ = std.sync.Mutex.into_inner(move peers) }
+            let reader = PeerReader { allow_end: true }
+            let availability = Availability { fast: true }
+            let metadata = choke_metadata(t, true)
+
+            send_peer_by(client, packet(15, 1), std.sys.Clock.now(), CHOKE_IO)?
+            assert choke_request(server, t, peers, 0, mut reader, mut availability, mut metadata)?.is_none()
+            assert choke_request(server, t, peers, 0, mut reader, mut availability, mut metadata)?.is_none()
+            std.sys.Clock.Test.advance(std.time.seconds(11))
+            assert !peers.with({ p => choke_expired(p[0], std.sys.Clock.now()) })
+
+            let extension = b"\x00d1:md11:ut_metadatai27eee"
+            let hello = packet(20, 1 + extension.len())
+            hello.push_bytes(extension)
+            std.sys.Net.send(client, hello)?
+            assert choke_request(server, t, peers, 0, mut reader, mut availability, mut metadata)?.is_none()
+            assert choke_request(server, t, peers, 0, mut reader, mut availability, mut metadata)?.is_none()
+            assert metadata.remote == 27
+
+            let late = b"\x00d1:md11:ut_metadatai42eee"
+            let header = std.bytes.Bytes.new()
+            header.push_u32_be((1 + late.len()).to_u32())
+            std.sys.Net.send(client, header)?
+            assert choke_request(server, t, peers, 0, mut reader, mut availability, mut metadata)?.is_none()
+            assert reader.body == .Some(1 + late.len())
+            std.sys.Clock.Test.advance(std.time.millis(999))
+            let body = std.bytes.Bytes.new()
+            body.push_byte(20)
+            body.push_bytes(late)
+            std.sys.Net.send(client, body)?
+            provide { InterestDeadlineWake } {
+                let refused = try {
+                    let _ = choke_request(server, t, peers, 0, mut reader, mut availability, mut metadata)?
+                    false
+                } catch { Invalid {} => true, _ => ? }
+                assert refused && reader.body.is_none() && metadata.remote == 27
+            }
+        }
+    }
+}
+
+priv fn refused_waiting_reply(fd: std.os.Fd, peer: ChokeCandidate, sends: std.sync.Atomic<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl, UploadAccess } fails { std.sys.IoError } {
+    provide { InterestDeadlineWake, StalledFrame(sends, 1) } {
+        try {
+            choke_send_waiting(fd, choke_reject(ChokeRequest { index: 0, start: 0, length: 4 }), choke_waiting_deadline(peer))?
+            false
+        } catch { Invalid {} => true, _ => ? }
+    }
+}
+
+test "adaptive first interest bounds stalled response writes at both idle limits" {
+    provide { std.sys.Host } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        for allowance in [false, true] {
+            provide { std.sys.Clock.Test, OrdinaryUpload } {
+                let start = std.sys.Clock.now()
+                let peer = ChokeCandidate { progress: start, first_interest_allowance: allowance }
+                let limit = if allowance { 12000u64 } else { 5000u64 }
+                std.sys.Clock.Test.advance(std.time.millis((limit - 1).to_i64()))
+                let sends = std.sync.Atomic.new(0u64)
+                assert refused_waiting_reply(fd, peer, sends)?
+                assert sends.load(.Relaxed) == 1
+                assert std.sys.Clock.now() - start == limit * 1000000
+            }
+        }
+    }
+}

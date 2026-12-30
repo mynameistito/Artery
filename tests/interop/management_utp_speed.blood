@@ -1,0 +1,80 @@
+namespace interop
+
+priv fn utp_properties_speed(text: str) -> Option<u64> fails { artery.Invalid } {
+    try {
+        let row = std.json.Cursor.new(text)
+        let .Some(speed) = row.get_field("dl_speed")? else { return .None }
+        .Some(speed.as_u64()?)
+    } catch { std.json.Bad { .. } => fail artery.Invalid {} }
+}
+
+priv fn management_utp_speed(bt: str, daemon: str, dir: str, key: str, key_path: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare bounded uTP download"
+    errdefer { std.sys.Stdio.eprintln("Management uTP speed failed during $stage") }
+    let root = std.path.join(dir, "utp-speed")
+    let source = std.path.join(dir, "utp-speed.bin")
+    let meta = std.path.join(dir, "utp-speed.torrent")
+    let bytes = Vec.zeroed_u8(1048595)
+    for i in 0..bytes.len() { bytes[i] = ((i * 41 + i / 4096) % 251).to_u8() }
+    std.sys.Fs.write(source, bytes)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    artery.queue_init(root)?
+
+    stage = "start loopback uTP seed and configure paused queue job"
+    let (seed, port) = utp_metadata_seed(bt, meta, source, "$root-seed.log")?
+    defer std.sys.IoChild.abort(move seed)
+    let id = artery.enqueue(root, t, "$port")?
+    artery.set_queue_transport(root, id, "utp")?
+    artery.set_job_rates(root, id, artery.JobRates { download: 196608 })?
+    artery.control(root, id, "pause")?
+
+    stage = "start compatibility daemon and check paused properties"
+    let api = storage_port()?
+    let worker = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$api", key_path.clone(), "--compat"], "$root.log")?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(api)?
+    storage_phase(root, id, "paused")?
+    let route = "properties?hash=$id"
+    if utp_properties_speed(compat_exchange(api, key, route, "", 200)?)?.is_some() { fail artery.Invalid {} }
+
+    stage = "observe a positive properties rate during uTP download"
+    let started = std.sys.Clock.now()
+    artery.control(root, id, "resume")?
+    let measured = false
+    let complete = false
+    while std.sys.Clock.now() - started < 15000000000 {
+        let current = artery.status(root, id)?
+        if current.phase == "error" {
+            std.sys.Stdio.eprintln(std.json.encode(current))
+            fail artery.Invalid {}
+        }
+        if current.phase == "complete" {
+            complete = true
+            break
+        }
+        if current.phase == "downloading" && !measured {
+            let speed = utp_properties_speed(compat_exchange(api, key, route, "", 200)?)?
+            if speed is .Some(rate) {
+                if rate > bytes.len() { fail artery.Invalid {} }
+                if rate > 0 { measured = true }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(75))
+    }
+    if !complete {
+        std.sys.Stdio.eprintln(std.json.encode(artery.status(root, id)?))
+        fail std.sys.io(.TimedOut, "uTP download did not reach complete")
+    }
+    if !measured { fail std.sys.io(.TimedOut, "uTP download completed without a positive properties rate") }
+    stage = "verify the rate limit delayed completion"
+    if std.sys.Clock.now() - started < 2000000000 { fail artery.Invalid {} }
+
+    stage = "check completed properties omit the uTP rate"
+    if utp_properties_speed(compat_exchange(api, key, route, "", 200)?)?.is_some() { fail artery.Invalid {} }
+    stage = "check child exits and compare payload bytes"
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    private_stop(mut worker, root)?
+    source_matches(std.path.join(std.path.join(root, id), "payload"), source)?
+    std.sys.Stdio.write_out("WebUI properties reported a positive download rate during the rate-limited uTP transfer and omitted it after completion. All ${bytes.len()} payload bytes matched and both child processes exited cleanly.\n")?
+}

@@ -1,0 +1,297 @@
+namespace artery
+
+test "adaptive diagnostics counts waiting peers and actual permits by job revision" {
+    let peers = choke_candidates()
+    peers[0] = ChokeCandidate { id: "old-and-new", revision: 1, interested: true, ready: true }
+    peers[1] = ChokeCandidate { id: "old-and-new", revision: 2, interested: true }
+    peers[2] = ChokeCandidate { id: "old-and-new", revision: 2 }
+    peers[3] = ChokeCandidate { id: "other", revision: 1, interested: true, ready: true }
+    assert choke_claim(mut peers, 0, 10) == .Some(UPLOAD_SLOTS - 1)
+    assert choke_claim(mut peers, 3, 10) == .Some(UPLOAD_SLOTS - 2)
+    peers[0].interested = false
+    let jobs = choke_activity(peers)
+    assert jobs.len() == 3
+    assert jobs[0].revision == 1 && jobs[0].counts.active == 1 && jobs[0].counts.interested == 0
+    assert jobs[0].counts.granted == 1 && jobs[0].counts.optimistic
+    assert jobs[1].revision == 2 && jobs[1].counts.active == 2 && jobs[1].counts.interested == 1
+    assert jobs[1].counts.granted == 0 && !jobs[1].counts.optimistic
+    assert jobs[2].counts.granted == 1 && !jobs[2].counts.optimistic
+    choke_release(mut peers, 0, 20)
+    assert !choke_activity(peers)[0].counts.optimistic
+    peers[0] = ChokeCandidate {}
+    assert choke_activity(peers).len() == 2
+}
+
+test "adaptive Fast validates requests and emits one matching rejection" {
+    let t = parse(b"d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:01234567890123456789ee")?
+    let peer = Availability { fast: true }
+    assert choke_frame(t, mut peer, [15])?.is_none()
+    assert choke_frame(t, mut peer, [17, 0, 0, 0, 0])?.is_none()
+    let request = [6u8, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 16, 0]
+    let .Some(block) = choke_frame(t, mut peer, request)? else { fail Invalid {} }
+    assert choke_reject(block).view_of().eq([0, 0, 0, 13, 16, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 16, 0])
+    assert choke_frame(t, mut peer, [8, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 16, 0])?.is_none()
+}
+
+test "adaptive Fast refuses unsolicited and malformed frames" {
+    let t = parse(b"d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:01234567890123456789ee")?
+    let base = Availability {}
+    assert (try choke_frame(t, mut base, [15])).is_err()
+    let fast = Availability { fast: true }
+    assert (try choke_frame(t, mut fast, [2])).is_err()
+    assert choke_frame(t, mut fast, [15])?.is_none()
+    assert (try choke_frame(t, mut fast, [14])).is_err()
+    assert (try choke_frame(t, mut fast, [13, 0, 0, 0, 1])).is_err()
+    assert (try choke_frame(t, mut fast, [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0])).is_err()
+    assert (try choke_frame(t, mut fast, [8, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 16, 0])).is_err()
+    assert (try choke_frame(t, mut fast, [6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).is_err()
+}
+
+test "adaptive handoff follows the actual successor across a waiting priority change" {
+    let peers = choke_candidates()
+    for lane in 0..4u64 {
+        peers[lane] = ChokeCandidate { interested: true, permit: .Some(lane), granted: 1 }
+    }
+    peers[4] = ChokeCandidate { interested: true, ready: true, waiting_since: 5 }
+    peers[5] = ChokeCandidate { interested: true, ready: true, waiting_since: 6, previous: 32768 }
+    peers[6] = ChokeCandidate { interested: true, waiting_since: 1 }
+    let now = CHOKE_PRIORITY + 5
+    assert choke_pick(peers, false, now - 1) == .Some(5)
+    choke_handoff(mut peers, 2)
+    assert peers[6].offered_lanes == 0
+    choke_release(mut peers, 2, now)
+    assert choke_claim(mut peers, 4, now) == .Some(2)
+    let state = choke_decision(peers, 4, 2, now)
+    assert state.first_block && state.rotated
+    assert peers[5].offered_lanes == 0
+    choke_release(mut peers, 4, now + 1)
+    assert choke_claim(mut peers, 5, now + 1) == .Some(2)
+    assert !peers[5].rotated
+}
+
+test "adaptive contention retains overlapping offers for different lanes" {
+    let peers = choke_candidates()
+    for lane in 0..4u64 {
+        peers[lane] = ChokeCandidate { interested: true, permit: .Some(lane), granted: 1 }
+    }
+    peers[4] = ChokeCandidate { interested: true, ready: true, waiting_since: 2 }
+    choke_handoff(mut peers, 3)
+    choke_handoff(mut peers, 2)
+    choke_release(mut peers, 3, 7000000000)
+    assert choke_claim(mut peers, 4, 7000000001) == .Some(3)
+    assert peers[4].rotated
+    assert peers[4].offered_lanes == 0
+    peers[5] = ChokeCandidate { interested: true, ready: true, waiting_since: 3 }
+    choke_release(mut peers, 2, 7000000002)
+    assert choke_claim(mut peers, 5, 7000000003) == .Some(2)
+    assert !peers[5].rotated
+}
+
+test "adaptive contention credits only a waiting candidate that takes a yielded lane" {
+    let peers = choke_candidates()
+    for lane in 0..4u64 {
+        peers[lane] = ChokeCandidate { interested: true, permit: .Some(lane), granted: 1 }
+    }
+    peers[4] = ChokeCandidate { interested: true, ready: true, waiting_since: 2 }
+    choke_release(mut peers, 3, 4000000001)
+    choke_handoff(mut peers, 3)
+    assert choke_claim(mut peers, 4, 4000000002) == .Some(3)
+    assert !peers[4].rotated
+
+    peers[5] = ChokeCandidate { interested: true, ready: true, waiting_since: 4000000003 }
+    assert choke_yield(peers, 4, 3, 8000000002)
+    choke_handoff(mut peers, 3)
+    choke_release(mut peers, 4, 8000000002)
+    assert choke_claim(mut peers, 5, 8000000003) == .Some(3)
+    assert peers[5].rotated
+}
+
+test "adaptive choking holds four permits until their owners release them" {
+    let peers = choke_candidates()
+    assert peers.len() == 16
+    for i in 0..peers.len() {
+        peers[i].interested = true
+        peers[i].ready = true
+        peers[i].waiting_since = i
+    }
+    for i in 0..UPLOAD_SLOTS {
+        assert choke_claim(mut peers, i, 10) == .Some(UPLOAD_SLOTS - 1 - i)
+    }
+    assert choke_claim(mut peers, 4, 20).is_none()
+    assert !choke_yield(peers, 0, 3, 4000000009)
+    assert choke_yield(peers, 0, 3, 4000000010)
+    assert !choke_yield(peers, 1, 2, 4000000010)
+    assert choke_claim(mut peers, 4, 4000000010).is_none()
+    choke_release(mut peers, 0, 4000000010)
+    assert choke_claim(mut peers, 4, 4000000010) == .Some(3)
+    assert choke_yield(peers, 1, 2, 6000000010)
+}
+
+test "adaptive choking hands an optimistic turn to the sixteenth candidate" {
+    let peers = choke_candidates()
+    for lane in 0..4u64 {
+        peers[lane] = ChokeCandidate { interested: true, permit: .Some(lane), granted: 1 }
+    }
+    peers[15] = ChokeCandidate { interested: true, ready: true, waiting_since: 2, progress: 1 }
+    assert !choke_expired(peers[15], CHOKE_WAIT + 1)
+    assert choke_expired(peers[15], CHOKE_WAIT + 2)
+    assert choke_claim(mut peers, 15, 4000000001).is_none()
+    choke_handoff(mut peers, 3)
+    choke_release(mut peers, 3, 4000000001)
+    assert choke_claim(mut peers, 15, 4000000001) == .Some(3)
+    assert peers[15].rotated
+    assert choke_expired(peers[15], 4000000001 + CHOKE_IDLE)
+}
+
+test "adaptive choking favors delivered bytes for regular turns and age for optimistic turns" {
+    let peers = choke_candidates()
+    peers[0] = ChokeCandidate { interested: true, ready: true, waiting_since: 1 }
+    peers[1] = ChokeCandidate { interested: true, ready: true, waiting_since: 2, previous: 16384 }
+    peers[2] = ChokeCandidate { waiting_since: 0, previous: 32768 }
+    assert choke_pick(peers, false, 3) == .Some(1)
+    assert choke_pick(peers, true, 3) == .Some(0)
+    assert choke_claim(mut peers, 0, 3) == .Some(3)
+    assert choke_claim(mut peers, 1, 3) == .Some(2)
+    peers[1].delivered = 4096
+    peers[1].interested = false
+    assert choke_yield(peers, 1, 2, 4)
+    choke_release(mut peers, 1, 4)
+    assert peers[1].previous == 4096
+    assert peers[1].delivered == 0
+    assert choke_pick(peers, true, 4).is_none()
+}
+
+test "adaptive regular turns prioritize an eligible long wait at the exact boundary" {
+    let peers = choke_candidates()
+    peers[0] = ChokeCandidate { interested: true, ready: true, previous: 8192, waiting_since: 200 }
+    peers[1] = ChokeCandidate { interested: true, ready: true, waiting_since: 100 }
+    peers[2] = ChokeCandidate { interested: true, waiting_since: 1 }
+    peers[3] = ChokeCandidate { interested: true, ready: true, permit: .Some(3), waiting_since: 2 }
+    assert choke_pick(peers, false, 99) == .Some(0)
+    assert choke_pick(peers, false, CHOKE_PRIORITY + 99) == .Some(0)
+    assert choke_pick(peers, false, CHOKE_PRIORITY + 100) == .Some(1)
+    assert choke_pick(peers, false, CHOKE_PRIORITY + 200) == .Some(1)
+    assert choke_claim(mut peers, 0, CHOKE_PRIORITY + 200).is_none()
+    assert choke_claim(mut peers, 1, CHOKE_PRIORITY + 200) == .Some(2)
+    assert choke_claim(mut peers, 0, CHOKE_PRIORITY + 200) == .Some(1)
+}
+
+test "adaptive renewed interest rejoins at the back with one fresh wait but no idle credit" {
+    let peer = ChokeCandidate { progress: 7, offered_lanes: 8 }
+    choke_interest(mut peer, true, 11)
+    choke_interest(mut peer, true, 17)
+    assert peer.waiting_since == 11
+    assert choke_expired(peer, CHOKE_WAIT + 11)
+    choke_interest(mut peer, false, 19)
+    assert peer.offered_lanes == 0 && !peer.interested
+    assert choke_expired(peer, CHOKE_IDLE + 7)
+    choke_interest(mut peer, true, 23)
+    choke_interest(mut peer, true, 31)
+    assert peer.waiting_since == 23 && peer.progress == 7
+    assert !choke_expired(peer, CHOKE_WAIT + 22)
+    assert choke_expired(peer, CHOKE_WAIT + 23)
+}
+
+test "adaptive sixteen productive candidates each receive a first turn despite returning high scorers" {
+    let peers = choke_candidates()
+    for i in 0..peers.len() {
+        peers[i] = ChokeCandidate { interested: true, ready: true, progress: 1, waiting_since: i + 1 }
+    }
+    for second in 0..25u64 {
+        let now = second * 1000000000 + 100
+        for i in 0..peers.len() {
+            assert !choke_expired(peers[i], now)
+            if peers[i].permit is .Some(lane) {
+                peers[i].delivered += 16384
+                peers[i].progress = now
+                if choke_yield(peers, i, lane, now) {
+                    choke_handoff(mut peers, lane)
+                    choke_release(mut peers, i, now)
+                    peers[i].ready = true
+                }
+            }
+        }
+        // Let every worker observe each vacancy, even when its successor has a lower index.
+        for _ in 0..UPLOAD_SLOTS {
+            for i in 0..peers.len() { let _ = choke_claim(mut peers, i, now) }
+        }
+        let lanes: u64 = 0
+        let held: u64 = 0
+        for peer in peers {
+            if peer.permit is .Some(lane) {
+                lanes |= 1u64 << lane.to_u8()
+                held += 1
+            }
+        }
+        assert lanes == 15 && held == 4
+    }
+    for peer in peers { assert peer.granted != 0 }
+}
+
+test "adaptive choking preserves idle deadlines and starts a new wait on release" {
+    let peers = choke_candidates()
+    peers[0] = ChokeCandidate { interested: true, ready: true, progress: 1, waiting_since: 1 }
+    assert choke_claim(mut peers, 0, 2) == .Some(3)
+    assert !choke_expired(peers[0], CHOKE_IDLE + 1)
+    assert choke_expired(peers[0], CHOKE_IDLE + 2)
+    let released = 4000000002u64
+    choke_release(mut peers, 0, released)
+    assert !choke_expired(peers[0], CHOKE_WAIT + released - 1)
+    assert choke_expired(peers[0], CHOKE_WAIT + released)
+    choke_interest(mut peers[0], false, released)
+    assert !choke_expired(peers[0], CHOKE_IDLE)
+    assert choke_expired(peers[0], CHOKE_IDLE + 1)
+    choke_interest(mut peers[0], true, CHOKE_IDLE)
+    assert !choke_expired(peers[0], CHOKE_WAIT + CHOKE_IDLE - 1)
+    assert choke_expired(peers[0], CHOKE_WAIT + CHOKE_IDLE)
+}
+
+test "adaptive choking takes one consistent turn decision at progress and idle boundaries" {
+    let peers = choke_candidates()
+    peers[0] = ChokeCandidate { interested: true, permit: .Some(3), granted: 10, progress: 1, rotated: true }
+    peers[1] = ChokeCandidate { interested: true, ready: true, waiting_since: 11 }
+    let first = choke_decision(peers, 0, 3, 4000000009)
+    assert first.interested && first.rotated && first.first_block
+    assert !first.expired && !first.relinquish && first.active_since == 10
+
+    peers[0].delivered = 16384
+    peers[0].progress = 4000000010
+    let next = choke_decision(peers, 0, 3, 4000000010)
+    assert next.relinquish && !next.first_block && !next.expired
+    assert next.active_since == 4000000010
+    assert choke_decision(peers, 0, 3, next.active_since + CHOKE_IDLE).expired
+}
+
+test "adaptive choking skips the highest ranked worker while it drains input" {
+    let peers = choke_candidates()
+    peers[0] = ChokeCandidate { interested: true, previous: 32768 }
+    for i in 1..5u64 {
+        peers[i] = ChokeCandidate { interested: true, ready: true, waiting_since: i }
+        assert choke_claim(mut peers, i, 10).is_some()
+    }
+    assert !choke_yield(peers, 1, 3, 6000000010)
+    peers[0].ready = true
+    assert choke_yield(peers, 1, 3, 6000000010)
+    choke_release(mut peers, 1, 6000000010)
+    assert choke_claim(mut peers, 0, 6000000010) == .Some(3)
+}
+
+test "adaptive choking advertises its listener only for public v1 wire identities" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("choke-advertise")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let meta = dir.join("source.torrent")?
+        std.sys.write_text(source, "public")?
+        create_v2(source, meta, false)?
+        let v2 = load(meta)?
+        let v1 = one_piece_torrent(b"public")?
+        let state = scheduler(1)
+        state.announce_port = 43003
+        let job = seed_job("public")
+        assert sharing_port(state, job, v2) == 43003
+        state.adaptive_sharing = true
+        assert sharing_port(state, job, v2) == 0
+        assert sharing_port(state, job, v1) == 43003
+    }
+}

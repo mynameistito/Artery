@@ -1,0 +1,132 @@
+namespace artery
+
+priv fn partial_test_row(id: str = "download") -> Status {
+    Status {
+        id: id.clone(), name: "fixture", phase: "downloading", revision: 1,
+        attempt: "0123456789abcdef01234567", pieces: 10, verified: 10, bytes: 0, total: 10
+    }
+}
+
+test "partial sharing packs only verified wanted pieces and keeps connection subsets" {
+    let row = partial_test_row()
+    let state = scheduler(4)
+    assert claim_job(mut state, row.id)
+    let schedule = std.sync.Mutex.new(move state)
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    let progress = std.sync.Mutex.new(Progress { pieces: [1, 2, 2, 0, 0, 0, 0, 2, 2, 0], order: [8, 0, 7, 9], verified: 4 })
+    defer { let _ = std.sync.Mutex.into_inner(move progress) }
+    let done = std.sync.Atomic.new(false)
+    let _ = publish_partial(schedule, row, progress, done)
+    assert partial_inventory(schedule, row).is_none()
+    schedule.with { mut s => s.share_verified = true }
+    let startup = publish_partial(schedule, row, progress, done)
+    assert startup == 4
+    let .Some(first) = partial_inventory(schedule, row) else { assert false; return }
+    assert first.bits.len() == 2 && first.bits[0] == 1 && first.bits[1] == 128
+    assert !partial_has(first, 0) && !partial_has(first, 1) && !partial_has(first, 10)
+    assert partial_has(first, 7) && partial_has(first, 8)
+    progress.with { mut p => p.pieces[0] = 2 }
+    assert publish_partial(schedule, row, progress, done, .Some(startup)) == startup
+    let .Some(unchanged) = partial_inventory(schedule, row) else { assert false; return }
+    assert !partial_has(unchanged, 0)
+    progress.with { mut p => p.verified += 1 }
+    assert publish_partial(schedule, row, progress, done, .Some(startup)) == 5
+    let .Some(second) = partial_inventory(schedule, row) else { assert false; return }
+    assert partial_has(second, 0) && !partial_has(first, 0)
+    assert partial_current(schedule, first)
+    row.revision += 1
+    assert partial_inventory(schedule, row).is_none()
+    row.revision -= 1
+    row.attempt = "1123456789abcdef01234567"
+    assert partial_inventory(schedule, row).is_none()
+    schedule.with { mut s => revoke_partial(mut s, row.id, row.revision, row.attempt) }
+    assert partial_current(schedule, first)
+    row.attempt = first.attempt.clone()
+    row.phase = "paused"
+    assert partial_inventory(schedule, row).is_none()
+    finish_partial(schedule, row.id, row.revision, row.attempt, done)
+    assert !partial_current(schedule, first)
+    row.phase = "downloading"
+    let _ = publish_partial(schedule, row, progress, done)
+    assert partial_inventory(schedule, row).is_none()
+}
+
+test "partial sharing caps the active inventory and refuses invalid piece dimensions" {
+    let state = scheduler(5)
+    state.share_verified = true
+    let schedule = std.sync.Mutex.new(move state)
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    let progress = std.sync.Mutex.new(Progress { pieces: Vec.zeroed_u8(10) })
+    defer { let _ = std.sync.Mutex.into_inner(move progress) }
+    let done = std.sync.Atomic.new(false)
+    let inactive = partial_test_row("inactive")
+    let _ = publish_partial(schedule, inactive, progress, done)
+    assert partial_inventory(schedule, inactive).is_none()
+    for i in 0..5u64 {
+        let row = partial_test_row("download-$i")
+        assert schedule.with({ mut s => claim_job(mut s, row.id) })
+        let _ = publish_partial(schedule, row, progress, done)
+        assert partial_inventory(schedule, row).is_some() == (i < 4)
+    }
+    let .Some(first) = partial_inventory(schedule, partial_test_row("download-0")) else { assert false; return }
+    schedule.with { mut s => s.stopping = true }
+    assert !partial_current(schedule, first)
+    let state = Progress { pieces: Vec.zeroed_u8(400001) }
+    assert pack_partial(state, 400001).is_none()
+    assert pack_partial(state, 400000).is_none()
+    state.pieces = Vec.zeroed_u8(400000)
+    let .Some(bits) = pack_partial(state, 400000) else { assert false; return }
+    assert bits.len() == 50000
+    state.order = [400000]
+    assert pack_partial(state, 400000).is_none()
+}
+
+test "partial publication resolves timers before checkpoint selection and fixes eligibility per attempt" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("partial-timers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51500")?
+        let path = folder(root, id)?
+        let initial = job_at(path)?
+        assert partial_timer_eligible(root, initial)
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(8) })?
+        assert !partial_timer_eligible(root, initial)
+        assert timed_share(prepare_share_job(root, path)?)
+        set_job_share_limits(root, id, JobShareLimits { seeding_time: 3, inactive_time: -1 })?
+        let stalled = job_at(path)?
+        assert !partial_timer_eligible(root, stalled)
+        set_job_share_limits(root, id, JobShareLimits { seeding_time: -1, inactive_time: -1 })?
+        assert !partial_timer_eligible(root, stalled)
+        let next = job_at(path)?
+        assert partial_timer_eligible(root, next)
+        assert !timed_share(prepare_share_job(root, path)?)
+        std.sys.Fs.write_atomic(std.path.join(root, SHARE_DEFAULTS_RECORD), "broken")?
+        assert !partial_timer_eligible(root, initial)
+        assert partial_timer_eligible(root, next)
+    }
+}
+
+test "partial sharing worker requires approved direct peers and a public v1 identity" {
+    let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+    let job = Job { id: identifier(t), peers: "127.0.0.1:6881", action: "resume", revision: 1 }
+    assert partial_worker(job, t, false)
+    assert !partial_worker(job, t, true)
+    job.transport = "utp"
+    assert !partial_worker(job, t, false)
+    assert partial_worker(job, t, false, true)
+    assert !partial_worker(job, t, true, true)
+    job.transport = "tcp"
+    job.action = "recheck"
+    assert !partial_worker(job, t, false)
+    job.action = "resume"
+    job.tracker_approvals = .Some(TrackerApprovals { tiers: [["http://127.0.0.1:6881/announce"]] })
+    assert !partial_worker(job, t, false)
+    job.tracker_approvals = .None
+    t.restricted = true
+    assert !partial_worker(job, t, false)
+    t.restricted = false
+    t.hashes.clear()
+    assert !partial_worker(job, t, false)
+}

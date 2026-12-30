@@ -1,0 +1,222 @@
+namespace artery
+
+test "dispatch coalesces commands without dropping changes to an active job" {
+    let s = scheduler(2)
+    for id in ["a", "a", "b", "c", "b"] { request_job(mut s, id) }
+    assert claim_ready(mut s) == .Some("a")
+    assert claim_ready(mut s) == .Some("b")
+    assert claim_ready(mut s).is_none()
+    request_job(mut s, "a")
+    request_job(mut s, "a")
+    release_job(mut s, "b")
+    assert claim_ready(mut s) == .Some("c")
+    release_job(mut s, "c")
+    assert claim_ready(mut s).is_none()
+    release_job(mut s, "a")
+    assert claim_ready(mut s) == .Some("a")
+    release_job(mut s, "a")
+    assert claim_ready(mut s).is_none()
+    assert s.dispatch.wanted.is_empty() && s.active.is_empty()
+    request_job(mut s, "d")
+    s.stopping = true
+    assert claim_ready(mut s).is_none()
+}
+
+test "dispatch reactivates retries at the deadline and preserves a second pending retry" {
+    let s = scheduler(1)
+    let job = Job { id: "a", peers: "51413", revision: 1, action: "resume" }
+    assert failed_attempt(mut s, job, 10) == "retrying"
+    job.id = "b"
+    assert failed_attempt(mut s, job, 20) == "retrying"
+    due_retries(mut s, 2000000009)
+    assert claim_ready(mut s).is_none()
+    due_retries(mut s, 2000000010)
+    assert claim_ready(mut s) == .Some("a")
+    let _ = s.retries.remove("a")
+    release_job(mut s, "a")
+    due_retries(mut s, 2000000019)
+    assert claim_ready(mut s).is_none()
+    due_retries(mut s, 2000000020)
+    assert claim_ready(mut s) == .Some("b")
+}
+
+test "dispatch falls back to current job records on cursor loss and wrap" {
+    let page = WakePage {}
+    for i in 0..(WAKE_WINDOW + 3) { push_wake(mut page, "$i") }
+    assert page.jobs.len() == WAKE_WINDOW
+    assert wake_changes(page, 2).is_none()
+    let .Some(all) = wake_changes(page, 3) else { fail Invalid {} }
+    assert all[0] == "3" && all[all.len() - 1] == "34"
+    let .Some(tail) = wake_changes(page, page.serial - 1) else { fail Invalid {} }
+    assert tail.len() == 1 && tail[0] == "34"
+    let .Some(empty) = wake_changes(page, page.serial) else { fail Invalid {} }
+    assert empty.is_empty()
+    page.serial = std.u64.MAX
+    push_wake(mut page, "latest")
+    assert wake_changes(page, std.u64.MAX).is_none()
+    assert page.serial == 1 && page.jobs.len() == 1 && page.jobs[0] == "latest"
+}
+
+test "dispatch reloads committed commands on startup, overflow and missed notification" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, DisabledQueueTracker, DisabledQueueWeb, CompletionPlatform.Unavailable } {
+        let dir = std.r#test.TempDir.with_prefix("dispatch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let source = dir.join("source")?
+        let meta = dir.join("file.torrent")?
+        std.sys.write_text(source, "example")?
+        create(source, meta)?
+        let id = enqueue(root, load(meta)?, "51720")?
+        control(root, id, "pause")?
+        let path = std.path.join(root, "wake.json")
+        assert !std.sys.Fs.exists(path)?
+        let lease = acquire_queue(root)?
+        defer release_queue(move lease)
+        std.sys.Fs.make_dir_all(std.path.join(root, "activity.lock"))?
+        let activity: Option<std.os.Fd> = try activity_lock(root)
+        match move activity {
+            .Some(fd) => { std.sys.close_quiet(move fd); fail Invalid {} }
+            .None => ()
+        }
+        assert !std.sys.Fs.exists(std.path.join(root, "run-id"))?
+        let scheduler = std.sync.Mutex.new(queue_scheduler(root, 2))
+        defer { let _ = std.sync.Mutex.into_inner(move scheduler) }
+        let filter = IpFilter.disabled()
+        assert run_ready(root, scheduler, filter)?
+        assert status(root, id)?.phase == "paused"
+        assert !run_ready(root, scheduler, filter)?
+        let later = dir.join("later")?
+        let later_meta = dir.join("later.torrent")?
+        std.sys.write_text(later, "submitted after the initial scan")?
+        create(later, later_meta)?
+        let submitted = enqueue(root, load(later_meta)?, "51720")?
+        control(root, submitted, "pause")?
+        scheduler.with { mut s => s.dispatch.next_poll = 0 }
+        assert run_ready(root, scheduler, filter)?
+        assert status(root, submitted)?.phase == "paused"
+        for _ in 0..(WAKE_WINDOW + 1) { control(root, id, "pause")? }
+        assert read_wakes(root)?.jobs.len() == WAKE_WINDOW
+        scheduler.with { mut s => s.dispatch.next_poll = 0 }
+        assert run_ready(root, scheduler, filter)?
+        assert status(root, id)?.revision == WAKE_WINDOW + 3
+        control(root, id, "recheck")?
+        scheduler.with { mut s => s.dispatch.next_poll = 0 }
+        assert run_ready(root, scheduler, filter)?
+        assert status(root, id)?.phase == "incomplete"
+        let previous = std.sys.Fs.read(path)?
+        control(root, id, "pause")?
+        std.sys.Fs.write_atomic(path, previous)?
+        scheduler.with { mut s => s.dispatch.next_poll = 0 }
+        assert !run_ready(root, scheduler, filter)?
+        scheduler.with { mut s =>
+            s.dispatch.next_poll = 0
+            s.dispatch.next_scan = 0
+        }
+        assert run_ready(root, scheduler, filter)?
+        assert status(root, id)?.phase == "paused"
+        std.sys.Fs.write_atomic(path, "{\"serial\":1,\"jobs\":[\"../outside\"]}")?
+        let malformed: Option<WakePage> = try read_wakes(root)
+        assert malformed.is_none()
+        control(root, id, "remove")?
+        scheduler.with { mut s => s.dispatch.next_poll = 0 }
+        assert run_ready(root, scheduler, filter)?
+        assert status(root, id)?.phase == "removed"
+    }
+}
+
+test "dispatch claims a saved public order after warm edits and restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dispatch-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let _ = order_fixture(root, dir, "one")?
+        let _ = order_fixture(root, dir, "two")?
+        let _ = order_fixture(root, dir, "three")?
+        let rows = queue_list(root)?
+        let first = rows[0].id
+        let second = rows[1].id
+        let third = rows[2].id
+        let schedule = std.sync.Mutex.new(scheduler(2))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        refresh_work(root, schedule, 0)?
+        assert schedule.with({ mut s => claim_ready(mut s) }) == .Some(first.clone())
+        move_public_download(root, third, .Top, { _ => () })?
+        refresh_work(root, schedule, WAKE_POLL_NS)?
+        assert schedule.with({ s => s.active.contains(first) })
+        assert schedule.with({ mut s => claim_ready(mut s) }) == .Some(third.clone())
+        assert schedule.with({ mut s => claim_ready(mut s) }).is_none()
+        schedule.with { mut s =>
+            release_job(mut s, first)
+            assert claim_ready(mut s) == .Some(second.clone())
+        }
+        let restarted = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move restarted) }
+        refresh_work(root, restarted, 0)?
+        assert restarted.with({ mut s => claim_ready(mut s) }) == .Some(third.clone())
+        let path = std.path.join(root, DOWNLOAD_ORDER_FILE)
+        std.sys.Fs.write_atomic(path, "[\"invalid\"]")?
+        refresh_work(root, restarted, WAKE_POLL_NS)?
+        restarted.with { mut s =>
+            release_job(mut s, third)
+            // Discarding the saved ranks restores arrival order even after a slot swap.
+            assert claim_ready(mut s) == .Some(first.clone())
+            release_job(mut s, first)
+            assert claim_ready(mut s) == .Some(second.clone())
+        }
+    }
+}
+
+test "dispatch keeps unranked slots and applies saved ranks to newly ready retries" {
+    let s = scheduler(1)
+    let order = DispatchOrder {}
+    order.ranks.insert("first", 0)
+    order.ranks.insert("second", 1)
+    apply_dispatch_order(mut s.dispatch, move order)
+    request_job(mut s, "second")
+    request_job(mut s, "unranked")
+    request_job(mut s, "private")
+    let retry = Job { id: "first", peers: "51413", revision: 1, action: "resume" }
+    assert failed_attempt(mut s, retry, 10) == "retrying"
+    due_retries(mut s, 2000000009)
+    assert s.dispatch.ready.len() == 3
+    due_retries(mut s, 2000000010)
+    assert claim_ready(mut s) == .Some("first")
+    release_job(mut s, "first")
+    assert claim_ready(mut s) == .Some("unranked")
+    release_job(mut s, "unranked")
+    assert claim_ready(mut s) == .Some("private")
+    release_job(mut s, "private")
+    assert claim_ready(mut s) == .Some("second")
+}
+
+test "dispatch actually processes the moved public download before new work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, DisabledQueueTracker, DisabledQueueWeb, CompletionPlatform.Unavailable } {
+        let dir = std.r#test.TempDir.with_prefix("dispatch-order-run")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let _ = complete_fixture(root, dir.join("one")?, dir.join("one.torrent")?, "first payload")?
+        let _ = complete_fixture(root, dir.join("two")?, dir.join("two.torrent")?, "second payload")?
+        let rows = queue_list(root)?
+        let low = rows[0].id.clone()
+        let high = rows[1].id.clone()
+        let lease = acquire_queue(root)?
+        defer release_queue(move lease)
+        let schedule = std.sync.Mutex.new(queue_scheduler(root, 1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        refresh_work(root, schedule, 0)?
+        move_public_download(root, high, .Top, { _ => () })?
+        let added = complete_fixture(root, dir.join("added")?, dir.join("added.torrent")?, "later payload")?
+        schedule.with { mut s => s.dispatch.next_poll = 0 }
+        let filter = IpFilter.disabled()
+        assert run_ready(root, schedule, filter)?
+        assert status(root, high)?.phase == "complete"
+        assert status(root, low)?.phase == "queued" && status(root, added)?.phase == "queued"
+        assert run_ready(root, schedule, filter)?
+        assert status(root, low)?.phase == "complete" && status(root, added)?.phase == "queued"
+        assert run_ready(root, schedule, filter)?
+        assert status(root, added)?.phase == "complete"
+    }
+}

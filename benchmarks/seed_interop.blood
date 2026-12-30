@@ -1,0 +1,391 @@
+namespace performance
+
+priv const PROBE_SIZE: u64 = 1680021
+priv const PROBE_TRACKER: u64 = 49373
+
+priv struct SeedPrograms {
+    bt: str
+    daemon: str
+    interop: str
+    qbit: str
+    transmission: str
+}
+
+// qBittorrent may expose either wire key as its WebUI ID for a hybrid.
+priv fn qbit_seed_key(row: std.json.Cursor, t: artery.Torrent) -> str fails { Failure } {
+    let v1 = if t.hashes.is_empty() { "" } else { std.enc.hex_str(t.hash) }
+    let v2 = if t.merkle is .Some(tree) { tree.digest.clone() } else { "" }
+    let api = row.str_or("hash", "") ?? ""
+    if (row.str_or("infohash_v1", "") ?? "") != v1 || (row.str_or("infohash_v2", "") ?? "") != v2 {
+        fail rejection("Peer imported different metainfo")
+    }
+    if api.len() != 40 || (api != v1 && (v2.is_empty() || api != v2[0..40])) {
+        fail rejection("Peer API did not return a matching wire key")
+    }
+    api
+}
+
+priv fn wait_import(t: artery.Torrent, filter: str = "downloading", deadline: u64 = std.u64.MAX) -> str needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let end = std.num.min(deadline, std.perf.now_ns() + DEADLINE_NS)
+    while std.perf.now_ns() < end {
+        let listing = run(qapi("torrents/info?filter=$filter", []), end)?
+        let row: Option<std.json.Cursor> = try std.json.Cursor.new(listing).index(0)
+        if row is .Some(value) { return qbit_seed_key(value, t)? }
+        tick_before(end)
+    }
+    fail rejection("qBittorrent did not accept the synthetic torrent")
+}
+
+@derive(Copy)
+priv enum SeedNegotiation {
+    Unknown
+    Legacy
+    Fast
+}
+
+priv fn seed_negotiation_name(mode: SeedNegotiation) -> str {
+    match mode {
+        .Unknown => "unknown",
+        .Legacy => "legacy",
+        .Fast => "fast"
+    }
+}
+
+priv fn seed_negotiation_ok(mode: SeedNegotiation, require_fast: bool) -> bool {
+    mode is .Fast || (!require_fast && mode is .Legacy)
+}
+
+priv fn observe_seed_negotiation(previous: SeedNegotiation, sample: artery.UploadActivity, id: str, revision: u64) -> SeedNegotiation {
+    let mode = previous
+    for peer in sample.peers {
+        if peer.id != id || peer.revision != revision || peer.transport != "tcp" ||
+            peer.v2 || peer.sent == 0 || peer.sent > sample.sent { continue }
+        if peer.fast { return .Fast }
+        if mode is .Unknown { mode = .Legacy }
+    }
+    for progress in sample.adaptive_progress {
+        if progress.id == id && progress.first_at > 0 &&
+            progress.fast_at >= progress.first_at && progress.fast_at <= sample.sent { return .Fast }
+    }
+    mode
+}
+
+priv fn sample_seed_negotiation(root: str, id: str, revision: u64, previous: SeedNegotiation) -> SeedNegotiation needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
+    let path = "$root/uploads.json"
+    if !std.sys.Fs.exists(path)? { return previous }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail rejection("Invalid adaptive upload snapshot encoding"),
+        _ => ?
+    }
+    let sample = artery.decode_upload_activity(raw)?
+    let row = artery.status(root, id)?
+    // Retained progress is keyed by job ID within this fresh, single-job run.
+    if row.phase != "complete" || row.revision != revision || !artery.upload_sample_current(root, sample) { return previous }
+    observe_seed_negotiation(previous, sample, id, revision)
+}
+
+priv fn require_seed_copy(root: str, f: Fixture, target: str, adaptive: bool, require_fast: bool) -> SeedNegotiation needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
+    let transport = if adaptive { "tcp" } else { "utp" }
+    let start = std.perf.now_ns()
+    let observed = false
+    let delivered = false
+    let negotiation: SeedNegotiation = .Unknown
+    let revision = if adaptive { artery.status(root, f.digest)?.revision } else { 0 }
+    let verified = false
+    while std.perf.now_ns() - start < DEADLINE_NS {
+        for peer in artery.upload_peers(root, f.digest)? {
+            if peer.transport != transport || (!adaptive && peer.slot != 3 && peer.slot != 4) {
+                fail rejection("Unexpected upload activity for $transport seeding")
+            }
+            if peer.sent > 0 { observed = true }
+            if peer.sent >= PROBE_SIZE { delivered = true }
+        }
+        if adaptive {
+            negotiation = sample_seed_negotiation(root, f.digest, revision, negotiation)?
+        }
+        // Transmission can keep the socket open after writing the last verified piece.
+        if !verified && observed && (delivered || artery.uploaded(root, f.digest)? >= PROBE_SIZE) && std.sys.Fs.exists(target)? {
+            if std.sys.Fs.lstat(target)?.len != PROBE_SIZE { fail rejection("Wrong independent file size") }
+            let source = std.sys.Fs.read(f.source)?
+            verified = source.view_of().eq(std.sys.Fs.read(target)?)
+        }
+        if verified && (!adaptive || seed_negotiation_ok(negotiation, require_fast)) { return negotiation }
+        std.time.sleep(std.time.millis(100))
+    }
+    if verified {
+        let mode = seed_negotiation_name(negotiation)
+        fail rejection("Insufficient adaptive receiver negotiation evidence: $mode")
+    }
+    fail rejection("No verified $transport delivery before the deadline")
+}
+
+priv fn qbit_download(p: SeedPrograms, f: Fixture, dir: str, root: str, t: artery.Torrent, adaptive: bool) -> SeedNegotiation needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let client = launch(qbit_command(p.qbit, dir)?)?
+    defer client.abort()
+    wait_listening(WEB_PORT, "qBittorrent WebUI")?
+    let protocol: u64 = if adaptive { 1 } else { 2 }
+    let _ = run(qapi("app/setPreferences", ["--data", "json={\"bittorrent_protocol\":$protocol}"]))?
+    let preferences = run(qapi("app/preferences", []))?
+    if (std.json.Cursor.new(preferences).u64_or("bittorrent_protocol", 0) ?? 0) != protocol { fail rejection("Requested qBittorrent transport was refused") }
+    let require_fast = false
+    if adaptive {
+        let version = run(qapi("app/version", []))?.trim()
+        let build = run(qapi("app/buildInfo", []))?
+        let libtorrent = std.json.Cursor.new(build).str_or("libtorrent", "") ?? ""
+        if version.is_empty() || libtorrent.is_empty() { fail rejection("Missing qBittorrent build information") }
+        require_fast = version == "v5.1.4" && libtorrent == "2.0.12.0"
+        output("client,qbittorrent,$version,libtorrent,$libtorrent")?
+    }
+    qbit_add(f, dir)?
+    let key = wait_import(t)?
+    let response = run(qapi("torrents/addPeers", ["--data", "hashes=$key", "--data", "peers=127.0.0.1:$ARTERY_PORT"]))?
+    let added: Option<u64> = try { std.json.Cursor.new(response).field(key)?.field("added")?.as_u64()? }
+    if added != .Some(1) { fail rejection("qBittorrent rejected the loopback endpoint") }
+    let negotiation = require_seed_copy(root, f, "$dir/payload.bin", adaptive, require_fast)?
+    let imported = f.clone()
+    imported.digest = move key
+    qbit_wait(imported, "seeding")?
+    let _ = run(qapi("app/shutdown", ["-X", "POST"]))?
+    if !(client.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("qBittorrent shutdown failed") }
+    negotiation
+}
+
+// Transmission 4.1 accepts the legacy utp-enabled flag but still tries uTP first.
+@derive(std.Json)
+priv struct TransmissionProfile {
+    bind_address_ipv4: str = "0.0.0.0"
+    bind_address_ipv6: str = "::1"
+    dht_enabled: bool = false
+    pex_enabled: bool = false
+    lpd_enabled: bool = false
+    port_forwarding_enabled: bool = false
+    peer_port: u64 = PEER_PORT
+    peer_port_random_on_start: bool = false
+    preferred_transports: Vec<str>
+}
+
+priv fn transmission_peer(program: str, dir: str, torrent: str, utp: bool, timeout_ns: u64 = DEADLINE_NS) -> std.sys.IoChild needs { std.sys.Host } fails { std.sys.IoError } {
+    let config = "$dir/transmission"
+    std.sys.Fs.create_dir_mode(config, 448)?
+    let profile = TransmissionProfile { preferred_transports: [if utp { "utp" } else { "tcp" }] }
+    std.sys.write_text("$config/settings.json", std.json.encode(profile))?
+    let cmd = command(program, ["-g", config.clone(), "-M", "-et", "-w", dir.clone(), torrent.clone()])
+    cmd.timeout_ns = timeout_ns
+    launch(peer_profile(cmd, dir))?
+}
+
+priv fn transmission_download(p: SeedPrograms, f: Fixture, dir: str, root: str, adaptive: bool) -> SeedNegotiation needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
+    let require_fast = false
+    if adaptive {
+        let probe = peer_profile(command(p.transmission, ["--version"]), dir)
+        probe.stdout = .Capture
+        probe.stderr = .Capture
+        let version = run(probe)?.trim()
+        if !version.starts_with("transmission-cli 4.1.1 ") { fail rejection("Expected Transmission CLI 4.1.1, found $version") }
+        require_fast = version == "transmission-cli 4.1.1 (56442e2929)"
+        output("client,transmission,$version")?
+    }
+    let local = "$dir/local.torrent"
+    let tracker = launch(quiet(command(p.interop, [f.torrent.clone(), local.clone(), "$PROBE_TRACKER", "$ARTERY_PORT", "udp-alias"]), dir))?
+    defer tracker.abort()
+    let start = std.perf.now_ns()
+    while !std.sys.Fs.exists(local)? {
+        if std.perf.now_ns() - start >= DEADLINE_NS { fail rejection("No Transmission tracker fixture") }
+        tick()
+    }
+    let timeout = if adaptive { 110_000_000_000 } else { DEADLINE_NS }
+    let client = transmission_peer(p.transmission, dir, local, !adaptive, timeout)?
+    defer client.abort()
+    let negotiation = require_seed_copy(root, f, "$dir/payload.bin", adaptive, require_fast)?
+    if !(tracker.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail rejection("The local tracker did not serve the expected info hash") }
+    if adaptive {
+        let pid = client.pid()
+        let _ = run(command("/usr/bin/kill", ["-INT", "$pid"]))?
+        // The one-shot tracker has already exited, so the stopped announce can time out.
+        let exit = client.wait_within(75_000_000_000)?
+        if exit.is_none() { fail rejection("Transmission shutdown timed out") }
+        if !(exit is .Some(.Code { code: 0 })) { fail rejection("Transmission shutdown exited unsuccessfully") }
+    }
+    negotiation
+}
+
+priv fn wait_seed_ready(root: str, id: str, deadline: u64 = std.u64.MAX) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
+    let end = std.num.min(deadline, std.perf.now_ns() + DEADLINE_NS)
+    while std.perf.now_ns() < end {
+        if artery.status(root, id)?.phase == "complete" { return }
+        tick_before(end)
+    }
+    fail rejection("Queue did not recheck the source image")
+}
+
+priv fn stop_seed_daemon(mut daemon: std.sys.IoChild, root: str, deadline: u64 = std.u64.MAX) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    std.sys.write_text("$root/stop", "")?
+    let exit = daemon.wait_within(time_remaining(deadline, 5000000000)?)?
+    match exit {
+        .Some(.Code { code: 0 }) => {}
+        .Some(.Code { code }) => fail rejection("Seeding daemon exited with code $code")
+        .Some(.Signal { number }) => fail rejection("Seeding daemon exited on signal $number")
+        .None => fail rejection("Seeding daemon timed out during cooperative shutdown")
+        _ => fail rejection("Seeding daemon returned an unknown exit status")
+    }
+}
+
+priv const ADAPTIVE_FAST_BIT: u64 = 4
+
+priv fn adaptive_bitfield_bytes(pieces: u64) -> u64 {
+    pieces / 8 + (if pieces % 8 == 0 { 0 } else { 1 })
+}
+
+priv fn check_adaptive_bitfield(bits: [u8], pieces: u64) fails { Failure } {
+    if bits.len() != adaptive_bitfield_bytes(pieces) { fail rejection("Incomplete adaptive bitfield") }
+    for index in 0..bits.len() {
+        let expected = if index < pieces / 8 { 255u8 } else { 255u8 << (8 - pieces % 8).to_u8() }
+        if bits[index] != expected { fail rejection("Adaptive bitfield has missing pieces or nonzero padding") }
+    }
+}
+
+priv fn check_adaptive_greeting(reply: std.bytes.Bytes, hash: [u8], pieces: u64, fast: bool) fails { Failure } {
+    if reply.len() != 73 || reply.view_of()[0] != 19 ||
+        !reply.view_range(1, 20).eq("BitTorrent protocol") || !reply.view_range(28, 48).eq(hash) {
+        fail rejection("Adaptive listener returned a mismatched handshake")
+    }
+    if std.bytes.load_u64_be(reply, 20) != ADAPTIVE_FAST_BIT {
+        fail rejection("Expected exactly the BEP 6 Fast bit from the adaptive listener")
+    }
+    let length = std.bytes.load_u32_be(reply, 68).to_u64()
+    let kind = reply.view_of()[72]
+    if fast {
+        if length != 1 || kind != 14 { fail rejection("Expected BEP 6 Have All after a Fast offer") }
+    } else {
+        let bitfield_length = 1 + adaptive_bitfield_bytes(pieces)
+        if length != bitfield_length || kind != 5 { fail rejection("Expected a BEP 3 bitfield after a legacy offer") }
+    }
+}
+
+priv fn probe_adaptive_greeting(host: str, t: artery.Torrent, fast: bool, deadline: u64) needs { std.sys.Net, std.sys.Poll } fails { Failure, std.sys.IoError, std.Malformed } {
+    let address = std.sys.SocketAddr.parse_ip(host, ARTERY_PORT.to_u16())?
+    let wait = time_remaining(deadline, 2000000000)?
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: (wait / 1000000000).to_i64(), nsec: (wait % 1000000000).to_i64() }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(19)
+    hello.push_str("BitTorrent protocol")
+    hello.push_u64_be(if fast { ADAPTIVE_FAST_BIT } else { 0 })
+    hello.push_bytes(t.hash)
+    hello.push_str("-ARTEST-adaptive0000")
+    std.sys.Net.send(fd, hello)?
+
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let reply = std.bytes.Bytes.new()
+    // Validate the header before reading a body sized from the local torrent.
+    let target: u64 = 73
+    while reply.len() < target {
+        events.clear()
+        if std.sys.Poll.wait(mut poller, mut events, .Some(time_remaining(deadline, DEADLINE_NS)?))? == 0 {
+            fail rejection("Adaptive greeting timed out")
+        }
+        if !events[0].readable { fail rejection("Adaptive listener failed during the handshake") }
+        let remaining = target - reply.len()
+        let received = std.sys.Net.recv_upto(fd, mut reply, remaining) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            _ => ?
+        }
+        if received == 0 { fail rejection("Adaptive listener closed before replying to the handshake") }
+        if reply.len() == 73 {
+            check_adaptive_greeting(reply, t.hash, t.count, fast)?
+            if !fast { target += adaptive_bitfield_bytes(t.count) }
+        }
+    }
+    if !fast { check_adaptive_bitfield(reply.view_range(73, target), t.count)? }
+}
+
+priv fn require_adaptive_handshake(host: str, t: artery.Torrent, deadline: u64 = std.u64.MAX) needs { std.sys.Net, std.sys.Poll } fails { Failure, std.sys.IoError, std.Malformed } {
+    let end = std.num.min(deadline, std.perf.now_ns() + DEADLINE_NS)
+    probe_adaptive_greeting(host, t, false, end)?
+    probe_adaptive_greeting(host, t, true, end)?
+}
+
+priv fn seed_case(p: SeedPrograms, kind: str, transmission: bool, adaptive: bool = false) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let temp = std.r#test.TempDir.with_prefix("artery-queue-seed")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let base = temp.path()
+    let root = "$base/jobs"
+    let source = "$base/original"
+    let meta = "$base/sample.torrent"
+    let receiving = "$base/peer"
+    std.sys.Fs.create_dir_mode(receiving, 448)?
+    let bytes = Vec.zeroed_u8(PROBE_SIZE)
+    for i in 0..bytes.len() { bytes[i] = ((i * 23 + i / 71) % 251).to_u8() }
+    std.sys.Fs.write(source, bytes)?
+    let _ = run(command(p.bt, [kind.clone(), source.clone(), meta.clone(), "--name", "payload.bin"]))?
+    let t = artery.load(meta)?
+    artery.queue_init(root)?
+    let id = artery.enqueue(root, t, "49374")?
+    artery.control(root, id, "pause")?
+    let _ = run(command(p.bt, ["queue", root.clone(), "adopt", id.clone(), source.clone()]))?
+    artery.control(root, id, "resume")?
+    let f = Fixture { source, torrent: meta.clone(), digest: id.clone() }
+    let host = if transmission { "192.0.2.20" } else { "127.0.0.1" }
+    if adaptive {
+        let prepare = launch(quiet(command(p.daemon, ["queue", root.clone(), "1"]), base))?
+        defer prepare.abort()
+        wait_seed_ready(root, id)?
+        stop_seed_daemon(mut prepare, root)?
+    }
+    let mode = if adaptive { "--adaptive-choking" } else { "--utp-seeds" }
+    let server = command(p.daemon, ["queue", root.clone(), "1", "$host:$ARTERY_PORT", "2000", "524288", mode])
+    if adaptive { server.timeout_ns = 120_000_000_000 }
+    let service = quiet(server, base)
+    service.stderr = .Inherit
+    let daemon = launch(service)?
+    defer daemon.abort()
+    wait_seed_ready(root, id)?
+    if adaptive {
+        let address = if transmission { "140200C0" } else { "0100007F" }
+        wait_listening(ARTERY_PORT, "adaptive seed", address)?
+        require_adaptive_handshake(host, t)?
+    }
+    let negotiation = if transmission { transmission_download(p, f, receiving, root, adaptive)? }
+        else { qbit_download(p, f, receiving, root, t, adaptive)? }
+    let _ = run(command(p.bt, ["recheck", meta.clone(), "$receiving/payload.bin"]))?
+    stop_seed_daemon(mut daemon, root)?
+    let client = if transmission { "transmission" } else { "qbittorrent" }
+    let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+    let wire = artery.uploaded(root, id)?
+    if wire < PROBE_SIZE || wire > 2 * PROBE_SIZE { fail rejection("Durable upload count outside the configured budget") }
+    if adaptive {
+        if wire != PROBE_SIZE || !artery.upload_peers(root, id)?.is_empty() {
+            fail rejection("Adaptive upload did not settle to the exact payload count")
+        }
+        output("adaptive,tcp,$client,$kind,$PROBE_SIZE,$wire,$digest")?
+        let negotiated = seed_negotiation_name(negotiation)
+        output("adaptive-negotiation,tcp,$client,$kind,$negotiated")?
+    } else {
+        output("utp,$client,$kind,$PROBE_SIZE,$wire,$digest")?
+    }
+}
+
+priv fn verify_peer_isolation(p: SeedPrograms, deadline: u64 = std.u64.MAX) needs { std.sys.Host } fails { Failure, std.sys.IoError, std.Malformed } {
+    for path in [p.bt.clone(), p.daemon.clone(), p.interop.clone(), p.qbit.clone(), p.transmission.clone()] {
+        if !path.starts_with("/") { fail rejection("Use absolute executable paths for all fixture clients") }
+    }
+    verify_loopback(deadline)?
+    let route = run(command("/usr/sbin/ip", ["-4", "route", "get", "192.0.2.20"]), deadline)?
+    if !route.starts_with("local 192.0.2.20 dev lo src 192.0.2.19 ") { fail rejection("Expected the documented local-only Transmission addresses") }
+}
+
+priv fn seed_interop(p: SeedPrograms) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    verify_peer_isolation(p)?
+    for kind in ["create", "create-hybrid", "create-v2"] { seed_case(p, kind, false)? }
+    seed_case(p, "create", true)?
+}
+
+priv fn adaptive_interop(p: SeedPrograms) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    verify_peer_isolation(p)?
+    seed_case(p, "create", false, true)?
+    seed_case(p, "create", true, true)?
+}

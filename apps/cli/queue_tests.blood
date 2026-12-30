@@ -1,0 +1,280 @@
+namespace bt
+
+test "queue web seed replacement requires a job, metainfo and a single approval file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let temp = std.r#test.TempDir.with_prefix("queue-web-replace")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        artery.queue_init(root)?
+        let op = "webseeds-replace"
+        assert completion_candidates("queue")?.contains(op)
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let missing = try {
+            queue(["queue", root.clone(), op.clone(), id.clone(), "metadata"])?
+            false
+        } catch { Usage {} => true, _ => ? }
+        let extra = try {
+            queue(["queue", root.clone(), op.clone(), id.clone(), "metadata", "file", "second"])?
+            false
+        } catch { Usage {} => true, _ => ? }
+        assert missing && extra && artery.queue_list(root)?.is_empty()
+    }
+}
+
+priv layer ConcurrentFileEdges(path: str, saved: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .ExclusiveNonBlocking { std.sys.Fs.write_atomic(path, saved)? }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "queue first-last-piece priority saves explicit values independently of selection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        assert completion_candidates("queue")?.contains("first-last-piece-priority")
+        let temp = std.r#test.TempDir.with_prefix("queue-file-edges")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let source = temp.join("source")?
+        let torrent = temp.join("public.torrent")?
+        let op = "first-last-piece-priority"
+        artery.queue_init(root)?
+        std.sys.write_text(source, "picker fixture")?
+        artery.create(source, torrent)?
+        let id = artery.enqueue(root, artery.load(torrent)?, "53122")?
+        artery.set_selection(root, id, "sequential")?
+        let before = artery.status(root, id)?
+        queue(["queue", root.clone(), op.clone(), id.clone()])?
+        assert !artery.first_last_piece_priority(root, id)?
+        // Another writer saves the requested state just before the CLI acquires its lock.
+        let path = std.path.join(std.path.join(root, id), "first-last-piece-priority")
+        provide { ConcurrentFileEdges(path, "1") } {
+            queue(["queue", root.clone(), op.clone(), id.clone(), "on"])?
+        }
+        assert artery.first_last_piece_priority(root, id)?
+        provide { ConcurrentFileEdges(path, "0") } {
+            queue(["queue", root.clone(), op.clone(), id.clone(), "off"])?
+        }
+        assert !artery.first_last_piece_priority(root, id)?
+        for value in ["on", "on", "off", "off"] {
+            queue(["queue", root.clone(), op.clone(), id.clone(), value.clone()])?
+            assert artery.first_last_piece_priority(root, id)? == (value == "on")
+        }
+        let usage = try {
+            queue(["queue", root.clone(), op.clone(), id.clone(), "toggle"])?
+            false
+        } catch { Usage {} => true, _ => ? }
+        assert usage && !artery.first_last_piece_priority(root, id)?
+        let after = artery.status(root, id)?
+        assert artery.selection(root, id)? == "sequential"
+        assert after.revision == before.revision && after.phase == before.phase
+    }
+}
+
+test "queue first-last-piece priority refuses query and write for private or missing jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let temp = std.r#test.TempDir.with_prefix("queue-file-edges-refused")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let source = temp.join("source")?
+        let torrent = temp.join("private.torrent")?
+        let tracker = "http://127.0.0.1:54102/announce"
+        artery.queue_init(root)?
+        std.sys.write_text(source, "private picker fixture")?
+        artery.create_file(source, torrent, artery.AuthorOptions { format: .Hybrid, restricted: true, trackers: [tracker.clone()] })?
+        let hidden = artery.enqueue_private(root, torrent, tracker)?
+        for id in [hidden.clone(), std.text.repeat("0", 40)] {
+            for write in [false, true] {
+                let request: Vec<str> = ["queue", root.clone(), "first-last-piece-priority", id.clone()]
+                if write { request.push("on") }
+                let refused = try { queue(request)?; false } catch { artery.Invalid {} => true, _ => ? }
+                assert refused
+            }
+        }
+        assert !artery.first_last_piece_priority(root, hidden)?
+    }
+}
+
+test "queue payload relocation rejects missing and extra operands before accessing the root" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let requests: Vec<Vec<str>> = [
+            ["queue", "", "move-payload"],
+            ["queue", "", "move-payload", "id"],
+            ["queue", "", "move-payload", "id", "/private/payload", "extra"],
+            ["queue", "", "move-payload", "id", "--copy-across"],
+            ["queue", "", "move-payload", "id", "/private/payload", "--copy-across", "--copy-across"],
+            ["queue", "", "move-payload", "id", "/private/payload", "--unexpected"],
+            ["queue", "", "cancel-move"],
+            ["queue", "", "cancel-move", "id", "extra"],
+            ["queue", "", "cancel-move", "id", "--copy-across"],
+        ]
+        for request in requests {
+            let usage = try { queue(request)?; false } catch { Usage {} => true, _ => ? }
+            assert usage
+        }
+    }
+}
+
+test "queue rename validates command shape before accessing the root" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        assert completion_candidates("queue")?.contains("rename")
+        let requests: Vec<Vec<str>> = [
+            ["queue", "", "rename"],
+            ["queue", "", "rename", "id"],
+            ["queue", "", "rename", "id", "name", "extra"],
+        ]
+        for request in requests {
+            let usage = try { queue(request)?; false } catch { Usage {} => true, _ => ? }
+            assert usage
+        }
+    }
+}
+
+test "queue rename projects the public name and preserves payload and job state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let temp = std.r#test.TempDir.with_prefix("queue-rename")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let source = temp.join("source")?
+        let torrent = temp.join("public.torrent")?
+        artery.queue_init(root)?
+        std.sys.write_text(source, "rename fixture")?
+        artery.create(source, torrent)?
+        let id = artery.enqueue(root, artery.load(torrent)?, "53122")?
+        let job = std.path.join(root, id)
+        let record = std.path.join(job, "display-name.json")
+        let payload = std.path.join(job, "payload")
+        let command = std.path.join(job, "job.json")
+        let snapshot = std.path.join(job, "status.json")
+        let meta = std.path.join(job, "meta.torrent")
+        let command_before = std.sys.Fs.read_text(command)?
+        let snapshot_before = std.sys.Fs.read_text(snapshot)?
+        let meta_before = std.sys.Fs.read(meta)?
+        let before = artery.status(root, id)?
+        std.sys.write_text(payload, "rename fixture")?
+
+        let name = "Public / \"display\" name"
+        queue(["queue", root.clone(), "rename", id.clone(), name.clone()])?
+        let row = artery.status(root, id)?
+        assert row.id == id && row.name == name && row.revision == before.revision
+        assert artery.queue_list(root)?[0].name == name
+        let alias_before = std.sys.Fs.read_text(record)?
+        assert alias_before.contains(std.json.encode(name)) && alias_before.contains("\"generation\":1")
+        for invalid in ["", " leading", "trailing ", "new\nline", std.text.repeat("a", 256)] {
+            let refused = try {
+                queue(["queue", root.clone(), "rename", id.clone(), invalid.clone()])?
+                false
+            } catch { artery.Invalid {} => true, _ => ? }
+            assert refused
+        }
+        assert std.sys.Fs.read_text(record)? == alias_before
+        assert std.sys.Fs.read_text(payload)? == "rename fixture"
+        assert std.sys.Fs.read_text(command)? == command_before
+        assert std.sys.Fs.read_text(snapshot)? == snapshot_before
+        assert std.sys.Fs.read(meta)? == meta_before
+    }
+}
+
+test "queue rename refuses absent and private jobs and propagates write failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let temp = std.r#test.TempDir.with_prefix("queue-rename-refused")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let source = temp.join("source")?
+        let private_meta = temp.join("private.torrent")?
+        let public_meta = temp.join("public.torrent")?
+        let tracker = "http://127.0.0.1:54102/announce"
+        artery.queue_init(root)?
+        std.sys.write_text(source, "rename fixture")?
+        artery.create_file(source, private_meta, artery.AuthorOptions { format: .Hybrid, restricted: true, trackers: [tracker.clone()] })?
+        let hidden = artery.enqueue_private(root, private_meta, tracker)?
+        let missing = std.text.repeat("0", 40)
+        let private_refused = try {
+            queue(["queue", root.clone(), "rename", hidden.clone(), "Hidden"])?
+            false
+        } catch { artery.Invalid {} => true, _ => ? }
+        assert private_refused
+        let absent_refused = try {
+            queue(["queue", root.clone(), "rename", missing.clone(), "Absent"])?
+            false
+        } catch { std.sys.IoError { kind: .NotFound, .. } => true, _ => ? }
+        assert absent_refused
+        assert !std.sys.Fs.exists(std.path.join(root, missing))?
+        assert !std.sys.Fs.exists(std.path.join(std.path.join(root, hidden), "display-name.json"))?
+
+        artery.create(source, public_meta)?
+        let id = artery.enqueue(root, artery.load(public_meta)?, "53122")?
+        let record = std.path.join(std.path.join(root, id), "display-name.json")
+        std.sys.Fs.create_dir_mode(record, 448)?
+        let write_failed = try {
+            queue(["queue", root.clone(), "rename", id.clone(), "Blocked"])?
+            false
+        } catch { std.sys.IoError { .. } => true, artery.Invalid {} => true, _ => ? }
+        assert write_failed && std.sys.Fs.lstat(record)?.kind is .Dir
+        assert artery.status(root, id)?.name == "payload.bin"
+    }
+}
+
+priv layer ReplacedSpeedMode(path: str, original: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(from, to)?
+        if to.display_safe().ends_with("speed-schedule") { std.sys.Fs.write_atomic(path, original)? }
+    }
+    ..
+}
+
+test "CLI speed mode reports its own selection when the published rule is replaced" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("cli-mode-race")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("jobs")?
+        artery.queue_init(root)?
+        let rule = artery.speed_schedule("fri", "10:00", "11:00", artery.JobRates { download: 65536 })?
+        artery.set_queue_schedule(root, .Some(rule))?
+        let path = std.path.join(root, "speed-schedule")
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+            provide { ReplacedSpeedMode(path, std.json.encode(rule)) } {
+                queue_speed_mode(root, .Some("toggle"), true)?
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == "{\"speedMode\":\"alternate\"}\n"
+            assert artery.queue_alternate_rates(root, std.time.wall_ns())?.is_none()
+        }
+    }
+}
+
+test "CLI speed mode reports the effective profile and preserves the schedule" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let temp = std.r#test.TempDir.with_prefix("cli-speed-mode")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("jobs")?
+        artery.queue_init(root)?
+        let rule = artery.speed_schedule("fri", "10:00", "11:00", artery.JobRates { download: 65536 })?
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+            queue(["queue", root.clone(), "speed-mode"])?
+            assert std.sys.Stdio.Capture.stdout_text()? == "normal\n"
+            std.sys.Stdio.Capture.clear_stdout()
+            assert operator_main(["--queue", root.clone(), "--json", "config", "speed-mode", "normal"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "{\"speedMode\":\"normal\"}\n"
+            std.sys.Stdio.Capture.clear_stdout()
+            assert operator_main(["--queue", root.clone(), "--json", "config", "speed-mode", "alternate"]) != 0
+            assert operator_main(["--queue", root.clone(), "--json", "config", "speed-mode", "toggle"]) != 0
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            artery.set_queue_schedule(root, .Some(rule))?
+            assert operator_main(["--queue", root.clone(), "--json", "config", "speed-mode", "alternate"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "{\"speedMode\":\"alternate\"}\n"
+            std.sys.Stdio.Capture.clear_stdout()
+            assert operator_main(["--queue", root.clone(), "--json", "config", "speed-mode", "1"]) == 2
+            let bad = try {
+                queue(["queue", root.clone(), "speed-mode", "off"])?
+                false
+            } catch { Usage {} => true, _ => ? }
+            assert bad
+            assert operator_main(["--queue", root.clone(), "--json", "config", "speed-mode"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "{\"speedMode\":\"alternate\"}\n"
+            std.sys.Stdio.Capture.clear_stdout()
+            queue(["queue", root.clone(), "speed-mode", "toggle"])?
+            assert std.sys.Stdio.Capture.stdout_text()? == "normal\n"
+            assert artery.same_schedule(artery.queue_schedule(root)?, .Some(rule))
+        }
+    }
+}

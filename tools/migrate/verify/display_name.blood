@@ -1,0 +1,60 @@
+namespace migration_verify
+
+priv const SOURCE_ALIAS: str = "Synthetic migration alias 8d6dfde7"
+priv const LOCAL_ALIAS: str = "Local migration edit 8d6dfde7"
+
+priv fn torrent_name_matches(listing: str, hash: str, expected: str) -> bool {
+    let .Some(job) = matching_torrent(listing, hash) else { return false }
+    let name: Option<str> = try { job.field("name")?.as_str()? }
+    name == .Some(expected.clone())
+}
+
+priv fn rename_qbit_fixture(storage: str, hash: str) needs { std.sys.Host } fails { Failed } {
+    let scope = "$storage display name fixture"
+    submit(scope, "torrents/rename", [("hash", hash.clone()), ("name", SOURCE_ALIAS)])?
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 5_000_000_000 {
+        if torrent_name_matches(fetch(scope, "torrents/info", "?hashes=$hash")?, hash, SOURCE_ALIAS) { return }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail Failed { message: "$scope WebUI GET torrents/info: rename was not observed" }
+}
+
+priv fn verify_display_name_copy(programs: Programs, root: str, storage: str, default_queue: str, f: Fixture)
+    needs { std.sys.Host } fails { Failed, std.sys.IoError, artery.Invalid } {
+    let queue = "$root/queue-display-names-$storage"
+    let backup = "$root/offline-$storage"
+    let default_job = "$default_queue/${f.id}"
+    let job = "$queue/${f.id}"
+    let record = "$job/display-name.json"
+    require(artery.status(default_queue, f.id)?.name == "payload.bin" &&
+        !std.sys.Fs.exists("$default_job/display-name.json")?, "$storage default migration imported a display name")?
+
+    let _ = run(command(programs.bt, ["queue", queue.clone(), "init"]))?
+    let cmd = if storage == "SQLite" {
+        command(programs.migrate, ["sqlite", queue.clone(), "$backup/torrents.db", "$SEED", "--display-names"])
+    } else {
+        command(programs.bt, ["queue", queue.clone(), "migrate", backup.clone(), "$SEED", "--display-names"])
+    }
+    require(run(cmd)?.trim() == "{\"added\":5,\"existing\":0,\"rejected\":0}", "$storage display name import report differed")?
+    let imported = artery.status(queue, f.id)?
+    let meta = std.sys.Fs.read("$job/meta.torrent")?
+    let source = artery.load(f.torrent)?
+    let saved = artery.load("$job/meta.torrent")?
+    require(imported.name == SOURCE_ALIAS && imported.id == f.id && imported.phase == "paused" &&
+        imported.bytes == 0 && imported.verified == 0 && std.sys.Fs.stat("$job/payload")?.len == 0 &&
+        artery.configured_peers(queue, f.id)? == "$SEED", "$storage did not publish the expected paused job with its display name")?
+    require(artery.identifier(saved) == f.id && saved.info.view_of().eq(source.info) &&
+        meta == std.sys.Fs.read("$default_job/meta.torrent")?, "$storage display name import changed the metainfo")?
+
+    artery.set_display_name(queue, f.id, LOCAL_ALIAS)?
+    let edited = std.sys.Fs.read(record)?
+    let committed = std.sys.Fs.read("$job/job.json")?
+    require(run(cmd)?.trim() == "{\"added\":0,\"existing\":5,\"rejected\":0}", "$storage repeat display name import report differed")?
+    let repeated = artery.status(queue, f.id)?
+    require(repeated.name == LOCAL_ALIAS && repeated.id == f.id && repeated.phase == "paused" &&
+        std.sys.Fs.read(record)? == edited && std.sys.Fs.read("$job/job.json")? == committed &&
+        std.sys.Fs.read("$job/meta.torrent")? == meta && std.sys.Fs.stat("$job/payload")?.len == 0,
+        "$storage repeat display name import changed the existing job")?
+    output("$storage verified opted-in display name import, unchanged metainfo and preserved local edit")?
+}

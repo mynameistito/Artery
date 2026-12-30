@@ -1,0 +1,366 @@
+namespace desktop
+
+priv struct Subscriptions {
+    open: bool = false
+    rows: Vec<artery.FeedOverview> = []
+    note: str = ""
+    action: ui.Id = ui.Id.none()
+    draft: FeedDraft = FeedDraft {}
+    creating: bool = false
+    review: Option<artery.FeedSubscription> = .None
+    defaults: Option<FeedDefaultsDraft> = .None
+    rules: Option<FeedRuleDraft> = .None
+}
+
+priv struct FeedDefaultsDraft {
+    observed: artery.FeedOverview
+    stale: bool = false
+    latest: Option<artery.FeedOverview> = .None
+    sequential: bool
+    first_last: bool
+    download: str
+    upload: str
+}
+
+priv enum FeedDefaultsEdit { ToggleOrder, ToggleEdges, Rate(bool, str), Reset }
+
+priv fn feed_defaults_draft(row: artery.FeedOverview) -> FeedDefaultsDraft {
+    let defaults = row.defaults
+    FeedDefaultsDraft {
+        observed: row.clone(), sequential: defaults.sequential, first_last: defaults.first_last,
+        download: "${defaults.download}", upload: "${defaults.upload}"
+    }
+}
+
+priv fn feed_default_rate(value: str, name: str) -> u64 fails { FeedDraftError } {
+    if !value.is_empty() && value.len() <= 13 {
+        let rate: Option<u64> = try artery.rate_limit(value)
+        if rate is .Some(valid) && "$valid" == value { return valid }
+    }
+    fail FeedDraftError { note: "Enter $name as 0 or a whole number in the range shown." }
+}
+
+priv fn review_feed_defaults_conflict(mut s: State, move rows: Vec<artery.FeedOverview>) {
+    let .Some(draft) = std.mem.take(mut s.subscriptions.defaults) else { return }
+    draft.stale = true
+    draft.latest = .None
+    for row in rows {
+        if row.name == draft.observed.name { draft.latest = .Some(row.clone()) }
+    }
+    s.subscriptions.rows = move rows
+    s.subscriptions.note = if draft.latest.is_none() { "Subscription was removed. Cancel to close this draft." }
+    else { "Subscription changed. Compare the saved values with your draft." }
+    s.announcement = s.subscriptions.note.clone()
+    s.subscriptions.action = feed_defaults_key().child("actions").child("cancel")
+    s.subscriptions.defaults = .Some(move draft)
+}
+
+priv fn request_feed_defaults(mut s: State, confirmed: bool) {
+    if !s.subscriptions.open || !s.queue.opened || busy(s) { return }
+    let .Some(draft) = s.subscriptions.defaults else { return }
+    let observed = if draft.stale {
+        let .Some(latest) = draft.latest else { return }
+        if !confirmed || !artery.can_retry_feed_defaults(draft.observed, latest) { return }
+        latest.clone()
+    } else {
+        if confirmed { return }
+        draft.observed.clone()
+    }
+    let defaults = parse_feed_defaults(draft) catch {
+        FeedDraftError { note } => {
+            s.announcement = note.clone()
+            s.subscriptions.note = move note
+            return
+        }
+    }
+    let action = if confirmed { "confirm" } else { "save" }
+    s.subscriptions.action = feed_defaults_key().child("actions").child(action)
+    s.subscriptions.note = "Saving job defaults..."
+    submit(mut s, Request {
+        epoch: 0, kind: .Subscriptions, root: s.queue.root.clone(),
+        feed_defaults: .Some((move observed, defaults))
+    })
+}
+
+priv fn parse_feed_defaults(draft: FeedDefaultsDraft) -> artery.FeedJobDefaults fails { FeedDraftError } {
+    artery.FeedJobDefaults {
+        sequential: draft.sequential, first_last: draft.first_last,
+        download: feed_default_rate(draft.download, "download limit")?,
+        upload: feed_default_rate(draft.upload, "upload limit")?
+    }
+}
+
+priv fn feed_defaults_key() -> ui.Id { subscriptions_key().child("job-defaults") }
+
+priv fn edit_feed_defaults_key(name: str) -> ui.Id {
+    subscriptions_key().child("feed-$name").child("defaults").child("edit")
+}
+
+priv fn edit_feed_defaults(mut s: State, move edit: FeedDefaultsEdit) {
+    if busy(s) { return }
+    let .Some(draft) = std.mem.take(mut s.subscriptions.defaults) else { return }
+    match move edit {
+        .ToggleOrder => { draft.sequential = !draft.sequential }
+        .ToggleEdges => { draft.first_last = !draft.first_last }
+        .Rate(upload, value) => {
+            if upload { draft.upload = move value } else { draft.download = move value }
+        }
+        .Reset => {
+            draft.sequential = false
+            draft.first_last = false
+            draft.download = "0"
+            draft.upload = "0"
+        }
+    }
+    s.subscriptions.defaults = .Some(move draft)
+    s.subscriptions.note = ""
+}
+
+@derive(Copy)
+priv enum FeedField { Name, Source, Peers, Enclosures }
+
+priv struct FeedDraft {
+    name: str = ""
+    source: str = ""
+    peers: str = ""
+    enclosures: str = ""
+}
+
+priv struct FeedDraftError { note: str }
+
+priv fn feed_creation(draft: FeedDraft) -> artery.FeedSubscription fails { FeedDraftError } {
+    let name = draft.name.trim()
+    if name.is_empty() || name.len() > 32 {
+        fail FeedDraftError { note: "Enter a subscription name of 1 to 32 characters." }
+    }
+    for b in std.bytes.of_str(name) {
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' {
+            fail FeedDraftError { note: "Use lowercase letters, digits and hyphens in the name." }
+        }
+    }
+    let source = draft.source.trim()
+    if !artery.feed_url_allowed(source, false) {
+        fail FeedDraftError { note: "Enter an exact HTTPS feed URL without credentials or a fragment." }
+    }
+    let peers = draft.peers.trim()
+    let parsed: Option<Vec<std.sys.SocketAddr>> = try artery.endpoints(peers)
+    let .Some(addresses) = parsed else {
+        fail FeedDraftError { note: "Enter up to eight distinct numeric peers separated by commas, including their ports." }
+    }
+    let endpoints = std.text.join(addresses.map { address => address.text() }, ",")
+    if peers.len() > 512 || endpoints.len() > 512 {
+        fail FeedDraftError { note: "The numeric peer list is too long." }
+    }
+    let urls = draft.enclosures.trim()
+    if urls.len() > 8195 { fail FeedDraftError { note: "The enclosure list is too long." } }
+    let enclosures: Vec<str> = []
+    for url in urls.split(" ") {
+        if url.is_empty() { continue }
+        if enclosures.len() == 4 || !artery.feed_url_allowed(url, true) || url == source || enclosures.contains(url) {
+            fail FeedDraftError { note: "Enter up to four distinct exact HTTPS torrent URLs separated by spaces." }
+        }
+        enclosures.push(url.clone())
+    }
+    if enclosures.is_empty() { fail FeedDraftError { note: "Enter at least one approved torrent URL." } }
+    artery.FeedSubscription {
+        name: name.clone(), source: source.clone(), peers: move endpoints, enclosures: move enclosures,
+        title_contains: "", labels: artery.Labels {}, start_paused: true
+    }
+}
+
+priv fn subscriptions_key() -> ui.Id { ui.key("app").child("subscriptions") }
+
+priv fn new_subscription_key() -> ui.Id { subscriptions_key().child("heading").child("new") }
+
+priv fn subscription_form_key() -> ui.Id { subscriptions_key().child("form") }
+
+priv fn editing_subscription(s: State) -> bool {
+    s.subscriptions.creating || s.subscriptions.defaults.is_some() || s.subscriptions.rules.is_some()
+}
+
+priv fn saving_subscription(s: State) -> bool {
+    editing_subscription(s) && s.active_work == .Some(.Subscriptions)
+}
+
+priv fn subscriptions_entry() -> ui.Id { ui.key("app").child("preferences").child("queue-subscriptions") }
+
+priv fn request_subscriptions(mut s: State) {
+    if s.screen != .Preferences || !s.subscriptions.open || !s.queue.opened || busy(s) { return }
+    s.subscriptions.note = "Loading subscriptions..."
+    submit(mut s, Request { epoch: 0, kind: .Subscriptions, root: s.queue.root.clone() })
+}
+
+priv fn request_feed_control(mut s: State, name: str, control: artery.FeedControl) {
+    if s.screen != .Preferences || !s.subscriptions.open || !s.queue.opened || busy(s) { return }
+    for row in s.subscriptions.rows {
+        if row.name != name { continue }
+        let key = if control is .PollingPaused(_) { "polling" } else { "start-mode" }
+        s.subscriptions.action = subscriptions_key().child("feed-$name").child("actions").child(key)
+        s.subscriptions.note = "Saving subscription..."
+        submit(mut s, Request {
+            epoch: 0, kind: .Subscriptions, root: s.queue.root.clone(),
+            feed_control: .Some((row.clone(), control))
+        })
+        return
+    }
+}
+
+priv fn subscription_rules(row: artery.FeedOverview) -> str {
+    let rules: Vec<str> = []
+    if row.includes_title { rules.push("Title include") }
+    if row.excludes_title { rules.push("Title exclude") }
+    if row.limits_size { rules.push("Content size") }
+    if row.selects_episodes { rules.push("Episode selection") }
+    if row.has_category { rules.push("Assign category") }
+    if row.tag_count > 0 { rules.push("Assign tags (${row.tag_count})") }
+    if rules.is_empty() { return "No additional rules" }
+    std.text.join(rules, ", ")
+}
+
+priv fn draw_subscriptions(s: State, mut v: ui.View<Msg>, ink: Ink) {
+    let ready = !busy(s)
+    v.scroll("subscriptions", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        if !ready && (s.subscriptions.rules.is_some() || s.subscriptions.defaults.is_some()) {
+            v.text("saving", s.subscriptions.note, ink.body)
+            return
+        }
+        if s.subscriptions.rules is .Some(draft) {
+            draw_feed_rules(draft, s.subscriptions.note, ready, mut v, ink)
+            return
+        }
+        if s.subscriptions.defaults is .Some(draft) {
+            draw_feed_defaults(draft, s.subscriptions.note, ready, mut v, ink)
+            return
+        }
+        if s.subscriptions.creating {
+            draw_subscription_form(s.subscriptions, ready, mut v, ink)
+            return
+        }
+        v.key(.Escape, ui.Mods {}, .CloseSubscriptions)
+        v.row("heading", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("title", "Subscriptions", ink.title)
+            v.space()
+            primary(mut v, "new", "New subscription", ready, ink, .NewSubscription)
+            primary(mut v, "reload", "Refresh", ready, ink, .ReloadSubscriptions)
+            primary(mut v, "back", "Back", ready, ink, .CloseSubscriptions)
+        }
+        if !s.subscriptions.note.is_empty() { v.text("status", s.subscriptions.note, ink.body) }
+        for row in s.subscriptions.rows {
+            let polling = if row.paused { "paused" } else { "active" }
+            let mode = if row.start_paused { "paused" } else { "running" }
+            v.col("feed-${row.name}", ui.Box { style: ink.panel, pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+                v.text("name", row.name, ink.label)
+                v.text("state", "Polling $polling. New transfers start $mode. Receipts ${row.received}/${row.approved}.", ink.body)
+                v.text("rules", subscription_rules(row), ink.body)
+                v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                    primary(mut v, "polling", if row.paused { "Resume polling" } else { "Pause polling" },
+                        ready, ink, .ChangeSubscription(row.name.clone(), .PollingPaused(!row.paused)))
+                    primary(mut v, "start-mode", if row.start_paused { "Start new transfers running" } else { "Start new transfers paused" },
+                        ready, ink, .ChangeSubscription(row.name.clone(), .StartPaused(!row.start_paused)))
+                }
+                v.row("defaults", ui.Box { gap: 8.0 }) { mut v =>
+                    primary(mut v, "edit", "Job defaults", ready, ink, .OpenFeedDefaults(row.name.clone()))
+                    primary(mut v, "rules", "Matching rules", ready, ink, .OpenFeedRules(row.name.clone()))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_feed_defaults(draft: FeedDefaultsDraft, note: str, ready: bool, mut v: ui.View<Msg>, ink: Ink) {
+    if ready { v.key(.Escape, ui.Mods {}, .CloseFeedDefaults) }
+    v.col("job-defaults", ui.Box { gap: 8.0 }) { mut v =>
+        v.text("heading", "Job defaults", ink.title)
+        v.text("name", draft.observed.name, ink.label)
+        v.text("scope", "Applies to future transfers from this subscription.", ink.body)
+        if draft.stale {
+            if draft.latest is .Some(latest) {
+                let saved = latest.defaults
+                let order = if saved.sequential { "Sequential" } else { "Rarest first" }
+                let edges = if saved.first_last { "First and last pieces" } else { "Normal priority" }
+                let polling = if latest.paused { "paused" } else { "active" }
+                let start = if latest.start_paused { "paused" } else { "running" }
+                v.text("saved-state", "Polling $polling. New transfers start $start.", ink.body)
+                v.text("saved-order", "Saved piece order · $order", ink.body)
+                v.text("saved-edges", "Saved file edge priority · $edges", ink.body)
+                v.text("saved-download", "Saved download limit · ${saved.download} B/s", ink.body)
+                v.text("saved-upload", "Saved upload limit · ${saved.upload} B/s", ink.body)
+                if !artery.can_retry_feed_defaults(draft.observed, latest) {
+                    v.text("reopen", "Cancel and reopen Job defaults to edit this subscription.", ink.body)
+                }
+            }
+            v.text("draft-heading", "Your draft", ink.label)
+        }
+        v.col("picker", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("label", "Piece order", ink.label)
+            primary(mut v, "order", if draft.sequential { "Sequential" } else { "Rarest first" },
+                ready, ink, .EditFeedDefaults(.ToggleOrder))
+            v.text("file-edges", "File edge priority", ink.label)
+            primary(mut v, "edges", if draft.first_last { "First and last pieces" } else { "Normal priority" },
+                ready, ink, .EditFeedDefaults(.ToggleEdges))
+        }
+        v.text("rate-range", "Use 0 for unlimited, or 32768 to 1099511627776.", ink.body)
+        v.text("download-label", "Download limit (B/s)", ink.label)
+        v.field("download", "Download limit (B/s)", draft.download, ink.field) { move value => .EditFeedDefaults(.Rate(false, move value)) }
+        v.text("upload-label", "Upload limit (B/s)", ink.label)
+        v.field("upload", "Upload limit (B/s)", draft.upload, ink.field) { move value => .EditFeedDefaults(.Rate(true, move value)) }
+        v.col("actions", ui.Box { gap: 8.0 }) { mut v =>
+            primary(mut v, "reset", "Reset fields to standard defaults", ready, ink, .EditFeedDefaults(.Reset))
+            primary(mut v, "cancel", "Cancel", ready, ink, .CloseFeedDefaults)
+            if !note.is_empty() { v.text("status", note, ink.body) }
+            if !draft.stale {
+                primary(mut v, "save", "Save job defaults", ready, ink, .SaveFeedDefaults)
+            } else if draft.latest is .Some(latest) && artery.can_retry_feed_defaults(draft.observed, latest) {
+                primary(mut v, "confirm", "Confirm and save draft", ready, ink, .ConfirmFeedDefaults)
+            }
+        }
+    }
+}
+
+priv fn draw_subscription_form(subs: Subscriptions, ready: bool, mut v: ui.View<Msg>, ink: Ink) {
+    if ready { v.key(.Escape, ui.Mods {}, .BackSubscriptionDraft) }
+    v.col("form", ui.Box { gap: 8.0 }) { mut v =>
+        if subs.review is .Some(sub) {
+            v.text("heading", "Approve subscription", ink.title)
+            v.text("name", sub.name, ink.label)
+            v.text("source-label", "Exact feed URL", ink.label)
+            draw_approval_value(mut v, "source", sub.source, ink)
+            v.text("peers-label", "Approved numeric peers", ink.label)
+            draw_approval_value(mut v, "peers", sub.peers, ink)
+            v.text("enclosures-label", "Exact torrent URLs", ink.label)
+            for i in 0..sub.enclosures.len() { draw_approval_value(mut v, "torrent-$i", sub.enclosures[i], ink) }
+            v.text("policy", "Polling is enabled. Matched transfers start paused.", ink.body)
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                primary(mut v, "edit", "Back to edit", ready, ink, .BackSubscriptionDraft)
+                primary(mut v, "confirm", "Approve and save", ready, ink, .ConfirmSubscription)
+            }
+        } else {
+            v.text("heading", "New RSS or Atom subscription", ink.title)
+            v.text("name-label", "Name", ink.label)
+            v.field("name", "Subscription name", subs.draft.name, ink.field) { move value => .EditSubscription(.Name, move value) }
+            v.text("source-label", "Exact feed URL", ink.label)
+            v.field("source", "Exact feed URL", subs.draft.source, ink.field) { move value => .EditSubscription(.Source, move value) }
+            v.text("peers-label", "Numeric peers, separated by commas", ink.label)
+            v.field("peers", "Numeric peer list", subs.draft.peers, ink.field) { move value => .EditSubscription(.Peers, move value) }
+            v.text("enclosures-label", "Exact torrent URLs, separated by spaces", ink.label)
+            v.field("enclosures", "Exact torrent URLs", subs.draft.enclosures, ink.field) { move value => .EditSubscription(.Enclosures, move value) }
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                primary(mut v, "cancel", "Cancel", ready, ink, .BackSubscriptionDraft)
+                primary(mut v, "review", "Review approvals", ready, ink, .ReviewSubscription)
+            }
+        }
+        if !subs.note.is_empty() { v.text("status", subs.note, ink.body) }
+    }
+}
+
+// URL and endpoint validation limits these approval values to ASCII.
+priv fn draw_approval_value(mut v: ui.View<Msg>, key: str, value: str, ink: Ink) {
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        let start = 0u64
+        while start < value.len() {
+            let end = std.num.min(start + 48, value.len())
+            v.text("line-$start", value[start..end].clone(), ink.body)
+            start = end
+        }
+    }
+}

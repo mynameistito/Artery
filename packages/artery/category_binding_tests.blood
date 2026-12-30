@@ -1,0 +1,182 @@
+namespace artery
+
+test "category timers follow each ancestor independently and revoke a held grant across A B A" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("timer-category")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let (id, path) = unstamped_seed(root)?
+        complete_share_retry_fixture(path, id)?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(10), inactive_time: .Some(6) })?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "A", seeding_time: 3 })?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "A/Live", inactive_time: 2 })?
+        edit_labels(root, id, .Category, "A/Live/Set")?
+        let first = prepare_share_job(root, path)?
+        assert first.share_limits == .Some(JobShareLimits { seeding_time: 3, inactive_time: 2 })
+        assert first.share_defaults_generation == 3 && first.share_category_revision == 1
+        assert first.share_generation == 1 && first.seed_time_initialized
+        assert job_share_limits(root, id)? == JobShareLimits {}
+        let pool = std.sync.Mutex.new(sender_fixture())
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        provide { std.sys.Clock.Test } {
+            let stamp = queue_payload_stamp(path)?
+            assert pool.with({ mut budget => seed_time_allowed(mut budget, path, first, stamp)? })
+            let target = limit_test_target(first, path)?
+            target.timed = true
+            let policy = timed_write_policy(root, target)
+            let ticket = UploadTicket {}
+            assert reserve_upload(pool, policy, mut ticket, 4)?
+            edit_labels(root, id, .AddTags, "favourites")?
+            assert share_policy_current(root, path, first.revision, target.share_generation)?
+            assert prepare_share_job(root, path)?.share_generation == first.share_generation
+            std.sys.Clock.sleep(std.time.nanos(41))
+            edit_labels(root, id, .Category, "B")?
+            edit_labels(root, id, .Category, "A/Live/Set")?
+            assert !interrupted(root, path, first.revision)?
+            assert interrupted(root, path, first.revision, target.share_generation)?
+            let granted = try { reserve_upload(pool, policy, mut ticket, 4)? } catch { Invalid {} => false, _ => ? }
+            assert !granted && ticket.reserved == 4
+            finish_upload(pool, path, ticket)
+            assert pool.with({ mut budget => seed_clock_command(mut budget, path).is_none() })
+            let next = prepare_share_job(root, path)?
+            assert next.share_generation == 2 && next.share_category_revision == 3
+            assert next.share_limits == first.share_limits && next.revision == first.revision
+            assert !share_policy_current(root, path, first.revision, target.share_generation)?
+            assert saved_seed_time(path)? == .Some(SeedTimeRecord { generation: 1, seeded: 41, idle: 41 })
+            assert upload_counters(path)? == (0, 0)
+        }
+    }
+}
+
+test "category timer changes survive a lost wake and a busy command lock" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("timer-lost-wake")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let (id, path) = unstamped_seed(root)?
+        complete_share_retry_fixture(path, id)?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "Stop", seeding_time: 0 })?
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        schedule.with { mut s => s.sharing = true }
+        refresh_work(root, schedule, 0)?
+        let first = share_job_at(path)?
+        assert !timed_share(first) && first.share_generation == 1
+        let _ = schedule.with { mut s => pending_seed_times(mut s) }
+        edit_labels(root, id, .Category, "Stop/Here")?
+        assert read_wakes(root)?.serial == 0
+        assert !share_policy_current(root, path, first.revision, .Some(first.share_generation))?
+        {
+            let lock = command_lock(root)?
+            defer std.sys.close_quiet(move lock)
+            refresh_work(root, schedule, RESCAN_NS)?
+            assert job_at(path)?.share_generation == 1
+            assert schedule.with({ s => s.dispatch.next_scan == RESCAN_NS + SHARE_RESCAN_NS })
+        }
+        refresh_work(root, schedule, RESCAN_NS + SHARE_RESCAN_NS)?
+        let active = share_job_at(path)?
+        assert active.share_limits == .Some(JobShareLimits { seeding_time: 0, inactive_time: -1 })
+        assert active.share_generation == 2 && active.revision == first.revision && active.seed_time_initialized
+        assert schedule.with({ s => s.time_jobs.get_cloned(id) == .Some(true) })
+        set_job_share_limits(root, id, JobShareLimits { seeding_time: -1, inactive_time: -1 })?
+        let explicit = job_at(path)?
+        assert explicit.share_defaults_generation == 0 && explicit.share_category == active.share_category
+        assert explicit.share_category_revision == active.share_category_revision && explicit.share_category_revision == 1
+        edit_labels(root, id, .Category, "Music")?
+        std.sys.write_text(std.path.join(path, "labels.json"), "damaged")?
+        assert share_policy_current(root, path, explicit.revision, .Some(explicit.share_generation))?
+        assert !timed_share(prepare_share_job(root, path)?)
+    }
+}
+
+test "category timer recovery advances beyond a missing or rolled back label without reusing permission" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("timer-rollback")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let (id, path) = unstamped_seed(root)?
+        let labels_path = std.path.join(path, "labels.json")
+        set_category_share_defaults(root, CategoryShareDefaults { category: "A", seeding_time: 3 })?
+        edit_labels(root, id, .Category, "A")?
+        let first = prepare_share_job(root, path)?
+        let original = std.sys.Fs.read_text(labels_path)?
+        std.sys.Fs.remove(labels_path)?
+        let missing: Option<Job> = try prepare_share_job(root, path)
+        assert missing.is_none()
+        let tags: Option<()> = try edit_labels(root, id, .AddTags, "only")
+        assert tags.is_none() && !std.sys.Fs.exists(labels_path)?
+        let weak: Option<()> = try set_managed_labels(root, id, LabelInput { category: "", tags: "only" }, false) { () }
+        assert weak.is_none() && !std.sys.Fs.exists(labels_path)?
+        edit_labels(root, id, .Category, "A")?
+        assert !share_policy_current(root, path, first.revision, .Some(first.share_generation))?
+        let second = prepare_share_job(root, path)?
+        assert second.share_category_revision == 2 && second.share_generation == 2
+        std.sys.write_text(labels_path, original)?
+        let rolled: Option<Job> = try share_job_at(path)
+        assert rolled.is_none()
+        set_labels(root, id, LabelInput { category: "B", tags: "" })?
+        let third = prepare_share_job(root, path)?
+        assert third.share_category_revision == 3 && third.share_generation == 3 && !timed_share(third)
+        std.sys.write_text(labels_path, "malformed")?
+        let broken: Option<Job> = try share_job_at(path)
+        assert broken.is_none()
+        set_category_share_defaults(root, CategoryShareDefaults { category: "A" })?
+        let cleared = prepare_share_job(root, path)?
+        assert cleared.share_category == .Some("B") && cleared.share_category_revision == 3 && !timed_share(cleared)
+        std.sys.write_text(labels_path, original)?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "A", seeding_time: 3 })?
+        let reinstated: Option<Job> = try prepare_share_job(root, path)
+        assert reinstated.is_none() && job_at(path)?.share_generation == cleared.share_generation
+        set_job_share_limits(root, id, JobShareLimits { seeding_time: -1, inactive_time: -1 })?
+        let explicit = prepare_share_job(root, path)?
+        assert explicit.share_category == .Some("B") && explicit.share_category_revision == 3
+        let enable: Option<()> = try set_job_share_limits(root, id, JobShareLimits {})
+        assert enable.is_none() && job_at(path)?.share_generation == explicit.share_generation
+        edit_labels(root, id, .Category, "A")?
+        set_job_share_limits(root, id, JobShareLimits {})?
+        let repaired = share_job_at(path)?
+        assert repaired.share_category_revision == 4 && timed_share(repaired)
+    }
+}
+
+test "category timers cannot return to inheritance after losing both timer files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("timer-reset")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let (id, path) = unstamped_seed(root)?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "A", seeding_time: 0 })?
+        let bound = prepare_share_job(root, path)?
+        assert bound.share_category == .Some("") && bound.share_category_revision == 0
+        set_job_share_limits(root, id, JobShareLimits { seeding_time: -1, inactive_time: -1 })?
+        let command = std.path.join(path, "job.json")
+        let before = std.sys.Fs.read_text(command)?
+        std.sys.Fs.remove(std.path.join(root, SHARE_DEFAULTS_RECORD))?
+        std.sys.Fs.remove(std.path.join(root, SHARE_DEFAULTS_GUARD))?
+        let edit: Option<()> = try set_job_share_limits(root, id, JobShareLimits {})
+        assert edit.is_none() && std.sys.Fs.read_text(command)? == before
+        assert !uses_share_defaults(share_job_at(path)?)
+    }
+}
+
+test "category timer legacy labels accept enclosing JSON whitespace without dropping a revision" {
+    let old = decode_label_record(" {\"category\":\"A\",\"tags\":[]}\r\n")?
+    assert old.labels.category == "A" && old.revision == 0
+    let damaged: Option<CategoryLabelRecord> = try decode_label_record("{\"category\":\"A\",\"tags\":[],\"revision\":1}\n")
+    assert damaged.is_none()
+}
+
+test "category timer commands refuse partial duplicate and inconsistent binding fields" {
+    let fields = "{\"id\":\"job\",\"peers\":\"51500\",\"action\":\"pause\",\"revision\":1,"
+    for invalid in [
+        "\"share_category_revision\":0}",
+        "\"share_category\":null}",
+        "\"share_category\":null,\"share_category_revision\":0,\"share_category\":null}",
+        "\"share_category\":null,\"share_category_revision\":1}",
+        "\"share_category\":\"A\",\"share_category_revision\":1}",
+        "\"share_category\":\"A\",\"share_category_revision\":1,\"share_category_revision\":1}"
+    ] {
+        let bad: Option<Job> = try read_job("$fields$invalid")
+        assert bad.is_none()
+    }
+}

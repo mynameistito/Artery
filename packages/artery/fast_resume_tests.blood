@@ -1,0 +1,210 @@
+namespace artery
+
+test "fast resume retries interrupted key publication without rotating a committed key" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("resume-key")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let path = std.path.join(root, "fast-resume.key")
+        let stage = std.path.join(root, "fast-resume.key.pending")
+        let supported: Option<std.sys.Stat> = try private_resume_dir(root)
+        if supported.is_none() {
+            let enabled: Option<()> = try enable_fast_resume(root)
+            assert enabled.is_none()
+            assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists(stage)?
+            return
+        }
+
+        {
+            let partial = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 384)?
+            defer std.sys.Fs.close(move partial)?
+            std.sys.Fs.write_all(partial, "partial")?
+        }
+        assert !std.sys.Fs.exists(path)?
+        enable_fast_resume(root)?
+        let committed = std.sys.Fs.read(path)?
+        let identity = std.sys.Fs.lstat(path)?
+        assert committed.len() == 32 && identity.mode & 511 == 384 && identity.nlink == 1
+        assert !std.sys.Fs.exists(stage)?
+        let repeated: Option<()> = try enable_fast_resume(root)
+        assert repeated.is_none()
+        assert std.sys.Fs.read(path)? == committed && std.sys.Fs.lstat(path)? == identity
+
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("missing-key", path)?
+        let linked: Option<()> = try enable_fast_resume(root)
+        assert linked.is_none() && std.sys.Fs.lstat(path)?.kind is .Symlink
+        assert !std.sys.Fs.exists(stage)?
+    }
+}
+
+priv fn assert_unsafe_resume_stage(root: str) needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    let refused = try {
+        enable_fast_resume(root)?
+        false
+    } catch {
+        Invalid {} => true,
+        _ => ?
+    }
+    assert refused
+}
+
+test "fast resume preserves unsafe key staging entries" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !std.os.linux() { return }
+        let dir = std.r#test.TempDir.with_prefix("resume-unsafe-stage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        {
+            let fd = std.os.DirFd.open_dir_nofollow(root)?
+            defer std.os.DirFd.close_quiet(move fd)
+            if fd.linux_fs_magic()? != 0xef53 { return }
+        }
+        let _ = private_resume_dir(root)?
+        let path = std.path.join(root, "fast-resume.key")
+        let stage = std.path.join(root, "fast-resume.key.pending")
+        let target = std.path.join(root, "target")
+        {
+            let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), .CreateNew, 384)?
+            defer std.sys.Fs.close(move file)?
+            std.sys.Fs.write_all(file, "untouched")?
+        }
+        std.sys.Fs.symlink(target, stage)?
+        assert_unsafe_resume_stage(root)?
+        assert std.sys.Fs.lstat(stage)?.kind is .Symlink
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Fs.remove(stage)?
+
+        std.os.link(target, stage)?
+        assert_unsafe_resume_stage(root)?
+        assert std.sys.Fs.lstat(stage)?.nlink == 2
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text(target)? == "untouched"
+        std.sys.Fs.remove(stage)?
+
+        {
+            let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 420)?
+            defer std.sys.Fs.close(move file)?
+            std.sys.Fs.write_all(file, "permissive")?
+        }
+        // An inherited restrictive umask can remove the group and other bits.
+        if std.sys.Fs.lstat(stage)?.mode & 63 != 0 {
+            assert_unsafe_resume_stage(root)?
+            assert !std.sys.Fs.exists(path)?
+            assert std.sys.Fs.read_text(stage)? == "permissive"
+        }
+        std.sys.Fs.remove(stage)?
+        enable_fast_resume(root)?
+        assert !std.sys.Fs.exists(stage)?
+        assert std.sys.Fs.read(path)?.len() == 32
+        assert std.sys.Fs.lstat(path)?.mode & 511 == 384
+    }
+}
+
+test "fast resume authenticates a checkpoint and manual recheck replaces it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let supported: Option<std.sys.Stat> = try private_resume_dir(root)
+        if supported.is_none() {
+            let enabled: Option<()> = try enable_fast_resume(root)
+            assert enabled.is_none()
+            assert !std.sys.Fs.exists(std.path.join(root, "fast-resume.key"))?
+            return
+        }
+        enable_fast_resume(root)?
+        let source = dir.join("source")?
+        let meta = dir.join("meta")?
+        std.sys.write_text(source, "abcdef")?
+        create(source, meta)?
+        let t = load(meta)?
+        let id = enqueue(root, t, "51501")?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        let checkpoint = std.path.join(path, "fast-resume")
+        std.sys.write_text(payload, "abcdef")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "complete"
+        let before = std.sys.Fs.lstat(checkpoint)?
+        let key = resume_key(root, path)?
+        let file = std.sys.Fs.open(payload, .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move file)
+        assert load_checkpoint(path, t, file, key)?.bytes == 6
+        control(root, id, "resume")?
+        queue_tick(root)?
+        assert std.sys.Fs.lstat(checkpoint)? == before
+        control(root, id, "recheck")?
+        queue_tick(root)?
+        assert std.sys.Fs.lstat(checkpoint)? != before
+
+        let saved = std.sys.Fs.read(checkpoint)?
+        let end = saved.len() - 1
+        saved[end] = saved[end] ^ 1
+        std.sys.Fs.write(checkpoint, saved)?
+        let corrupt: Option<Progress> = try load_checkpoint(path, t, file, key)
+        assert corrupt.is_none()
+        control(root, id, "resume")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "complete"
+        assert load_checkpoint(path, t, file, key)?.bytes == 6
+
+        let renamed = dir.join("saved-checkpoint")?
+        std.sys.Fs.rename(checkpoint, renamed)?
+        std.sys.Fs.symlink(renamed, checkpoint)?
+        let linked: Option<Progress> = try load_checkpoint(path, t, file, key)
+        assert linked.is_none()
+        std.sys.Fs.remove(checkpoint)?
+        std.sys.Fs.rename(renamed, checkpoint)?
+
+        let old = std.sys.Fs.stat_fd(file)?
+        store(file, 0, "xbcdef")?
+        std.sys.Fs.set_times_fd(file, .Omit, .At { value: old.modified })?
+        let changed = std.sys.Fs.stat_fd(file)?
+        assert changed.len == old.len && changed.modified == old.modified && changed.changed != old.changed
+        let stale: Option<Progress> = try load_checkpoint(path, t, file, key)
+        assert stale.is_none()
+        control(root, id, "recheck")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "incomplete"
+        assert status(root, id)?.bytes == 0
+    }
+}
+
+test "fast resume stores a verified piece above 4 GiB without rounding its offset" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("checkpoint-offset")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let supported: Option<std.sys.Stat> = try private_resume_dir(root)
+        if supported.is_none() { return }
+        enable_fast_resume(root)?
+        let meta = std.bytes.Bytes.new()
+        meta.push_str("d4:infod6:lengthi4294967301e4:name5:large12:piece lengthi16777216e6:pieces5140:")
+        meta.push_bytes(Vec.zeroed_u8(5120))
+        meta.push_bytes(std.crypto.sha1("tail!"))
+        meta.push_str("ee")
+        let t = parse(meta)?
+        let id = enqueue(root, t, "51501")?
+        let path = folder(root, id)?
+        let file = std.sys.Fs.open(std.path.join(path, "payload"), .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move file)
+        store(file, 4294967296, "tail!")?
+        let key = resume_key(root, path)?
+        let stamp = resume_stamp(path, file, key)?
+        let tail = read_range(file, 4294967296, 5)?
+        verify(t, 256, tail)?
+        let state = empty_progress(t)
+        state.pieces[256] = 2
+        state.verified = 1
+        state.bytes = 5
+        save_checkpoint(path, t, file, key, stamp, state)?
+        let restored = load_checkpoint(path, t, file, key)?
+        assert restored.verified == 1 && restored.bytes == 5 && restored.pieces[256] == 2
+        assert restored.pieces[0] == 0 && stamp.len == 4294967301
+    }
+}

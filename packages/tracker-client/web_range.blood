@@ -1,0 +1,143 @@
+namespace trackerclient
+
+pub fn local_web_seed(url: str) -> bool {
+    if !url.starts_with("http://127.0.0.1:") { return false }
+    let rest = url[17..url.len()].clone()
+    let parts = rest.split("/")
+    if parts.len() != 2 || (!parts[1].is_empty() && parts[1] != "data") { return false }
+    let port = std.num.parse_u64(parts[0]) ?? 0
+    port >= 1024 && port <= 65535 && url == "http://127.0.0.1:$port/${parts[1]}"
+}
+
+// Inspect raw entries so repeated fields and invalid UTF-8 cannot disappear in a first-value lookup.
+priv fn web_span(headers: http.ClientHeaders, status: u16, start: u64, last: u64, total: u64) -> bool {
+    if last < start || last >= total { return false }
+    let expected = "bytes $start-$last/$total"
+    let range = false
+    let coding = false
+    for header in headers.entries() {
+        if std.text.eq_ignore_ascii_case(header.name, "Content-Range") {
+            if range || !header.value.view_of().eq(expected) { return false }
+            range = true
+        } else if std.text.eq_ignore_ascii_case(header.name, "Content-Encoding") {
+            let name = std.text.from_utf8_slice(header.value) ?? ""
+            if coding || !std.text.eq_ignore_ascii_case(name.trim(), "identity") { return false }
+            coding = true
+        }
+    }
+    if status == 206 { return range }
+    status == 200 && !range && start == 0 && last == total - 1
+}
+
+priv fn read_http(url: str, start: u64, size: u64, total: u64) -> Vec<u8> needs { http.Client } fails { artery.Invalid } {
+    if size == 0 || size > 16777216 || start >= total || size > total - start || url.len() > 8192 { fail artery.Invalid {} }
+    let last = start + size - 1
+    let request = http.ClientRequest.get(url).with_max_response_bytes(size).with_timeout(http.ClientTimeout { total_ms: 30000 })
+    let prepared: Option<http.ClientRequest> = try {
+        let range = request.with_header("Range", "bytes=$start-$last")?
+        range.with_header("Accept-Encoding", "identity")?
+    }
+    let .Some(req) = prepared else { fail artery.Invalid {} }
+    let response: Option<http.ClientResponse> = try http.Client.execute(req)
+    let .Some(reply) = response else { fail artery.Invalid {} }
+    if reply.body.len() != size || !web_span(reply.headers, reply.status, start, last, total) { fail artery.Invalid {} }
+    move reply.body
+}
+
+pub layer WebRangeHttp: artery.WebRange needs { http.Client } {
+    fn read(url: str, start: u64, size: u64, total: u64) -> Vec<u8> fails { artery.Invalid } {
+        read_http(url, start, size, total)?
+    }
+}
+
+priv fn web_url(url: str) -> http.Url fails { artery.Invalid } {
+    if url.len() > 2048 { fail artery.Invalid {} }
+    if !(url.starts_with("http://") || url.starts_with("https://")) ||
+        url.contains("@") || url.contains("?") || url.contains("#") || url.contains("\\") { fail artery.Invalid {} }
+    for i in 0..url.len() {
+        if url.byte(i) <= 32 || url.byte(i) == 127 { fail artery.Invalid {} }
+    }
+    http.parse_url(url) catch { http.BadUrl { .. } => fail artery.Invalid {} }
+}
+
+priv fn web_target(base: str, url: str) fails { artery.Invalid } {
+    if url.len() > 8192 { fail artery.Invalid {} }
+    if !base.ends_with("/") {
+        if url != base { fail artery.Invalid {} }
+        return
+    }
+    if !url.starts_with(base) || url.len() == base.len() { fail artery.Invalid {} }
+    // Match the component encoding used by the torrent layout.
+    let suffix = url[base.len()..url.len()].clone()
+    for segment in suffix.split("/") {
+        let decoded = ""
+        std.enc.push_percent_decode(mut decoded, segment) catch { std.Malformed { .. } => fail artery.Invalid {} }
+        if !artery.safe_component(decoded) { fail artery.Invalid {} }
+        let encoded = ""
+        std.enc.push_percent_bytes(mut encoded, decoded, .Component)
+        if encoded != segment { fail artery.Invalid {} }
+    }
+}
+
+priv fn bare_web_host(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { return host[1..host.len() - 1].clone() }
+    host.clone()
+}
+
+priv fn web_addresses(base: str, host: str, addresses: Vec<str>) fails { artery.Invalid } {
+    if addresses.is_empty() || addresses.len() > 16 { fail artery.Invalid {} }
+    let bare = bare_web_host(host)
+    if http.parse_ip(bare).is_some() && (addresses.len() != 1 || addresses[0] != bare) { fail artery.Invalid {} }
+    if local_web_seed(base) {
+        if addresses.len() != 1 || addresses[0] != "127.0.0.1" { fail artery.Invalid {} }
+        return
+    }
+    for address in addresses {
+        if address.len() > 45 || http.parse_ip(address).is_none() || http.is_private(address) { fail artery.Invalid {} }
+    }
+}
+
+pub layer WebResolver: artery.QueueWebResolver needs { std.sys.Dns } {
+    fn resolve(base: str) -> Vec<str> fails { artery.Invalid } {
+        let parsed = web_url(base)?
+        let addresses = provide { http.DnsLookup } {
+            http.HostLookup.resolve(parsed.host) catch { _ => fail artery.Invalid {} }
+        }
+        web_addresses(base, parsed.host, addresses)?
+        move addresses
+    }
+}
+
+priv layer PinnedWebLookup(host: str, addresses: Vec<str>): http.HostLookup {
+    fn resolve(requested: str) -> Vec<str> fails { http.FetchError } {
+        if requested != host { fail http.FetchError.NoAddress { host: requested.clone() } }
+        addresses.clone()
+    }
+}
+
+pub layer QueuedWebHttp: artery.QueueWebHttp needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    fn read(base: str, addresses: Vec<str>, url: str, start: u64, size: u64, total: u64) -> Vec<u8> fails { artery.Invalid } {
+        let parsed = web_url(base)?
+        web_target(base, url)?
+        web_addresses(base, parsed.host, addresses)?
+        let local = local_web_seed(base)
+        provide { PinnedWebLookup(parsed.host, addresses), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: local }) } {
+            read_http(url, start, size, total)?
+        }
+    }
+}
+
+pub layer ApprovedWebRange(base: str): artery.WebRange needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    fn read(url: str, start: u64, size: u64, total: u64) -> Vec<u8> fails { artery.Invalid } {
+        let _ = web_url(base)?
+        web_target(base, url)?
+        if local_web_seed(base) {
+            return provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                read_http(url, start, size, total)?
+            }
+        }
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true }) } {
+            read_http(url, start, size, total)?
+        }
+    }
+}

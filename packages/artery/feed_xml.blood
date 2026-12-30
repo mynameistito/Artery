@@ -1,0 +1,359 @@
+namespace artery
+
+pub struct FeedItem {
+    pub title: str = ""
+    pub id: str = ""
+    pub enclosures: Vec<str> = []
+}
+
+@derive(Copy)
+priv enum FeedElement {
+    Rss
+    Channel
+    Atom
+    Item
+    Entry
+    Title
+    Identifier
+    SearchLink
+    SearchSize
+    Other
+}
+
+priv struct FeedNode {
+    name: str
+    kind: FeedElement
+    in_namespace: bool
+    namespaces: Vec<FeedAttribute> = []
+}
+
+priv struct FeedAttribute {
+    name: str
+    value: str
+}
+
+priv struct FeedTag {
+    name: str
+    attrs: Vec<FeedAttribute> = []
+    empty: bool = false
+}
+
+priv struct FeedXml {
+    prefix: str = ""
+    ns: str = ""
+    ns_attr: str = "xmlns"
+    root_seen: bool = false
+    channel_seen: bool = false
+    stack: Vec<FeedNode> = []
+    items: Vec<FeedItem> = []
+    item: FeedItem = FeedItem {}
+    title_seen: bool = false
+    id_seen: bool = false
+    searching: bool = false
+    item_count: u64 = 0
+    search_item: SearchItem = SearchItem {}
+    search_hits: Vec<SearchHit> = []
+}
+
+priv fn feed_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn feed_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn feed_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+priv fn feed_skip_space(xml: str, mut pos: u64) {
+    while pos < xml.len() && feed_space(xml.byte(pos)) { pos += 1 }
+}
+
+priv fn feed_xml_char(c: u32) -> bool {
+    c == 9 || c == 10 || c == 13 || (c >= 32 && c <= 0xd7ff) ||
+        (c >= 0xe000 && c <= 0xfffd) || (c >= 0x10000 && c <= 0x10ffff)
+}
+
+priv fn feed_reference(text: str) -> str fails { Invalid } {
+    if text == "amp" { return "&" }
+    if text == "lt" { return "<" }
+    if text == "gt" { return ">" }
+    if text == "quot" { return "\"" }
+    if text == "apos" { return "'" }
+    if !text.starts_with("#") { fail Invalid {} }
+    let hex = text.starts_with("#x")
+    let first: u64 = if hex { 2 } else { 1 }
+    if text.len() <= first || text.len() - first > 7 { fail Invalid {} }
+    let base: u32 = if hex { 16 } else { 10 }
+    let scalar: u32 = 0
+    for i in first..text.len() {
+        let b = text.byte(i)
+        let digit = if feed_ascii_digit(b) { b - '0' }
+            else if hex && b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if hex && b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { fail Invalid {} }
+        if scalar > (0x10ffff - digit.to_u32()) / base { fail Invalid {} }
+        scalar = scalar * base + digit.to_u32()
+    }
+    if !feed_xml_char(scalar) { fail Invalid {} }
+    std.text.from_scalar(scalar)
+}
+
+priv fn feed_text(text: str) -> str fails { Invalid } {
+    let out = ""
+    let pos: u64 = 0
+    loop {
+        let amp = text.find_from("&", pos) ?? text.len()
+        out.push(text[pos..amp])
+        if amp == text.len() { return out }
+        let start = amp + 1
+        let end = text.find_from(";", start) ?? text.len()
+        if end == text.len() || end - start > 9 { fail Invalid {} }
+        out.push(feed_reference(text[start..end])?)
+        pos = end + 1
+    }
+}
+
+priv fn feed_name_start(b: u8) -> bool { feed_ascii_letter(b) || b == '_' }
+
+priv fn feed_name(xml: str, mut pos: u64) -> str fails { Invalid } {
+    let start = pos
+    if pos >= xml.len() || !feed_name_start(xml.byte(pos)) { fail Invalid {} }
+    pos += 1
+    let colon = false
+    while pos < xml.len() {
+        let b = xml.byte(pos)
+        if b == ':' {
+            if colon || pos + 1 >= xml.len() || !feed_name_start(xml.byte(pos + 1)) { fail Invalid {} }
+            colon = true
+        } else if !feed_name_start(b) && !feed_ascii_digit(b) && b != '.' && b != '-' { break }
+        pos += 1
+    }
+    if pos - start > 128 { fail Invalid {} }
+    xml[start..pos].clone()
+}
+
+priv fn feed_tag(xml: str, mut pos: u64) -> FeedTag fails { Invalid } {
+    let tag = FeedTag { name: feed_name(xml, mut pos)? }
+    while pos < xml.len() {
+        let start = pos
+        feed_skip_space(xml, mut pos)
+        if pos >= xml.len() { fail Invalid {} }
+        let b = xml.byte(pos)
+        if b == '>' {
+            pos += 1
+            return tag
+        }
+        if b == '/' && pos + 1 < xml.len() && xml.byte(pos + 1) == '>' {
+            tag.empty = true
+            pos += 2
+            return tag
+        }
+        if pos == start || tag.attrs.len() >= 24 { fail Invalid {} }
+        let name = feed_name(xml, mut pos)?
+        for attr in tag.attrs {
+            if attr.name == name { fail Invalid {} }
+        }
+        feed_skip_space(xml, mut pos)
+        if pos >= xml.len() || xml.byte(pos) != '=' { fail Invalid {} }
+        pos += 1
+        feed_skip_space(xml, mut pos)
+        if pos >= xml.len() { fail Invalid {} }
+        let quote = xml.byte(pos)
+        if quote != '"' && quote != '\'' { fail Invalid {} }
+        pos += 1
+        let value_start = pos
+        while pos < xml.len() && xml.byte(pos) != quote {
+            if xml.byte(pos) == '<' || pos - value_start >= 4096 { fail Invalid {} }
+            pos += 1
+        }
+        if pos >= xml.len() { fail Invalid {} }
+        let value = feed_text(xml[value_start..pos])?
+        tag.attrs.push(FeedAttribute { name: move name, value: move value })
+        pos += 1
+    }
+    fail Invalid {}
+}
+
+priv fn feed_attr(tag: FeedTag, name: str) -> Option<str> {
+    for attr in tag.attrs {
+        if attr.name == name { return .Some(attr.value.clone()) }
+    }
+    .None
+}
+
+priv fn feed_open_root(mut state: FeedXml, tag: FeedTag) -> FeedElement fails { Invalid } {
+    if state.root_seen { fail Invalid {} }
+    state.root_seen = true
+    if tag.name == "rss" && (feed_attr(tag, "xmlns") ?? "") == "" && (feed_attr(tag, "version") ?? "") == "2.0" {
+        return .Rss
+    }
+    if state.searching { fail Invalid {} }
+    let colon = tag.name.find(":") ?? tag.name.len()
+    if colon < tag.name.len() {
+        state.prefix = tag.name[0..colon + 1].clone()
+        state.ns_attr = "xmlns:${tag.name[0..colon]}"
+    }
+    state.ns = "http://www.w3.org/2005/Atom"
+    if tag.name != "${state.prefix}feed" || (feed_attr(tag, state.ns_attr) ?? "") != state.ns { fail Invalid {} }
+    .Atom
+}
+
+priv fn feed_enclosure(mut item: FeedItem, tag: FeedTag, key: str) fails { Invalid } {
+    let mime = std.text.ascii_lower_str(feed_attr(tag, "type") ?? "")
+    if mime != "" && mime != "application/x-bittorrent" && mime != "application/octet-stream" { return }
+    let url = feed_attr(tag, key) ?? ""
+    if url.is_empty() || url.len() > FEED_URL_BYTES || item.enclosures.contains(url) { return }
+    if item.enclosures.len() >= 8 { fail Invalid {} }
+    item.enclosures.push(move url)
+}
+
+priv fn feed_child(mut state: FeedXml, parent: FeedElement, name: str, tag: FeedTag) -> FeedElement fails { Invalid } {
+    if parent is .Rss && name == "channel" {
+        if state.channel_seen { fail Invalid {} }
+        state.channel_seen = true
+        return .Channel
+    }
+    if parent is .Channel && name == "item" { return .Item }
+    if parent is .Atom && name == "entry" { return .Entry }
+    if (parent is .Item || parent is .Entry) && name == "title" {
+        if state.title_seen { fail Invalid {} }
+        state.title_seen = true
+        return .Title
+    }
+    if state.searching && parent is .Item { return search_child(mut state, name, tag) }
+    if (parent is .Item && name == "guid") || (parent is .Entry && name == "id") {
+        if state.id_seen { fail Invalid {} }
+        state.id_seen = true
+        return .Identifier
+    }
+    if parent is .Item && name == "enclosure" { feed_enclosure(mut state.item, tag, "url")? }
+    if parent is .Entry && name == "link" && (feed_attr(tag, "rel") ?? "") == "enclosure" {
+        feed_enclosure(mut state.item, tag, "href")?
+    }
+    .Other
+}
+
+priv fn feed_finish(mut state: FeedXml, kind: FeedElement) fails { Invalid } {
+    if kind is .SearchLink || kind is .SearchSize { search_finish_text(mut state, kind) }
+    if kind is .Item || kind is .Entry {
+        if state.item_count >= 128 { fail Invalid {} }
+        state.item_count += 1
+        state.item.title = state.item.title.trim()
+        if state.searching { search_finish_item(mut state) }
+        else {
+            state.item.id = state.item.id.trim()
+            state.items.push(state.item.clone())
+        }
+        state.item = FeedItem {}
+        state.title_seen = false
+        state.id_seen = false
+    }
+}
+
+priv fn feed_open(mut state: FeedXml, tag: FeedTag) fails { Invalid } {
+    if state.stack.len() >= 24 { fail Invalid {} }
+    let in_namespace = true
+    let kind = if state.stack.is_empty() {
+        feed_open_root(mut state, tag)?
+    } else {
+        let parent = state.stack[state.stack.len() - 1]
+        if state.searching && (parent.kind is .SearchLink || parent.kind is .SearchSize || parent.kind is .Title) {
+            fail Invalid {}
+        }
+        in_namespace = if feed_attr(tag, state.ns_attr) is .Some(uri) { uri == state.ns } else { parent.in_namespace }
+        if !in_namespace || !tag.name.starts_with(state.prefix) {
+            FeedElement.Other
+        } else {
+            let len = state.prefix.len()
+            let name = tag.name[len..tag.name.len()].clone()
+            let parent_kind = parent.kind
+            feed_child(mut state, parent_kind, name, tag)?
+        }
+    }
+    if tag.empty { feed_finish(mut state, kind)? }
+    else {
+        let namespaces: Vec<FeedAttribute> = if state.searching {
+            tag.attrs.filter { attr => attr.name.starts_with("xmlns:") }
+        } else { [] }
+        state.stack.push(FeedNode { name: tag.name.clone(), kind, in_namespace, namespaces: move namespaces })
+    }
+}
+
+priv fn feed_chars(mut state: FeedXml, text: str, cdata: bool) fails { Invalid } {
+    if state.stack.is_empty() {
+        if cdata { fail Invalid {} }
+        for b in std.bytes.of_str(text) { if !feed_space(b) { fail Invalid {} } }
+        return
+    }
+    if !cdata && text.contains("]]>") { fail Invalid {} }
+    let value = if cdata { text.clone() } else { feed_text(text)? }
+    let kind = state.stack[state.stack.len() - 1].kind
+    if kind is .SearchLink || kind is .SearchSize {
+        if value.len() > 8192 - state.search_item.text.len() { fail Invalid {} }
+        state.search_item.text.push(value)
+    }
+    if kind is .Title {
+        if value.len() > 1024 - state.item.title.len() { fail Invalid {} }
+        state.item.title.push(value)
+    }
+    if kind is .Identifier {
+        if value.len() > 1024 - state.item.id.len() { fail Invalid {} }
+        state.item.id.push(value)
+    }
+}
+
+pub fn parse_feed(body: [u8]) -> Vec<FeedItem> fails { Invalid } {
+    let state = parse_feed_xml(body, false)?
+    move state.items
+}
+
+priv fn parse_feed_xml(body: [u8], searching: bool) -> FeedXml fails { Invalid } {
+    if body.len > FEED_BYTES { fail Invalid {} }
+    let xml = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => fail Invalid {} }
+    for c in xml.chars() { if !feed_xml_char(c) { fail Invalid {} } }
+    let state = FeedXml { searching }
+    let pos: u64 = if body.len >= 3 && body[0] == 239 && body[1] == 187 && body[2] == 191 { 3 } else { 0 }
+    let tokens: u64 = 0
+    while pos < xml.len() {
+        tokens += 1
+        if tokens > 4096 { fail Invalid {} }
+        let start = pos
+        if xml.byte(pos) != '<' {
+            pos = xml.find_from("<", pos) ?? xml.len()
+            feed_chars(mut state, xml[start..pos], false)?
+            continue
+        }
+        let tail = xml[pos..xml.len()]
+        if tail.starts_with("<!--") {
+            let end = xml.find_from("--", pos + 4) ?? xml.len()
+            if xml.len() - end < 3 || xml.byte(end + 2) != '>' { fail Invalid {} }
+            pos = end + 3
+        } else if tail.starts_with("<?") {
+            pos += 2
+            let _ = feed_name(xml, mut pos)?
+            let end = xml.find_from("?>", pos) ?? xml.len()
+            if end == xml.len() || (end != pos && !feed_space(xml.byte(pos))) { fail Invalid {} }
+            pos = end + 2
+        } else if tail.starts_with("<![CDATA[") {
+            let end = xml.find_from("]]>", pos + 9) ?? xml.len()
+            if end == xml.len() { fail Invalid {} }
+            feed_chars(mut state, xml[pos + 9..end], true)?
+            pos = end + 3
+        } else if tail.starts_with("</") {
+            pos += 2
+            let name = feed_name(xml, mut pos)?
+            feed_skip_space(xml, mut pos)
+            if pos >= xml.len() || xml.byte(pos) != '>' || state.stack.is_empty() { fail Invalid {} }
+            let node = state.stack.pop() catch { std.NotFound {} => fail Invalid {} }
+            if name != node.name { fail Invalid {} }
+            feed_finish(mut state, node.kind)?
+            pos += 1
+        } else {
+            // The name scanner rejects every other <! declaration, including DTDs.
+            pos += 1
+            let tag = feed_tag(xml, mut pos)?
+            feed_open(mut state, tag)?
+        }
+    }
+    if !state.root_seen || !state.stack.is_empty() || (state.ns.is_empty() && !state.channel_seen) { fail Invalid {} }
+    state
+}

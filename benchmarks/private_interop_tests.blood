@@ -1,0 +1,105 @@
+namespace performance
+
+test "private interop selects all four receivers or one exact receiver" {
+    for mode in ["private-upload", "private-daemon"] {
+        let args: Vec<str> = [mode.clone(), "bt", "daemon", "interop", "qbit", "transmission"]
+        let all = private_receivers(args)?
+        assert all.len() == 4
+        assert all[0].format is .V1 && !all[0].transmission
+        assert all[1].format is .Hybrid && !all[1].transmission
+        assert all[2].format is .V2 && !all[2].transmission
+        assert all[3].format is .V1 && all[3].transmission
+        let names = ["qbittorrent-v1", "qbittorrent-hybrid", "qbittorrent-v2", "transmission-v1"]
+        for i in 0..names.len() {
+            let one = private_receivers([mode.clone(), "bt", "daemon", "interop", "qbit", "transmission", names[i].clone()])?
+            assert one.len() == 1
+            assert one[0].format == all[i].format && one[0].transmission == all[i].transmission
+        }
+    }
+}
+
+test "private interop rejects invalid receiver selectors and argument counts" {
+    for selector in ["", "v2", "transmission-v2", "qbittorrent-v1,qbittorrent-v2", "QBittorrent-v1"] {
+        let result: Option<Vec<PrivateReceiver>> = try private_receivers(["private-upload", "bt", "daemon", "interop", "qbit", "transmission", selector.clone()])
+        assert result.is_none()
+    }
+    let missing: Option<Vec<PrivateReceiver>> = try private_receivers(["private-daemon", "bt"])
+    assert missing.is_none()
+    let extra: Option<Vec<PrivateReceiver>> = try private_receivers(["private-daemon", "bt", "daemon", "interop", "qbit", "transmission", "qbittorrent-v2", "transmission-v1"])
+    assert extra.is_none()
+}
+
+test "private interop distinguishes completed file bytes from a v2 receiver's final block" {
+    assert private_completion_count(.V2, true, PROBE_SIZE)
+    assert private_completion_count(.V2, true, 1687552)
+    for invalid in [0u64, PROBE_SIZE - 1, PROBE_SIZE + 1, 1687551, 1687553, 1835008] {
+        assert !private_completion_count(.V2, true, invalid)
+    }
+    assert !private_completion_count(.V2, false, 1687552)
+    assert !private_completion_count(.V1, true, 1687552)
+    assert !private_completion_count(.Hybrid, true, 1687552)
+    assert !private_upload_covers(PROBE_SIZE, 1687552)
+    assert !private_upload_covers(0, 0) && !private_upload_covers(PROBE_SIZE, 0)
+    assert private_upload_covers(1687552, 1687552)
+}
+
+test "private interop requires actual secondary announcements only in the hybrid trial" {
+    assert handoff_keys_observed(.Hybrid, 4, 1) && !handoff_keys_observed(.Hybrid, 0, 0)
+    assert !handoff_keys_observed(.Hybrid, 3, 0) && !handoff_keys_observed(.Hybrid, 1, 2)
+    assert handoff_keys_observed(.V1, 0, 0) && !handoff_keys_observed(.V1, 1, 1)
+    assert handoff_keys_observed(.V2, 0, 0) && !handoff_keys_observed(.V2, 1, 0)
+}
+
+test "private interop keeps servers alive across both Transmission shutdowns" {
+    let cmd = private_server("arteryd", ["queue", "q"], "fixture")
+    assert cmd.timeout_ns == 75_000_000_000
+    assert cmd.timeout_ns >= DEADLINE_NS + 2 * 20_000_000_000
+    assert cmd.args == ["queue", "q"] && cmd.stdout is .Null && cmd.stderr is .Null
+    assert command("bt", ["recheck"]).timeout_ns == DEADLINE_NS
+}
+
+test "private interop allows a full daemon shutdown after late upload settlement" {
+    let settlement_start = 1_000_000_000u64
+    let settled_at = settlement_start + HANDOFF_SETTLEMENT_NS - 1
+    let stop_deadline = handoff_shutdown_deadline(settled_at)
+    let refresh = 6_000_000_000u64
+    let drain = 410u64 * 25_000_000
+    let stopped = 6_000_000_000u64
+    let finished_at = settled_at + refresh + drain + stopped
+    assert budget_left(finished_at, stop_deadline, HANDOFF_SHUTDOWN_NS)? == 7_750_000_000
+    let expired: Option<u64> = try budget_left(stop_deadline, stop_deadline, HANDOFF_SHUTDOWN_NS)
+    assert expired.is_none()
+}
+
+test "private interop creates separate images and one exact loopback UDP approval" {
+    provide { std.sys.Host } {
+        for outbound in [true, false] {
+            let dir = std.r#test.TempDir.with_prefix("private-trial")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let trial = private_trial(dir.path(), .Hybrid, false, outbound)?
+            let (meta, tiers) = artery.load_with_trackers(trial.meta)?
+            assert meta.restricted && meta.merkle.is_some() && !meta.hashes.is_empty()
+            assert tiers == [["udp://127.0.0.1:$PROBE_TRACKER/announce"]]
+            assert std.sys.Fs.read_text(trial.approval)?.trim() == tiers[0][0]
+            assert std.sys.Fs.lstat(trial.source)?.len == PROBE_SIZE
+            assert !std.sys.Fs.exists(trial.target)?
+            assert private_record(trial, "registered")? == 0
+            assert (trial.target == "${trial.peer_dir}/payload.bin") == outbound
+        }
+    }
+}
+
+test "private interop refuses a tracker snapshot that reports both completion and a violation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("private-report")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trial = private_trial(dir.path(), .V1, false, false)?
+        std.sys.Fs.create_dir_mode(trial.tracker, 448)?
+        let path = "${trial.tracker}/state.json"
+        std.sys.write_text(path, "{\"completed\":1,\"violations\":0}")?
+        private_expect(trial, "completed")?
+        std.sys.write_text(path, "{\"completed\":1,\"violations\":1}")?
+        let result: Option<()> = try private_expect(trial, "completed")
+        assert result.is_none()
+    }
+}

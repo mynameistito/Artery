@@ -1,0 +1,416 @@
+namespace artery
+
+test "feed job defaults upgrade legacy approvals and invalidate stale controls once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-defaults-legacy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let path = std.path.join(root, "feeds.json")
+        let sub = test_subscription()
+        let entry = FeedState { subscription: sub.clone(), receipts: [std.text.repeat("a", 64), ""], paused: true }
+        let legacy = encode_feed_approvals(FeedStore { entries: [entry.clone()] }, 1)
+        std.sys.Fs.write_atomic(path, legacy)?
+        let observed = feed_overview(root)?[0].clone()
+        assert list_feeds_with_defaults(root)?[0].defaults == ordinary_feed_defaults()
+        set_feed_defaults(root, sub.name, ordinary_feed_defaults())?
+        assert std.sys.Fs.read_text(path)? == legacy
+        let defaults = FeedJobDefaults { sequential: true, first_last: true, download: 32768, upload: 1099511627776 }
+        set_feed_defaults(root, sub.name, defaults)?
+        let saved = std.sys.Fs.read_text(path)?
+        assert saved.contains("\"version\":6")
+        assert std.json.encode(list_feeds(root)?[0]) == std.json.encode(entry)
+        assert list_feeds_with_defaults(root)?[0].defaults == defaults
+        assert apply_feed_control(root, observed, .PollingPaused(false))?.is_none()
+        let stale: Option<FeedOverview> = try apply_managed_feed_control(root, sub.name, 0, .StartPaused(true)) {}
+        assert stale.is_none()
+        let current = feed_overview(root)?[0].clone()
+        assert current.revision == "1"
+        set_feed_defaults(root, sub.name, defaults)?
+        assert std.sys.Fs.read_text(path)? == saved
+        assert apply_feed_control(root, current, .StartPaused(true))?.is_some()
+        assert list_feeds_with_defaults(root)?[0].defaults == defaults
+        set_feed_defaults(root, sub.name, ordinary_feed_defaults())?
+        assert std.sys.Fs.read_text(path)?.contains("\"version\":5")
+        assert feed_overview(root)?[0].revision == "3"
+    }
+}
+
+test "feed job defaults refuse damaged version six records" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-defaults-corruption")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let sub = test_subscription()
+        add_feed(root, sub)?
+        set_feed_defaults(root, sub.name, FeedJobDefaults { sequential: true, first_last: false, download: 32768, upload: 0 })?
+        let path = std.path.join(root, "feeds.json")
+        let saved = std.sys.Fs.read_text(path)?
+        let pad = std.text.repeat(" ", feed_store_limit(6))
+        for damaged in [
+            saved.replace("\"version\":6", "\"version\":5"),
+            saved.replace("\"defaults\":", "\"unknown\":"),
+            saved.replace("\"sequential\":true,", ""),
+            saved.replace("\"first_last\":false", "\"first_last\":null"),
+            saved.replace("\"download\":32768", "\"download\":32767"),
+            saved.replace("\"upload\":0", "\"upload\":1099511627777"),
+            saved.replace(",\"upload\":0", ""),
+            saved.replace("{\"sequential\":true,\"first_last\":false,\"download\":32768,\"upload\":0}", ""),
+            "$saved$pad",
+        ] {
+            assert damaged != saved
+            std.sys.Fs.write_atomic(path, damaged)?
+            let refused: Option<Vec<FeedState>> = try list_feeds(root)
+            assert refused.is_none()
+        }
+    }
+}
+
+test "feed job defaults are saved on first admission for running and paused jobs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-defaults-staged")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let sub = test_subscription()
+        let defaults = FeedJobDefaults { sequential: true, first_last: true, download: 32768, upload: 65536 }
+        let meta = "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee"
+        for name in ["x", "y"] {
+            sub.start_paused = name == "y"
+            let t = parse(meta.replace("name1:x", "name1:$name"))?
+            assert enqueue_feed(root, t, sub, defaults)?
+            let id = identifier(t)
+            let path = std.path.join(root, id)
+            let job = job_at(path)?
+            assert job.action == (if sub.start_paused { "pause" } else { "resume" })
+            assert !enqueue_feed(root, t, sub, ordinary_feed_defaults())?
+            assert std.sys.Fs.read_text(std.path.join(path, "selection"))? == "sequential"
+            assert std.sys.Fs.read_text(std.path.join(path, "first-last-piece-priority"))? == "1"
+            let rates = job_rates(root, id)?
+            assert rates.download == defaults.download && rates.upload == defaults.upload
+        }
+    }
+}
+
+test "feed magnets match the complete exact topic set in RSS and Atom enclosures" {
+    let v1 = "0123456789abcdef0123456789abcdef01234567"
+    let v2 = std.text.repeat("a", 64)
+    let other = std.text.repeat("b", 64)
+    let hybrid = "magnet:?xt=urn:btih:$v1&xt=urn:btmh:1220$v2"
+    let entry = FeedState {
+        subscription: FeedSubscription {
+            name: "local", source: "https://publisher.example/feed", peers: "51780",
+            title_contains: "release", title_excludes: "preview", labels: Labels {},
+            enclosures: [hybrid.clone()], episodes: "S02E03",
+        },
+        receipts: [""],
+    }
+    let encoded = "magnet:?xt=urn%3Abtmh%3A1220$v2&amp;xt=urn:btih:${std.text.ascii_upper_str(v1)}&amp;tr=http://127.0.0.1:51280/announce&amp;x.pe=127.0.0.1:51281"
+    let rss = "<rss version=\"2.0\"><channel><item><title>release S02E03</title><guid>rss</guid><enclosure url=\"$encoded\"/></item></channel></rss>"
+    let atom = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><id>atom</id><title>release S02E03</title><link rel=\"enclosure\" href=\"$encoded\"/></entry></feed>"
+    let matches = feed_matches(entry, parse_feed(rss)?)
+    assert matches.len() == 1 && matches[0].enclosure == 0
+    assert feed_matches(entry, parse_feed(atom)?).len() == 1
+    assert feed_matches(entry, parse_feed(rss.replace("release S02E03", "release preview S02E03"))?).is_empty()
+    assert feed_matches(entry, parse_feed(atom.replace("S02E03", "S02E02"))?).is_empty()
+    assert feed_matches(entry, parse_feed(atom.replace("rel=\"enclosure\"", "rel=\"alternate\""))?).is_empty()
+    let recorded = entry.clone()
+    recorded.receipts[0] = matches[0].key.clone()
+    assert feed_matches(recorded, parse_feed(rss)?).is_empty()
+    for link in [
+        "magnet:?xt=urn:btih:$v1",
+        "magnet:?xt=urn:btmh:1220$v2",
+        "magnet:?xt=urn:btih:$v1&xt=urn:btmh:1220$other",
+        "$hybrid&xt=urn:btih:$v1",
+        "$hybrid&xt=urn:btmh:1220$other",
+        "$hybrid&xt=urn:sha1:$v1",
+        "$hybrid&xt.1=urn:btmh:1220$other",
+        "$hybrid&%78t=urn:btmh:1220$other",
+        "$hybrid#fragment",
+    ] {
+        assert feed_matches(entry, [FeedItem { title: "release S02E03", enclosures: [link.clone()] }]).is_empty()
+    }
+    let legacy = entry.clone()
+    legacy.subscription.enclosures = ["https://publisher.example/payload.torrent"]
+    assert feed_matches(legacy, parse_feed(rss)?).is_empty()
+}
+
+test "feed magnet approvals preserve full v2 digests and normalize v1 encodings" {
+    let v1 = std.text.repeat("0", 40)
+    let base32 = std.text.repeat("A", 32)
+    let v2 = std.text.repeat("f", 64)
+    assert feed_magnet("magnet:?xt=urn:btih:$base32&dn=local")? == "magnet:?xt=urn:btih:$v1"
+    assert feed_magnet("magnet:?xt=urn:btmh:1220$v2&ws=https://example.invalid/data")? == "magnet:?xt=urn:btmh:1220$v2"
+    for link in [
+        "magnet:?xt=urn:btmh:1114$v1",
+        "magnet:?xt=urn:btmh:1220$v1",
+        "magnet:?xt=urn:btih:%00$v1",
+        "magnet:?xt=urn:btih:%GG",
+        "magnet:?xt=urn:btih:$v1&&dn=release",
+        "magnet:?dn=release",
+        "magnet:?xt=urn:btih:$v1&dn=${std.text.repeat("a", 2048)}",
+    ] {
+        let refused: Option<str> = try feed_magnet(link)
+        assert refused.is_none()
+    }
+}
+
+test "feed episode rules narrow RSS and Atom candidates before receipts" {
+    let url = "https://publisher.example/one.torrent"
+    let entry = FeedState {
+        subscription: FeedSubscription {
+            name: "local", source: "https://publisher.example/feed", peers: "51780",
+            title_contains: "release", title_excludes: "preview", labels: Labels {},
+            enclosures: [url.clone()], episodes: "S02E03-S02E05,s03e98-s04e02",
+        },
+        receipts: [""],
+    }
+    let rss = "<rss version=\"2.0\"><channel><item><title>release S02E02</title><enclosure url=\"$url\"/></item><item><title>Release.[s02e03]</title><guid>rss-ok</guid><enclosure url=\"$url\"/></item></channel></rss>"
+    let atom = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><title>release S04E03</title><link rel=\"enclosure\" href=\"$url\"/></entry><entry><title>Release (S04E02)</title><id>atom-ok</id><link rel=\"enclosure\" href=\"$url\"/></entry></feed>"
+    let matches = feed_matches(entry, parse_feed(rss)?)
+    assert matches.len() == 1 && matches[0].enclosure == 0
+    assert matches[0].key == std.enc.hex_str(std.crypto.sha256("id:rss-ok"))
+    let atom_matches = feed_matches(entry, parse_feed(atom)?)
+    assert atom_matches.len() == 1 && atom_matches[0].enclosure == 0
+    assert atom_matches[0].key == std.enc.hex_str(std.crypto.sha256("id:atom-ok"))
+    let recorded = entry.clone()
+    recorded.receipts[0] = matches[0].key.clone()
+    assert feed_matches(recorded, parse_feed(rss)?).is_empty()
+    for title in ["release preview S02E03", "S02E03", "release XS02E03", "release S02E030",
+        "release S02E03E04", "release S02E03-S02E04", "release 2x03", "release S02 E03"] {
+        assert feed_matches(entry, [FeedItem { title: title.clone(), enclosures: [url.clone()] }]).is_empty()
+    }
+    assert feed_matches(entry, [FeedItem { title: "release S02E03", enclosures: ["https://publisher.example/other.torrent"] }]).is_empty()
+    recorded.paused = true
+    assert feed_matches(recorded, parse_feed(atom)?).is_empty()
+}
+
+test "feed episode ranges cap terms and compare cross-season endpoints inclusively" {
+    let single = std.text.repeat("S02E03,", 15)
+    let ranges = feed_episode_ranges("${single}S03E98-S04E02")?
+    assert ranges.len() == 16
+    let overflow: Option<Vec<FeedEpisodeRange>> = try feed_episode_ranges("${single}S02E03,S03E98-S04E02")
+    assert overflow.is_none()
+    for title in ["S02E03", "S03E98", "S03E99", "S04E00", "S04E02"] {
+        assert feed_episode_matches(title, ranges)
+    }
+    for title in ["S02E04", "S03E97", "S04E03", "S05E00"] {
+        assert !feed_episode_matches(title, ranges)
+    }
+}
+
+test "feed size bounds sum non-padding files with inclusive endpoints" {
+    let t = parse("d4:infod5:filesld6:lengthi3e4:pathl1:aeed4:attr1:p6:lengthi8e4:pathl1:peed6:lengthi2e4:pathl1:beee4:name1:x12:piece lengthi16e6:pieces20:01234567890123456789ee")?
+    assert t.length == 13
+    assert feed_size_matches(t, FeedSizeBounds { min_bytes: .Some(5), max_bytes: .Some(5) })
+    assert !feed_size_matches(t, FeedSizeBounds { min_bytes: .Some(6) })
+    assert !feed_size_matches(t, FeedSizeBounds { max_bytes: .Some(4) })
+    assert feed_size_matches(t, FeedSizeBounds {})
+}
+
+priv fn test_subscription() -> FeedSubscription {
+    FeedSubscription {
+        name: "releases",
+        source: "https://publisher.example/releases.rss",
+        peers: "51780",
+        title_contains: "freebsd",
+        labels: Labels { category: "Releases", tags: ["BSD"] },
+        enclosures: ["https://publisher.example/one.torrent", "https://publisher.example/two.torrent"],
+    }
+}
+
+test "feed rules only match exact approved enclosures and deduplicate handled URLs" {
+    let prior = std.enc.hex_str(std.crypto.sha256("id:previous"))
+    let entry = FeedState { subscription: test_subscription(), receipts: ["", prior] }
+    entry.subscription.title_excludes = "preview"
+    let items: Vec<FeedItem> = [
+        FeedItem { title: "FreeBSD release", enclosures: ["https://publisher.example/one.torrent/"] },
+        FeedItem { title: "FreeBSD PREVIEW", enclosures: ["https://publisher.example/one.torrent"] },
+        FeedItem { title: "Linux", enclosures: ["https://publisher.example/one.torrent"] },
+        FeedItem { id: "previous", title: "FreeBSD release", enclosures: ["https://publisher.example/two.torrent", "file:///tmp/drop"] },
+    ]
+    assert feed_matches(entry, items).is_empty()
+    items.push(FeedItem { title: "New FreeBSD release", enclosures: ["https://publisher.example/one.torrent"] })
+    let matches = feed_matches(entry, items)
+    assert matches.len() == 1 && matches[0].enclosure == 0
+    assert matches[0].key == std.enc.hex_str(std.crypto.sha256("title:New FreeBSD release"))
+}
+
+test "feed store persists subscriptions, serializes mutations and rejects unsafe options" {
+    assert feed_loopback("http://127.0.0.1:51400/feed.atom", false)
+    assert feed_loopback("http://127.0.0.1:51400/payload.torrent", true)
+    for url in [
+        "http://127.0.0.1:51400/feed.atom?k=1", "http://127.0.0.1:80/feed.atom",
+        "http://127.0.0.1:51400/payload.torrent", "https://user@publisher.example/feed",
+        "https://publisher.example/feed#fragment", "file:///tmp/feed", "http://publisher.example/feed",
+    ] {
+        assert !feed_url_allowed(url, false)
+    }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let sub = test_subscription()
+        sub.title_excludes = "bad\nfilter"
+        let invalid: Option<()> = try add_feed(root, sub)
+        assert invalid.is_none()
+        sub.title_excludes = "preview"
+        add_feed(root, sub)?
+        let duplicate: Option<()> = try add_feed(root, sub)
+        assert duplicate.is_none()
+        let entries = list_feeds(root)?
+        assert entries.len() == 1 && entries[0].subscription.labels.tags == ["BSD"]
+        assert entries[0].subscription.title_excludes == "preview"
+        let key = std.enc.hex_str(std.crypto.sha256("id:previous"))
+        {
+            let poll = begin_feed_poll(root)?
+            defer FeedPoll.close(move poll)
+            let blocked: Option<()> = try remove_feed(root, sub.name)
+            assert blocked.is_none()
+            let blocked_pause: Option<()> = try set_feed_paused(root, sub.name, true)
+            assert blocked_pause.is_none()
+            let blocked_mode: Option<()> = try set_feed_start_mode(root, sub.name, true)
+            assert blocked_mode.is_none()
+            let blocked_filter: Option<()> = try set_feed_filters(root, sub.name, FeedTitleFilters { include: "stable" })
+            assert blocked_filter.is_none()
+            let blocked_labels: Option<()> = try set_feed_labels(root, sub.name, Labels { category: "Releases" })
+            assert blocked_labels.is_none()
+            poll.record(0, FeedMatch { enclosure: 1, key: key.clone() })?
+        }
+        assert list_feeds(root)?[0].receipts == ["", key]
+        remove_feed(root, sub.name)?
+        assert list_feeds(root)?.is_empty()
+        sub.peers = "publisher.example:51780"
+        let unsafe: Option<()> = try add_feed(root, sub)
+        assert unsafe.is_none()
+    }
+}
+
+test "feed store reads version one subscriptions without an exclusion and retains receipts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-legacy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let key = std.enc.hex_str(std.crypto.sha256("id:previous"))
+        let json = "{\"version\":1,\"entries\":[{\"subscription\":{\"name\":\"legacy\",\"source\":\"https://publisher.example/feed\",\"peers\":\"51780\",\"title_contains\":\"release\",\"labels\":{\"category\":\"\",\"tags\":[]},\"enclosures\":[\"https://publisher.example/one.torrent\"]},\"receipts\":[\"$key\"]}]}"
+        std.sys.write_text(std.path.join(root, "feeds.json"), json)?
+        set_feed_filters(root, "legacy", FeedTitleFilters { include: "RELEASE" })?
+        add_feed(root, test_subscription())?
+        let legacy = list_feeds(root)?[0].clone()
+        assert !legacy.paused && !legacy.subscription.start_paused
+        assert legacy.subscription.title_excludes == ""
+        assert legacy.subscription.episodes == ""
+        assert legacy.subscription.size_bounds.min_bytes.is_none() && legacy.subscription.size_bounds.max_bytes.is_none()
+        assert legacy.receipts == [key.clone()]
+        let items: Vec<FeedItem> = [
+            FeedItem { id: "previous", title: "Release Preview", enclosures: ["https://publisher.example/one.torrent"] },
+        ]
+        assert feed_matches(legacy, items).is_empty()
+        items[0].id = "new"
+        assert feed_matches(legacy, items).len() == 1
+        set_feed_paused(root, "legacy", true)?
+        set_feed_paused(root, "legacy", true)?
+        let paused = list_feeds(root)?[0].clone()
+        assert paused.paused && paused.receipts == [key.clone()]
+        let expected = list_feeds(root)?
+        let path = std.path.join(root, "feeds.json")
+        let before = std.sys.Fs.read_text(path)?
+        let missing_mode: Option<()> = try set_feed_start_mode(root, "missing", true)
+        assert missing_mode.is_none()
+        let missing_filter: Option<()> = try set_feed_filters(root, "missing", FeedTitleFilters { include: "release" })
+        let invalid_include: Option<()> = try set_feed_filters(root, "legacy", FeedTitleFilters { include: "bad\nfilter" })
+        let invalid_exclude: Option<()> = try set_feed_filters(root, "legacy", FeedTitleFilters { include: "release", exclude: std.text.repeat("é", 65) })
+        assert missing_filter.is_none() && invalid_include.is_none() && invalid_exclude.is_none()
+        assert std.sys.Fs.read_text(path)? == before
+        set_feed_start_mode(root, "legacy", true)?
+        expected[0].subscription.start_paused = true
+        assert std.json.encode(list_feeds(root)?) == std.json.encode(expected)
+        let upgraded = std.sys.Fs.read_text(path)?
+        let upgraded_store = std.json.decode<FeedStore>(upgraded)?
+        // Older readers must refuse snapshots with saved revisions.
+        assert upgraded_store.version == 5
+        for version in [1u64, 3u64] {
+            let altered = std.json.encode(FeedStore { version, entries: upgraded_store.entries.clone() })
+            std.sys.write_text(path, altered)?
+            let refused: Option<Vec<FeedState>> = try list_feeds(root)
+            assert refused.is_none()
+        }
+        std.sys.write_text(path, upgraded)?
+        set_feed_filters(root, "legacy", FeedTitleFilters { include: "release pre", exclude: "preview" })?
+        expected[0].subscription.title_contains = "release pre"
+        expected[0].subscription.title_excludes = "preview"
+        let edited = list_feeds(root)?
+        assert std.json.encode(edited) == std.json.encode(expected)
+        assert feed_matches(edited[0], items).is_empty()
+        set_feed_size(root, "legacy", FeedSizeBounds { min_bytes: .Some(8) })?
+        expected[0].subscription.size_bounds.min_bytes = .Some(8)
+        let labels = Labels { category: "Releases", tags: ["stable", "atom"] }
+        let before_labels = std.sys.Fs.read_text(path)?
+        let unknown_labels: Option<()> = try set_feed_labels(root, "missing", labels)
+        let duplicate_tags: Option<()> = try set_feed_labels(root, "legacy", Labels { tags: ["stable", "STABLE"] })
+        assert unknown_labels.is_none() && duplicate_tags.is_none()
+        assert std.sys.Fs.read_text(path)? == before_labels
+        set_feed_labels(root, "legacy", labels)?
+        expected[0].subscription.labels = labels.clone()
+        assert std.json.encode(list_feeds(root)?) == std.json.encode(expected)
+        let missing: Option<()> = try set_feed_paused(root, "missing", true)
+        assert missing.is_none()
+        set_feed_paused(root, "legacy", false)?
+        let resumed = list_feeds(root)?[0].clone()
+        assert !resumed.paused && resumed.subscription.start_paused && resumed.receipts == [key]
+        assert !list_feeds(root)?[1].paused
+        let edited_store = std.json.decode<FeedStore>(std.sys.Fs.read_text(path)?)?
+        assert edited_store.version == 5
+        set_feed_episodes(root, "legacy", "S02E03-S03E04")?
+        let episode_json = std.sys.Fs.read_text(path)?
+        let episode_store = std.json.decode<FeedStore>(episode_json)?
+        assert episode_store.version == 5 && episode_store.entries[0].receipts == resumed.receipts
+        for invalid in [
+            episode_json.replace("\"version\":5", "\"version\":2"),
+            episode_json.replace("\"S02E03-S03E04\"", "\"S03E04-S02E03\""),
+            episode_json.replace("\"S02E03-S03E04\"", "null"),
+        ] {
+            assert invalid != episode_json
+            std.sys.write_text(path, invalid)?
+            let refused: Option<Vec<FeedState>> = try list_feeds(root)
+            assert refused.is_none()
+        }
+        std.sys.write_text(path, episode_json)?
+        set_feed_episodes(root, "legacy", "")?
+        assert std.json.decode<FeedStore>(std.sys.Fs.read_text(path)?)?.version == 5
+        set_feed_start_mode(root, "legacy", false)?
+        let compatible = std.json.decode<FeedStore>(std.sys.Fs.read_text(path)?)?
+        assert compatible.version == 5 && !compatible.entries[0].subscription.start_paused
+        assert compatible.entries[0].receipts == resumed.receipts
+        for invalid in ["{\"min_bytes\":-1}", "{\"max_bytes\":\"8\"}", "{\"min_bytes\":9,\"max_bytes\":8}"] {
+            let corrupted = json.replace("\"name\":\"legacy\"", "\"name\":\"legacy\",\"size_bounds\":$invalid")
+            std.sys.write_text(path, corrupted)?
+            let read: Option<Vec<FeedState>> = try list_feeds(root)
+            assert read.is_none()
+        }
+    }
+}
+
+test "feed downloads refuse private torrents and preserve removed queue jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("feed-queue")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let sub = test_subscription()
+        let private_meta = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:012345678901234567897:privatei1eee")?
+        let refused: Option<bool> = try enqueue_feed(root, private_meta, sub)
+        assert refused.is_none() && queue_list(root)?.is_empty()
+        let public_meta = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        assert enqueue_feed(root, public_meta, sub)?
+        let id = identifier(public_meta)
+        control(root, id, "remove")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "removed"
+        assert !enqueue_feed(root, public_meta, sub)?
+        assert status(root, id)?.phase == "removed"
+    }
+}

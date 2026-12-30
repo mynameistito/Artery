@@ -1,0 +1,93 @@
+namespace desktop
+
+test "desktop grouped labels apply each operation only to confirmed public transfers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-grouped-labels")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let first = order_job(root, dir, "first")?
+        let second = order_job(root, dir, "second")?
+        let other = order_job(root, dir, "other")?
+        artery.set_labels(root, first, artery.LabelInput { category: "Former", tags: "Keep, Old" })?
+        artery.set_labels(root, second, artery.LabelInput { category: "", tags: "old, Second" })?
+        let epoch = std.sync.Atomic.new<u64>(0)
+        let s = State { queue: QueueView { root: root.clone() } }
+        apply_snapshot(mut s.queue, read_queue(Request { epoch: 0, kind: .Open, root: root.clone() }, epoch)?)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .SelectMode, mut cmds)
+        update(mut s, .Select(first.clone()), mut cmds)
+        update(mut s, .Select(second.clone()), mut cmds)
+        for (edit, value) in [(artery.LabelEdit.Category, "Shared"), (.AddTags, "New"), (.RemoveTags, "OLD"), (.ReplaceTags, "Final")] {
+            update(mut s, .OpenGroupedLabels, mut cmds)
+            let .Some(draft) = s.queue.grouped_labels else { fail artery.Invalid {} }
+            assert draft.ids.len() == 2 && draft.ids.contains(first) && draft.ids.contains(second)
+            update(mut s, .ChooseGroupedLabelEdit(edit), mut cmds)
+            update(mut s, .GroupedLabelText(value.clone()), mut cmds)
+            assert s.pending.is_none()
+            update(mut s, .ApplyGroupedLabels, mut cmds)
+            let .Some(request) = std.mem.take(mut s.pending) else { fail artery.Invalid {} }
+            assert request.kind == .GroupedLabels
+            epoch.store(request.epoch, .Release)
+            let result = process_grouped_labels(request, epoch)
+            assert result.outcome is .Saved(_)
+            complete(mut s, move result, mut cmds)
+            let .Some(refresh) = std.mem.take(mut s.pending) else { fail artery.Invalid {} }
+            epoch.store(refresh.epoch, .Release)
+            complete(mut s, process(refresh, epoch), mut cmds)
+            assert s.queue.grouped_labels.is_none() && s.queue.selected.len() == 2
+            let a = artery.labels(root, first)?
+            let b = artery.labels(root, second)?
+            assert a.category == "Shared" && b.category == "Shared"
+            match edit {
+                .Category => { assert a.tags == ["Keep", "Old"] && b.tags == ["old", "Second"] }
+                .AddTags => { assert a.tags == ["Keep", "Old", "New"] && b.tags == ["old", "Second", "New"] }
+                .RemoveTags => { assert a.tags == ["Keep", "New"] && b.tags == ["Second", "New"] }
+                .ReplaceTags => { assert a.tags == ["Final"] && b.tags == ["Final"] }
+            }
+        }
+        assert artery.labels(root, other)?.tags.is_empty()
+        assert !std.sys.Fs.exists(std.path.join(root, "audit"))?
+    }
+}
+
+test "desktop grouped labels reject stale and invalid targets before changing any labels" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-stale-labels")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let first = order_job(root, dir, "first")?
+        let second = order_job(root, dir, "second")?
+        let epoch = std.sync.Atomic.new<u64>(0)
+        let identity: Option<QueueOrderIdentity> = .Some(queue_order_identity(root)?)
+        let source = dir.join("private")?
+        let metadata = dir.join("private.torrent")?
+        let tracker = "http://127.0.0.1:54102/announce"
+        std.sys.write_text(source, "private")?
+        artery.create_file(source, metadata, artery.AuthorOptions { format: .Hybrid, restricted: true, trackers: [tracker.clone()] })?
+        let hidden = artery.enqueue_private(root, metadata, tracker)?
+        let refused: Vec<(Vec<str>, str)> = [([first.clone(), second.clone()], "duplicate,Duplicate"),
+            ([first.clone(), first.clone()], "new"), ([first.clone(), "missing"], "new"), ([first.clone(), hidden.clone()], "new")]
+        for (keys, value) in refused {
+            let result = process_grouped_labels(Request { epoch: 0, kind: .GroupedLabels, root: root.clone(),
+                ids: keys.clone(), label_edit: .AddTags, value: value.clone(), order_identity: identity }, epoch)
+            assert result.outcome is .Error(_)
+            assert artery.labels(root, first)?.tags.is_empty()
+        }
+        assert artery.labels(root, hidden)?.tags.is_empty()
+        artery.set_category_share_defaults(root, artery.CategoryShareDefaults { category: "Timed", seeding_time: 5 })?
+        let ledger = std.path.join(std.path.join(root, second), "seed-time-v1")
+        std.sys.write_text(ledger, "damaged")?
+        let blocked = process_grouped_labels(Request { epoch: 0, kind: .GroupedLabels, root: root.clone(),
+            ids: [first.clone(), second.clone()], value: "Timed", order_identity: identity }, epoch)
+        assert blocked.outcome is .Error(_)
+        assert artery.labels(root, first)?.category == "" && artery.labels(root, second)?.category == ""
+        assert std.sys.Fs.read_text(ledger)? == "damaged"
+        artery.control(root, second, "remove")?
+        let result = process_grouped_labels(Request { epoch: 0, kind: .GroupedLabels, root: root.clone(),
+            ids: [first.clone(), second.clone()], label_edit: .AddTags, value: "new", order_identity: identity }, epoch)
+        assert result.outcome is .Error(_)
+        assert artery.labels(root, first)?.tags.is_empty()
+    }
+}

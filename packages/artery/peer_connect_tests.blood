@@ -1,0 +1,74 @@
+namespace artery
+
+test "HTTP peer CONNECT emits exact loopback authority requests" {
+    let ipv4 = http_peer_request(std.sys.SocketAddr.localhost(1024))?
+    let ipv6 = http_peer_request(std.sys.SocketAddr.localhost_v6(65535))?
+    assert ipv4.view_of().eq(b"CONNECT 127.0.0.1:1024 HTTP/1.1\r\nHost: 127.0.0.1:1024\r\n\r\n")
+    assert ipv6.view_of().eq(b"CONNECT [::1]:65535 HTTP/1.1\r\nHost: [::1]:65535\r\n\r\n")
+    for address in ["127.0.0.1:1023", "[::1]:1023", "127.0.0.2:1024", "[::ffff:127.0.0.1]:1024", "192.0.2.1:1024"] {
+        let refused: Option<std.bytes.Bytes> = try http_peer_request(std.sys.SocketAddr.parse(address)?)
+        assert refused.is_none()
+    }
+}
+
+test "HTTP peer CONNECT rejects malformed or unsuccessful response headers" {
+    http_peer_response(b"HTTP/1.0 299 \r\nX-Ok: \t\r\n\r\n")?
+    for header in [
+        "HTTP/2.0 200 OK\r\n\r\n",
+        "HTTP/1.1 407 Denied\r\n\r\n",
+        "HTTP/1.1 100 Wait\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+        "HTTP/1.1 20x OK\r\n\r\n",
+        "HTTP/1.1 200\r\n\r\n",
+        "HTTP/1.1 200 OK\n\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n bad: folded\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nbad : space before colon\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nbad: a\rb\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nbad: a\nb\r\n\r\n"
+    ] {
+        let refused: Option<()> = try http_peer_response(header)
+        assert refused.is_none()
+    }
+    let fields = std.bytes.Bytes.new()
+    fields.push_str("HTTP/1.1 200 OK\r\n")
+    for _ in 0..32 { fields.push_str("X:\r\n") }
+    let allowed = fields.clone()
+    allowed.push_str("\r\n")
+    http_peer_response(allowed.view_of())?
+    fields.push_str("X:\r\n\r\n")
+    let refused: Option<()> = try http_peer_response(fields.view_of())
+    assert refused.is_none()
+}
+
+test "HTTP peer CONNECT leaves tunnel bytes unread and enforces the header ceiling" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        for padding in [0u64, 1] {
+            let client = std.sys.Net.connect(address, .None)?
+            defer std.sys.Net.close_quiet(move client)
+            let server = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move server)
+            std.sys.Net.set_nonblocking(client, true)?
+            std.sys.Net.set_nonblocking(server, true)?
+            let response = std.bytes.Bytes.with_capacity(4100)
+            response.push_str("HTTP/1.1 204 No Content\r\nContent-Length: ignored\r\nTransfer-Encoding: ignored\r\nX-Padding: ")
+            response.resize(4092 + padding, 'a')
+            response.push_str("\r\n\r\nP2P")
+            let budget: u64 = 5000000000
+            send_peer_by(server, response, std.sys.Clock.now(), budget)?
+            let peer = std.sys.SocketAddr.localhost_v6(51000)
+            let expired: Option<()> = try http_peer_handshake(client, peer, std.sys.Clock.now(), 0)
+            assert expired.is_none()
+            let connected: Option<()> = try http_peer_handshake(client, peer, std.sys.Clock.now(), budget)
+            assert connected.is_some() == (padding == 0)
+            if padding == 0 {
+                let tunnel = receive_by(client, 3, std.sys.Clock.now(), budget)?
+                assert tunnel.view_of().eq(b"P2P")
+            }
+            let expected = http_peer_request(peer)?
+            let request = receive_by(server, expected.len(), std.sys.Clock.now(), budget)?
+            assert request.view_of().eq(expected.view_of())
+        }
+    }
+}

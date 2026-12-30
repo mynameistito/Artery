@@ -1,0 +1,11 @@
+# Web API property observations
+
+The pinned qBittorrent properties action returns `dl_speed` from the torrent's received payload rate. Artery approximates it using complete accepted blocks in the public queue's TCP swarm and uTP download paths before piece verification. The TCP sampler counts the first accepted response for each block in the current flight. The uTP sampler counts accepted responses for requested blocks in the current assembly. Hash-failing payload counts when accepted, but duplicate, cancelled, unsolicited and malformed frames do not. Partial messages, local verification, recovery, metadata and paths that do not pass through these receive points supply no observation. The existing queue-wide and verified counters retain their established semantics. [Pinned properties action](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L757-L807)
+
+An attempt must have accepted payload before Artery publishes a rate. Subsequent valid idle windows can report zero. The daemon measures over a 1,000 to 3,500 ms window and omits rates on overflow or invalid windows. The existing activity record binds the rate to the daemon run, job revision and download attempt and expires after 3,500 ms. Older records leave the field absent.
+
+The pinned share ratio uses all-time received and sent bytes with a fallback for missing historical statistics. The peer fields distinguish connected seeds, connected leechers and swarm totals. Artery's verified progress and upload sender records cannot establish those quantities. [Pinned torrent implementation](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/base/bittorrent/torrentimpl.cpp#L1409-L1500)
+
+Retain the verified-piece and fresh upload sample checks. Before appending `up_speed`, recheck that the job and status still match the completed observation. Recheck public visibility before returning the response.
+
+The initial public lookup returns its parsed metainfo for rendering. The final visibility check reads current metainfo independently. The final download rate check allows verified progress within the same run, revision and attempt. Piece counts still require a consistent piece snapshot.

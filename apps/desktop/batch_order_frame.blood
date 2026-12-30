@@ -1,0 +1,110 @@
+namespace desktop
+
+priv fn order_job(root: str, dir: view std.r#test.TempDir, name: str) -> str needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let source = dir.join(name)?
+    let metadata = dir.join("$name.torrent")?
+    std.sys.write_text(source, name)?
+    artery.create(source, metadata)?
+    artery.enqueue_with_picker(root, artery.load(metadata)?, "51720", artery.QueuePickerOptions {}, true)?
+}
+
+priv fn batch_order_frame_key() -> ui.Id {
+    ui.key("app").child("queue").child("footer").child("download-order")
+}
+
+priv fn finish_batch_order_frame(mut s: State, mut scene: ui.Scene<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { FrameFailure } {
+    let .Some(request) = std.mem.take(mut s.pending) else { fail FrameFailure { stage: "submit selected downloads" } }
+    if request.kind != .DownloadOrder { fail FrameFailure { stage: "dispatch selected downloads" } }
+    let epoch = std.sync.Atomic.new<u64>(request.epoch)
+    let result = process_download_move(request, epoch)
+    let focused = scene.focused()
+    ui.dispatch_with(mut scene, mut s, .WorkReady(move result, 0, focused), draw, frame_event)
+}
+
+priv fn check_batch_order_frame() needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Random } fails { FrameFailure, artery.Invalid, std.sys.IoError, Superseded } {
+    let dir = std.r#test.TempDir.with_prefix("desktop-batch-order")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("queue")?
+    artery.queue_init(root)?
+    for i in 0..(artery.DOWNLOAD_GROUP_LIMIT + 1) { let _ = order_job(root, dir, "fixture-$i")? }
+    let s = State { queue: QueueView { root: root.clone(), show_graph: false } }
+    let epoch = std.sync.Atomic.new<u64>(0)
+    apply_snapshot(mut s.queue, read_queue(Request { epoch: 0, kind: .Open, root: root.clone() }, epoch)?)
+    let sh = ui.Window.open(760.0, 580.0, "Selected downloads", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { fail FrameFailure { stage: "open selected downloads window" } }
+    defer sh.close()
+    let scene = ui.Scene.new<Msg>(760.0, 580.0)
+    let footer = ui.key("app").child("queue").child("footer")
+    let actions = footer.child("actions")
+    let order = batch_order_frame_key()
+    let top = order.child("top")
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    scene.input_with(mut s, .Focus { id: actions.child("selection") }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    for key in ["top", "up", "down", "bottom"] { check_action_bounds(scene, order.child(key))? }
+    check_transfer_semantics(sh, s, [top, order.child("up"), order.child("down"), order.child("bottom")], [
+        "To top, button, Move selected downloads to top", "Up, button, Move selected downloads up",
+        "Down, button, Move selected downloads down", "To bottom, button, Move selected downloads to bottom"
+    ])?
+    scene.input_with(mut s, .Focus { id: top }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    if s.pending.is_some() || !s.announcement.contains("at least one") { fail FrameFailure { stage: "blank selection" } }
+    scene.input_with(mut s, .Focus { id: actions.child("select-all") }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    scene.input_with(mut s, .Focus { id: top }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    let path = std.path.join(root, "download-order.json")
+    if s.pending.is_some() || !s.announcement.contains("at most ${artery.DOWNLOAD_GROUP_LIMIT}") || std.sys.Fs.exists(path)? {
+        fail FrameFailure { stage: "over-limit selection" }
+    }
+    let first = s.queue.jobs[s.queue.visible[0]].id.clone()
+    let second = s.queue.jobs[s.queue.visible[1]].id.clone()
+    let first_before = download_rank(s.queue.order, first) ?? 0
+    let second_before = download_rank(s.queue.order, second) ?? 0
+    let (earlier, later) = if first_before < second_before { (first.clone(), second.clone()) } else { (second.clone(), first.clone()) }
+    ui.dispatch_with(mut scene, mut s, .ClearSelection, draw, frame_event)
+    for id in [later.clone(), earlier.clone()] {
+        scene.input_with(mut s, .Focus { id: row_key(id) }, draw, frame_event)
+        scene.input_with(mut s, .Key { key: .Space }, draw, frame_event)
+    }
+    scene.input_with(mut s, .Focus { id: order.child("bottom") }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    finish_batch_order_frame(mut s, mut scene)?
+    scene.input_with(mut s, .Focus { id: top }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Tab }, draw, frame_event)
+    if scene.focused() != order.child("up") { fail FrameFailure { stage: "queue order tab sequence" } }
+    scene.input_with(mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    finish_batch_order_frame(mut s, mut scene)?
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    let ranks = artery.download_priorities(root, artery.public_catalog(root)?)?
+    if !std.sys.Fs.exists(path)? || ranks.get_cloned(earlier) != .Some(1) || ranks.get_cloned(later) != .Some(2) {
+        fail FrameFailure { stage: "persist stable group order" }
+    }
+    if s.queue.selected.len() != 2 || scene.focused() != top {
+        fail FrameFailure { stage: "retain selection and priority button focus" }
+    }
+    let audit = std.path.join(root, "audit")
+    std.sys.Fs.rename(audit, dir.join("saved-audit")?)?
+    std.sys.write_text(audit, "Unavailable audit directory")?
+    let saved = std.sys.Fs.read(path)?
+    scene.input_with(mut s, .Focus { id: order.child("bottom") }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    finish_batch_order_frame(mut s, mut scene)?
+    if !s.announcement.contains("Could not") || std.sys.Fs.read(path)? != saved {
+        fail FrameFailure { stage: "blocked group is atomic" }
+    }
+    scene.input_with(mut s, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw, frame_event)
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    scene.input_with(mut s, .Focus { id: subscriptions_entry() }, draw, frame_event)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, frame_event)
+    finish_subscription_frame_work(mut s, mut scene)?
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    scene.input_with(mut s, .Key { key: .Escape }, draw, frame_event)
+    let _ = native_frame(mut sh, mut scene, s, "", 760, 580)?
+    if s.screen != .Preferences || s.subscriptions.open || scene.focused() != subscriptions_entry() {
+        fail FrameFailure { stage: "subscription navigation after queue ordering" }
+    }
+    std.sys.Stdio.write_out("Checked selected download ordering, batch refusals, compact keyboard controls and subscription navigation.\n")?
+}

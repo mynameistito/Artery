@@ -1,0 +1,261 @@
+namespace bt
+
+@derive(std.Json, Copy)
+priv struct FeedReport {
+    feeds: u64 = 0
+    added: u64 = 0
+    existing: u64 = 0
+    refused: u64 = 0
+    retry: u64 = 0
+}
+
+@derive(std.Json)
+priv struct FeedPreview {
+    paused: bool
+    enclosures: Vec<u64> = []
+}
+
+priv fn fetch_feed_body(url: str, limit: u64) -> Vec<u8> needs { http.Client } fails { artery.Invalid } {
+    let request = http.ClientRequest.get(url).with_max_response_bytes(limit).with_timeout(http.ClientTimeout { total_ms: 10000 })
+    let response: Option<http.ClientResponse> = try http.Client.execute(request)
+    let .Some(reply) = response else { fail artery.Invalid {} }
+    if reply.status != 200 || reply.body.len() > limit { fail artery.Invalid {} }
+    if reply.header("Content-Encoding") is .Some(encoding) {
+        if !std.text.eq_ignore_ascii_case(encoding, "identity") { fail artery.Invalid {} }
+    }
+    move reply.body
+}
+
+priv fn request_feed(url: str, enclosure: bool) -> Vec<u8> needs { std.sys.Host } fails { artery.Invalid } {
+    let local = artery.feed_loopback(url, enclosure)
+    let limit = if enclosure { artery.FEED_META_BYTES } else { artery.FEED_BYTES }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: local, allow_private_ips: local }) } {
+        fetch_feed_body(url, limit)?
+    }
+}
+
+priv fn poll_feeds(root: str) -> FeedReport needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let poll = artery.begin_feed_poll(root)?
+    defer artery.FeedPoll.close(move poll)
+    let report = FeedReport {}
+    for i in 0..poll.count() {
+        let entry = poll.entry(i)?
+        if entry.paused { continue }
+        let sub = entry.subscription
+        report.feeds += 1
+        let items: Option<Vec<artery.FeedItem>> = try { artery.parse_feed(request_feed(sub.source, false)?)? }
+        let .Some(feed) = items else {
+            report.retry += 1
+            continue
+        }
+        for result in artery.feed_matches(entry, feed) {
+            let link = sub.enclosures[result.enclosure]
+            let torrent: Option<artery.Torrent> = try {
+                if link.starts_with("magnet:?") { artery.resolve_feed_magnet(root, sub, result.enclosure)? }
+                else { artery.parse(request_feed(link, true)?)? }
+            }
+            let .Some(meta) = torrent else {
+                report.retry += 1
+                continue
+            }
+            if meta.restricted || meta.length > artery.FEED_IMAGE_BYTES {
+                report.refused += 1
+            } else if !artery.feed_size_matches(meta, sub.size_bounds) {
+                report.refused += 1
+                continue
+            } else {
+                let queued: Option<bool> = try artery.enqueue_feed(root, meta, sub, poll.defaults(i)?)
+                match queued {
+                    .Some(true) => report.added += 1
+                    .Some(false) => report.existing += 1
+                    .None => {
+                        report.retry += 1
+                        continue
+                    }
+                }
+            }
+            poll.record(i, result)?
+        }
+    }
+    report
+}
+
+priv fn preview_feed(root: str, name: str) -> FeedPreview needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let poll = artery.begin_feed_poll(root, false) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return preview_feed_snapshot(root, name)?,
+        _ => ?
+    }
+    defer artery.FeedPoll.close(move poll)
+    for i in 0..poll.count() {
+        let entry = poll.entry(i)?
+        if entry.subscription.name == name { return preview_feed_entry(entry)? }
+    }
+    fail artery.Invalid {}
+}
+
+priv fn preview_feed_snapshot(root: str, name: str) -> FeedPreview needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let entries = artery.list_feeds(root)?
+    // A writer may have initialized the lock while we opened the snapshot.
+    if std.sys.Fs.exists(std.path.join(root, "feeds.lock"))? { fail artery.Invalid {} }
+    for entry in entries {
+        if entry.subscription.name == name { return preview_feed_entry(entry)? }
+    }
+    fail artery.Invalid {}
+}
+
+priv fn preview_feed_entry(entry: artery.FeedState) -> FeedPreview needs { std.sys.Host } fails { artery.Invalid } {
+    if entry.paused { return FeedPreview { paused: true } }
+    let items = artery.parse_feed(request_feed(entry.subscription.source, false)?)?
+    let enclosures: Vec<u64> = []
+    for result in artery.feed_matches(entry, items) { enclosures.push(result.enclosure) }
+    FeedPreview { paused: false, enclosures: move enclosures }
+}
+
+priv fn feed_size_option(mut bounds: artery.FeedSizeBounds, arg: str) fails { Usage } {
+    if arg.starts_with("--min-bytes=") {
+        bounds.min_bytes = search_limit(arg, "--min-bytes=", bounds.min_bytes)?
+    } else if arg.starts_with("--max-bytes=") {
+        bounds.max_bytes = search_limit(arg, "--max-bytes=", bounds.max_bytes)?
+    } else {
+        fail Usage {}
+    }
+}
+
+priv fn feed_labels(category: str, csv: str) -> artery.Labels fails { artery.Invalid } {
+    if csv.len() > 1039 { fail artery.Invalid {} }
+    let tags: Vec<str> = []
+    if !csv.is_empty() {
+        for tag in csv.split(",") { tags.push(tag.trim()) }
+    }
+    artery.Labels { category: category.clone(), tags: move tags }
+}
+
+priv fn feed_command(args: Vec<str>) needs { std.sys.Host } fails { Usage, artery.Invalid, std.sys.IoError } {
+    if args.len() < 3 { fail Usage {} }
+    let root = args[1]
+    let op = args[2]
+    if op == "add" && args.len() >= 10 && args.len() <= 19 {
+        let end = 9u64
+        while end < args.len() && !args[end].starts_with("--") { end += 1 }
+        if end < 10 || end > 13 { fail Usage {} }
+        let excluded = ""
+        let has_excluded = false
+        let start_paused = false
+        let episodes = ""
+        let bounds = artery.FeedSizeBounds {}
+        let i = end
+        while i < args.len() {
+            if args[i] == "--exclude-title" {
+                if has_excluded || i + 1 >= args.len() { fail Usage {} }
+                let value = args[i + 1]
+                if value == "--exclude-title" || value == "--min-bytes" || value == "--max-bytes" ||
+                    value == "--start-paused" || value.starts_with("--start-paused=") ||
+                    value.starts_with("--min-bytes=") || value.starts_with("--max-bytes=") ||
+                    value == "--episodes" || value.starts_with("--episodes=") { fail Usage {} }
+                has_excluded = true
+                excluded = value.clone()
+                i += 2
+            } else if args[i] == "--start-paused" {
+                if start_paused { fail Usage {} }
+                start_paused = true
+                i += 1
+            } else if args[i].starts_with("--episodes=") {
+                if !episodes.is_empty() || args[i].len() == 11 { fail Usage {} }
+                episodes = args[i][11..args[i].len()].clone()
+                i += 1
+            } else {
+                feed_size_option(mut bounds, args[i])?
+                i += 1
+            }
+        }
+        let labels = feed_labels(args[7], args[8])?
+        return artery.add_feed(root, artery.FeedSubscription {
+            name: args[3].clone(),
+            source: args[4].clone(),
+            peers: args[5].clone(),
+            title_contains: args[6].clone(),
+            labels: move labels,
+            enclosures: args.slice(9, end),
+            title_excludes: move excluded,
+            size_bounds: bounds,
+            start_paused: start_paused,
+            episodes: move episodes,
+        })?
+    }
+    if op == "enclosures-replace" {
+        if args.len() < 5 || args.len() > 8 { fail Usage {} }
+        let approvals = args.slice(4, args.len())
+        return artery.replace_feed_enclosures(root, args[3], approvals)?
+    }
+    if op == "remove" && args.len() == 4 { return artery.remove_feed(root, args[3])? }
+    if op == "start-mode" && args.len() == 5 {
+        let mode = args[4]
+        if mode != "paused" && mode != "running" { fail Usage {} }
+        return artery.set_feed_start_mode(root, args[3], mode == "paused")?
+    }
+    if op == "defaults" && args.len() == 8 {
+        let order = args[4]
+        let edges = args[5]
+        if order != "rarest" && order != "sequential" { fail Usage {} }
+        if edges != "normal" && edges != "first-last" { fail Usage {} }
+        let download = artery.rate_limit(args[6])?
+        let upload = artery.rate_limit(args[7])?
+        return artery.set_feed_defaults(root, args[3], artery.FeedJobDefaults {
+            sequential: order == "sequential", first_last: edges == "first-last", download, upload
+        })?
+    }
+    if op == "labels" && args.len() == 6 {
+        return artery.set_feed_labels(root, args[3], feed_labels(args[4], args[5])?)?
+    }
+    if (op == "pause" || op == "resume") && args.len() == 4 {
+        return artery.set_feed_paused(root, args[3], op == "pause")?
+    }
+    if op == "filter" {
+        if args.len() != 5 && args.len() != 7 { fail Usage {} }
+        let excluded = if args.len() == 7 {
+            if args[5] != "--exclude-title" { fail Usage {} }
+            args[6].clone()
+        } else { "" }
+        return artery.set_feed_filters(root, args[3], artery.FeedTitleFilters { include: args[4].clone(), exclude: move excluded })?
+    }
+    if op == "size" && args.len() >= 4 && args.len() <= 6 {
+        let bounds = artery.FeedSizeBounds {}
+        for i in 4..args.len() { feed_size_option(mut bounds, args[i])? }
+        return artery.set_feed_size(root, args[3], bounds)?
+    }
+    if op == "episodes" && (args.len() == 4 || args.len() == 5) {
+        let rule = args.get_cloned(4) ?? ""
+        if args.len() == 5 && rule.is_empty() { fail Usage {} }
+        return artery.set_feed_episodes(root, args[3], rule)?
+    }
+    if op == "preview" && args.len() == 4 {
+        std.sys.Stdio.write_out("${std.json.encode(preview_feed(root, args[3])?)}\n")?
+        return
+    }
+    if op == "list" && args.len() == 3 {
+        std.sys.Stdio.write_out("${std.json.encode(artery.list_feeds_with_defaults(root)?)}\n")?
+        return
+    }
+    if op == "poll" && args.len() == 3 {
+        std.sys.Stdio.write_out("${std.json.encode(poll_feeds(root)?)}\n")?
+        return
+    }
+    if op == "watch" && (args.len() == 3 || args.len() == 4) {
+        let seconds = if args.len() == 4 { std.num.parse_u64(args[3]) ?? 0 } else { 60 }
+        if seconds < 5 || seconds > 3600 || !artery.running(root)? { fail artery.Invalid {} }
+        let stop = std.path.join(root, "stop")
+        while artery.running(root)? && !std.sys.Fs.exists(stop)? {
+            let result = poll_feeds(root) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => FeedReport { retry: 1 }
+                _ => ?
+            }
+            std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+            for _ in 0..seconds {
+                if !artery.running(root)? || std.sys.Fs.exists(stop)? { return }
+                std.sys.Clock.sleep(std.time.millis(1000))
+            }
+        }
+        return
+    }
+    fail Usage {}
+}

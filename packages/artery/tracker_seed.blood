@@ -1,0 +1,122 @@
+namespace artery
+
+pub struct TrackerSeedOptions {
+    pub bind: std.sys.SocketAddr
+    pub approval: str
+    pub restricted: bool
+    pub stop_file: str = ""
+    pub limit: u64 = 0
+}
+
+@derive(Copy)
+pub struct SeedReport {
+    pub sessions: u64
+    pub uploaded: u64
+    pub stopped: bool
+}
+
+priv fn checked_seed(path: str, options: TrackerSeedOptions, filter: IpFilter) -> Torrent needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if options.bind.port() < 1024 || options.stop_file.len() > 4096 { fail Invalid {} }
+    if options.limit != 0 && (options.limit < 32768 || options.limit > 1099511627776) { fail Invalid {} }
+    check_filter_bind(filter, options.bind)?
+    validate_announce_url(options.approval)?
+    let (torrent, tiers) = load_with_trackers(path)?
+    if torrent.restricted != options.restricted { fail Invalid {} }
+    let matched = for tier in tiers { if tier.contains(options.approval) { break true } } else { false }
+    if !matched || (!options.stop_file.is_empty() && std.sys.Fs.exists(options.stop_file)?) { fail Invalid {} }
+    move torrent
+}
+
+priv fn registered_upload(fd: std.os.Fd, file: std.os.Fd, torrent: Torrent, id: [u8], limit: u64, budget: std.sync.Mutex<UploadBudget>) -> Upload needs { std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let negotiated = if torrent.restricted {
+        handshake(fd, torrent.hash, false, false, id)?
+    } else {
+        seed_handshake(fd, torrent, id)?
+    }
+    let policy = SharePolicy { limit, ipv4: seed_ipv4(fd), tracked: true }
+    let ticket = UploadTicket {}
+    provide { OrdinaryUpload } { upload_blocks(fd, torrent, file, negotiated, policy, budget, mut ticket)? }
+}
+
+priv fn seed_connections(listener: std.os.Fd, file: std.os.Fd, torrent: Torrent, id: [u8], options: TrackerSeedOptions, filter: IpFilter, budget: std.sync.Mutex<UploadBudget>) -> u64 needs { std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let sessions: u64 = 0
+    let deadline = tracker_due(90)
+    let once = options.stop_file.is_empty()
+    let attempts: u64 = 0
+    while !budget.with({ mut pool => pool.closing }) {
+        if once && (std.sys.Clock.now() >= deadline || attempts >= 16) { fail Invalid {} }
+        events.clear()
+        if std.sys.Poll.wait(mut poller, mut events, .Some(200000000))? == 0 { continue }
+        if attempts != 0 { std.sys.Clock.sleep(std.time.millis(50)) }
+        if budget.with({ mut pool => pool.closing }) { break }
+        let fd = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNRESET || code == std.os.ECONNABORTED => continue
+            _ => ?
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        attempts += 1
+        if !allowed_upload(filter, fd) { continue }
+        let sent: Option<Upload> = try registered_upload(fd, file, torrent, id, options.limit, budget)
+        if sent is .Some(done) && done.bytes > 0 {
+            sessions += 1
+            if once { break }
+        }
+    }
+    sessions
+}
+
+priv fn seed_stats(budget: std.sync.Mutex<UploadBudget>) -> TrackerStats {
+    budget.with { mut pool => TrackerStats { left: 0, uploaded: pool.sent } }
+}
+
+priv fn seed_refresh(options: TrackerSeedOptions, hash: [u8], id: [u8], identity: TrackerIdentity, interval: u64, budget: std.sync.Mutex<UploadBudget>, done: std.sync.Atomic<bool>) needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    if interval == 0 || interval > 86400 { fail Invalid {} }
+    let due = tracker_due(interval)
+    while !done.load(.Acquire) {
+        if !options.stop_file.is_empty() && std.sys.Fs.exists(options.stop_file)? { break }
+        if std.sys.Clock.now() >= due {
+            let reply = tracker_request(options.approval, hash, id, identity, .Regular, seed_stats(budget))?
+            if reply.interval == 0 || reply.interval > 86400 { fail Invalid {} }
+            due = tracker_due(reply.interval)
+        }
+        if !tracker_wait() { fail Invalid {} }
+    }
+}
+
+pub fn tracked_seed(meta: str, image: str, options: TrackerSeedOptions, filter: IpFilter) -> SeedReport needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let torrent = checked_seed(meta, options, filter)?
+    let file = std.sys.Fs.open(image, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move file)
+    if !(std.sys.Fs.stat_fd(file)?.kind is .File) { fail Invalid {} }
+    recheck(torrent, file)?
+    let listener = std.sys.Net.listen(options.bind, std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let id = peer_id()?
+    let nonce = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => fail Invalid {} }
+    let identity = TrackerIdentity { port: std.sys.Net.local_port(listener)?, key: std.bytes.load_u32_be(nonce, 0), bounded: true }
+    let budget = std.sync.Mutex.new(UploadBudget {})
+    defer { let _ = std.sync.Mutex.into_inner(move budget) }
+    let done = std.sync.Atomic.new<bool>(false)
+    let started = tracker_request(options.approval, torrent.hash, id, identity, .Started, seed_stats(budget))?
+    let (running, count) = scope {
+        let worker = fork {
+            let result: Option<u64> = try seed_connections(listener, file, torrent, id, options, filter, budget)
+            done.store(true, .Release)
+            result
+        }
+        let active: Option<()> = try seed_refresh(options, torrent.hash, id, identity, started.interval, budget, done)
+        budget.with { mut pool => pool.closing = true }
+        (active.is_some(), std.tasks.Task.join_ok(move worker))
+    }
+    let stats = seed_stats(budget)
+    let stopped: Option<TrackerReply> = try tracker_request(options.approval, torrent.hash, id, identity, .Stopped, stats)
+    let .Some(sessions) = count else { fail Invalid {} }
+    if !running { fail Invalid {} }
+    SeedReport { sessions, uploaded: stats.uploaded, stopped: stopped.is_some() }
+}

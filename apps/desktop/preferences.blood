@@ -1,0 +1,145 @@
+namespace desktop
+
+@derive(Copy, Eq, std.Json)
+priv struct Preferences {
+    light: bool = false
+    follow_system: bool = false
+    compact: bool = false
+    phase: bool = true
+    progress: bool = true
+    size: bool = true
+    category: bool = false
+    show_graph: bool = true
+    sort: Column = .Name
+    descending: bool = false
+    notify: bool = false
+    tray: bool = false
+    native_notify: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum PreferenceStatus { Ready, Unavailable, Unreadable, Saving, Saved, Failed }
+
+@derive(Copy)
+priv struct PreferenceWrite {
+    submitted: Preferences = Preferences {}
+    status: PreferenceStatus = .Ready
+    retry: bool = false
+}
+
+priv const PREFERENCES_VERSION: str = "Artery desktop 1\n"
+priv const PREFERENCES_LIMIT: u64 = 1024
+
+priv fn preferences_directory() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let base = match std.os.target() {
+        .Windows => std.sys.Env.var("LOCALAPPDATA") ?? ""
+        .MacOs => if std.path.OsPath.from_str(home).is_absolute() { std.path.join(home, "Library/Application Support") } else { "" }
+        .Linux => {
+            let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+            if std.path.OsPath.from_str(xdg).is_absolute() { xdg.clone() }
+            else if std.path.OsPath.from_str(home).is_absolute() { std.path.join(home, ".config") }
+            else { "" }
+        }
+        .Wasm => ""
+    }
+    if !std.path.OsPath.from_str(base).is_absolute() { return "" }
+    std.path.join(base, "Artery")
+}
+
+priv fn decode_preferences(source: str) -> Preferences fails { artery.Invalid } {
+    if source.len() > PREFERENCES_LIMIT || !source.starts_with(PREFERENCES_VERSION) { fail artery.Invalid {} }
+    let p = std.json.decode<Preferences>(source[PREFERENCES_VERSION.len()..source.len()]) catch {
+        std.json.Bad { .. } => fail artery.Invalid {}
+    }
+    if !shows(p, p.sort) {
+        p.sort = .Name
+        p.descending = false
+    }
+    p
+}
+
+priv fn load_preferences(dir: str) -> Option<Preferences> needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let folder = std.sys.Fs.lstat(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, dir)
+        }
+    }
+    if !(folder.kind is .Dir) { fail artery.Invalid {} }
+    let path = std.path.join(dir, "desktop-preferences")
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        }
+    }
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > PREFERENCES_LIMIT { fail artery.Invalid {} }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, stat.len)?
+    let source = std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail artery.Invalid {} }
+    .Some(decode_preferences(source)?)
+}
+
+priv fn save_preferences(dir: str, p: Preferences) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail std.sys.io(.NotDir, dir) }
+    let path = std.path.join(dir, "desktop-preferences")
+    let json = std.json.encode(p)
+    let source = "${PREFERENCES_VERSION}$json\n"
+    let file = std.sys.AtomicFile.create(path, 384u32)?
+    match try file.write_all(source) {
+        .Ok(()) => std.sys.AtomicFile.commit(move file)?
+        .Err(error) => {
+            std.sys.AtomicFile.abort(move file)
+            fail error
+        }
+    }
+}
+
+priv fn restore_preferences(mut s: State, dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() {
+        s.pref_write.status = .Unavailable
+        return
+    }
+    s.pref_dir = dir.clone()
+    let p = load_preferences(dir) catch {
+        artery.Invalid {} => { s.pref_write.status = .Unreadable; return }
+        std.sys.IoError { .. } => { s.pref_write.status = .Unreadable; return }
+    }
+    if p is .Some(saved) {
+        apply_preferences(mut s, saved)
+        s.pref_write.submitted = saved
+    }
+}
+
+priv fn apply_preferences(mut s: State, p: Preferences) {
+    if s.prefs.compact != p.compact || s.queue.sort != p.sort || s.queue.descending != p.descending {
+        s.queue.offset = 0.0
+    }
+    let reordered = s.queue.sort != p.sort || s.queue.descending != p.descending
+    if s.prefs.tray != p.tray || s.prefs.native_notify != p.native_notify { reset_native_notices(mut s) }
+    s.prefs = p
+    s.queue.show_graph = p.show_graph
+    s.queue.sort = p.sort
+    s.queue.descending = p.descending
+    if reordered { filter_jobs(mut s.queue) }
+}
+
+priv fn preference_pending(s: State) -> bool {
+    s.pref_write.status != .Unavailable && (s.prefs != s.pref_write.submitted || s.pref_write.retry)
+}
+
+priv fn submit_preferences(mut s: State, inbox: std.sync.Channel<Request>) {
+    if !preference_pending(s) { return }
+    if inbox.try_send(Request { epoch: 0, kind: .Preferences, root: s.pref_dir.clone(), prefs: s.prefs }).is_ok() {
+        s.pref_write = PreferenceWrite { submitted: s.prefs, status: .Saving }
+        s.running = true
+    }
+}
+
+priv fn finish_preference_changes(s: State) -> bool needs { std.sys.Fs } {
+    if !preference_pending(s) { return true }
+    (try save_preferences(s.pref_dir, s.prefs)).is_ok()
+}

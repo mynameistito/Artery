@@ -1,0 +1,65 @@
+namespace interop
+
+priv fn peer_pool_checkpoint_trial(disconnect: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let listener = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let clients: Vec<std.os.Fd> = []
+    defer (move clients).drain_with(|move fd| std.sys.Net.close_quiet(move fd))
+    let peers: Vec<std.os.Fd> = []
+    defer (move peers).drain_with(|move fd| std.sys.Net.close_quiet(move fd))
+    let poller = std.sys.Poll.open()?
+    let barrier = std.sync.Mutex.new(PeerPoolBarrier { poller: move poller, joined: 0 })
+    defer {
+        let PeerPoolBarrier { poller, .. } = std.sync.Mutex.into_inner(move barrier)
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    for slot in 0..8u64 {
+        let client = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        clients.push(move client)
+        let peer = std.sys.Net.accept(listener)?
+        peers.push(move peer)
+        if slot == 7 && disconnect {
+            std.sys.Net.shutdown_write(clients.view_linear()[0])?
+            peer_pool_ready(peers.view_linear()[0])?
+        }
+        let admitted: Option<()> = try peer_pool_register(peers.view_linear()[slot], barrier, slot)
+        assert admitted.is_some() == (slot != 7 || !disconnect)
+    }
+    assert barrier.with({ mut state => state.joined }) == (if disconnect { 127 } else { 255 })
+}
+
+test "peer pool fixture releases eight quiet sockets and refuses an earlier EOF" {
+    provide { std.sys.Host } {
+        peer_pool_checkpoint_trial(false)?
+        peer_pool_checkpoint_trial(true)?
+    }
+}
+
+test "peer pool fixture refuses success at the transfer deadline" {
+    provide { std.sys.Clock.Test } {
+        let failed = std.sync.Atomic.new(false)
+        defer { let _ = std.sync.Atomic.into_inner(move failed) }
+        let deadline = std.sys.Clock.now() + 45000000000
+        std.sys.Clock.Test.advance(std.time.millis(45000))
+        let remaining: Option<u64> = try peer_pool_remaining(deadline, failed)
+        assert remaining.is_none()
+    }
+}
+
+test "peer pool fixture requires the final referral for the second piece" {
+    for full in [false, true] {
+        let count = peer_pool_candidates(full)
+        assert count + 1 == (if full { 32 } else { 11 })
+        let ports: Vec<u16> = []
+        for index in 0..count { ports.push(40000 + index.to_u16()) }
+        for candidate in 1..count - 1 {
+            assert peer_pool_next(ports, candidate) == .Some(ports[candidate + 1])
+            assert peer_pool_bits(candidate, count) == (if candidate == 2 { 128 } else { 0 })
+        }
+        assert peer_pool_next(ports, count - 1).is_none()
+        assert peer_pool_bits(count - 1, count) == 64
+        assert peer_pool_next(ports, count).is_none()
+        assert peer_pool_next(ports, std.u64.MAX).is_none()
+    }
+}

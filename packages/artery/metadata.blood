@@ -1,0 +1,230 @@
+namespace artery
+
+priv fn extension_packet(id: u8, header: str, payload: [u8]) -> std.bytes.Bytes {
+    let frame = packet(20, 2 + header.len() + payload.len())
+    frame.push_byte(id)
+    frame.push_str(header)
+    frame.push_bytes(payload)
+    frame
+}
+
+priv fn send_extension(fd: std.os.Fd, id: u8, header: str, payload: [u8]) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    send_peer(fd, extension_packet(id, header, payload))?
+}
+
+priv fn metadata_id(header: [u8], previous: u8) -> u8 fails { Invalid } {
+    let .Some(map) = field(header, "m")? else { return previous }
+    let codes = header[map.start..map.end]
+    if field(codes, "ut_metadata")?.is_none() { return previous }
+    let id = natural(codes, "ut_metadata")?
+    if id > 255 { fail Invalid {} }
+    id.to_u8()
+}
+
+priv struct MetadataReply {
+    packet: std.bytes.Bytes
+    data: bool
+}
+
+priv fn metadata_kind(header: [u8], mut pos: u64) -> u8 fails { Invalid } {
+    if pos >= header.len() || header[pos] != 105 { fail Invalid {} }
+    pos += 1
+    let negative = pos < header.len() && header[pos] == 45
+    if negative { pos += 1 }
+    let first = pos
+    while pos < header.len() && header[pos] >= 48 && header[pos] <= 57 { pos += 1 }
+    if pos == first || pos == header.len() || header[pos] != 101 { fail Invalid {} }
+    let digit = header[first] - 48
+    let single = pos - first == 1
+    if digit == 0 && (negative || !single) { fail Invalid {} }
+    pos += 1
+    if !negative && single && digit <= 2 { digit } else { 3 }
+}
+
+priv fn metadata_header(frame: [u8], mut pos: u64, mut nodes: u64) -> u8 fails { Invalid } {
+    if frame.is_empty() || frame[0] != 100 { fail Invalid {} }
+    pos = 1
+    nodes -= 1
+    let previous: Option<Span> = .None
+    let kind: Option<u8> = .None
+    while pos < frame.len() && frame[pos] != 101 {
+        let key = blob(frame, mut pos)?
+        let name = frame[key.start..key.end]
+        if previous is .Some(last) {
+            if !ordered(frame[last.start..last.end], name) { fail Invalid {} }
+        }
+        previous = .Some(key)
+        if name.eq("msg_type") {
+            if nodes == 0 { fail Invalid {} }
+            nodes -= 1
+            kind = .Some(metadata_kind(frame, mut pos)?)
+        } else {
+            scan(frame, mut pos, 1, mut nodes)?
+        }
+    }
+    if pos == frame.len() { fail Invalid {} }
+    pos += 1
+    let .Some(value) = kind else { fail Invalid {} }
+    value
+}
+
+priv fn metadata_reply(t: Torrent, frame: [u8], mut remote: u8, mut budget: u64) -> Option<MetadataReply> fails { Invalid } {
+    if frame.len() < 3 { fail Invalid {} }
+    let header = frame[2..frame.len()]
+    if frame[1] == 0 {
+        validate(header)?
+        remote = metadata_id(header, remote)?
+        return .None
+    }
+    if frame[1] != 1 { return .None }
+    if header.len() > 8388608 { fail Invalid {} }
+    let pos: u64 = 0
+    let nodes: u64 = 100000
+    let kind = metadata_header(header, mut pos, mut nodes)?
+    if pos != header.len() { fail Invalid {} }
+    if kind > 2 { return .None }
+    if kind != 0 || remote == 0 || budget == 0 { fail Invalid {} }
+    budget -= 1
+    let i = natural(header, "piece")?
+    if i >= (t.info.len() + 16383) / 16384 {
+        return .Some(MetadataReply { packet: extension_packet(remote, "d8:msg_typei2e5:piecei${i}ee", b""), data: false })
+    }
+    let start = i * 16384
+    let end = std.num.min(start + 16384, t.info.len())
+    let packet = extension_packet(remote, "d8:msg_typei1e5:piecei${i}e10:total_sizei${t.info.len()}ee", t.info.view_range(start, end))
+    .Some(MetadataReply { packet: move packet, data: true })
+}
+
+priv fn metadata_block(frame: [u8], index: u64, size: u64, mut out: std.bytes.Bytes, expected: bool = true) -> bool fails { Invalid } {
+    let pos: u64 = 0
+    let nodes: u64 = 32
+    let kind = metadata_header(frame, mut pos, mut nodes)?
+    let header = frame[0..pos]
+    if kind > 2 { return false }
+    if !expected || kind != 1 || natural(header, "piece")? != index || natural(header, "total_size")? != size { fail Invalid {} }
+    if out.len() >= size || frame.len() - pos != std.num.min(16384, size - out.len()) { fail Invalid {} }
+    out.push_bytes(frame[pos..frame.len()])
+    true
+}
+
+@derive(Copy)
+priv struct MetadataDownload {
+    remote: u8 = 0
+    size: u64 = 0
+    pending: bool = false
+    ignored: u64 = 0
+}
+
+priv fn metadata_ignore(mut download: MetadataDownload) fails { Invalid } {
+    download.ignored += 1
+    if download.ignored >= 64 { fail Invalid {} }
+}
+
+priv fn metadata_next(mut download: MetadataDownload, frame: [u8], mut info: std.bytes.Bytes) -> Option<std.bytes.Bytes> fails { Invalid } {
+    if frame.len() < 2 || frame[0] != 20 || frame[1] > 1 {
+        metadata_ignore(mut download)?
+        return .None
+    }
+    let payload = frame[2..frame.len()]
+    if frame[1] == 0 {
+        metadata_ignore(mut download)?
+        validate(payload)?
+        let remote = metadata_id(payload, download.remote)?
+        if field(payload, "metadata_size")?.is_some() {
+            let size = natural(payload, "metadata_size")?
+            if size == 0 || size > 8388600 || (download.size != 0 && download.size != size) { fail Invalid {} }
+            download.size = size
+        }
+        download.remote = remote
+    } else {
+        if !metadata_block(payload, info.len() / 16384, download.size, mut info, download.remote != 0 && download.pending)? {
+            metadata_ignore(mut download)?
+            return .None
+        }
+        download.pending = false
+    }
+    if download.remote == 0 || download.pending || info.len() == download.size { return .None }
+    download.pending = true
+    .Some(extension_packet(download.remote, "d8:msg_typei0e5:piecei${info.len() / 16384}ee", b""))
+}
+
+pub fn envelope(info: [u8]) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_str("d4:info")
+    data.push_bytes(info)
+    data.push_byte(101)
+    data
+}
+
+pub fn resolve(fd: std.os.Fd, uri: str) -> Torrent needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let (v1, v2) = topics(uri)?
+    let .Some(t) = resolve_topics(fd, v1, v2, magnet_wire_hash(v1, v2)?)? else { fail Invalid {} }
+    t
+}
+
+// None means the peer proved the wire identity and its info forbids discovery.
+// Callers must stop rather than disclose the identifier to another peer.
+priv fn resolve_topics(fd: std.os.Fd, v1: str, v2: str, hash: [u8]) -> Option<Torrent> needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let plan = PendingLayers { lookup_until: .Some(std.sys.Clock.now() + HASH_LOOKUP_TIME) }
+    resolve_tcp_metadata(fd, v1, v2, hash, mut plan, false)?
+}
+
+priv fn resolve_tcp_metadata(fd: std.os.Fd, v1: str, v2: str, hash: [u8], mut plan: PendingLayers, more_peers: bool) -> Option<Torrent> needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let upgrade = if v1.is_empty() || v2.is_empty() { "" } else { v2[0..40].clone() }
+    let negotiated = initiate_handshake(fd, hash, upgrade, peer_id()?, true, plan.lookup_until)?
+    let stream = MagnetStream {}
+    provide { StandaloneUtpWait } { resolve_magnet_stream(fd, mut stream, v1, v2, negotiated, mut plan, more_peers)? }
+}
+
+priv fn resolve_metadata(fd: std.os.Fd, mut stream: MagnetStream, v1: str, v2: str, negotiated: Negotiated) -> Option<Torrent> needs { std.sys.Clock, std.sys.Poll, std.sys.Net, UtpWait } fails { Invalid, std.sys.IoError } {
+    let plan = PendingLayers {}
+    resolve_magnet_stream(fd, mut stream, v1, v2, negotiated, mut plan, false)?
+}
+
+priv fn resolve_magnet_stream(fd: std.os.Fd, mut stream: MagnetStream, v1: str, v2: str, negotiated: Negotiated, mut plan: PendingLayers, more_peers: bool) -> Option<Torrent> needs { std.sys.Clock, std.sys.Poll, std.sys.Net, UtpWait } fails { Invalid, std.sys.IoError } {
+    let v2_session = v1.is_empty() || negotiated.v2
+    let t = if plan.result.is_empty() {
+        if !negotiated.extended { fail Invalid {} }
+        let until = plan.lookup_until
+        let info = receive_metadata(fd, mut stream, v2_session, until)?
+        if !magnet_info_allowed(info, v1, v2, mut plan.terminal)? { return .None }
+        if field(info, "meta version")?.is_some() {
+            let prepared = plan_layers(info)?
+            plan = move prepared
+            plan.lookup_until = until
+            resolve_layers(fd, mut stream, mut plan, v2_session, more_peers)?
+        } else {
+            parse(envelope(info))?
+        }
+    } else {
+        resolve_layers(fd, mut stream, mut plan, v2_session, more_peers)?
+    }
+    if t.restricted || (!v2.is_empty() && t.merkle.is_none()) || (!v1.is_empty() && t.hashes.is_empty()) { fail Invalid {} }
+    .Some(move t)
+}
+
+priv fn receive_metadata(fd: std.os.Fd, mut stream: MagnetStream, v2_session: bool, until: Option<u64>) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Poll, std.sys.Net, UtpWait } fails { Invalid, std.sys.IoError } {
+    send_hash_frame(fd, mut stream, extension_packet(0, "d1:md11:ut_metadatai1eee", b""), until)?
+    let download = MetadataDownload {}
+    let info = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    let timeout = proof_timeout(until, start)?
+    loop {
+        if std.sys.Clock.now() >= start + timeout { fail Invalid {} }
+        let frame = if until.is_some() { read_frame_by(fd, 50001, start, timeout)? } else { magnet_read(fd, mut stream, start)? }
+        let m = frame.view_of()
+        if !m.is_empty() && (m[0] == 22 || m[0] == 23) { fail Invalid {} }
+        if !m.is_empty() && m[0] == 21 {
+            if !v2_session { fail Invalid {} }
+            metadata_ignore(mut download)?
+            send_hash_frame(fd, mut stream, hash_reject(m)?, .Some(start + timeout))?
+            continue
+        }
+        if metadata_next(mut download, m, mut info)? is .Some(request) {
+            send_hash_frame(fd, mut stream, request, until)?
+            start = std.sys.Clock.now()
+            timeout = proof_timeout(until, start)?
+        }
+        if download.size != 0 && info.len() == download.size { return move info }
+    }
+}

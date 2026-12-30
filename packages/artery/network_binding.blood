@@ -1,0 +1,377 @@
+namespace artery
+
+// The local endpoint always has port zero. The kernel assigns the ephemeral port.
+@derive(Copy)
+pub struct NetworkBinding {
+    priv index: u32
+    priv source: std.sys.SocketAddr
+}
+
+pub fn NetworkBinding.interface_index(binding: NetworkBinding) -> u32 { binding.index }
+
+pub fn NetworkBinding.local_ip(binding: NetworkBinding) -> str { binding.source.ip().text() }
+
+priv fn unicast(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, .. } => ip.bits() >> 24 != 0 && ip.bits() >> 24 < 224
+        .V6 { ip, scope_id, .. } => scope_id == 0 && ip.hi >> 56 != 255 &&
+            (ip.hi != 0 || ip.lo == 1 || ip.lo > 0xffffffffffff) && ip.hi >> 54 != 0x3fa
+    }
+}
+
+pub fn network_binding(index: str, address: str) -> NetworkBinding fails { Invalid } {
+    if index.is_empty() || index.len() > 10 || address.len() > 45 { fail Invalid {} }
+    let number = std.num.parse_u64(index) ?? 0
+    if number == 0 || number > 2147483647 || index != "$number" { fail Invalid {} }
+    let source = std.sys.SocketAddr.parse_ip(address, 0) catch { std.Malformed { .. } => fail Invalid {} }
+    if source.ip().text() != address || !unicast(source) { fail Invalid {} }
+    NetworkBinding { index: number.to_u32(), source }
+}
+
+priv fn binding_option(binding: NetworkBinding) -> (i32, i32, i32) fails { std.sys.IoError } {
+    if std.os.target() is .Linux { return (std.os.SOL_SOCKET, 62, binding.index.to_i32()) }
+    if std.os.target() is .Windows {
+        if binding.source.is_v6() { return (41, 31, binding.index.to_i32()) }
+        // The Winsock IPv4 value must encode an index in 0.x.x.x, never a local IP.
+        if binding.index > 0xffffff { fail std.sys.io_of(std.os.EADDRNOTAVAIL, "interface index") }
+        return (0, 31, std.os.htonl(binding.index).to_i32())
+    }
+    fail std.sys.io_of(std.os.ENOTSUP, "interface binding")
+}
+
+priv fn check_route(binding: NetworkBinding, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+    if binding.source.is_v6() != addr.is_v6() || !unicast(addr) {
+        fail std.sys.io_of(std.os.EAFNOSUPPORT, "interface address family")
+    }
+}
+
+pub shareable service InterfaceAddresses {
+    // Only Windows has a LUID. Linux verifies the interface name on the socket.
+    fn owner(binding: NetworkBinding) -> u64 fails { std.sys.IoError }
+}
+
+pub layer InterfaceAddresses.Native: InterfaceAddresses needs { InterfaceAddressSys, std.os.Libc, std.sys.Clock } {
+    fn owner(binding: NetworkBinding) -> u64 fails { std.sys.IoError } {
+        if std.os.target() is .Windows { return windows_binding_luid(binding)? }
+        linux_binding_address(binding)?
+        0
+    }
+}
+
+@derive(Copy, Eq)
+priv struct InterfaceStamp {
+    luid: u64
+    name: [u8; 16]
+}
+
+@derive(Copy, Eq)
+priv enum SocketUse { Open, Bound, Listener, Peer, AdminListener, Admin }
+
+pub struct NetworkPin {
+    priv binding: NetworkBinding
+    priv stamp: InterfaceStamp
+    priv sockets: std.BTreeMap<i32, SocketUse>
+    priv admin_port: u16 = 0
+}
+
+// The daemon selects its validated API port before starting the sharing workers.
+pub service ManagementPort {
+    fn select(port: u16) fails { std.sys.IoError }
+}
+
+pub layer ManagementPort.Unrestricted: ManagementPort {
+    fn select(_port: u16) fails { std.sys.IoError } {}
+}
+
+pub layer ManagementPort.Pinned(pin: std.sync.Shared<std.sync.Mutex<NetworkPin>>): ManagementPort {
+    fn select(port: u16) fails { std.sys.IoError } {
+        let allowed = std.sync.Shared.with_mutex(pin, { mut p =>
+            if port == 0 || p.admin_port != 0 || !p.sockets.is_empty() { false }
+            else { p.admin_port = port; true }
+        })
+        if !allowed { fail lost_binding() }
+    }
+}
+
+priv const REVOKED_INTERFACE: str = "interface ownership"
+
+priv fn lost_binding() -> std.sys.IoError {
+    std.sys.io_of(std.os.EADDRNOTAVAIL, REVOKED_INTERFACE)
+}
+
+priv fn socket_identity(binding: NetworkBinding, fd: std.os.Fd) -> InterfaceStamp needs { std.os.Libc, InterfaceAddresses } fails { std.sys.IoError } {
+    let (level, option, _) = binding_option(binding)?
+    let device: [u8; 16] = [0; 16]
+    try {
+        // Winsock reads back the IPv4 index in host order.
+        if std.os.get_option(fd, level, option)? != binding.index.to_i32() { fail lost_binding() }
+        if std.os.linux() {
+            // SO_BINDTODEVICE resolves the index in the socket's namespace.
+            let name = std.os.SockValue { bytes: [0; 128] }
+            let length = std.os.SockLen { len: 16 }
+            let _ = std.os.Libc.getsockopt(fd.borrow().raw_fd(), std.os.SOL_SOCKET, 25, mut name, mut length)?
+            let n = length.len.to_u64()
+            if n < 2 || n > 16 || name.bytes[n - 1] != 0 { fail lost_binding() }
+            for i in 0..(n - 1) {
+                if name.bytes[i] == 0 { fail lost_binding() }
+                device[i] = name.bytes[i]
+            }
+        }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "interface binding")
+        _ => ?
+    }
+    InterfaceStamp { luid: InterfaceAddresses.owner(binding)?, name: device }
+}
+
+priv fn pinned_socket(binding: NetworkBinding, family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    if binding.source.family() != family { fail std.sys.io_of(std.os.EAFNOSUPPORT, "interface address family") }
+    let (level, option, expected) = binding_option(binding)?
+    let fd = std.sys.Net.socket(family, kind)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.os.set_option(fd, level, option, expected) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "interface binding")
+    }
+    move fd
+}
+
+priv fn probe_binding(binding: NetworkBinding, kind: std.sys.SockKind) -> InterfaceStamp needs { std.sys.Net, std.os.Libc, InterfaceAddresses } fails { std.sys.IoError } {
+    let fd = pinned_socket(binding, binding.source.family(), kind)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, binding.source)?
+    socket_identity(binding, fd)?
+}
+
+pub fn verify_binding(binding: NetworkBinding) -> std.sync.Shared<std.sync.Mutex<NetworkPin>> needs { std.sys.Net, std.os.Libc, InterfaceAddresses } fails { std.sys.IoError } {
+    let stamp = probe_binding(binding, .Stream)?
+    if stamp != probe_binding(binding, .Datagram)? { fail lost_binding() }
+    std.sync.Shared.new_mutex(NetworkPin { binding, stamp, sockets: std.BTreeMap.new() })
+}
+
+pub fn release_binding(move pin: std.sync.Shared<std.sync.Mutex<NetworkPin>>) {
+    std.sync.Shared.release_mutex(move pin)
+}
+
+priv fn register_socket(pin: std.sync.Shared<std.sync.Mutex<NetworkPin>>, fd: std.os.Fd, state: SocketUse) {
+    let key = fd.borrow().raw_fd()
+    std.sync.Shared.with_mutex(pin, { mut p => p.sockets.insert(key, state) })
+}
+
+priv fn forget_socket(pin: std.sync.Shared<std.sync.Mutex<NetworkPin>>, fd: std.os.Fd) {
+    let key = fd.borrow().raw_fd()
+    std.sync.Shared.with_mutex(pin, { mut p => let _ = p.sockets.remove(key) })
+}
+
+priv fn socket_use(pin: std.sync.Shared<std.sync.Mutex<NetworkPin>>, fd: std.os.Fd) -> SocketUse fails { std.sys.IoError } {
+    let key = fd.borrow().raw_fd()
+    let .Some(state) = std.sync.Shared.with_mutex(pin, { mut p => p.sockets.get_cloned(key) }) else { fail lost_binding() }
+    state
+}
+
+priv fn validate_interface(pin: std.sync.Shared<std.sync.Mutex<NetworkPin>>, fd: std.os.Fd) needs { std.os.Libc, InterfaceAddresses } fails { std.sys.IoError } {
+    let (binding, stamp) = std.sync.Shared.with_mutex(pin, { mut p => (p.binding, p.stamp) })
+    if socket_identity(binding, fd)? != stamp { fail lost_binding() }
+}
+
+priv fn accepted_use(pin: std.sync.Shared<std.sync.Mutex<NetworkPin>>, listener: std.os.Fd) -> SocketUse fails { std.sys.IoError } {
+    match socket_use(pin, listener)? {
+        .AdminListener => .Admin
+        .Listener => .Peer
+        _ => fail lost_binding()
+    }
+}
+
+priv fn check_socket(pin: std.sync.Shared<std.sync.Mutex<NetworkPin>>, fd: std.os.Fd, stream: bool = false) needs { std.sys.Net, std.os.Libc, InterfaceAddresses } fails { std.sys.IoError } {
+    let state = socket_use(pin, fd)?
+    if stream && state == .Admin { return }
+    if stream && state == .Peer {
+        // Accepted loopback peers do not carry the outbound interface option.
+        errdefer forget_socket(pin, fd)
+        let (binding, stamp) = std.sync.Shared.with_mutex(pin, { mut p => (p.binding, p.stamp) })
+        if probe_binding(binding, .Datagram)? != stamp || socket_use(pin, fd)? != .Peer { fail lost_binding() }
+        return
+    }
+    if state != .Bound { fail lost_binding() }
+    // Revocation is permanent for this descriptor. A fresh pinned retry can succeed.
+    errdefer forget_socket(pin, fd)
+    validate_interface(pin, fd) catch { std.sys.IoError { .. } => fail lost_binding() }
+    if socket_use(pin, fd)? != .Bound { fail lost_binding() }
+}
+
+priv fn bound_start(pin: std.sync.Shared<std.sync.Mutex<NetworkPin>>, peer: std.sys.SocketAddr) -> std.os.TcpConnectStart needs { std.sys.Net, std.os.Libc, InterfaceAddresses } fails { std.sys.IoError } {
+    let binding = std.sync.Shared.with_mutex(pin, { mut p => p.binding })
+    check_route(binding, peer)?
+    let fd = pinned_socket(binding, peer.family(), .Stream)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, binding.source)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    validate_interface(pin, fd)?
+    let ready = try {
+        std.sys.Net.connect_fd(fd, peer)?
+        true
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINPROGRESS => false
+        _ => ?
+    }
+    if !ready { return .InProgress { fd: move fd } }
+    std.sys.Net.connect_finish(fd)?
+    .Connected { fd: move fd }
+}
+
+priv fn bound_wait(fd: std.os.Fd, timeout: Option<std.os.Timespec>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let ms = std.os.timeout_ms(timeout)
+    // The interface guard caps even calls without a caller-supplied timeout.
+    let limit = (if ms < 0 { 5000u64 } else { std.num.min(ms.to_u64(), 5000) }) * 1000000
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let started = std.sys.Clock.now()
+    let remaining = limit
+    loop {
+        let ready = std.sys.Poll.wait(mut poll, mut events, .Some(remaining))? != 0
+        if limit == 0 {
+            // A zero timeout is a single readiness probe.
+            if !ready { fail std.sys.io(.TimedOut, "interface connection") }
+        } else {
+            let now = std.sys.Clock.now()
+            if now < started || now - started >= limit { fail std.sys.io(.TimedOut, "interface connection") }
+            remaining = limit - (now - started)
+        }
+        if ready {
+            std.sys.Net.connect_finish(fd)?
+            return
+        }
+    }
+}
+
+priv fn bound_connect(pin: std.sync.Shared<std.sync.Mutex<NetworkPin>>, peer: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd needs { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, InterfaceAddresses } fails { std.sys.IoError } {
+    let start = bound_start(pin, peer)?
+    let fd = match move start {
+        .Connected { fd } => move fd
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            bound_wait(fd, timeout)?
+            move fd
+        }
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, false)?
+    validate_interface(pin, fd)?
+    move fd
+}
+
+pub layer InterfaceNetwork(pin: std.sync.Shared<std.sync.Mutex<NetworkPin>>): std.sys.Net needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, InterfaceAddresses } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = pinned_socket(std.sync.Shared.with_mutex(pin, { mut p => p.binding }), family, kind)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        validate_interface(pin, fd)?
+        register_socket(pin, fd, .Open)
+        move fd
+    }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if socket_use(pin, fd)? != .Open { fail lost_binding() }
+        errdefer forget_socket(pin, fd)
+        let binding = std.sync.Shared.with_mutex(pin, { mut p => p.binding })
+        let any = if addr.is_v6() { std.sys.SocketAddr.unspecified_v6(0) } else { std.sys.SocketAddr.unspecified(0) }
+        let requested = addr.with_port(0)
+        if binding.source.is_v6() != addr.is_v6() || (requested != any && requested != binding.source) {
+            fail std.sys.io_of(std.os.EADDRNOTAVAIL, "interface bind")
+        }
+        std.sys.Net.bind(fd, binding.source.with_port(addr.port()))?
+        validate_interface(pin, fd)?
+        register_socket(pin, fd, .Bound)
+    }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = bound_connect(pin, addr, timeout)?
+        register_socket(pin, fd, .Bound)
+        move fd
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let start = bound_start(pin, addr)?
+        match move start {
+            .InProgress { fd } => {
+                register_socket(pin, fd, .Bound)
+                .InProgress { fd: move fd }
+            }
+            .Connected { fd } => {
+                register_socket(pin, fd, .Bound)
+                .Connected { fd: move fd }
+            }
+        }
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        check_socket(pin, fd)?
+        std.sys.Net.connect_finish(fd)?
+    }
+    fn connect_fd(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "pre-existing socket")
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        check_route(std.sync.Shared.with_mutex(pin, { mut p => p.binding }), addr)?
+        check_socket(pin, fd)?
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        check_socket(pin, fd)?
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        check_socket(pin, fd, true)?
+        std.sys.Net.send(fd, bytes)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        check_socket(pin, fd, true)?
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        check_socket(pin, fd, true)?
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
+        check_socket(pin, fd, true)?
+        std.sys.Net.try_sendfile_os(fd, file, offset, len)?
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        check_socket(pin, fd, true)?
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        if addr.with_port(0) != std.sys.SocketAddr.localhost(0) && addr.with_port(0) != std.sys.SocketAddr.localhost_v6(0) {
+            fail std.sys.io_of(std.os.EADDRNOTAVAIL, "listener must be loopback")
+        }
+        let fd = std.sys.Net.listen(addr, options)?
+        let admin = std.sync.Shared.with_mutex(pin, { mut p => p.admin_port })
+        register_socket(pin, fd, if admin != 0 && addr.port() == admin { .AdminListener } else { .Listener })
+        move fd
+    }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let state = accepted_use(pin, listener)?
+        let fd = std.sys.Net.accept(listener)?
+        register_socket(pin, fd, state)
+        move fd
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let state = accepted_use(pin, listener)?
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        register_socket(pin, fd, state)
+        move fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        forget_socket(pin, fd)
+        std.sys.Net.close(move fd)?
+    }
+    fn join_multicast_v4(_fd: std.os.Fd, _group: std.sys.Ipv4Addr, _interface: std.sys.Ipv4Addr) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "bound multicast")
+    }
+    ..
+}
+
+pub layer NumericHosts: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        let parsed: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(host, 0)
+        if parsed is .Some(value) && unicast(value) { return [value.ip().text()] }
+        fail std.sys.DnsError.InvalidHost { host: host.clone() }
+    }
+}

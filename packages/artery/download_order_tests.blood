@@ -1,0 +1,227 @@
+namespace artery
+
+test "public download groups move stably across both queue boundaries and survive reload" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("download-order-group")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        for name in ["one", "two", "three", "four", "five", "six", "seven", "eight"] {
+            let _ = order_fixture(root, dir, name)?
+        }
+        let catalog = public_catalog(root)?
+        let ids = ordered_public_downloads(catalog, [])
+        let path = std.path.join(root, DOWNLOAD_ORDER_FILE)
+        let keys: Vec<str> = [ids[7][0..40].clone(), ids[6].clone(), ids[4].clone(), ids[3].clone(), ids[1].clone(), ids[0].clone()]
+        let cases: Vec<(DownloadMove, Vec<u64>)> = [
+            (.Up, [0, 1, 3, 4, 2, 6, 7, 5]),
+            (.Down, [2, 0, 1, 5, 3, 4, 6, 7]),
+            (.Top, [0, 1, 3, 4, 6, 7, 2, 5]),
+            (.Bottom, [2, 5, 0, 1, 3, 4, 6, 7]),
+        ]
+        for (direction, expected) in cases {
+            std.sys.Fs.write_atomic(path, std.json.encode(ids))?
+            move_public_downloads(root, keys, direction) { targets =>
+                assert targets == [ids[0].clone(), ids[1].clone(), ids[3].clone(), ids[4].clone(), ids[6].clone(), ids[7].clone()]
+                assert read_download_order(path)? == ids
+            }?
+            let reloaded = download_priorities(root, public_catalog(root)?)?
+            for i in 0..expected.len() {
+                assert reloaded.get_cloned(ids[expected[i]]) == .Some(i + 1)
+            }
+        }
+        let before = std.sys.Fs.read(path)?
+        let cancelled: Option<()> = try move_public_downloads(root, keys, .Top) { _ => fail std.tasks.Cancelled {} }
+        assert cancelled.is_none() && std.sys.Fs.read(path)? == before
+        let duplicate: Vec<str> = [ids[0].clone(), ids[0][0..40].clone()]
+        let rejected: Option<()> = try move_public_downloads(root, duplicate, .Top) { _ => assert false }
+        assert rejected.is_none() && std.sys.Fs.read(path)? == before
+        let schedule = std.sync.Mutex.new(queue_scheduler(root, 1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        refresh_work(root, schedule, 0)?
+        assert schedule.with({ mut s => claim_ready(mut s) }) == .Some(ids[2].clone())
+    }
+}
+
+priv fn order_fixture(root: str, dir: view std.r#test.TempDir, name: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let source = dir.join(name)?
+    let meta = dir.join("$name.torrent")?
+    std.sys.write_text(source, name)?
+    create_v2(source, meta, false)?
+    enqueue(root, load(meta)?, "51720")?
+}
+
+test "public download moves use canonical IDs and publish only after audit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("download-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let _ = order_fixture(root, dir, "one")?
+        let _ = order_fixture(root, dir, "two")?
+        let _ = order_fixture(root, dir, "three")?
+        let catalog = public_catalog(root)?
+        assert catalog.items.len() == 3
+        let first = catalog.items[0].row.id
+        let second = catalog.items[1].row.id
+        let third = catalog.items[2].row.id
+        let alias = third[0..40].clone()
+        let path = std.path.join(root, DOWNLOAD_ORDER_FILE)
+        let initial = download_priorities(root, catalog)?
+        assert initial.get_cloned(first) == .Some(1)
+        assert initial.get_cloned(third) == .Some(3)
+        let refused: Option<()> = try move_public_download(root, alias, .Top) { id =>
+            assert id == third
+            assert !std.sys.Fs.exists(path)?
+            let nested: Option<()> = try move_public_download(root, alias, .Top) { _ => () }
+            assert nested.is_none()
+            fail std.tasks.Cancelled {}
+        }
+        assert refused.is_none() && !std.sys.Fs.exists(path)?
+        move_public_download(root, alias, .Up, { id => assert id == third })?
+        assert read_download_order(path)? == [first.clone(), third.clone(), second.clone()]
+        move_public_download(root, alias, .Top, { _ => () })?
+        assert read_download_order(path)? == [third.clone(), first.clone(), second.clone()]
+        let committed = std.sys.Fs.read(path)?
+        let cancelled: Option<()> = try move_public_download(root, alias, .Bottom) { id =>
+            assert id == third
+            fail std.tasks.Cancelled {}
+        }
+        assert cancelled.is_none() && std.sys.Fs.read(path)? == committed
+        move_public_download(root, alias, .Down, { _ => () })?
+        assert read_download_order(path)? == [first.clone(), third.clone(), second.clone()]
+        move_public_download(root, alias, .Bottom, { _ => () })?
+        assert read_download_order(path)? == [first.clone(), second.clone(), third.clone()]
+        move_public_download(root, alias, .Down, { id => assert id == third })?
+        assert read_download_order(path)? == [first.clone(), second.clone(), third.clone()]
+    }
+}
+
+test "cold single-slot claims and one-shot scans put later jobs after the saved order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("queue-order-scan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        let names: std.BTreeMap<str, str> = std.BTreeMap.new()
+        for name in ["one", "two", "three"] {
+            let source = dir.join(name)?
+            let meta = dir.join("$name.torrent")?
+            std.sys.write_text(source, name)?
+            create(source, meta)?
+            names.insert(identifier(load(meta)?), name.clone())
+        }
+        let ids = names.keys_cloned()
+        for i in [1u64, 2u64, 0u64] {
+            let id = ids[i]
+            let .Some(name) = names.get_cloned(id) else { fail Invalid {} }
+            let queued = enqueue(root, load(dir.join("$name.torrent")?)?, "51501")?
+            assert queued == id
+            std.sys.write_text(std.path.join(folder(root, id)?, "payload"), name)?
+            if i == 2 { move_public_download(root, id, .Top) { _ => () }? }
+        }
+        let priorities = download_priorities(root, public_catalog(root)?)?
+        assert priorities.get_cloned(ids[0]) == .Some(3)
+        let schedule = std.sync.Mutex.new(queue_scheduler(root, 1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        refresh_work(root, schedule, 0)?
+        assert schedule.with({ mut s => claim_ready(mut s) }) == .Some(ids[2].clone())
+        queue_tick(root)?
+        let events = queue_events(root, 0)?
+        let completed: Vec<str> = []
+        for event in events.events {
+            if event.phase == "complete" { completed.push(event.id.clone()) }
+        }
+        assert completed.len() == 3
+        assert completed[0] == ids[2] && completed[1] == ids[1] && completed[2] == ids[0]
+    }
+}
+
+test "a corrupt order restores original arrival order after claims have exchanged slots" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("order-recovery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        for name in ["one", "two", "three"] { let _ = order_fixture(root, dir, name)? }
+        let rows = queue_list(root)?
+        move_public_download(root, rows[2].id, .Top) { _ => () }?
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        refresh_work(root, schedule, 0)?
+        schedule.with { mut s =>
+            assert claim_ready(mut s) == .Some(rows[2].id.clone())
+            release_job(mut s, rows[2].id)
+        }
+        std.sys.Fs.write_atomic(std.path.join(root, DOWNLOAD_ORDER_FILE), "[")?
+        refresh_work(root, schedule, WAKE_POLL_NS)?
+        schedule.with { mut s =>
+            assert claim_ready(mut s) == .Some(rows[0].id.clone())
+            release_job(mut s, rows[0].id)
+            assert claim_ready(mut s) == .Some(rows[1].id.clone())
+        }
+    }
+}
+
+priv fn order_room_probe(root: str, limit: u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let lock = record_command_lock(root, DOWNLOAD_ORDER_FILE, limit)?
+    std.sys.close_quiet(move lock)
+}
+
+test "first order publication includes the command lock and audit in the root ceiling" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("order-capacity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        let before: Option<()> = try order_room_probe(root, 4)
+        assert before.is_none() && std.sys.Fs.list(root)?.len() == 1
+        order_room_probe(root, 5)?
+        let after: Option<()> = try order_room_probe(root, 4)
+        assert after.is_none() && std.sys.Fs.list(root)?.len() == 2
+        assert queue_list(root)?.is_empty()
+    }
+}
+
+test "public download order rejects malformed records and hides private and completed jobs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("download-order-hidden")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let visible = order_fixture(root, dir, "visible")?
+        let complete = order_fixture(root, dir, "complete")?
+        let complete_path = folder(root, complete)?
+        let row = status(root, complete)?
+        row.phase = "complete"
+        row.bytes = row.total
+        row.verified = row.pieces
+        publish(complete_path, row)?
+        let source = dir.join("secret")?
+        let meta = dir.join("secret.torrent")?
+        let endpoint = "http://127.0.0.1:54102/announce"
+        std.sys.write_text(source, "private")?
+        create_file(source, meta, AuthorOptions { format: .Hybrid, restricted: true, trackers: [endpoint.clone()] })?
+        let hidden = enqueue_private(root, meta, endpoint)?
+        let path = std.path.join(root, DOWNLOAD_ORDER_FILE)
+        let mixed: Vec<str> = [hidden.clone(), complete.clone(), visible.clone()]
+        std.sys.Fs.write_atomic(path, std.json.encode(mixed))?
+        let catalog = public_catalog(root)?
+        let ranks = download_priorities(root, catalog)?
+        assert ranks.len() == 1 && ranks.get_cloned(visible) == .Some(1)
+        for target in [hidden, complete, "../outside"] {
+            let refused: Option<()> = try move_public_download(root, target, .Top) { _ => assert false }
+            assert refused.is_none()
+            let group: Option<()> = try move_public_downloads(root, [visible.clone(), target.clone()], .Top) { _ => assert false }
+            assert group.is_none() && read_download_order(path)? == mixed
+        }
+        let duplicate: Vec<str> = [visible.clone(), visible.clone()]
+        for malformed in ["null", "[\"../outside\"]", "[] []", std.json.encode(duplicate)] {
+            std.sys.Fs.write_atomic(path, malformed)?
+            let rejected: Option<std.BTreeMap<str, u64>> = try download_priorities(root, catalog)
+            assert rejected.is_none()
+            let refused: Option<()> = try move_public_download(root, visible, .Top) { _ => assert false }
+            assert refused.is_none() && read_record(path)? == malformed
+        }
+    }
+}

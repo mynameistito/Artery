@@ -1,0 +1,473 @@
+namespace artery
+
+priv layer RefuseRestoreJournalRemoval(journal: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path == journal { fail std.sys.io(.WouldBlock, path) }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+test "queue restore repairs a damaged label above its bound revision and replay is idempotent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("restore-label-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = backup_test_job(root, dir.path(), "repair")?
+        let path = folder(root, id)?
+        let record = std.path.join(path, "labels.json")
+        let saved = dir.join("settings.json")?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "A", seeding_time: 2 })?
+        edit_labels(root, id, .Category, "A")?
+        let bound = prepare_share_job(root, path)?
+        backup_queue(root, saved)?
+        std.sys.write_text(record, "bad")?
+        let unreadable: Option<Job> = try share_job_at(path)
+        assert unreadable.is_none()
+        let journal = pending_restore(root)
+        provide { RefuseRestoreJournalRemoval(journal) } {
+            let attempted: Option<()> = try restore_queue(root, saved)
+            assert attempted.is_none()
+        }
+        assert std.sys.Fs.exists(journal)?
+        let (first, revision) = load_label_revision(root, id)?
+        assert first.category == "A" && revision == bound.share_category_revision + 1
+        restore_queue(root, journal)?
+        let (_, replayed) = load_label_revision(root, id)?
+        assert replayed == revision
+        assert !share_policy_current(root, path, bound.revision, .Some(bound.share_generation))?
+        let rebound = prepare_share_job(root, path)?
+        assert rebound.share_generation == bound.share_generation + 1 && rebound.share_category_revision == revision
+        std.sys.Fs.remove(record)?
+        restore_queue(root, saved)?
+        let (_, replaced) = load_label_revision(root, id)?
+        assert replaced == revision + 1
+        std.sys.Fs.remove(record)?
+        std.sys.Fs.create_dir_mode(record, 448)?
+        let unsafe_record: Option<()> = try restore_queue(root, saved)
+        assert unsafe_record.is_none() && !std.sys.Fs.exists(journal)?
+    }
+}
+
+test "queue settings restore retries after paired rates were already published" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("restore-pair-replay")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = backup_test_job(root, dir.path(), "replay")?
+        set_labels(root, id, LabelInput { category: "Audio/Live", tags: "saved" })?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(120) })?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "Audio", inactive_time: 0 })?
+        set_download_limit(root, "65536")?
+        set_upload_limit(root, "131072")?
+        let source = dir.join("settings.json")?
+        backup_queue(root, source)?
+        let saved = std.sys.Fs.read_text(source)?
+        assert saved.contains("\"version\":7") && saved.contains("\"generation\":0")
+        let labels_path = std.path.join(folder(root, id)?, "labels.json")
+        let share_path = std.path.join(root, SHARE_DEFAULTS_RECORD)
+        let almost_exhausted = std.u64.MAX - 1
+        std.sys.Fs.write_atomic(labels_path, std.json.encode(CategoryLabelRecord {
+            labels: Labels { category: "Before" }, revision: almost_exhausted,
+        }))?
+        std.sys.Fs.write_atomic(share_path, std.json.encode(ShareDefaults { generation: std.u64.MAX, seeding_time: 30 }))?
+        set_download_limit(root, "32768")?
+        set_upload_limit(root, "32768")?
+        let journal = pending_restore(root)
+        let refused = try {
+            restore_queue(root, source)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert refused && !std.sys.Fs.exists(journal)?
+        assert labels(root, id)?.category == "Before" && download_limit(root)? == 32768
+        std.sys.Fs.write_atomic(share_path, "damaged")?
+        let unknown_generation: Option<()> = try restore_queue(root, source)
+        assert unknown_generation.is_none() && !std.sys.Fs.exists(journal)?
+        assert std.sys.Fs.read_text(share_path)? == "damaged" && labels(root, id)?.category == "Before"
+        std.sys.Fs.write_atomic(share_path, std.json.encode(ShareDefaults { generation: almost_exhausted, seeding_time: 30 }))?
+        std.sys.Fs.write_atomic(labels_path, std.json.encode(CategoryLabelRecord {
+            labels: Labels { category: "Before" }, revision: std.u64.MAX,
+        }))?
+        let refused_label = try {
+            restore_queue(root, source)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert refused_label && !std.sys.Fs.exists(journal)?
+        assert share_defaults(root)?.generation == almost_exhausted && download_limit(root)? == 32768
+        std.sys.Fs.write_atomic(labels_path, std.json.encode(CategoryLabelRecord {
+            labels: Labels { category: "Before" }, revision: almost_exhausted,
+        }))?
+        provide { RefuseRestoreJournalRemoval(journal.clone()) } {
+            let interrupted = try {
+                restore_queue(root, source)?
+                false
+            } catch { std.sys.IoError { kind: .WouldBlock, path } => path == journal, _ => ? }
+            assert interrupted
+        }
+        assert std.sys.Fs.read_text(journal)? == saved
+        let applied_share = std.sys.Fs.read_text(share_path)?
+        let applied_labels = std.sys.Fs.read_text(labels_path)?
+        let defaults = share_defaults(root)?
+        assert defaults.generation == std.u64.MAX && defaults.seeding_time == 120
+        let rules = category_share_defaults(root)?
+        assert rules.len() == 1 && rules[0].category == "Audio" && rules[0].inactive_time == 0
+        let (restored_labels, revision) = load_label_revision(root, id)?
+        assert revision == std.u64.MAX && restored_labels.category == "Audio/Live"
+        let obstacle = std.path.join(root, "upload-limit")
+        std.sys.Fs.remove(obstacle)?
+        std.sys.Fs.create_dir_mode(obstacle, 448)?
+        let other = dir.join("other.json")?
+        std.sys.write_text(other, saved.replace("\"upload_limit\":131072", "\"upload_limit\":32768"))?
+        let mismatch: Option<()> = try restore_queue(root, other)
+        assert mismatch.is_none() && std.sys.Fs.read_text(journal)? == saved
+        assert download_limit(root)? == 65536 && upload_limit(root)? == 131072
+        restore_queue(root, source)?
+        assert !std.sys.Fs.exists(journal)?
+        assert download_limit(root)? == 65536 && upload_limit(root)? == 131072
+        assert std.sys.Fs.read_text(share_path)? == applied_share && std.sys.Fs.read_text(labels_path)? == applied_labels
+    }
+}
+
+priv fn backup_test_job(root: str, base: str, name: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let image = std.path.join(base, "$name.image")
+    let torrent = std.path.join(base, "$name.torrent")
+    std.sys.write_text(image, name)?
+    create(image, torrent)?
+    enqueue(root, load(torrent)?, "51500")?
+}
+
+test "queue settings backup restores saved caps schedule and storage alongside existing settings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("settings-backup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = backup_test_job(root, dir.path(), "first")?
+        let other = backup_test_job(root, dir.path(), "second")?
+        let job_dir = folder(root, id)?
+        let job_path = std.path.join(job_dir, "job.json")
+        let payload = std.path.join(job_dir, "payload")
+        let original_job = read_record(job_path)?
+        let original_status = read_record(std.path.join(job_dir, "status.json"))?
+        let trackers = std.path.join(job_dir, "trackers.json")
+        std.sys.write_text(trackers, "synthetic local tracker inventory")?
+        std.sys.write_text(payload, "original")?
+        set_labels(root, id, LabelInput { category: "Audio", tags: "live" })?
+        set_priorities(root, id, "2")?
+        set_download_limit(root, "65536")?
+        set_upload_limit(root, "131072")?
+        let rates = JobRates { download: 131072, upload: 262144 }
+        let schedule = speed_schedule("mon,wed", "22:30", "04:15", JobRates { download: 524288, upload: 32768 })?
+        set_job_rates(root, id, rates)?
+        set_queue_schedule(root, .Some(schedule))?
+        set_storage_policy(root, "reserve", "123456")?
+        set_queue_budget(root, "4294967297")?
+        let target = dir.join("backup")?
+        set_selection(root, id, "sequential")?
+        toggle_public_first_last_piece_priority(root, id)?
+        backup_queue(root, target)?
+        set_selection(root, id, "rarest")?
+        toggle_public_first_last_piece_priority(root, id)?
+        toggle_public_first_last_piece_priority(root, other)?
+        let exported = std.sys.Fs.read_text(target)?
+        assert !exported.contains("51500") && !exported.contains(root) && !exported.contains("tracker inventory")
+        let exists: Option<()> = try backup_queue(root, target)
+        assert exists.is_none() && std.sys.Fs.read_text(target)? == exported
+        set_labels(root, id, LabelInput { category: "", tags: "" })?
+        set_priorities(root, id, "")?
+        set_download_limit(root, "0")?
+        set_upload_limit(root, "0")?
+        set_job_rates(root, id, JobRates {})?
+        set_queue_schedule(root, .None)?
+        set_storage_policy(root, "sparse", "0")?
+        set_queue_budget(root, "0")?
+        let commands = command_lock(root)?
+        let blocked_labels: Option<()> = try set_labels(root, id, LabelInput { category: "Busy", tags: "" })
+        let blocked_ranks: Option<()> = try set_priorities(root, id, "1")
+        let blocked_limit: Option<()> = try set_download_limit(root, "65536")
+        std.sys.Fs.close(move commands)?
+        assert blocked_labels.is_none() && blocked_ranks.is_none() && blocked_limit.is_none()
+        let daemon = queue_lease_lock(root)?
+        let busy: Option<()> = try restore_queue(root, target)
+        std.sys.Fs.close(move daemon)?
+        assert busy.is_none() && download_limit(root)? == 0
+        restore_queue(root, target)?
+        assert labels(root, id)?.category == "Audio" && labels(root, id)?.tags[0] == "live"
+        assert priorities(root, id)? == "2" && download_limit(root)? == 65536
+        assert upload_limit(root)? == 131072
+        let paired = dir.join("paired.json")?
+        backup_queue(root, paired)?
+        let saved_pair = std.sys.Fs.read_text(paired)?
+        assert saved_pair.contains("\"download_limit\":65536") && saved_pair.contains("\"upload_limit\":131072")
+        assert selection(root, id)? == "sequential"
+        assert first_last_piece_priority(root, id)? && !first_last_piece_priority(root, other)?
+        assert std.json.encode(job_rates(root, id)?) == std.json.encode(rates)
+        assert std.json.encode(queue_schedule(root)?) == std.json.encode(schedule)
+        assert payload_budget(root)? == 4294967297
+        let empty_share = std.json.encode(ShareTable { defaults: ShareDefaults {} })
+        let v6 = exported.replace("\"version\":7", "\"version\":6").replace(",\"share\":$empty_share", "")
+        let v5 = v6.replace("\"version\":6", "\"version\":5")
+            .replace(",\"first_last_piece_priority\":true", "").replace(",\"first_last_piece_priority\":false", "")
+        let previous = dir.join("v5.json")?
+        std.sys.write_text(previous, v5)?
+        let v4 = v5.replace("\"version\":5", "\"version\":4").replace("\"upload_limit\":131072,", "")
+        let old = dir.join("v4.json")?
+        std.sys.write_text(old, v4)?
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(45) })?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "Audio", seeding_time: 60 })?
+        let share_path = std.path.join(root, SHARE_DEFAULTS_RECORD)
+        let saved_share = std.sys.Fs.read_text(share_path)?
+        let sixth = dir.join("v6.json")?
+        std.sys.write_text(sixth, v6)?
+        restore_queue(root, sixth)?
+        assert std.sys.Fs.read_text(share_path)? == saved_share
+        set_labels(root, id, LabelInput { category: "Before", tags: "" })?
+        set_queue_budget(root, "0")?
+        std.sys.write_text(queue_rates_path(root), "damaged")?
+        let refused = try {
+            restore_queue(root, old)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert refused && !std.sys.Fs.exists(pending_restore(root))?
+        assert labels(root, id)?.category == "Before" && payload_budget(root)? == 0
+        assert std.sys.Fs.read_text(queue_rates_path(root))? == "damaged"
+        restore_queue(root, previous)?
+        assert !std.sys.Fs.exists(pending_restore(root))?
+        assert download_limit(root)? == 65536 && upload_limit(root)? == 131072
+        assert labels(root, id)?.category == "Audio" && payload_budget(root)? == 4294967297
+        assert first_last_piece_priority(root, id)? && !first_last_piece_priority(root, other)?
+        assert std.sys.Fs.read_text(share_path)? == saved_share
+        // Replay a journal written by the previous version after an interruption.
+        set_upload_limit(root, "32768")?
+        set_queue_budget(root, "0")?
+        std.sys.Fs.write_atomic(pending_restore(root), v4)?
+        restore_queue(root, pending_restore(root))?
+        assert !std.sys.Fs.exists(pending_restore(root))?
+        assert payload_budget(root)? == 4294967297 && upload_limit(root)? == 32768
+        assert std.sys.Fs.read_text(share_path)? == saved_share
+        assert first_last_piece_priority(root, id)? && !first_last_piece_priority(root, other)?
+
+        let v3 = v4.replace("\"version\":4", "\"version\":3").replace("\"max_payload_bytes\":4294967297,", "")
+        let legacy = dir.join("v3.json")?
+        std.sys.write_text(legacy, v3)?
+        set_queue_budget(root, "1048576")?
+        set_storage_policy(root, "sparse", "0")?
+        restore_queue(root, legacy)?
+        assert payload_budget(root)? == 1048576 && upload_limit(root)? == 32768
+        assert std.sys.Fs.read_text(share_path)? == saved_share
+        assert first_last_piece_priority(root, id)? && !first_last_piece_priority(root, other)?
+        let storage = queue_storage(root)?
+        assert storage.allocation == "reserve" && storage.max_image_bytes == 123456
+        assert read_record(job_path)? == original_job && std.sys.Fs.read_text(payload)? == "original"
+        assert read_record(std.path.join(job_dir, "status.json"))? == original_status
+        assert read_record(trackers)? == "synthetic local tracker inventory"
+    }
+}
+
+test "legacy queue settings backups restore only the fields their version saved" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("legacy-settings-backup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = backup_test_job(root, dir.path(), "legacy")?
+        let schedule = speed_schedule("daily", "00:00", "23:59", JobRates { upload: 65536 })?
+        set_queue_schedule(root, .Some(schedule))?
+        set_job_rates(root, id, JobRates { download: 32768, upload: 131072 })?
+        set_storage_policy(root, "reserve", "1234")?
+        set_selection(root, id, "sequential")?
+        toggle_public_first_last_piece_priority(root, id)?
+        set_upload_limit(root, "32768")?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(15) })?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "Legacy", inactive_time: 5 })?
+        let share_path = std.path.join(root, SHARE_DEFAULTS_RECORD)
+        let saved_share = std.sys.Fs.read_text(share_path)?
+
+        let v1 = "{\"version\":1,\"download_limit\":65536,\"jobs\":[{\"id\":\"$id\",\"revision\":1,\"labels\":{\"category\":\"Legacy\",\"tags\":[]},\"priorities\":\"2\"}]}"
+        let v2 = "{\"modes\":[\"rarest\"],${v1[1..v1.len()]}".replace("\"version\":1", "\"version\":2")
+        let first = dir.join("v1.json")?
+        let second = dir.join("v2.json")?
+        std.sys.write_text(first, v1)?
+        std.sys.write_text(second, v2)?
+        for file in [first.clone(), second.clone()] {
+            set_labels(root, id, LabelInput { category: "Before", tags: "" })?
+            set_priorities(root, id, "1")?
+            set_download_limit(root, "0")?
+            restore_queue(root, file)?
+            assert labels(root, id)?.category == "Legacy" && priorities(root, id)? == "2"
+            assert download_limit(root)? == 65536
+            assert upload_limit(root)? == 32768
+            assert first_last_piece_priority(root, id)?
+            assert selection(root, id)? == (if file == first { "sequential" } else { "rarest" })
+            assert std.json.encode(queue_schedule(root)?) == std.json.encode(schedule)
+            assert job_rates(root, id)?.download == 32768 && job_rates(root, id)?.upload == 131072
+            assert queue_storage(root)?.allocation == "reserve" && queue_storage(root)?.max_image_bytes == 1234
+            assert std.sys.Fs.read_text(share_path)? == saved_share
+        }
+        assert std.sys.Fs.read_text(first)? == v1 && std.sys.Fs.read_text(second)? == v2
+    }
+}
+
+test "queue settings restore rejects malformed unsafe duplicate and stale records before writing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hostile-settings-backup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = backup_test_job(root, dir.path(), "first")?
+        let other = backup_test_job(root, dir.path(), "second")?
+        set_labels(root, id, LabelInput { category: "Saved", tags: "" })?
+        set_labels(root, other, LabelInput { category: "Saved", tags: "" })?
+        set_queue_schedule(root, .Some(speed_schedule("daily", "01:00", "02:00", JobRates {})?))?
+        let target = dir.join("backup.json")?
+        backup_queue(root, target)?
+        let exported = std.sys.Fs.read_text(target)?
+        toggle_public_first_last_piece_priority(root, id)?
+        set_labels(root, id, LabelInput { category: "Current", tags: "" })?
+        set_labels(root, other, LabelInput { category: "Current", tags: "" })?
+        set_queue_schedule(root, .None)?
+        set_download_limit(root, "65536")?
+        set_upload_limit(root, "32768")?
+        let candidate = dir.join("candidate.json")?
+        let invalid = [
+            exported.replace("\"version\":7", "\"version\":8"),
+            exported.replace("\"version\":7", "\"version\":7,\"peers\":\"51501\""),
+            exported.replace("\"version\":7", "\"version\":7,\"version\":7"),
+            exported.replace("\"generation\":0", "\"generation\":1"),
+            exported.replace("\"generation\":0,", ""),
+            exported.replace("\"seeding_time\":-1", "\"seeding_time\":-2"),
+            exported.replace(",\"categories\":[]", ""),
+            exported.replace("\"categories\":[]", "\"categories\":[{\"category\":\"Audio\",\"seeding_time\":-2,\"inactive_time\":-2}]"),
+            exported.replace("\"categories\":[]", "\"categories\":[{\"category\":\"Z\",\"seeding_time\":1,\"inactive_time\":-2},{\"category\":\"A\",\"seeding_time\":1,\"inactive_time\":-2}]"),
+            exported.replace(",\"first_last_piece_priority\":false", ""),
+            exported.replace("\"first_last_piece_priority\":false", "\"first_last_piece_priority\":0"),
+            exported.replace("\"first_last_piece_priority\":false", "\"first_last_piece_priority\":null"),
+            exported.replace("\"first_last_piece_priority\":false", "\"first_last_piece_priority\":true,\"first_last_piece_priority\":false"),
+            exported.replace("\"upload_limit\":0,", ""),
+            exported.replace("\"upload_limit\":0", "\"upload_limit\":1"),
+            exported.replace("\"upload_limit\":0", "\"upload_limit\":1099511627777"),
+            exported.replace("\"max_payload_bytes\":0", "\"max_payload_bytes\":67108864000000001"),
+            exported.replace("\"days\":127", "\"days\":128"),
+            exported.replace("\"end_minute\":120", "\"end_minute\":60"),
+            exported.replace("\"end_minute\":120", "\"end_minute\":1440"),
+            exported.replace("\"allocation\":\"sparse\"", "\"allocation\":\"../payload\""),
+            exported.replace("\"max_image_bytes\":0", "\"max_image_bytes\":6710886400001"),
+            exported.replace("\"upload\":0", "\"upload\":1"),
+            exported.replace("\"download\":0", "\"download\":1099511627777"),
+            exported.replace("\"selection\":\"rarest\"", "\"selection\":\"automatic\""),
+            exported.replace("\"priorities\":\"\"", "\"priorities\":\"0\""),
+            exported.replace("$other", id),
+            exported.replace("$other", "0000000000000000000000000000000000000000"),
+            exported.replace("$other", "../outside"),
+            "$exported\n"
+        ]
+        for document in invalid {
+            assert document != exported
+            std.sys.write_text(candidate, document)?
+            let refused: Option<()> = try restore_queue(root, candidate)
+            assert refused.is_none() && !std.sys.Fs.exists(pending_restore(root))?
+            assert labels(root, id)?.category == "Current" && labels(root, other)?.category == "Current"
+            assert queue_schedule(root)?.is_none() && download_limit(root)? == 65536
+            assert upload_limit(root)? == 32768
+            assert first_last_piece_priority(root, id)?
+        }
+        control(root, id, "pause")?
+        let stale: Option<()> = try restore_queue(root, target)
+        assert stale.is_none() && !std.sys.Fs.exists(pending_restore(root))?
+        assert labels(root, other)?.category == "Current" && download_limit(root)? == 65536
+    }
+}
+
+test "queue settings backup excludes private jobs and restore refuses private targets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("private-settings-backup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = backup_test_job(root, dir.path(), "public")?
+        let image = dir.join("private.image")?
+        let meta = dir.join("private.torrent")?
+        let tracker = "http://127.0.0.1:51501/announce"
+        std.sys.write_text(image, "private")?
+        create_file(image, meta, AuthorOptions { restricted: true, trackers: [tracker.clone()] })?
+        let hidden = enqueue_private(root, meta, tracker)?
+        let flag = std.path.join(folder(root, hidden)?, "first-last-piece-priority")
+        std.sys.write_text(flag, "1")?
+        let source = dir.join("backup.json")?
+        backup_queue(root, source)?
+        let saved = std.sys.Fs.read_text(source)?
+        assert saved.contains(id) && !saved.contains(hidden) && !saved.contains(tracker)
+        let hostile = dir.join("hostile.json")?
+        std.sys.write_text(hostile, saved.replace(id, hidden))?
+        let refused: Option<()> = try restore_queue(root, hostile)
+        assert refused.is_none() && !std.sys.Fs.exists(pending_restore(root))?
+        restore_queue(root, source)?
+        assert std.sys.Fs.read_text(flag)? == "1"
+    }
+}
+
+test "an interrupted settings restore blocks queue writers until the same backup finishes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("interrupted-settings-backup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = backup_test_job(root, dir.path(), "interrupted")?
+        set_upload_limit(root, "65536")?
+        toggle_public_first_last_piece_priority(root, id)?
+        let source = dir.join("backup.json")?
+        backup_queue(root, source)?
+        let saved = std.sys.Fs.read_text(source)?
+        toggle_public_first_last_piece_priority(root, id)?
+        set_labels(root, id, LabelInput { category: "Before", tags: "" })?
+        set_queue_schedule(root, .Some(speed_schedule("daily", "03:00", "04:00", JobRates { upload: 65536 })?))?
+        set_job_rates(root, id, JobRates { upload: 32768 })?
+        set_storage_policy(root, "reserve", "1000")?
+        set_queue_budget(root, "11111")?
+        let obstacle = std.path.join(root, "upload-limit")
+        set_download_limit(root, "32768")?
+        std.sys.Fs.remove(obstacle)?
+        std.sys.Fs.create_dir_mode(obstacle, 448)?
+        let interrupted: Option<()> = try restore_queue(root, source)
+        assert interrupted.is_none() && std.sys.Fs.read_text(pending_restore(root))? == saved
+        assert download_limit(root)? == 32768 && !std.sys.Fs.exists(queue_rates_path(root))?
+        assert labels(root, id)?.category == ""
+        assert first_last_piece_priority(root, id)?
+        let toggle: Option<()> = try toggle_public_first_last_piece_priority(root, id)
+        assert toggle.is_none()
+        let revise: Option<()> = try control(root, id, "pause")
+        assert revise.is_none()
+        let change_limit: Option<()> = try set_upload_limit(root, "32768")
+        assert change_limit.is_none()
+        let change_pair: Option<()> = try set_queue_rates(root, JobRates {}) {}
+        assert change_pair.is_none()
+        let blocked = try {
+            let lease = acquire_queue(root)?
+            release_queue(move lease)
+            false
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => true
+            _ => ?
+        }
+        assert blocked
+        let other = dir.join("different.json")?
+        std.sys.write_text(other, saved.replace("\"download_limit\":0", "\"download_limit\":65536"))?
+        std.sys.Fs.remove(obstacle)?
+        let mismatch: Option<()> = try restore_queue(root, other)
+        assert mismatch.is_none() && !std.sys.Fs.exists(obstacle)?
+        // Recovery can use the journal itself if the original backup is unavailable.
+        restore_queue(root, pending_restore(root))?
+        assert !std.sys.Fs.exists(pending_restore(root))?
+        assert queue_schedule(root)?.is_none() && download_limit(root)? == 0
+        assert upload_limit(root)? == 65536
+        assert std.sys.Fs.exists(queue_rates_path(root))?
+        assert first_last_piece_priority(root, id)?
+        assert job_rates(root, id)?.download == 0 && job_rates(root, id)?.upload == 0
+        assert queue_storage(root)?.allocation == "sparse" && queue_storage(root)?.max_image_bytes == 0
+        assert payload_budget(root)? == 0
+        assert std.sys.Fs.read_text(source)? == saved
+        control(root, id, "pause")?
+    }
+}

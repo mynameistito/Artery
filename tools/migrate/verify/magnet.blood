@@ -1,0 +1,108 @@
+namespace migration_verify
+
+priv const MAGNET_ID: str = "aff1090000000000000000000000000000000001"
+priv const SENTINEL: str = "Artery synthetic magnet save directory\n"
+
+priv fn magnet_fields(dir: str) -> Vec<(str, str)> {
+    [("urls", "magnet:?xt=urn:btih:$MAGNET_ID"), ("savepath", dir.clone()), ("autoTMM", "false"), ("stopped", "false")]
+}
+
+priv fn add_magnet(root: str, storage: str) needs { std.sys.Host } fails { Failed, std.sys.IoError } {
+    let dir = "$root/$storage/magnet-save"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/sentinel", SENTINEL)?
+    let body = std.bytes.Bytes.new()
+    body.push_str(form_body(magnet_fields(dir)))
+    let scope = "$storage magnet"
+    let result = post(scope, "torrents/add", "application/x-www-form-urlencoded", move body)?
+    require(result.trim() == "Ok.", "$scope WebUI POST torrents/add: qBittorrent refused the synthetic magnet")?
+    let state = wait_torrent(scope, MAGNET_ID, ["metaDL"])?
+    output("$scope state=$state")?
+}
+
+priv fn snapshot(dir: str, depth: u64) -> Vec<(str, Option<Vec<u8>>)> needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(dir)?
+    require(entries.len() <= 32 && depth <= 3, "Unexpected fixture directory size or depth at $dir")?
+    for entry in entries {
+        require(artery.safe_component(entry.name), "Unexpected fixture entry at $dir")?
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    let files: Vec<(str, Option<Vec<u8>>)> = []
+    for name in names {
+        let path = "$dir/$name"
+        let stat = std.sys.Fs.lstat(path)?
+        if stat.kind is .Dir {
+            files.push((path.clone(), .None))
+            for entry in snapshot(path, depth + 1)? { files.push(entry.clone()) }
+        } else {
+            require(stat.kind is .File && stat.nlink == 1 && stat.len <= 524288, "Unexpected fixture file at $path")?
+            files.push((path.clone(), .Some(std.sys.Fs.read(path)?)))
+        }
+    }
+    files
+}
+
+priv fn loopback_counters() -> str needs { std.sys.Fs } fails { Failed, std.sys.IoError, std.Malformed } {
+    for line in std.sys.Fs.read_text("/proc/net/dev")?.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("lo:") { return trimmed }
+    }
+    fail Failed { message: "Missing loopback counters" }
+}
+
+priv fn check_magnet_import(cmd: std.sys.Command, sqlite: bool, repeat: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError, std.Malformed } {
+    let before = loopback_counters()?
+    let result = std.sys.Process.run_status(cmd)?
+    require(loopback_counters()? == before, "Loopback traffic during offline import")?
+    let exit: u8 = if sqlite { 1 } else { 0 }
+    let rejected: u64 = if sqlite { 1 } else { 0 }
+    let counts = if repeat { "\"added\":0,\"existing\":5" } else { "\"added\":5,\"existing\":0" }
+    let expected = "{$counts,\"rejected\":$rejected}"
+    let notice = if repeat { "" } else { artery.IMPORT_SHARE_INHERITANCE_NOTICE }
+    require(result.status == .Code { code: exit } && result.stdout.trim() == expected && result.stderr.trim() == notice,
+        "${cmd.program} ${cmd.args}: ${result.status} ${result.stdout} ${result.stderr}")?
+    result.stdout
+}
+
+priv fn verify_magnet_queue(queue: str, fixtures: Vec<Fixture>) needs { std.sys.Fs } fails { Failed, std.sys.IoError, artery.Invalid } {
+    require(artery.queue_list(queue)?.len() == fixtures.len() && !std.sys.Fs.exists("$queue/$MAGNET_ID")?,
+        "Offline import created an unexpected job")?
+    for f in fixtures {
+        let state = artery.status(queue, f.id)?
+        let tracker: Option<artery.QueueTrackerStatus> = try artery.queue_tracker_status(queue, f.id)
+        require(state.phase == "paused" && state.revision == 1 && state.bytes == 0 && state.verified == 0 &&
+            std.sys.Fs.stat("$queue/${f.id}/payload")?.len == 0 && artery.configured_peers(queue, f.id)? == "$SEED" &&
+            artery.public_queue_job(queue, f.id) && tracker.is_none(), "Unexpected payload, state or authority for ${f.id}")?
+    }
+}
+
+priv fn verify_magnet_import(bt: str, cmd: std.sys.Command, root: str, storage: str, queue: str, fixtures: Vec<Fixture>) -> (str, str) needs { std.sys.Host } fails { Failed, std.sys.IoError, std.Malformed, artery.Invalid } {
+    let sqlite = storage == "SQLite"
+    if !sqlite {
+        let backup = "$root/offline-$storage"
+        require(std.sys.Fs.stat("$backup/$MAGNET_ID.fastresume")?.len > 0 &&
+            !std.sys.Fs.exists("$backup/$MAGNET_ID.torrent")?, "Expected a resume-only legacy magnet entry")?
+    }
+    let payloads = "$root/payloads"
+    let empty = "$root/$storage/empty"
+    let save = "$root/$storage/magnet-save"
+    let original = snapshot(payloads, 0)?
+    let sentinel = snapshot(save, 0)?
+    require(std.sys.Fs.list(empty)?.is_empty() && sentinel.len() == 1 &&
+        std.sys.Fs.read_text("$save/sentinel")? == SENTINEL, "Unexpected qBittorrent payload writes")?
+    let first = check_magnet_import(cmd, sqlite, false)?
+    verify_magnet_queue(queue, fixtures)?
+    require_job_limits(bt, queue, fixtures[1], "$storage first import")?
+    change_imported_share_limits(queue, fixtures, storage)?
+    change_imported_priority(queue, fixtures)?
+    require(snapshot(payloads, 0)? == original && snapshot(save, 0)? == sentinel && std.sys.Fs.list(empty)?.is_empty(),
+        "Initial import modified source payloads")?
+    let jobs = snapshot(queue, 0)?
+    let second = check_magnet_import(cmd, sqlite, true)?
+    verify_magnet_queue(queue, fixtures)?
+    require(snapshot(queue, 0)? == jobs && snapshot(payloads, 0)? == original &&
+        snapshot(save, 0)? == sentinel && std.sys.Fs.list(empty)?.is_empty(), "Repeat import modified queue or source payloads")?
+    (move first, move second)
+}

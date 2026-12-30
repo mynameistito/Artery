@@ -1,0 +1,241 @@
+namespace interop
+
+priv fn move_tree_source(path: str, size: u64, salt: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.zeroed_u8(size)
+    for i in 0..size { bytes[i] = ((i + i / 8192 + salt) % 251).to_u8() }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn move_tree_export(source: str, exports: str, root: str, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    for _ in 0..1500u64 {
+        let record = artery.completion_status(root, id)?
+        if record.phase == "exported" {
+            let published = std.path.join(exports, id)
+            let files = std.path.join(published, "files")
+            for leaf in ["a.bin", "nested/empty", "nested/tail.bin"] {
+                source_matches(std.path.join(files, leaf), std.path.join(source, leaf))?
+            }
+            if std.sys.Fs.list(exports)?.len() != 1 || std.sys.Fs.list(published)?.len() != 2 ||
+                std.sys.Fs.list(files)?.len() != 2 || std.sys.Fs.list(std.path.join(files, "nested"))?.len() != 2 ||
+                std.sys.Fs.lstat(std.path.join(published, "receipt"))?.len != 32 {
+                fail artery.Invalid {}
+            }
+            return
+        }
+        if record.phase != "pending" && record.phase != "staging" && record.phase != "publishing" {
+            std.sys.Stdio.eprintln("Tree export failed in ${record.phase} ${record.detail}")
+            fail artery.Invalid {}
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, exports)
+}
+
+priv fn move_tree_write_byte(path: str, offset: u64, value: u8) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let stamp = std.sys.Fs.lstat(path)?
+    let file = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.close_quiet(move file)
+    artery.store(file, offset, [value])?
+    // Exercise byte verification and the receipt's ctime check independently of mtime.
+    std.sys.Fs.set_times_fd(file, .Omit, .At { value: stamp.modified })?
+    if std.sys.Fs.stat_fd(file)?.modified != stamp.modified { fail artery.Invalid {} }
+}
+
+priv fn move_tree_prepared(bt: str, root: str, id: str, target: str, gap_at: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let job = std.path.join(root, id)
+    let source = std.path.join(job, "payload")
+    let receipt = std.path.join(job, "payload-moved")
+    let journal_path = std.path.join(job, "payload-location.json")
+    let journal = std.sys.Fs.read(journal_path)?
+    let identity = std.sys.Fs.lstat(target)?
+    // Keep the real journal and model interruption immediately on either side of rename.
+    std.sys.Fs.remove(receipt)?
+    std.sys.Fs.rename(target, source)?
+    move_tree_write_byte(source, gap_at, 1)?
+    let sides = [(source.clone(), target.clone()), (target.clone(), source.clone())]
+    for (backing, absent) in move sides {
+        if backing == target { std.sys.Fs.rename(source, target)? }
+        move_payload_refused(bt, root, id, target)?
+        move_payload_identity(backing, identity)?
+        let dirty = std.sys.Fs.read(backing)?
+        if dirty[gap_at] != 1 || std.sys.Fs.exists(absent)? || std.sys.Fs.exists(receipt)? ||
+            !journal.view_of().eq(std.sys.Fs.read(journal_path)?) {
+            fail artery.Invalid {}
+        }
+    }
+    move_tree_write_byte(target, gap_at, 0)?
+    let _ = storage_command(bt, ["queue", root.clone(), "move-payload", id.clone(), target.clone()])?
+}
+
+priv fn move_tree_complete(record: artery.Status, revision: u64, bytes: u64, pieces: u64) fails { artery.Invalid } {
+    if record.phase != "complete" || record.revision != revision || record.bytes != bytes ||
+        record.total != bytes || record.verified != pieces || record.pieces != pieces {
+        fail artery.Invalid {}
+    }
+}
+
+priv fn move_tree_trial(bt: str, daemon: str, dir: str, create: str, gap: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "creating the tree"
+    errdefer { std.sys.Stdio.eprintln("Tree payload move failed in $dir while $stage") }
+    let source = std.path.join(dir, "source")
+    let destination = std.path.join(dir, "destination")
+    let target = std.path.join(destination, "relocated.bin")
+    let image = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let root = std.path.join(dir, "queue")
+    let exports = std.path.join(dir, "exports")
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    std.sys.Fs.create_dir_mode(source, 448)?
+    std.sys.Fs.create_dir_mode(std.path.join(source, "nested"), 448)?
+    std.sys.Fs.create_dir_mode(destination, 448)?
+    let piece = artery.TREE_V2_PIECE
+    let recovery = gap && create == "create-tree-v2"
+    let first_size = if recovery { 3u64 } else if create == "create-tree" || gap { piece - 13 } else { piece }
+    let tail_size = if recovery { 2u64 } else if create == "create-tree-hybrid" { piece } else { piece + 71 }
+    move_tree_source(std.path.join(source, "a.bin"), first_size, 17)?
+    std.sys.write_text(std.path.join(source, "nested/empty"), "")?
+    move_tree_source(std.path.join(source, "nested/tail.bin"), tail_size, 113)?
+    let _ = storage_command(bt, [create.clone(), source.clone(), meta.clone(), image.clone()])?
+    let torrent = artery.load(meta)?
+    let size = first_size + tail_size
+    let gap_size = if gap { piece - first_size } else { 0u64 }
+    let padding: u64 = 0
+    for file in torrent.files {
+        if file.padding {
+            if file.offset != first_size { fail artery.Invalid {} }
+            padding += file.length
+        }
+    }
+    let expected_padding = if create == "create-tree-hybrid" { gap_size } else { 0u64 }
+    if torrent.restricted || torrent.length != size + gap_size || padding != expected_padding ||
+        torrent.files.len() != (if expected_padding == 0 { 3u64 } else { 4u64 }) {
+        fail artery.Invalid {}
+    }
+    let progress_bytes = size + expected_padding
+    if gap {
+        let packed = std.sys.Fs.read(image)?
+        let zeroes = Vec.zeroed_u8(gap_size)
+        if packed.len() != size + gap_size || !packed.view_range(first_size, piece).eq(zeroes) {
+            fail artery.Invalid {}
+        }
+    }
+
+    stage = "downloading and verifying the original image"
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let _ = storage_command(bt, ["queue", root.clone(), "storage-budget", "${torrent.length}"])?
+    let origin_port = storage_port()?
+    let id = artery.enqueue(root, torrent, "$origin_port")?
+    let job = std.path.join(root, id)
+    let payload = std.path.join(job, "payload")
+    let origin = storage_seed(bt, image, meta, origin_port, std.path.join(dir, "origin.log"))?
+    defer std.sys.IoChild.abort(move origin)
+    let first = storage_child(daemon, ["queue", root.clone()], std.path.join(dir, "first.log"))?
+    defer std.sys.IoChild.abort(move first)
+    storage_phase(root, id, "complete")?
+    private_stop(mut first, root)?
+    if !(origin.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    source_matches(payload, image)?
+    let before = std.sys.Fs.lstat(payload)?
+    let original = artery.status(root, id)?
+    if original.revision == std.u64.MAX { fail artery.Invalid {} }
+    move_tree_complete(original, original.revision, progress_bytes, torrent.count)?
+
+    if recovery {
+        stage = "checking refusal for a nonzero byte in the v2 alignment gap"
+        move_tree_write_byte(payload, first_size, 1)?
+        // Piece verification ignores this byte. The move must still refuse.
+        let _ = storage_command(bt, ["recheck", meta.clone(), payload.clone()])?
+        move_payload_refused(bt, root, id, target)?
+        if !std.sys.Fs.list(destination)?.is_empty() ||
+            std.sys.Fs.exists(std.path.join(job, "payload-location.json"))? ||
+            std.sys.Fs.exists(std.path.join(job, "payload-moved"))? {
+            fail artery.Invalid {}
+        }
+        move_payload_identity(payload, before)?
+        let dirty = std.sys.Fs.read(payload)?
+        if dirty[first_size] != 1 { fail artery.Invalid {} }
+        move_tree_write_byte(payload, first_size, 0)?
+        source_matches(payload, image)?
+        std.sys.Stdio.write_out("Refused a nonzero v2 alignment byte despite successful piece verification.\n")?
+    }
+
+    stage = "moving and rechecking the image offline"
+    let _ = storage_command(bt, ["queue", root.clone(), "move-payload", id.clone(), target.clone()])?
+    if std.sys.Fs.exists(payload)? || std.sys.Fs.list(destination)?.len() != 1 { fail artery.Invalid {} }
+    move_payload_identity(target, before)?
+    source_matches(target, image)?
+    move_tree_complete(artery.status(root, id)?, original.revision, progress_bytes, torrent.count)?
+    move_payload_budget(bt, root, torrent.length)?
+    let _ = storage_command(bt, ["recheck", meta.clone(), target.clone()])?
+
+    if recovery {
+        stage = "refusing dirty prepared moves on both sides of rename"
+        move_tree_prepared(bt, root, id, target, first_size)?
+        source_matches(target, image)?
+
+        stage = "recovering the status and piece map after the committed move"
+        std.sys.Fs.remove(std.path.join(job, "status.json"))?
+        std.sys.Fs.remove(std.path.join(job, "verified-pieces"))?
+        let recovery_daemon = storage_child(daemon, ["queue", root.clone()], std.path.join(dir, "recovery.log"))?
+        defer std.sys.IoChild.abort(move recovery_daemon)
+        storage_phase(root, id, "complete", original.revision)?
+        let recovered = artery.status(root, id)?
+        move_tree_complete(recovered, original.revision, 5, 2)?
+        if !artery.complete_view_current(root, recovered) || artery.piece_report(root, id, .States)? != [2u8, 2u8] {
+            fail artery.Invalid {}
+        }
+        private_stop(mut recovery_daemon, root)?
+        move_payload_budget(bt, root, torrent.length)?
+    }
+
+    stage = "configuring export and requesting a cold recheck"
+    std.sys.Fs.create_dir_mode(exports, 448)?
+    let _ = storage_command(bt, ["queue", root.clone(), "completion", exports.clone()])?
+    let _ = storage_command(bt, ["queue", root.clone(), "recheck", id.clone()])?
+    let port = storage_port()?
+    let restarted = storage_child(daemon, ["queue", root.clone(), "1", "$port"], std.path.join(dir, "restart.log"))?
+    defer std.sys.IoChild.abort(move restarted)
+    stage = "waiting for the new complete revision"
+    storage_phase(root, id, "complete", original.revision + 1)?
+    move_tree_complete(artery.status(root, id)?, original.revision + 1, progress_bytes, torrent.count)?
+    // The worker publishes complete before exporting. While it still owns
+    // the job the listener must refuse a completed-seed handshake.
+    stage = "checking the published slices"
+    move_tree_export(source, exports, root, id)?
+    stage = "waiting for the seed listener"
+    move_wait_seed(port, torrent.hash)?
+    stage = "downloading the relocated image from the restarted queue"
+    let copy = std.path.join(dir, "received.bin")
+    move_client_get(bt, meta, copy, port, std.path.join(dir, "get.log"))?
+    source_matches(copy, image)?
+
+    stage = "stopping the queue and verifying the final image"
+    private_stop(mut restarted, root)?
+    check_export_command(bt, root, id, 0)?
+    move_payload_identity(target, before)?
+    source_matches(target, image)?
+    if std.sys.Fs.exists(payload)? || std.sys.Fs.list(destination)?.len() != 1 { fail artery.Invalid {} }
+    if recovery {
+        stage = "withholding the committed view after the backing file changes"
+        let complete = artery.status(root, id)?
+        if !artery.complete_view_current(root, complete) || artery.piece_report(root, id, .States)? != [2u8, 2u8] {
+            fail artery.Invalid {}
+        }
+        move_tree_write_byte(target, first_size, 1)?
+        if artery.complete_view_current(root, complete) || !artery.piece_report(root, id, .States)?.is_empty() {
+            fail artery.Invalid {}
+        }
+    }
+    std.sys.Stdio.write_out("Moved and rechecked ${torrent.length} $create image bytes with $progress_bytes progress bytes, seeded an exact copy, and verified all three exported files.\n")?
+}
+
+// Run alongside the single-file fixture on a supported local Linux filesystem
+// in a disposable loopback-only namespace with a fresh private directory.
+priv fn move_multifile_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    for create in ["create-tree", "create-tree-v2", "create-tree-hybrid"] {
+        move_tree_trial(bt, daemon, std.path.join(dir, create), create, false)?
+    }
+    for create in ["create-tree-v2", "create-tree-hybrid"] {
+        move_tree_trial(bt, daemon, std.path.join(dir, "$create-gap"), create, true)?
+    }
+}

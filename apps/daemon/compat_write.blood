@@ -1,0 +1,371 @@
+namespace daemon
+
+priv fn web_rate(raw: str) -> u64 fails { artery.Invalid } {
+    if raw == "-1" { return 0 }
+    artery.rate_limit(raw)?
+}
+
+priv enum PreferencePatch {
+    Rates(Option<u64>, Option<u64>)
+    Timers(artery.ShareDefaultsPatch)
+    Schedule(artery.SpeedSchedulePatch)
+}
+
+priv fn timer_minutes(value: i64) -> i64 fails { artery.Invalid } {
+    if value < -1 { fail artery.Invalid {} }
+    artery.parse_share_minutes("$value")?
+}
+
+priv fn timer_preference(enabled: Option<bool>, minutes: Option<i64>) -> Option<i64> fails { artery.Invalid } {
+    if enabled is .Some(on) {
+        if !on { return .Some(-1) }
+        let .Some(value) = minutes else { fail artery.Invalid {} }
+        if value < 0 { fail artery.Invalid {} }
+    }
+    minutes
+}
+
+priv fn preference_patch(raw: str) -> PreferencePatch fails { artery.Invalid, std.json.Bad } {
+    let documents = std.json.Cursor.new(raw)
+    let .Some(object) = documents.next_doc()? else { fail artery.Invalid {} }
+    let download: Option<u64> = .None
+    let upload: Option<u64> = .None
+    let seeding_enabled: Option<bool> = .None
+    let inactive_enabled: Option<bool> = .None
+    let seeding_minutes: Option<i64> = .None
+    let inactive_minutes: Option<i64> = .None
+    let schedule = artery.SpeedSchedulePatch {}
+    let has_schedule = false
+    let from_hour: Option<u64> = .None
+    let from_min: Option<u64> = .None
+    let to_hour: Option<u64> = .None
+    let to_min: Option<u64> = .None
+    while object.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if key == "dl_limit" && download.is_none() {
+            let n = field.value.as_i64()?
+            download = .Some(web_rate("$n")?)
+        } else if key == "up_limit" && upload.is_none() {
+            let n = field.value.as_i64()?
+            upload = .Some(web_rate("$n")?)
+        } else if key == "max_seeding_time_enabled" && seeding_enabled.is_none() {
+            seeding_enabled = .Some(field.value.as_bool()?)
+        } else if key == "max_inactive_seeding_time_enabled" && inactive_enabled.is_none() {
+            inactive_enabled = .Some(field.value.as_bool()?)
+        } else if key == "max_seeding_time" && seeding_minutes.is_none() {
+            seeding_minutes = .Some(timer_minutes(field.value.as_i64()?)?)
+        } else if key == "max_inactive_seeding_time" && inactive_minutes.is_none() {
+            inactive_minutes = .Some(timer_minutes(field.value.as_i64()?)?)
+        } else {
+            has_schedule = true
+            if key == "scheduler_enabled" && schedule.enabled.is_none() {
+                schedule.enabled = .Some(field.value.as_bool()?)
+            } else if key == "scheduler_days" && schedule.days.is_none() {
+                let day = field.value.as_u64()?
+                let masks = schedule_masks()
+                if day >= masks.len() { fail artery.Invalid {} }
+                schedule.days = .Some(masks[day])
+            } else if key == "schedule_from_hour" && from_hour.is_none() {
+                from_hour = .Some(field.value.as_u64()?)
+            } else if key == "schedule_from_min" && from_min.is_none() {
+                from_min = .Some(field.value.as_u64()?)
+            } else if key == "schedule_to_hour" && to_hour.is_none() {
+                to_hour = .Some(field.value.as_u64()?)
+            } else if key == "schedule_to_min" && to_min.is_none() {
+                to_min = .Some(field.value.as_u64()?)
+            } else if key == "alt_dl_limit" && schedule.download.is_none() {
+                schedule.download = .Some(web_rate("${field.value.as_i64()?}")?)
+            } else if key == "alt_up_limit" && schedule.upload.is_none() {
+                schedule.upload = .Some(web_rate("${field.value.as_i64()?}")?)
+            } else { fail artery.Invalid {} }
+        }
+    }
+    if documents.next_doc()?.is_some() { fail artery.Invalid {} }
+    let seeding_time = timer_preference(seeding_enabled, seeding_minutes)?
+    let inactive_time = timer_preference(inactive_enabled, inactive_minutes)?
+    if has_schedule {
+        if download.is_some() || upload.is_some() || seeding_time.is_some() || inactive_time.is_some() { fail artery.Invalid {} }
+        schedule.start_minute = schedule_time_pair(from_hour, from_min)?
+        schedule.end_minute = schedule_time_pair(to_hour, to_min)?
+        return .Schedule(move schedule)
+    }
+    if seeding_time.is_some() || inactive_time.is_some() {
+        if download.is_some() || upload.is_some() { fail artery.Invalid {} }
+        return .Timers(artery.ShareDefaultsPatch { seeding_time, inactive_time })
+    }
+    if download.is_none() && upload.is_none() { fail artery.Invalid {} }
+    .Rates(download, upload)
+}
+
+priv fn share_limits_form(f: Fields) -> artery.JobShareLimits fails { artery.Invalid } {
+    if f.names.len() == 4 {
+        form_only(f, ["hashes", "ratioLimit", "seedingTimeLimit", "inactiveSeedingTimeLimit"])?
+    } else if f.names.len() == 6 {
+        form_only(f, ["hashes", "ratioLimit", "seedingTimeLimit", "inactiveSeedingTimeLimit", "shareLimitAction", "shareLimitsMode"])?
+    } else {
+        fail artery.Invalid {}
+    }
+    share_fields(f, "")?
+}
+
+priv fn share_fields(f: Fields, omitted: str) -> artery.JobShareLimits fails { artery.Invalid } {
+    let limits = artery.JobShareLimits {
+        ratio_milli: artery.parse_share_ratio(form_value(f, "ratioLimit", omitted))?
+        seeding_time: artery.parse_share_minutes(form_value(f, "seedingTimeLimit", omitted))?
+        inactive_time: artery.parse_share_minutes(form_value(f, "inactiveSeedingTimeLimit", omitted))?
+        action: form_value(f, "shareLimitAction", "Default")
+        mode: form_value(f, "shareLimitsMode", "Default")
+    }
+    artery.check_share_limits(limits)?
+    limits
+}
+
+priv fn add_share_policy(f: Fields) -> Option<artery.JobShareLimits> fails { artery.Invalid } {
+    for name in ["ratioLimit", "seedingTimeLimit", "inactiveSeedingTimeLimit", "shareLimitAction", "shareLimitsMode"] {
+        if f.names.contains(name) { return .Some(share_fields(f, "-2")?) }
+    }
+    .None
+}
+
+priv fn web_file_rank(value: str) -> u64 fails { artery.Invalid } {
+    match value {
+        "0" => 0
+        "1" => 1
+        "6" => 2
+        "7" => 2
+        _ => fail artery.Invalid {}
+    }
+}
+
+priv fn add_file_priorities(f: Fields) -> str fails { artery.Invalid } {
+    if !f.names.contains("filePriorities") { return "" }
+    let raw = form_value(f, "filePriorities")
+    if raw.is_empty() || raw.starts_with(",") || raw.ends_with(",") || raw.contains(",,") { fail artery.Invalid {} }
+    let ranks = ""
+    for field in raw.split(",") {
+        if ranks.len() >= 10000 { fail artery.Invalid {} }
+        let rank = web_file_rank(field)?
+        ranks.push("$rank")
+    }
+    ranks
+}
+
+priv fn add_rate(f: Fields, key: str) -> u64 fails { artery.Invalid } {
+    if !f.names.contains(key) { return 0 }
+    let raw = form_value(f, key)
+    let rate = artery.rate_limit(raw)?
+    if raw != "$rate" || rate >= 2147483647 { fail artery.Invalid {} }
+    rate
+}
+
+priv fn compat_add(server: admin.Server, f: Fields, files: Vec<std.bytes.Bytes>) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { artery.Invalid, std.sys.IoError } {
+    if !server.listener || !server.control { return http.Response.status(403) }
+    form_only(f, ["urls", "sequentialDownload", "firstLastPiecePrio", "stopped", "category", "tags", "dlLimit", "upLimit",
+        "rename", "filePriorities", "ratioLimit", "seedingTimeLimit", "inactiveSeedingTimeLimit", "shareLimitsMode", "shareLimitAction"])?
+    let display_name = form_value(f, "rename").trim().clone()
+    if f.names.contains("rename") && display_name.is_empty() { fail artery.Invalid {} }
+    if f.names.contains("urls") != files.is_empty() { fail artery.Invalid {} }
+    let source_fields = if files.is_empty() { 1u64 } else { 0u64 }
+    let stopped = match std.text.ascii_lower_str(form_value(f, "stopped", "false")) {
+        "true" => true
+        "false" => false
+        _ => fail artery.Invalid {}
+    }
+    let options: Option<artery.QueueAddOptions> = if f.names.len() == source_fields { .None } else {
+        .Some(artery.QueueAddOptions {
+            picker: artery.QueuePickerOptions {
+                sequential: form_bool(f, "sequentialDownload")?
+                first_last: form_bool(f, "firstLastPiecePrio")?
+            }
+            stopped
+            labels: artery.LabelInput { category: form_value(f, "category"), tags: form_value(f, "tags") }
+            rates: artery.JobRates { download: add_rate(f, "dlLimit")?, upload: add_rate(f, "upLimit")? }
+            display_name: move display_name
+            file_priorities: add_file_priorities(f)?
+            share_limits: add_share_policy(f)?
+        })
+    }
+    if files.is_empty() {
+        admin.add_magnets_from_listener(server, form_value(f, "urls"), options)?
+    } else {
+        admin.add_files_from_listener(server, files, options)?
+    }
+    http.Response.text(200, "Ok.")
+}
+
+priv fn compat_registry_write(server: admin.Server, action: str, f: Fields) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { artery.Invalid, artery.LabelRegistryConflict, std.sys.IoError } {
+    match action {
+        "torrents/createCategory" => {
+            form_only(f, ["category", "savePath"])?
+            admin.create_category_from_listener(server, form_value(f, "category"), form_value(f, "savePath"))?
+        }
+        "torrents/removeCategories" => {
+            form_only(f, ["categories"])?
+            admin.remove_categories_from_listener(server, form_value(f, "categories"))?
+        }
+        "torrents/deleteTags" => {
+            form_only(f, ["tags"])?
+            admin.delete_tags_from_listener(server, form_value(f, "tags"))?
+        }
+        _ => return http.Response.status(404)
+    }
+    http.Response.text(200, "")
+}
+
+priv fn compat_write(server: admin.Server, action: str, f: Fields) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { artery.Invalid, std.sys.IoError } {
+    if !server.control || !server.listener { return http.Response.status(403) }
+    if action == "transfer/setSpeedLimitsMode" || action == "transfer/toggleSpeedLimitsMode" {
+        let alternate: Option<bool> = if action == "transfer/setSpeedLimitsMode" {
+            form_only(f, ["mode"])?
+            match form_value(f, "mode") {
+                "0" => .Some(false)
+                "1" => .Some(true)
+                _ => fail artery.Invalid {}
+            }
+        } else {
+            form_only(f, [])?
+            .None
+        }
+        admin.speed_mode_from_listener(server, alternate)?
+        return http.Response.text(200, "")
+    }
+    let movement: Option<artery.DownloadMove> = match action {
+        "torrents/increasePrio" => .Some(.Up)
+        "torrents/decreasePrio" => .Some(.Down)
+        "torrents/topPrio" => .Some(.Top)
+        "torrents/bottomPrio" => .Some(.Bottom)
+        _ => .None
+    }
+    if movement is .Some(direction) {
+        form_only(f, ["hashes"])?
+        let keys = group_keys(form_value(f, "hashes"), artery.DOWNLOAD_GROUP_LIMIT)?
+        admin.move_downloads_from_listener(server, keys, direction)?
+        return http.Response.text(200, "")
+    }
+    if action == "torrents/rename" {
+        form_only(f, ["hash", "name"])?
+        let id = compat_target(server.root, form_value(f, "hash"))?
+        admin.rename_from_listener(server, id, form_value(f, "name"))?
+        return http.Response.text(200, "")
+    }
+    if action == "torrents/createTags" {
+        form_only(f, ["tags"])?
+        admin.create_tags_from_listener(server, form_value(f, "tags"))?
+        return http.Response.text(200, "")
+    }
+    if action == "torrents/createCategory" || action == "torrents/removeCategories" || action == "torrents/deleteTags" {
+        return compat_registry_write(server, action, f) catch {
+            artery.LabelRegistryConflict {} => http.Response.status(409),
+            _ => ?
+        }
+    }
+    let edit: Option<artery.LabelEdit> = match action {
+        "torrents/setTags" => .Some(.ReplaceTags)
+        "torrents/addTags" => .Some(.AddTags)
+        "torrents/removeTags" => .Some(.RemoveTags)
+        "torrents/setCategory" => .Some(.Category)
+        _ => .None
+    }
+    if edit is .Some(operation) {
+        let key = if operation is .Category { "category" } else { "tags" }
+        form_only(f, ["hashes", key.clone()])?
+        if f.names.len() != 2 || !f.names.contains(key) { fail artery.Invalid {} }
+        let keys = group_keys(form_value(f, "hashes"))?
+        admin.group_labels_from_listener(server, keys, operation, form_value(f, key))?
+        return http.Response.text(200, "")
+    }
+    if action == "torrents/setShareLimits" {
+        let limits = share_limits_form(f)?
+        admin.group_share_limits_from_listener(server, group_keys(form_value(f, "hashes"))?, limits)?
+        return http.Response.text(200, "")
+    }
+    if action == "app/setPreferences" {
+        form_only(f, ["json"])?
+        let patch = preference_patch(form_value(f, "json")) catch {
+            std.json.Bad { .. } => fail artery.Invalid {}
+            _ => ?
+        }
+        match patch {
+            .Schedule(schedule) => admin.schedule_from_listener(server, schedule)?
+            .Timers(timers) => admin.share_defaults_from_listener(server, timers)?
+            .Rates(download, upload) => {
+                if download is .Some(dl) && upload is .Some(ul) {
+                    admin.queue_rates_from_listener(server, artery.JobRates { download: dl, upload: ul })?
+                } else {
+                    let (op, limit) = if download is .Some(value) { ("set_limit", value) }
+                        else if upload is .Some(value) { ("set_upload_limit", value) }
+                        else { fail artery.Invalid {} }
+                    let _ = admin.from_listener(server, op, "{\"bytesPerSecond\":$limit}")?
+                }
+            }
+        }
+        return http.Response.text(200, "")
+    }
+    if action == "torrents/toggleSequentialDownload" || action == "torrents/toggleFirstLastPiecePrio" {
+        form_only(f, ["hashes"])?
+        let keys = group_keys(form_value(f, "hashes"))?
+        if action == "torrents/toggleSequentialDownload" {
+            admin.toggle_selection_from_listener(server, keys)?
+        } else {
+            admin.toggle_file_edges_from_listener(server, keys)?
+        }
+        return http.Response.text(200, "")
+    }
+    if action == "transfer/setDownloadLimit" || action == "transfer/setUploadLimit" {
+        form_only(f, ["limit"])?
+        let op = if action == "transfer/setDownloadLimit" { "set_limit" } else { "set_upload_limit" }
+        let limit = web_rate(form_value(f, "limit"))?
+        let _ = admin.from_listener(server, op, "{\"bytesPerSecond\":$limit}")?
+        return http.Response.text(200, "")
+    }
+    if action == "torrents/setDownloadLimit" || action == "torrents/setUploadLimit" {
+        form_only(f, ["hashes", "limit"])?
+        let keys = group_keys(form_value(f, "hashes"))?
+        let limit = web_rate(form_value(f, "limit"))?
+        admin.group_rates_from_listener(server, keys, action == "torrents/setDownloadLimit", limit)?
+        return http.Response.text(200, "")
+    }
+    if action == "torrents/addTrackers" || action == "torrents/editTracker" || action == "torrents/removeTrackers" {
+        return compat_tracker_update(server, action, f)?
+    }
+    if action == "torrents/addWebSeeds" || action == "torrents/editWebSeed" || action == "torrents/removeWebSeeds" {
+        return compat_web_seed_update(server, action, f)?
+    }
+    if action == "torrents/addPeers" { return compat_add_peers(server, f)? }
+    if action == "torrents/add" { return compat_add(server, f, [])? }
+    if action == "torrents/filePrio" {
+        form_only(f, ["hash", "id", "priority"])?
+        let id = compat_target(server.root, form_value(f, "hash"))?
+        let rank = web_file_rank(form_value(f, "priority"))?
+        let indices: Vec<u64> = []
+        for index in form_value(f, "id").split("|") {
+            let n = std.num.parse_u64(index) ?? std.u64.MAX
+            if n >= 10000 || indices.len() >= 10000 { fail artery.Invalid {} }
+            indices.push(n)
+        }
+        let args = "{\"id\":\"$id\",\"indices\":${std.json.encode(indices)},\"rank\":$rank}"
+        let _ = admin.from_listener(server, "file_priority", args)?
+        return http.Response.text(200, "")
+    }
+    if action == "app/shutdown" {
+        form_only(f, [])?
+        let _ = admin.from_listener(server, "shutdown", "{}")?
+        return http.Response.text(200, "")
+    }
+    if action == "torrents/delete" {
+        form_only(f, ["hashes", "deleteFiles"])?
+        if form_value(f, "deleteFiles") != "false" { return http.Response.status(403) }
+        admin.lifecycle_from_listener(server, group_keys(form_value(f, "hashes"))?, "remove")?
+        return http.Response.text(200, "")
+    }
+    let op = match action {
+        "torrents/stop" | "torrents/pause" => "pause"
+        "torrents/start" | "torrents/resume" => "resume"
+        "torrents/recheck" => "recheck"
+        _ => return http.Response.status(404)
+    }
+    form_only(f, ["hashes"])?
+    admin.lifecycle_from_listener(server, group_keys(form_value(f, "hashes"))?, op)?
+    http.Response.text(200, "")
+}

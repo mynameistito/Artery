@@ -1,0 +1,78 @@
+namespace desktop
+
+test "desktop adaptive uploads refresh only for the selected public transfer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("artery-adaptive-view")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let data = dir.join("fixture.txt")?
+        let meta = dir.join("fixture.torrent")?
+        std.sys.write_text(data, "adaptive fixture")?
+        artery.create(data, meta)?
+        artery.queue_init(root)?
+        let id = artery.enqueue(root, artery.load(meta)?, "51209")?
+        let path = std.path.join(root, id)
+        std.sys.write_text(std.path.join(path, "payload"), "adaptive fixture")?
+        artery.control(root, id, "recheck")?
+        artery.queue_tick(root)?
+        let job = artery.status(root, id)?
+        assert job.phase == "complete"
+
+        let lease = std.sys.Fs.open(std.path.join(root, "daemon.lock"), .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move lease)
+        std.sys.Fs.lock(lease, .ExclusiveNonBlocking)?
+        let ready = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move ready)
+        std.sys.Fs.lock(ready, .ExclusiveNonBlocking)?
+        let run = "123456789012345678901234"
+        std.sys.write_text(std.path.join(root, "run-id"), run)?
+        let counts = artery.AdaptiveUploadCounts { active: 3, interested: 2, granted: 1, optimistic: true }
+        let sample = artery.UploadActivity {
+            run, sampled_ms: std.sys.Clock.now() / 1000000, sent: 0,
+            adaptive_jobs: [artery.AdaptiveUploadJob { id: id.clone(), revision: job.revision, counts }]
+        }
+        let uploads = std.path.join(root, "uploads.json")
+        std.sys.Fs.write_atomic(uploads, std.json.encode(sample))?
+
+        let epoch = std.sync.Atomic.new<u64>(0)
+        let request = Request { epoch: 0, kind: .Refresh, root, id: id.clone(), network: true }
+        let q = QueueView { details: Details { id: id.clone(), tab: .Network } }
+        apply_snapshot(mut q, read_queue(request, epoch)?)
+        let .Some(actual) = q.details.adaptive else { fail artery.Invalid {} }
+        assert actual.sampled_ms == sample.sampled_ms
+        assert actual.counts.active == 3 && actual.counts.interested == 2 && actual.counts.granted == 1 && actual.counts.optimistic
+
+        let prior = read_queue(request, epoch)?
+        q.details = Details { id: "another-job", tab: .Network }
+        apply_snapshot(mut q, move prior)
+        assert q.details.adaptive.is_none()
+
+        q.details = Details { id: id.clone(), tab: .Network, adaptive: .Some(actual) }
+        sample.adaptive_jobs.clear()
+        std.sys.Fs.write_atomic(uploads, std.json.encode(sample))?
+        apply_snapshot(mut q, read_queue(request, epoch)?)
+        assert q.details.id == id && q.details.adaptive.is_none()
+
+        q.details.adaptive = .Some(actual)
+        sample.adaptive_jobs.push(artery.AdaptiveUploadJob { id: id.clone(), revision: job.revision, counts })
+        std.sys.Fs.write_atomic(uploads, std.json.encode(sample))?
+        let record = std.path.join(path, "job.json")
+        let original = std.sys.Fs.read_text(record)?
+        let restricted = original.replace("\"private_tracker\":null", "\"private_tracker\":\"http://127.0.0.1:1/announce\"")
+        assert original != restricted
+        std.sys.Fs.write_atomic(record, restricted)?
+        apply_snapshot(mut q, read_queue(request, epoch)?)
+        assert q.details.id.is_empty() && q.details.adaptive.is_none()
+    }
+}
+
+test "desktop adaptive uploads expire without another snapshot" {
+    let d = Details {
+        tab: .Network,
+        adaptive: .Some(artery.AdaptiveUploadSample { sampled_ms: 1000, counts: artery.AdaptiveUploadCounts { active: 1 } })
+    }
+    assert !expire_adaptive_at(mut d, 4500999999)
+    assert d.adaptive.is_some()
+    assert expire_adaptive_at(mut d, 4501000000)
+    assert d.adaptive.is_none()
+}

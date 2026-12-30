@@ -1,0 +1,174 @@
+namespace interop
+
+priv fn management_priority_views(port: u16, key: str, ordered: Vec<str>, complete: str, tags: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let view = "info"
+    errdefer { std.sys.Stdio.eprintln("Queue priority check failed at $view") }
+    let info = compat_exchange(port, key, "info", "", 200)?
+    view = "sync"
+    let sync = compat_exchange(port, key, "maindata?rid=0", "", 200, "sync")?
+    view = "tag catalogue"
+    if compat_exchange(port, key, "tags", "", 200)? != tags { fail artery.Invalid {} }
+    try {
+        let rows = std.json.Cursor.new(info)
+        let snapshot = std.json.Cursor.new(sync)
+        let torrents = snapshot.field("torrents")?
+        let ids = ordered.clone()
+        ids.push(complete.clone())
+        let seen: Vec<str> = []
+        for index in 0..ids.len() {
+            view = "listing row $index"
+            let row = rows.index(index)?
+            let id = row.field("hash")?.as_str()?
+            let priority = if id == complete { 0 } else if id == ordered[0] { 1 }
+                else if id == ordered[1] { 2 } else if id == ordered[2] { 3 } else { fail artery.Invalid {} }
+            if seen.contains(id) || row.field("priority")?.as_u64()? != priority || !row.field("tags")?.as_str()?.is_empty() {
+                fail artery.Invalid {}
+            }
+            seen.push(move id)
+        }
+        let extra_row: Option<std.json.Cursor> = try rows.index(ids.len())
+        if extra_row.is_some() { fail artery.Invalid {} }
+        for index in 0..ids.len() {
+            view = "sync row $index"
+            let row = torrents.field(ids[index])?
+            let priority = if index < ordered.len() { index + 1 } else { 0 }
+            let state = if priority == 0 { "stoppedUP" } else { "stoppedDL" }
+            let actual = row.field("priority")?.as_u64()?
+            let phase = row.field("state")?.as_str()?
+            view = "sync row $index, expected $priority $state, got $actual $phase"
+            if actual != priority || phase != state
+                || !row.field("tags")?.as_str()?.is_empty() { fail artery.Invalid {} }
+        }
+        view = "sync tags"
+        if tags == "[]" {
+            if snapshot.get_field("tags")?.is_some() { fail artery.Invalid {} }
+        } else {
+            let names = snapshot.field("tags")?
+            let extra: Option<std.json.Cursor> = try names.index(2)
+            if names.index(0)?.as_str()? != "Fixture Notes" || names.index(1)?.as_str()? != "Review"
+                || extra.is_some() { fail artery.Invalid {} }
+        }
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn management_priority_move(port: u16, key: str, route: str, id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    errdefer { std.sys.Stdio.eprintln("Queue priority write failed at $route") }
+    if !compat_exchange(port, key, route, "hashes=$id", 200)?.is_empty() { fail artery.Invalid {} }
+}
+
+priv fn management_queue_order(daemon: str, dir: str, key: str, key_path: str, wrong: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare synthetic queue jobs"
+    errdefer { std.sys.Stdio.eprintln("Management queue ordering and tags failed during $stage") }
+    let root = std.path.join(dir, "queue-order")
+    artery.queue_init(root)?
+    let listener = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let peer = std.sys.Net.local_port(listener)?
+    let ids: Vec<str> = []
+    for number in 0..4u64 {
+        let source = std.path.join(dir, "queue-order-$number.bin")
+        let meta = std.path.join(dir, "queue-order-$number.torrent")
+        std.sys.write_text(source, "queue order fixture $number")?
+        artery.create(source, meta)?
+        let torrent = artery.load(meta)?
+        if torrent.restricted || torrent.count != 1 { fail artery.Invalid {} }
+        let id = artery.enqueue(root, torrent, "$peer")?
+        artery.control(root, id, "pause")?
+        ids.push(move id)
+    }
+    let a = ids[0]
+    let b = ids[1]
+    let c = ids[2]
+    let complete = ids[3]
+    let tags = r#"["Fixture Notes","Review"]"#
+    let create = "tags=Review%2C+Fixture+Notes"
+    {
+        let port = storage_port()?
+        let worker = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$port", key_path.clone(),
+            "--compat", "--control"], "$root.log")?
+        defer std.sys.IoChild.abort(move worker)
+        private_wait_listener(port)?
+        for index in 0..ids.len() { storage_phase(root, ids[index], "paused")? }
+        stage = "complete a public job and leave it unranked"
+        if !compat_exchange(port, key, "start", "hashes=$complete", 200)?.is_empty() { fail artery.Invalid {} }
+        {
+            let fd = mixed_accept(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            let torrent = artery.load(std.path.join(dir, "queue-order-3.torrent"))?
+            dispatch_piece(fd, torrent, std.bytes.of_str("queue order fixture 3"))?
+        }
+        storage_phase(root, complete, "complete")?
+        source_matches(std.path.join(std.path.join(root, complete), "payload"), std.path.join(dir, "queue-order-3.bin"))?
+        if !compat_exchange(port, key, "stop", "hashes=$complete", 200)?.is_empty() { fail artery.Invalid {} }
+        storage_phase(root, complete, "paused")?
+
+        stage = "establish queue order and verify adjacent moves"
+        management_priority_move(port, key, "topPrio", b)?
+        management_priority_move(port, key, "topPrio", a)?
+        management_priority_views(port, key, [a.clone(), b.clone(), c.clone()], complete, "[]")?
+        management_priority_move(port, key, "increasePrio", c)?
+        management_priority_views(port, key, [a.clone(), c.clone(), b.clone()], complete, "[]")?
+        management_priority_move(port, key, "decreasePrio", a)?
+        management_priority_views(port, key, [c.clone(), a.clone(), b.clone()], complete, "[]")?
+        stage = "move to queue edges and verify edge no-ops"
+        management_priority_move(port, key, "topPrio", b)?
+        management_priority_views(port, key, [b.clone(), c.clone(), a.clone()], complete, "[]")?
+        management_priority_move(port, key, "bottomPrio", b)?
+        management_priority_views(port, key, [c.clone(), a.clone(), b.clone()], complete, "[]")?
+        management_priority_move(port, key, "increasePrio", c)?
+        management_priority_move(port, key, "decreasePrio", b)?
+        management_priority_views(port, key, [c.clone(), a.clone(), b.clone()], complete, "[]")?
+
+        stage = "move a group in queue order even with reversed request order"
+        for route in ["increasePrio", "topPrio"] {
+            management_priority_move(port, key, route, "$b%7C$a")?
+            management_priority_views(port, key, [a.clone(), b.clone(), c.clone()], complete, "[]")?
+            management_priority_move(port, key, "increasePrio", "$b%7C$a")?
+            management_priority_views(port, key, [a.clone(), b.clone(), c.clone()], complete, "[]")?
+            let back = if route == "increasePrio" { "decreasePrio" } else { "bottomPrio" }
+            management_priority_move(port, key, back, "$b%7C$a")?
+            management_priority_views(port, key, [c.clone(), a.clone(), b.clone()], complete, "[]")?
+        }
+
+        stage = "reject unauthorized and malformed writes"
+        let _ = compat_exchange(port, wrong, "topPrio", "hashes=$b", 401)?
+        let _ = compat_exchange(port, wrong, "createTags", create, 401)?
+        for form in ["hashes=", "hashes=all", "hashes=$b%7C$b", "hashes=$b%7C$complete", "hashes=$b%7C", "hashes=$b&h%61shes=$b"] {
+            let _ = compat_exchange(port, key, "topPrio", form, 400)?
+        }
+        for form in ["tags=", "tags=Review%2C", "tags=Review&%74ags=Other"] {
+            let _ = compat_exchange(port, key, "createTags", form, 400)?
+        }
+        management_priority_views(port, key, [c.clone(), a.clone(), b.clone()], complete, "[]")?
+        stage = "create unassigned tags and verify both public views"
+        if !compat_exchange(port, key, "createTags", create, 200)?.is_empty() { fail artery.Invalid {} }
+        management_priority_views(port, key, [c.clone(), a.clone(), b.clone()], complete, tags)?
+        stage = "check category and tag registries against live assignments"
+        management_registry(port, key, wrong, a)?
+        private_stop(mut worker, root)?
+    }
+
+    stage = "restart read-only and verify persisted order and unassigned tags"
+    let port = storage_port()?
+    let worker = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$port", key_path.clone(),
+        "--compat"], "$root-restart.log")?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(port)?
+    for index in 0..ids.len() { storage_phase(root, ids[index], "paused")? }
+    for route in ["increasePrio", "decreasePrio", "topPrio", "bottomPrio"] {
+        let _ = compat_exchange(port, key, route, "hashes=$a", 403)?
+        let _ = compat_exchange(port, key, route, "hashes=$b%7C$a", 403)?
+    }
+    let _ = compat_exchange(port, key, "createTags", "tags=Denied", 403)?
+    let _ = compat_exchange(port, key, "createCategory", "category=Denied", 403)?
+    let _ = compat_exchange(port, key, "removeCategories", "categories=Archive", 403)?
+    let _ = compat_exchange(port, key, "deleteTags", "tags=Review", 403)?
+    require_archive_category(port, key)?
+    management_priority_views(port, key, [c.clone(), a.clone(), b.clone()], complete, tags)?
+    private_stop(mut worker, root)?
+    require_quiet(listener)?
+    std.sys.Stdio.write_out("WebUI queue moves, unassigned tags and categories persisted across daemon restart. Both public views reported the saved order, and unauthorized, invalid and read-only writes were rejected.\n")?
+}

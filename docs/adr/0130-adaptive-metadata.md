@@ -1,0 +1,9 @@
+# 0130. Serve public magnet metadata before an adaptive upload turn
+
+A [BEP 9](https://github.com/bittorrent/bittorrent.org/blob/7b7b41f46d57ff1d1cb1e24ed6e9bacfbf958c06/beps/bep_0009.rst) peer needs the info dictionary to determine its interest. Requiring a payload permit first prevents such a peer from joining the [adaptive listener](0052-adaptive-public-tcp.md).
+
+For a complete public job selected by its v1 wire identity, negotiate [BEP 10](https://github.com/bittorrent/bittorrent.org/blob/7b7b41f46d57ff1d1cb1e24ed6e9bacfbf958c06/beps/bep_0010.rst) when the peer offers it. Keep the initial bitfield or Fast Have All first. Then advertise only `ut_metadata` at local ID 1 with the exact info size. Use the remote ID for replies. Hybrid jobs qualify through v1. Keep the existing limits on partial sharing, private jobs and v2-only negotiation. Send no extension flag or extension frames on unnegotiated or partial connections.
+
+Use the validated info dictionary already loaded by public share admission. Serve 16 KiB blocks and the exact short tail. Exclude outer metainfo, tracker lists and endpoints. Allow metadata before the peer declares availability and during both choked and unchoked states. Reuse the ordinary TCP seed's per-connection budget of twice the block count, including invalid indices that receive a rejection. Bound extension traffic to that count plus 64 control messages. Neither repeated handshakes nor a new turn refill either budget.
+
+These control messages follow the ordinary seed's accounting. They acquire no upload permit, rate slot or piece cache, receive no payload credit, and do not refresh interest, turn progress or deadlines. Keep the two-second write bound and recheck upload authority. A peer that never becomes interested retains the existing five-second idle bound. Preserve the twelve-candidate and four-permit ceilings.

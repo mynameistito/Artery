@@ -1,0 +1,106 @@
+namespace artery
+
+@derive(Copy)
+priv enum PexDialOutcome { ImmediateStop, WaitingStop, ReadyPause, Timeout, Success }
+
+priv layer PexDialFixture(outcome: PexDialOutcome, marker: str, root: str, id: str): std.sys.Net needs { std.sys.Net, std.sys.Fs } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        if outcome is .ImmediateStop {
+            std.sys.write_text(marker, "")?
+            return .Connected { fd: move fd }
+        }
+        .InProgress { fd: move fd }
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.connect_finish(fd)?
+        if outcome is .ReadyPause {
+            control(root, id, "pause") catch {
+                Invalid {} => fail std.sys.io(.Invalid, "pause dial fixture")
+                _ => ?
+            }
+        }
+    }
+    ..
+}
+
+priv layer PexDialPoll(outcome: PexDialOutcome, marker: str, polls: std.sync.Atomic<u64>): std.sys.Poll needs { std.sys.Poll, std.sys.Fs, std.sys.Clock.TestControl } {
+    fn wait(mut _poller: std.sys.Poller, mut _events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        assert timeout == .Some(100000000)
+        let _ = polls.fetch_add(1, .Relaxed)
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        if outcome is .WaitingStop { std.sys.write_text(marker, "")? }
+        if outcome is .WaitingStop | .Timeout { return 0 }
+        1
+    }
+    ..
+}
+
+priv fn expect_pex_dial(outcome: PexDialOutcome, attempt: QueuePeerAttempt, address: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    provide { QueuePeerDial(attempt) } {
+        let sent = try {
+            let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, [19])?
+            true
+        } catch { std.sys.IoError { kind: .TimedOut, .. } => false, _ => ? }
+        assert sent == (outcome is .Success)
+    }
+}
+
+priv fn simulate_pex_dial(outcome: PexDialOutcome, attempt: QueuePeerAttempt, id: str, address: std.sys.SocketAddr, polls: view std.sync.Atomic<u64>) needs { std.sys.Host } fails { std.sys.IoError } {
+    let marker = std.path.join(attempt.root, "stop")
+    provide { std.sys.Clock.Test, PexDialFixture(outcome, marker.clone(), attempt.root.clone(), id), PexDialPoll(outcome, marker, polls) } {
+        expect_pex_dial(outcome, attempt, address)?
+    }
+}
+
+priv fn run_pex_dial_fixture(outcome: PexDialOutcome) needs { std.sys.Host } fails { Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("pex-dial-flight")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("jobs")?
+    let source = dir.join("file")?
+    let meta = dir.join("meta")?
+    std.sys.write_text(source, "synthetic")?
+    create_v2(source, meta, true)?
+    queue_init(root)?
+    let id = enqueue_pex(root, load(meta)?, "52400")?
+    let path = folder(root, id)?
+    let attempt = QueuePeerAttempt { root: root.clone(), path: path.clone(), revision: job_at(path)?.revision }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let polls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move polls) }
+    simulate_pex_dial(outcome, attempt, id, address, polls)?
+    let count = match outcome {
+        .ImmediateStop => 0
+        .Timeout => 50
+        _ => 1
+    }
+    assert polls.load(.Relaxed) == count
+    let peer = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(peer, true)?
+    let bytes = std.bytes.Bytes.new()
+    let received = std.sys.Net.recv_upto(peer, mut bytes, 1)?
+    if outcome is .Success { assert received == 1 && bytes.view_of().eq([19]) }
+    else { assert received == 0 }
+}
+
+test "queued PEX cancels dials before handing a socket to the greeting" {
+    provide { std.sys.Host } {
+        run_pex_dial_fixture(.ImmediateStop)?
+        run_pex_dial_fixture(.WaitingStop)?
+        run_pex_dial_fixture(.ReadyPause)?
+    }
+}
+
+test "queued PEX completes ready dials and closes dials at the five second deadline" {
+    provide { std.sys.Host } {
+        run_pex_dial_fixture(.Success)?
+        run_pex_dial_fixture(.Timeout)?
+    }
+}

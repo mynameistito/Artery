@@ -1,0 +1,77 @@
+namespace artery
+
+priv const DOWNLOAD_SESSION_MAX: u64 = 9007199254740991
+
+@derive(std.Json)
+priv struct DownloadWindow {
+    run: str
+    started_ms: u64
+    sampled_ms: u64
+    before: u64
+    received: u64
+}
+
+@derive(Copy)
+pub struct SessionDownload {
+    pub received: u64
+    pub bytes_per_second: u64
+}
+
+priv fn record_received(counter: std.sync.Atomic<u64>, size: u64) {
+    let before = counter.load(.Relaxed)
+    while before != std.u64.MAX {
+        let next = if size > DOWNLOAD_SESSION_MAX - before { std.u64.MAX } else { before + size }
+        let (actual, stored) = counter.compare_exchange(before, next, .Relaxed, .Relaxed)
+        if stored { return }
+        before = actual
+    }
+}
+
+priv fn download_window(sample: DownloadWindow, run: str, now: u64) -> Option<SessionDownload> {
+    if sample.run != run || sample.sampled_ms > now || now - sample.sampled_ms > 3500 { return .None }
+    if sample.sampled_ms < sample.started_ms || sample.received > DOWNLOAD_SESSION_MAX || sample.before > sample.received { return .None }
+    let elapsed = sample.sampled_ms - sample.started_ms
+    if elapsed < 500 || elapsed > 3500 { return .None }
+    let rate = (sample.received - sample.before) * 1000 / elapsed
+    if rate > DOWNLOAD_SESSION_MAX { return .None }
+    .Some(SessionDownload { received: sample.received, bytes_per_second: rate })
+}
+
+priv fn sample_session_downloads(root: str, run: str, received: std.sync.Atomic<u64>, done: std.sync.Atomic<bool>, started_ms: u64) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if received.load(.Relaxed) == std.u64.MAX { return }
+    let path = std.path.join(root, "downloads.json")
+    // The baseline predates all download workers.
+    let sample = DownloadWindow {
+        run: run.clone(), started_ms, sampled_ms: 0, before: 0, received: 0
+    }
+    let idle = false
+    let published_ms = started_ms
+    while !done.load(.Acquire) {
+        std.tasks.sleep(std.time.millis(500)) catch { std.tasks.Cancelled {} => return }
+        if done.load(.Acquire) { return }
+        sample.sampled_ms = std.sys.Clock.now() / 1000000
+        sample.received = received.load(.Relaxed)
+        if sample.received == std.u64.MAX { return }
+        let unchanged = sample.before == sample.received
+        let heartbeat = sample.sampled_ms - std.num.min(published_ms, sample.sampled_ms) >= 2000
+        if (!idle || !unchanged || heartbeat) && download_window(sample, sample.run, sample.sampled_ms).is_some() {
+            let saved: Option<()> = try std.sys.Fs.write_atomic(path, std.json.encode(sample))
+            if saved.is_some() {
+                published_ms = sample.sampled_ms
+                idle = unchanged
+            }
+        }
+        sample.started_ms = sample.sampled_ms
+        sample.before = sample.received
+    }
+}
+
+pub fn queue_download_session(root: str) -> Option<SessionDownload> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(run) = ready_run(root) else { return .None }
+    let text: Option<str> = try read_record(std.path.join(root, "downloads.json"), 256)
+    let .Some(record) = text else { return .None }
+    let decoded: Option<DownloadWindow> = try std.json.decode<DownloadWindow>(record)
+    let .Some(sample) = decoded else { return .None }
+    if ready_run(root) != .Some(run.clone()) { return .None }
+    download_window(sample, run, std.sys.Clock.now() / 1000000)
+}

@@ -1,0 +1,130 @@
+namespace artery
+
+test "stopped admission publishes a paused revision without a wake hint" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("stopped-admission")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        std.sys.write_text(std.path.join(root, "daemon.lock"), "")?
+        let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let picker = QueuePickerOptions { sequential: true, first_last: true }
+        let id = enqueue_with_picker(root, t, "51411", picker, true)?
+        let path = folder(root, id)?
+        let job = job_at(path)?
+        assert job.action == "pause" && job.revision == 1
+        let initial = status(root, id)?
+        assert initial.phase == "paused" && initial.revision == 1
+        assert !std.sys.Fs.exists(std.path.join(root, "wake.json"))?
+        assert selection(root, id)? == "sequential" && first_last_piece_priority(root, id)?
+        let snapshot = std.path.join(path, "status.json")
+        std.sys.Fs.remove(snapshot)?
+        let recovered = status(root, id)?
+        assert recovered.phase == "paused" && recovered.revision == 0
+        let schedule = scheduler(1)
+        assert ready_job(mut schedule, job, recovered, 0)
+        assert !std.sys.Fs.exists(snapshot)?
+        std.sys.write_text(snapshot, "{")?
+        let corrupt = status(root, id)?
+        assert corrupt.phase == "paused" && corrupt.revision == 0
+        let unchanged = job_at(path)?
+        assert unchanged.action == "pause" && unchanged.revision == 1
+        assert !std.sys.Fs.exists(std.path.join(root, "wake.json"))?
+        control(root, id, "resume")?
+        let resumed = job_at(path)?
+        assert resumed.action == "resume" && resumed.revision == 2
+        assert std.sys.Fs.exists(std.path.join(root, "wake.json"))?
+    }
+}
+
+test "picker admission publishes independent flags and preserves them during snapshot recovery" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("picker-admission")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        for name in ["a", "b", "c", "d"] {
+            let t = parse("d4:infod6:lengthi1e4:name1:${name}12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+            let sequential = name == "b" || name == "d"
+            let first_last = name == "c" || name == "d"
+            let id = enqueue_with_picker(root, t, "51411", QueuePickerOptions { sequential, first_last })?
+            let path = folder(root, id)?
+            assert job_at(path)?.action == "resume"
+            assert status(root, id)?.phase == "queued"
+            std.sys.Fs.remove(std.path.join(path, "status.json"))?
+            assert status(root, id)?.phase == "queued"
+            assert selection(root, id)? == (if sequential { "sequential" } else { "rarest" })
+            assert first_last_piece_priority(root, id)? == first_last
+        }
+    }
+}
+
+test "picker admission refuses existing active and removed legacy jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("picker-existing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let id = enqueue(root, t, "51411")?
+        let path = folder(root, id)?
+        let record = std.path.join(path, "job.json")
+        let active = read_record(record)?
+        let duplicate: Option<str> = try enqueue_with_picker(root, t, "51412", QueuePickerOptions { sequential: true, first_last: true })
+        assert duplicate.is_none() && read_record(record)? == active
+        control(root, id, "remove")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "removed"
+        let removed = read_record(record)?
+        let reopen: Option<str> = try enqueue_with_picker(root, t, "51412", QueuePickerOptions {})
+        assert reopen.is_none() && read_record(record)? == removed
+        assert selection(root, id)? == "rarest" && !first_last_piece_priority(root, id)?
+        assert enqueue(root, t, "51412")? == id
+        assert configured_peers(root, id)? == "51412"
+    }
+}
+
+test "picker admission staging cleans up both preferences after failed publication" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("picker-stage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let id = identifier(t)
+        let target = std.path.join(root, id)
+        let abandoned = "$target.pending-0"
+        std.sys.Fs.create_dir_mode(abandoned, 448)?
+        let preserved = std.path.join(abandoned, "selection")
+        std.sys.write_text(preserved, "rarest")?
+        std.sys.Fs.create_dir_mode(target, 448)?
+        let sentinel = std.path.join(target, "sentinel")
+        std.sys.write_text(sentinel, "occupied")?
+        let failed: Option<()> = try insert_job(target, t, id, "51411", ImportOptions { sequential: true, first_last: true })
+        std.test.assert_eq("publication refused", failed.is_none(), true)
+        std.test.assert_eq("occupied directory preserved", std.sys.Fs.read_text(sentinel)?, "occupied")
+        std.test.assert_eq("abandoned stage preserved", std.sys.Fs.read_text(preserved)?, "rarest")
+        std.test.assert_eq("failed stage removed", std.sys.Fs.exists("$target.pending-1")?, false)
+        std.test.assert_eq("no job published", queue_list(root)?.len(), 0)
+    }
+}
+
+test "picker admission refuses private torrents and respects the command lock" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("picker-refusal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        let private = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:012345678901234567897:privatei1eee")?
+        let picker = QueuePickerOptions { sequential: true, first_last: true }
+        let refused: Option<str> = try enqueue_with_picker(root, private, "51411", picker)
+        assert refused.is_none()
+        assert !std.sys.Fs.exists(std.path.join(root, identifier(private)))?
+        let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let lock = command_lock(root)?
+        defer std.sys.close_quiet(move lock)
+        let blocked: Option<str> = try enqueue_with_picker(root, t, "51411", picker)
+        assert blocked.is_none()
+        assert !std.sys.Fs.exists(std.path.join(root, identifier(t)))?
+    }
+}

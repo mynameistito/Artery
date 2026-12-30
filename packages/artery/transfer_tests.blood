@@ -1,0 +1,190 @@
+namespace artery
+
+priv fn fast_client(c: std.os.Fd, t: Torrent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(19)
+    hello.push_str("BitTorrent protocol")
+    hello.push_u64_be(0x100004)
+    hello.push_bytes(t.hash)
+    hello.push_bytes(peer_id()?)
+    std.sys.Net.send(c, hello)?
+    let reply = receive_by(c, 68, std.sys.Clock.now())?
+    assert (reply.view_of()[27] & 4) != 0
+    assert message(c, t)?.view_of().eq([14])
+    assert message(c, t)?.view_of()[0] == 20
+    send_extension(c, 0, "d1:mdee", b"")?
+    std.sys.Net.send(c, packet(15, 1))?
+    let allowed: Vec<u64> = []
+    for _ in 0..10u64 {
+        let offer = message(c, t)?
+        assert offer.len() == 5 && offer.view_of()[0] == 17
+        allowed.push(std.bytes.load_u32_be(offer, 1).to_u64())
+    }
+    assert allowed.view_of().eq(allowed_fast(0x7f000001, t.hash, t.count))
+    let denied: u64 = 0
+    while allowed.contains(denied) { denied += 1 }
+    let request = packet(6, 13)
+    request.push_u32_be(denied.to_u32())
+    request.push_u32_be(0)
+    request.push_u32_be(3)
+    std.sys.Net.send(c, request)?
+    let reject = message(c, t)?
+    assert reject.len() == 13 && reject.view_of()[0] == 16
+    assert reject.view_range(1, 13).eq(request.view_range(5, 17))
+    let granted = packet(6, 13)
+    granted.push_u32_be(allowed[0].to_u32())
+    granted.push_u32_be(0)
+    granted.push_u32_be(3)
+    std.sys.Net.send(c, granted)?
+    let piece = message(c, t)?
+    assert piece.view_of()[0] == 7 && std.bytes.load_u32_be(piece, 1).to_u64() == allowed[0]
+    assert piece.view_range(9, 12).eq("abc")
+    std.sys.Net.send(c, packet(2, 1))?
+    assert message(c, t)?.view_of().eq([1])
+    std.sys.Net.send(c, request)?
+    assert message(c, t)?.view_range(9, 12).eq("abc")
+    std.sys.Net.send(c, packet(3, 1))?
+}
+
+test "seed grants an Allowed Fast request while choked and rejects a choked request outside the set" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("fast")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        std.sys.write_text(source, "abcabcabcabcabcabcabcabcabcabcabc")?
+        let info = std.bytes.Bytes.new()
+        info.push_str("d6:lengthi33e4:name1:x12:piece lengthi3e6:pieces220:")
+        for _ in 0..11u64 { info.push_bytes(std.crypto.sha1("abc")) }
+        info.push_byte(101)
+        let t = parse(envelope(info))?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move c)
+        scope {
+            let task = fork { try { seed_once(listener, source, t)?; true } catch { Invalid {} => false, std.sys.IoError { .. } => false } }
+            let outcome: Option<()> = try fast_client(c, t)
+            assert std.tasks.Task.join_ok(move task)
+            assert outcome.is_some()
+        }
+    }
+}
+
+priv fn seed_once(listener: std.os.Fd, source: str, t: Torrent) needs { std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(source, .Read)?
+    defer std.sys.close_quiet(move fd)
+    let socket = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move socket)
+    let _ = serve_seed(socket, t, fd, peer_id()?, 0, .Some(0x7f000001))?
+}
+
+priv fn seed_after_peer_shutdown(tail: [u8]) -> Option<Upload> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("seed-shutdown")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let source = dir.join("payload")?
+    let meta = dir.join("sample.torrent")?
+    std.sys.write_text(source, "abc")?
+    create(source, meta)?
+    let t = load(meta)?
+    let file = std.sys.Fs.open(source, .Read)?
+    defer std.sys.close_quiet(move file)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move peer)
+    let seed = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move seed)
+
+    let id = "-AR0001-000000000000"
+    let stream = greeting(t.hash, id, false, false)?
+    stream.push_bytes(packet(2, 1))
+    block_packet(mut stream, 6, BlockRequest { index: 0, block: 0, size: 3 })
+    stream.push_bytes(tail)
+    std.sys.Net.send(peer, stream)?
+    std.sys.Net.shutdown_write(peer)?
+
+    let outcome: Option<Upload> = try { .Some(serve_seed(seed, t, file, id, 0, .None)?) } catch {
+        Invalid {} => .None
+        _ => ?
+    }
+    let _ = receive_by(peer, 68, std.sys.Clock.now())?
+    assert message(peer, t)?.view_of().eq([5, 128])
+    assert message(peer, t)?.view_of().eq([1])
+    let piece = message(peer, t)?
+    assert piece.view_of()[0] == 7 && piece.view_range(9, 12).eq("abc")
+    outcome
+}
+
+test "seed accepts TCP EOF after a complete final Have without Not Interested" {
+    provide { std.sys.Host } {
+        let .Some(upload) = seed_after_peer_shutdown([0, 0, 0, 5, 4, 0, 0, 0, 0])? else {
+            assert false
+            return
+        }
+        assert upload.bytes == 3
+        assert !upload.reset
+    }
+}
+
+test "seed rejects TCP EOF within a frame header or body after sending payload" {
+    provide { std.sys.Host } {
+        assert seed_after_peer_shutdown([0, 0])?.is_none()
+        assert seed_after_peer_shutdown([0, 0, 0, 5, 4, 0])?.is_none()
+    }
+}
+
+test "seed rejects a malformed Not Interested even when the peer then closes" {
+    provide { std.sys.Host } {
+        assert seed_after_peer_shutdown([0, 0, 0, 2, 3, 0])?.is_none()
+    }
+}
+
+test "resume across a partial block and verify the short final piece over TCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("original")?
+        let path = dir.join("sample.torrent")?
+        let partial = dir.join("partial")?
+        let target = dir.join("finished")?
+        let data: Vec<u8> = []
+        for i in 0..540013u64 { data.push((i % 251).to_u8()) }
+        std.sys.Fs.write(source, data)?
+        std.sys.Fs.write(partial, data.slice(0, 300000))?
+        create(source, path)?
+        let t = load(path)?
+        let dest = std.sys.Fs.open(target, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move dest)
+        let old = std.sys.Fs.open(partial, .Read)?
+        defer std.sys.close_quiet(move old)
+        let state = recover(t, old, dest)?
+        assert state.verified == 1
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let peers: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(port)]
+        scope {
+            let task = fork { try { seed_once(listener, source, t)?; true } catch { Invalid {} => false, std.sys.IoError { .. } => false } }
+            let result: Option<u64> = try swarm(peers, t, dest, move state)
+            assert std.tasks.Task.join_ok(move task)
+            assert result.is_some()
+        }
+        recheck(t, dest)?
+        assert read_range(dest, 0, t.length)?.view_of().eq(data)
+    }
+}
+
+test "refuse oversized frame before reading body" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move l)
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+        defer std.sys.Net.close_quiet(move c)
+        let s = std.sys.Net.accept(l)?
+        defer std.sys.Net.close_quiet(move s)
+        std.sys.Net.send(c, [255, 255, 255, 255])?
+        let t = parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let refused = try { let _ = message(s, t)?; false } catch { Invalid {} => true, _ => ? }
+        assert refused
+    }
+}

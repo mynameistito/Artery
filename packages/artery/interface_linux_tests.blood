@@ -1,0 +1,152 @@
+namespace artery
+
+priv fn route_test_message(mut out: std.bytes.Bytes, kind: u16, flags: u16, seq: u32, port: u32, data: [u8]) {
+    out.push_u32_le((16 + data.len).to_u32())
+    out.push_u16_le(kind)
+    out.push_u16_le(flags)
+    out.push_u32_le(seq)
+    out.push_u32_le(port)
+    out.push_bytes(data)
+}
+
+priv fn route_test_address(family: u8, index: u32, flags: u8, attrs: [u8]) -> std.bytes.Bytes {
+    let record = std.bytes.Bytes.new()
+    record.push_byte(family)
+    record.push_byte(if family == 2 { 8 } else { 128 })
+    record.push_byte(flags)
+    record.push_byte(254)
+    record.push_u32_le(index)
+    record.push_bytes(attrs)
+    let message = std.bytes.Bytes.new()
+    route_test_message(mut message, 20, 2, 1, 97, record.view_of())
+    message
+}
+
+test "Linux interface address dump matches the exact IPv4 index and local endpoint" {
+    let local = network_binding("1", "127.0.0.1")?
+    let peer = network_binding("1", "127.0.0.2")?
+    let wrong_index = network_binding("2", "127.0.0.1")?
+    let message = route_test_address(2, 1, 0, b"\x08\x00\x01\x00\x7f\x00\x00\x02\x08\x00\x02\x00\x7f\x00\x00\x01")
+    assert route_address_datagram(local, 97, message.view_of())? == (true, false)
+    assert route_address_datagram(peer, 97, message.view_of())? == (false, false)
+    assert route_address_datagram(wrong_index, 97, message.view_of())? == (false, false)
+    route_test_message(mut message, 3, 2, 1, 97, b"\x00\x00\x00\x00")
+    assert route_address_datagram(local, 97, message.view_of())? == (true, true)
+}
+
+test "Linux interface address dump recognizes IPv6 local addresses and duplicate address detection state" {
+    let local = network_binding("1", "::1")?
+    let v4 = network_binding("1", "127.0.0.1")?
+    let attrs = std.bytes.Bytes.new()
+    attrs.push_bytes([20, 0, 1, 0])
+    attrs.push_bytes([0u8; 15])
+    attrs.push_byte(1)
+
+    let ordinary = route_test_address(10, 1, 0, attrs.view_of())
+    assert route_address_datagram(local, 97, ordinary.view_of())? == (true, false)
+    assert route_address_datagram(v4, 97, ordinary.view_of())? == (false, false)
+    let tentative = route_test_address(10, 1, 0x40, attrs.view_of())
+    assert route_address_datagram(local, 97, tentative.view_of())? == (false, false)
+
+    // IFA_LOCAL overrides the peer address on IPv6 too.
+    let p2p = std.bytes.Bytes.new()
+    p2p.push_bytes(attrs.view_of())
+    p2p.push_bytes([20, 0, 2, 0])
+    p2p.push_bytes([0x20, 0x01, 0x0d, 0xb8])
+    p2p.push_bytes([0u8; 11])
+    p2p.push_byte(2)
+    let point_to_point = route_test_address(10, 1, 0, p2p.view_of())
+    assert route_address_datagram(local, 97, point_to_point.view_of())? == (false, false)
+    assert route_address_datagram(network_binding("1", "2001:db8::2")?, 97, point_to_point.view_of())? == (true, false)
+
+    let failed_attrs = std.bytes.Bytes.new()
+    failed_attrs.push_bytes(attrs.view_of())
+    failed_attrs.push_bytes([8, 0, 8, 0, 8, 2, 0, 0])
+    let failed = route_test_address(10, 1, 0, failed_attrs.view_of())
+    assert route_address_datagram(local, 97, failed.view_of())? == (false, false)
+    attrs.push_bytes([8, 0, 8, 0, 0, 2, 0, 0])
+    let extended = route_test_address(10, 1, 0x40, attrs.view_of())
+    assert route_address_datagram(local, 97, extended.view_of())? == (true, false)
+    attrs.push_bytes([20, 0, 6, 0])
+    attrs.push_bytes([0u8; 16])
+    let expired = route_test_address(10, 1, 0, attrs.view_of())
+    assert route_address_datagram(local, 97, expired.view_of())? == (false, false)
+}
+
+priv fn route_test_reject_attrs(binding: NetworkBinding, attrs: [u8]) -> bool {
+    let message = route_test_address(2, 1, 0, attrs)
+    let parsed: Option<(bool, bool)> = try route_address_datagram(binding, 97, message.view_of())
+    parsed.is_none()
+}
+
+test "Linux interface address dump rejects malformed address records" {
+    let binding = network_binding("1", "127.0.0.1")?
+    assert route_test_reject_attrs(binding, b"\x08\x00\x01\x00\x7f\x00\x00\x01")
+    assert route_test_reject_attrs(binding, b"\x03\x00\x02\x00")
+    assert route_test_reject_attrs(binding, b"\x07\x00\x02\x00\x7f\x00\x01\x00")
+    assert route_test_reject_attrs(binding, b"\x08\x00\x02\x00\x7f\x00\x00\x01\x01")
+    assert route_test_reject_attrs(binding, b"\x08\x00\x02\x00\x7f\x00\x00\x01\x08\x00\x02\x00\x7f\x00\x00\x01")
+    assert route_test_reject_attrs(binding, b"\x08\x00\x02\x00\x7f\x00\x00\x01\x04\x00\x08\x00")
+}
+
+test "Linux interface address dump rejects invalid replies even after a match" {
+    let binding = network_binding("1", "127.0.0.1")?
+    let attrs = b"\x08\x00\x02\x00\x7f\x00\x00\x01"
+    let ok = route_test_address(2, 1, 0, attrs)
+    for length in 0..ok.len() {
+        let parsed: Option<(bool, bool)> = try route_address_datagram(binding, 97, ok.view_of()[0..length])
+        assert parsed.is_none()
+    }
+    for (kind, flags, sequence, port, status) in [
+        (3u16, 0u16, 1u32, 97u32, 0u32),
+        (3, 0x12, 1, 97, 0),
+        (3, 2, 2, 97, 0),
+        (3, 2, 1, 98, 0),
+        (3, 2, 1, 97, 0xfffffffc),
+        (2, 2, 1, 97, 0),
+        (4, 2, 1, 97, 0)
+    ] {
+        let message = route_test_address(2, 1, 0, attrs)
+        let body = std.bytes.Bytes.new()
+        body.push_u32_le(status)
+        route_test_message(mut message, kind, flags, sequence, port, body.view_of())
+        let parsed: Option<(bool, bool)> = try route_address_datagram(binding, 97, message.view_of())
+        assert parsed.is_none()
+    }
+    let done = std.bytes.Bytes.new()
+    route_test_message(mut done, 3, 2, 1, 97, b"\x00\x00\x00\x00")
+    assert route_address_datagram(binding, 97, done.view_of())? == (false, true)
+    done.push_bytes(ok.view_of())
+    let trailing: Option<(bool, bool)> = try route_address_datagram(binding, 97, done.view_of())
+    assert trailing.is_none()
+}
+
+test "Linux interface address queries reject late results and backward clocks" {
+    address_dump_budget(50, 640000049)?
+    for now in [49u64, 640000050, 640000051] {
+        let result: Option<()> = try address_dump_budget(50, now)
+        assert result.is_none()
+    }
+}
+
+test "Linux interface address ownership smoke on isolated dual-stack loopback" {
+    provide { std.os.Libc, std.sys.Host } {
+        if !std.os.linux() {
+            let loopback = network_binding("1", "127.0.0.1")?
+            let refused: Option<()> = try linux_binding_address(loopback)
+            assert refused.is_none()
+            return
+        }
+        linux_binding_address(network_binding("1", "127.0.0.1")?)?
+        linux_binding_address(network_binding("1", "::1")?)?
+        let alias = network_binding("1", "127.0.0.2")?
+        let missing = try {
+            linux_binding_address(alias)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EADDRNOTAVAIL => true
+            _ => ?
+        }
+        assert missing
+    }
+}

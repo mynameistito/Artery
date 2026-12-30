@@ -1,0 +1,214 @@
+namespace artery
+
+priv fn live_test_rule(rates: JobRates) -> SpeedSchedule needs { std.sys.Clock } {
+    let time = week_minute(std.time.wall_ns())
+    SpeedSchedule { days: 127, start_minute: (time.minute + 1439) % 1440, end_minute: (time.minute + 1) % 1440, rates }
+}
+
+priv layer RefuseQueuePairOpen(pair: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == pair { fail std.sys.io(.NotFound, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "live bandwidth blocks warm alternate grants when the queue pair cannot be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, OrdinaryUpload } {
+        let root = "/queue"
+        queue_init(root)?
+        set_download_limit(root, "65536")?
+        set_upload_limit(root, "65536")?
+        set_queue_rates(root, JobRates { download: 131072, upload: 262144 }) {}?
+        set_queue_schedule(root, .Some(live_test_rule(JobRates { download: 65536, upload: 32768 })))?
+        let state = Progress { pieces: [], limit: download_limit(root)?, bandwidth: DownloadRate { root: root.clone() } }
+        let policy = SharePolicy { root: root.clone() }
+        let pool = UploadBudget { jobs: [UploadRate {}] }
+        assert active_download_rate(mut state, 0)? == 65536
+        assert queue_upload_rate(mut pool, policy, 0)? == 32768
+        let budget = std.sync.Mutex.new(move pool)
+        defer { let _ = std.sync.Mutex.into_inner(move budget) }
+        let pair = queue_rates_path(root)
+        provide { RefuseQueuePairOpen(pair.clone()) } {
+            assert (std.sys.Fs.lstat(pair)?).kind is .File
+            let (download, upload) = queue_rate_snapshot(root)
+            assert download.is_none() && upload.is_none()
+            assert active_download_rate(mut state, RATE_REFRESH - 1)? == 65536
+            std.sys.Clock.Test.advance(std.time.millis(500))
+            let denied_upload = try {
+                pace_upload(budget, policy, 16384)?
+                false
+            } catch { std.sys.IoError { kind: .NotFound, path } => path == pair, _ => ? }
+            let denied_download = try {
+                let _ = active_download_rate(mut state, RATE_REFRESH)?
+                false
+            } catch { std.sys.IoError { kind: .NotFound, path } => path == pair, _ => ? }
+            assert denied_upload && denied_download
+        }
+        let other = Progress { pieces: [], limit: download_limit(root)?, bandwidth: DownloadRate { root: root.clone() } }
+        std.sys.write_text(pair, "damaged")?
+        let malformed = try {
+            let _ = active_download_rate(mut other, 2 * RATE_REFRESH)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert malformed
+        set_queue_rates(root, JobRates { download: 262144, upload: 262144 }) {}?
+        let denied: Option<u64> = try active_download_rate(mut state, 3 * RATE_REFRESH)
+        assert denied.is_none() && download_policy_blocked(state.bandwidth)
+        set_queue_schedule(root, .None)?
+        let stale: Option<u64> = try active_download_rate(mut other, 4 * RATE_REFRESH)
+        assert stale.is_none() && download_policy_blocked(other.bandwidth)
+        let resumed = Progress { pieces: [], limit: download_limit(root)?, bandwidth: DownloadRate { root: root.clone() } }
+        assert active_download_rate(mut resumed, 4 * RATE_REFRESH)? == 262144
+    }
+}
+
+test "live bandwidth startup blocks grants until the saved policy can be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let root = "/queue"
+        queue_init(root)?
+        std.sys.write_text(std.path.join(root, "speed-schedule"), "broken")?
+        let policy = SharePolicy { root: root.clone() }
+        let pool = UploadBudget { cached_schedule: read_schedule(root, 0) }
+        let state = Progress { pieces: [], bandwidth: DownloadRate {
+            root: root.clone(), cached_schedule: read_schedule(root, 0)
+        } }
+        assert schedule_blocked(pool.cached_schedule)
+        assert schedule_blocked(state.bandwidth.cached_schedule)
+        set_queue_schedule(root, .Some(live_test_rule(JobRates { download: 65536, upload: 32768 })))?
+        let download: Option<u64> = try active_download_rate(mut state, RATE_REFRESH - 1)
+        let upload: Option<u64> = try queue_upload_rate(mut pool, policy, RATE_REFRESH - 1)
+        assert download.is_none() && upload.is_none()
+        assert active_download_rate(mut state, RATE_REFRESH)? == 65536
+        assert queue_upload_rate(mut pool, policy, RATE_REFRESH)? == 32768
+        assert !schedule_blocked(pool.cached_schedule) && !schedule_blocked(state.bandwidth.cached_schedule)
+    }
+}
+
+test "live bandwidth applies and clears a persisted manual choice on already running lanes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let root = "/queue"
+        queue_init(root)?
+        let rule = live_test_rule(JobRates { download: 131072, upload: 65536 })
+        set_queue_schedule(root, .Some(rule))?
+        assert !set_queue_speed_mode(root, .Some(false), std.time.wall_ns()) {}?
+        let policy = SharePolicy { root: root.clone() }
+        let pool = UploadBudget { cached_schedule: read_schedule(root, std.sys.Clock.now()) }
+        let state = Progress { pieces: [], bandwidth: DownloadRate {
+            root: root.clone(), slots: 2, cached_schedule: read_schedule(root, std.sys.Clock.now())
+        } }
+        let start = std.sys.Clock.now()
+        assert active_download_rate(mut state, start)? == 0
+        assert queue_upload_rate(mut pool, policy, start)? == 0
+        assert set_queue_speed_mode(root, .None, std.time.wall_ns()) {}?
+        assert active_download_rate(mut state, start + RATE_REFRESH - 1)? == 0
+        assert queue_upload_rate(mut pool, policy, start + RATE_REFRESH - 1)? == 0
+        assert active_download_rate(mut state, start + RATE_REFRESH)? == 65536
+        assert queue_upload_rate(mut pool, policy, start + RATE_REFRESH)? == 65536
+        assert !set_queue_speed_mode(root, .Some(false), std.time.wall_ns()) {}?
+        assert active_download_rate(mut state, start + 2 * RATE_REFRESH)? == 0
+        assert queue_upload_rate(mut pool, policy, start + 2 * RATE_REFRESH)? == 0
+        set_queue_schedule(root, .Some(rule))?
+        assert active_download_rate(mut state, start + 3 * RATE_REFRESH)? == 65536
+        assert queue_upload_rate(mut pool, policy, start + 3 * RATE_REFRESH)? == 65536
+    }
+}
+
+test "live bandwidth drains an unlimited TCP window before admitting one paced request" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let root = "/queue"
+        queue_init(root)?
+        let t = one_piece_torrent(std.bytes.Bytes.zeroed(163840))?
+        let state = empty_progress(t)
+        state.bandwidth = DownloadRate { root: root.clone(), slots: 2 }
+        init_rarity(mut state, 1)
+        let peer = Availability { ready: true }
+        record_inventory(mut state, 0, peer, true)
+        let .Some(flight) = pick_flight(mut state, t, peer, 0)? else { fail Invalid {} }
+        let ledger: Vec<BlockRequest> = []
+        for _ in 0..8u64 { ledger.push(BlockRequest {}) }
+        let (initial, initially_paced) = next_request_batch(mut state, flight, 0, true, mut ledger, std.sys.Clock.now())?
+        assert initial.len() == 8 * 17 && !initially_paced
+        set_queue_schedule(root, .Some(live_test_rule(JobRates { download: 65536 })))?
+        std.sys.Clock.Test.advance(std.time.millis(499))
+        let (_, early) = next_request_batch(mut state, flight, 0, true, mut ledger, std.sys.Clock.now())?
+        assert !early
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        let (blocked, paced) = next_request_batch(mut state, flight, 0, true, mut ledger, std.sys.Clock.now())?
+        assert blocked.is_empty() && paced
+        for block in 0..8u64 {
+            let frame = test_block(0, (block * 16384).to_u32(), 16384)
+            assert !assemble_block(mut state, flight, take_response(mut ledger, frame, true)?, 0, frame, true)
+        }
+        let (next, limited) = next_request_batch(mut state, flight, 0, true, mut ledger, std.sys.Clock.now())?
+        assert next.len() == 17 && limited
+        let progress = std.sync.Mutex.new(move state)
+        defer { let _ = std.sync.Mutex.into_inner(move progress) }
+        let start = std.sys.Clock.now()
+        pace_download(progress, 0, 16384)?
+        assert std.sys.Clock.now() - start == RATE_REFRESH
+    }
+}
+
+test "live bandwidth caches malformed schedules and returns to the normal caps after clearing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let root = "/queue"
+        queue_init(root)?
+        let policy = SharePolicy { root: root.clone(), limit: 262144 }
+        let pool = UploadBudget {}
+        let state = Progress { pieces: [], limit: 262144, bandwidth: DownloadRate { root: root.clone(), slots: 2, job: 65536 } }
+        set_upload_limit(root, "131072")?
+        set_queue_schedule(root, .Some(live_test_rule(JobRates { download: 65536, upload: 32768 })))?
+        assert active_download_rate(mut state, 0)? == 32768
+        assert queue_upload_rate(mut pool, policy, 0)? == 32768
+        std.sys.write_text(std.path.join(root, "speed-schedule"), "{invalid")?
+        assert active_download_rate(mut state, RATE_REFRESH - 1)? == 32768
+        assert queue_upload_rate(mut pool, policy, RATE_REFRESH - 1)? == 32768
+        let bad_download = try { let _ = active_download_rate(mut state, RATE_REFRESH)?; false } catch { Invalid {} => true, _ => ? }
+        let bad_upload = try { let _ = queue_upload_rate(mut pool, policy, RATE_REFRESH)?; false } catch { Invalid {} => true, _ => ? }
+        assert bad_download && bad_upload
+        set_queue_schedule(root, .None)?
+        let cached_download: Option<u64> = try active_download_rate(mut state, RATE_REFRESH + 1)
+        let cached_upload: Option<u64> = try queue_upload_rate(mut pool, policy, RATE_REFRESH + 1)
+        assert cached_download.is_none() && cached_upload.is_none()
+        assert active_download_rate(mut state, 2 * RATE_REFRESH)? == 65536
+        assert queue_upload_rate(mut pool, policy, 2 * RATE_REFRESH)? == 131072
+    }
+}
+
+priv layer ClearScheduleDuringCredit(root: str, start: u64): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn sleep(delay: std.time.Duration) {
+        if std.sys.Clock.now() == start {
+            let saved: Option<()> = try set_queue_schedule(root, .None)
+            assert saved.is_some()
+        }
+        std.sys.Clock.sleep(delay)
+    }
+    ..
+}
+
+test "live bandwidth waiters in both directions see a schedule cleared before credit accrues" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let root = "/queue"
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+        let path = folder(root, id)?
+        let revision = job_at(path)?.revision
+        let progress = std.sync.Mutex.new(Progress { pieces: [], bandwidth: DownloadRate { root: root.clone(), slots: 2 } })
+        defer { let _ = std.sync.Mutex.into_inner(move progress) }
+        let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}] })
+        defer { let _ = std.sync.Mutex.into_inner(move budget) }
+        let policy = SharePolicy { root: root.clone(), path: move path, revision }
+        let rule = live_test_rule(JobRates { download: 32768, upload: 32768 })
+        set_queue_schedule(root, .Some(rule))?
+        let download_start = std.sys.Clock.now()
+        provide { ClearScheduleDuringCredit(root.clone(), download_start) } { pace_download(progress, 0, 16384)? }
+        assert std.sys.Clock.now() - download_start == RATE_REFRESH
+        set_queue_schedule(root, .Some(rule))?
+        let upload_start = std.sys.Clock.now()
+        provide { ClearScheduleDuringCredit(root.clone(), upload_start), OrdinaryUpload } {
+            pace_upload(budget, policy, 32768)?
+            assert std.sys.Clock.now() - upload_start == RATE_REFRESH
+        }
+    }
+}

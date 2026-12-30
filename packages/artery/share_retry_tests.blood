@@ -1,0 +1,275 @@
+namespace artery
+
+priv fn complete_share_retry_fixture(path: str, id: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let row = status_at(path, id)?
+    row.phase = "complete"
+    row.revision = job_at(path)?.revision
+    row.bytes = row.total
+    row.verified = row.pieces
+    publish(path, row)?
+}
+
+test "dispatch retries busy inherited timer preparation before the regular scan" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-retry-lock")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let (id, path) = unstamped_seed(root)?
+        complete_share_retry_fixture(path, id)?
+        let pending = enqueue(root, one_piece_torrent(b"other")?, "51420")?
+        set_share_defaults(root, ShareDefaultsPatch { inactive_time: .Some(1) })?
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        schedule.with { mut s => s.sharing = true }
+        {
+            let lock = command_lock(root)?
+            defer std.sys.close_quiet(move lock)
+            refresh_work(root, schedule, 0)?
+            assert job_at(path)?.share_generation == 0
+            assert schedule.with({ s => s.time_jobs.is_empty() && s.dispatch.next_scan == SHARE_RESCAN_NS &&
+                s.dispatch.wanted.contains(pending) })
+        }
+        refresh_work(root, schedule, WAKE_POLL_NS)?
+        assert job_at(path)?.share_generation == 0
+        refresh_work(root, schedule, SHARE_RESCAN_NS)?
+        assert share_job_at(path)?.share_limits == .Some(JobShareLimits { seeding_time: -1, inactive_time: 1 })
+        assert schedule.with({ s => s.time_jobs.get_cloned(id) == .Some(true) && s.dispatch.serial == 0 &&
+            s.dispatch.next_scan == SHARE_RESCAN_NS + RESCAN_NS })
+    }
+}
+
+test "completion retries a busy command lock after dispatch observed the defaults while downloading" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-retry-complete")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let (id, path) = unstamped_seed(root)?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(3) })?
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        schedule.with { mut s => s.sharing = true }
+        refresh_work(root, schedule, 0)?
+        assert schedule.with({ s => s.dispatch.share_defaults_generation == .Some(1) && s.dispatch.next_scan == RESCAN_NS })
+        assert job_at(path)?.share_generation == 0
+        complete_share_retry_fixture(path, id)?
+        {
+            let lock = command_lock(root)?
+            defer std.sys.close_quiet(move lock)
+            assert prepare_scheduled_share(root, path, schedule, WAKE_POLL_NS).is_none()
+            assert schedule.with({ s => s.dispatch.next_scan == WAKE_POLL_NS + SHARE_RESCAN_NS })
+        }
+        refresh_work(root, schedule, WAKE_POLL_NS + SHARE_RESCAN_NS)?
+        assert job_at(path)?.share_defaults_generation == 1
+        assert schedule.with({ s => s.time_jobs.get_cloned(id) == .Some(true) })
+    }
+}
+
+test "tracker policy cancellation retains guard and descriptor errors for seed retries only" {
+    let root = "jobs"
+    let guard = std.path.join(root, SHARE_DEFAULTS_GUARD)
+    let schedule = std.sync.Mutex.new(scheduler(1))
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    schedule.with { mut s =>
+        s.dispatch.next_scan = RESCAN_NS
+        assert observe_seed_generation(mut s.seeds, "seed", 0)
+    }
+    for name in [guard.clone(), ""] {
+        let watch = TrackerWatch {}
+        tracker_policy_failure(mut watch, .None, std.sys.io(.WouldBlock, name))
+        check_tracker_watch(watch)?
+        tracker_policy_failure(mut watch, .Some(0), std.sys.io(.WouldBlock, name))
+        let retained = try {
+            check_tracker_watch(watch)?
+            false
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, path } => path == name,
+            _ => ?
+        }
+        assert retained
+    }
+    retry_seed_read(schedule, root, "seed", guard, false, 0)
+    assert schedule.with({ s => s.dispatch.next_scan == SHARE_RESCAN_NS && s.seeds.retry_scan.get_cloned("seed") == .Some(0) })
+}
+
+priv layer ShareRetryTracker(started: std.sync.Atomic<u64>, stopped: std.sync.Atomic<u64>): TrackerHttp {
+    fn announce(_url: str, _hash: [u8], _id: [u8], _port: u16, _key: u32, event: TrackerEvent, _stats: TrackerStats) -> TrackerReply fails { Invalid } {
+        if event == .Started { let _ = started.fetch_add(1, .Relaxed) }
+        if event == .Stopped { let _ = stopped.fetch_add(1, .Relaxed) }
+        TrackerReply { interval: 90, peers: [] }
+    }
+}
+
+// Restore the same generation as soon as the watcher cancels the request.
+// No subsequent file read can reconstruct the reason for cancellation.
+priv layer RepairSeedDefaults(record: str, saved: str, acknowledge: bool): TrackerHttp needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    fn announce(_url: str, _hash: [u8], _id: [u8], _port: u16, _key: u32, event: TrackerEvent, _stats: TrackerStats) -> TrackerReply fails { Invalid } {
+        if event == .Stopped { return TrackerReply { interval: 90, peers: [] } }
+        if event != .Regular { fail Invalid {} }
+        std.sys.Fs.write_atomic(record, "damaged") catch { std.sys.IoError { .. } => fail Invalid {} }
+        for _ in 0..200u64 {
+            if std.tasks.scope_cancelled() { break }
+            std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled {} => break }
+        }
+        if !std.tasks.scope_cancelled() { fail Invalid {} }
+        std.sys.Fs.write_atomic(record, saved) catch { std.sys.IoError { .. } => fail Invalid {} }
+        if !acknowledge { fail Invalid {} }
+        TrackerReply { interval: 137, peers: [std.sys.SocketAddr.localhost(41113)] }
+    }
+}
+
+priv fn check_watched_seed_retry(mut run: SeedRun, id: str, schedule: std.sync.Mutex<Scheduler>, pool: std.sync.Mutex<UploadBudget>) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Invalid, std.sys.IoError, std.Malformed } {
+    let record = std.path.join(run.session.root, SHARE_DEFAULTS_RECORD)
+    let saved = std.sys.Fs.read_text(record)?
+    for acknowledge in [false, true] {
+        run.session.tiers[0][0].next_regular = 0
+        provide { RepairSeedDefaults(record, saved, acknowledge) } {
+            let failed = try {
+                refresh_announcement(mut run.session, run.hash, false, run.stats, IpFilter.disabled(), schedule, .None, .Some(pool), id, std.u64.MAX)?
+                false
+            } catch {
+                std.sys.IoError { kind: .Invalid, path } => path == record,
+                _ => ?
+            }
+            assert failed && std.sys.Fs.read_text(record)? == saved
+        }
+        assert run.session.report.regular == (if acknowledge { 1 } else { 0 })
+        assert run.session.report.interval == (if acknowledge { 137 } else { 90 })
+        assert read_announce_status(run.session.path)?.interval == run.session.report.interval
+        assert run.session.report.failures == 0 && run.session.peers.is_empty()
+        assert run.session.tiers[0][0].started
+    }
+}
+
+test "restoring the same defaults generation requeues only the interrupted tracker seed" {
+    let started = std.sync.Atomic.new(0u64)
+    let stopped = std.sync.Atomic.new(0u64)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { share_retry_case(started, stopped)? }
+}
+
+priv fn share_retry_case(started: std.sync.Atomic<u64>, stopped: std.sync.Atomic<u64>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, std.os.Libc } fails { Invalid, std.sys.IoError, std.Malformed } {
+    provide { ShareRetryTracker(started, stopped) } {
+        let dir = std.r#test.TempDir.with_prefix("share-retry-tracker")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let source = dir.join("source")?
+        let meta = dir.join("meta")?
+        let url = "http://127.0.0.1:41111/announce"
+        std.sys.write_text(source, "tracker seed")?
+        create_file(source, meta, AuthorOptions { trackers: [url.clone()] })?
+        let id = enqueue_tracked(root, meta, [url.clone()])?
+        let path = folder(root, id)?
+        std.sys.write_text(std.path.join(path, "payload"), "tracker seed")?
+        queue_tick(root)?
+        set_share_defaults(root, ShareDefaultsPatch { seeding_time: .Some(5) })?
+        let state = queue_scheduler(root, 1)
+        state.sharing = true
+        state.seeds.enabled = true
+        let schedule = std.sync.Mutex.new(move state)
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        let sharing = share_binding("41112")?
+        refresh_work(root, schedule, 0)?
+        assert schedule.with({ mut s => next_seed(mut s).is_some() })
+        let run = restore_seed(root, id, sharing, schedule, pool)?
+        let generation = run.session.seed_generation
+        refresh_announcement(mut run.session, run.hash, false, run.stats, IpFilter.disabled(), schedule, .None, .Some(pool), id, std.u64.MAX)?
+        assert started.load(.Relaxed) == 1
+        check_watched_seed_retry(mut run, id, schedule, pool)?
+
+        // A previously refused registration has no active slot to recover.
+        let dormant = seed_job("dormant")
+        let row = Status { id: "dormant", name: "dormant", phase: "complete", revision: 3, total: 4, bytes: 4, pieces: 1, verified: 1 }
+        schedule.with { mut s =>
+            changed_seed(mut s.seeds, dormant, row)
+            assert next_seed(mut s).is_some()
+            release_seed(mut s, dormant.id)
+        }
+        let defaults_path = std.path.join(root, SHARE_DEFAULTS_RECORD)
+        let saved = std.sys.Fs.read_text(defaults_path)?
+        std.sys.Fs.write_atomic(defaults_path, "damaged")?
+        // The post-announce check must report the same retryable read error.
+        let transient = try {
+            let _ = interrupted(root, path, run.session.report.revision, generation)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, path: failed_path } => failed_path == defaults_path,
+            _ => ?
+        }
+        assert transient
+        refresh_work(root, schedule, WAKE_POLL_NS)?
+        maintain_seed(mut run, id, sharing, schedule, pool)?
+        assert schedule.with({ mut s => next_seed(mut s).is_none() })
+        assert stopped.load(.Relaxed) == 1
+        std.sys.Fs.write_atomic(defaults_path, saved)?
+        refresh_work(root, schedule, 2 * WAKE_POLL_NS)?
+        schedule.with { mut s =>
+            changed_seed(mut s.seeds, dormant, row, .Some(2 * WAKE_POLL_NS))
+            assert s.seeds.waiting.contains(id)
+            release_seed(mut s, id)
+            let .Some(work) = next_seed(mut s) else { assert false; return }
+            assert work.id == id && next_seed(mut s).is_none()
+        }
+        // Repair after the failed restoration read but before its worker handler.
+        std.sys.Fs.write_atomic(defaults_path, "damaged")?
+        let failed = try {
+            let _ = restore_seed(root, id, sharing, schedule, pool)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, path: failed_path } => {
+                assert failed_path == defaults_path
+                std.sys.Fs.write_atomic(defaults_path, saved)?
+                retry_seed_read(schedule, root, id, failed_path, false, 2 * WAKE_POLL_NS)
+                true
+            },
+            _ => ?
+        }
+        assert failed
+        schedule.with { mut s => release_seed(mut s, id) }
+        refresh_work(root, schedule, 2 * WAKE_POLL_NS + SHARE_RESCAN_NS)?
+        assert schedule.with({ mut s => next_seed(mut s).is_some() })
+        let recovered = restore_seed(root, id, sharing, schedule, pool)?
+        assert recovered.session.seed_generation == generation
+        refresh_announcement(mut recovered.session, recovered.hash, false, recovered.stats, IpFilter.disabled(), schedule, .None, .Some(pool), id, std.u64.MAX)?
+        assert started.load(.Relaxed) == 2
+        check_seed_worker_cleanup(root, id, sharing, schedule, pool, move recovered)?
+    }
+}
+
+priv fn check_seed_worker_cleanup(root: str, id: str, sharing: Sharing, schedule: std.sync.Mutex<Scheduler>, pool: std.sync.Mutex<UploadBudget>, move recovered: SeedRun) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, std.os.Libc } fails { Invalid, std.sys.IoError, std.Malformed } {
+    let record = std.path.join(root, SHARE_DEFAULTS_RECORD)
+    let saved = std.sys.Fs.read_text(record)?
+    let path = folder(root, id)?
+    recovered.session.due = 0
+    recovered.session.tiers[0][0].next_regular = 0
+    let offer: Option<SeedRun> = .Some(move recovered)
+    schedule.with { mut s =>
+        assert s.seeds.slots.len() == 1 && s.seeds.slots[0].id == id
+        s.seeds.slots[0].offer = std.mem.take(mut offer)
+    }
+    provide { RepairSeedDefaults(record, saved, true) } {
+        scope {
+            let worker = fork { run_seed_worker(root, sharing, schedule, pool) }
+            for _ in 0..200u64 {
+                if schedule.with({ s => s.seeds.slots.is_empty() }) { break }
+                std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled {} => break }
+            }
+            schedule.with { mut s => s.stopping = true }
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+    }
+    let final = read_announce_status(path)?
+    assert final.phase == "closed" && final.started == 1 && final.regular == 1 && final.stopped == 1
+    assert final.interval == 137 && final.failures == 0 && final.returned_peers == 0
+    assert std.sys.Fs.read_text(record)? == saved
+    schedule.with { mut s =>
+        assert s.seeds.slots.is_empty() && s.seeds.retry_scan.get_cloned(id) == .Some(0)
+        s.stopping = false
+    }
+    refresh_work(root, schedule, std.sys.Clock.now() + SHARE_RESCAN_NS)?
+    schedule.with { mut s =>
+        let .Some(work) = next_seed(mut s) else { assert false; return }
+        assert work.id == id && next_seed(mut s).is_none()
+    }
+}

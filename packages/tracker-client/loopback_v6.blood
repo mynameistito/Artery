@@ -1,0 +1,42 @@
+namespace trackerclient
+
+// Blood 0.0.22's buffered HTTP dialer supports only IPv4. Keep the exception
+// attached to the approved base, before announce_url appends its query.
+priv fn local_v6_endpoint(base: str) -> std.sys.SocketAddr fails { artery.Invalid } {
+    if !trusted_loopback(base) || !base.starts_with("http://[::1]:") { fail artery.Invalid {} }
+    let url = http.parse_url(base) catch { _ => fail artery.Invalid {} }
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, url.port)
+}
+
+priv fn local_v6_deadline(timeout: u64, deadline: u64, now: u64) -> u64 fails { artery.Invalid } {
+    if timeout == 0 { return deadline }
+    if timeout > (std.u64.MAX - now) / 1000000 { fail artery.Invalid {} }
+    let limit = now + timeout * 1000000
+    if deadline == 0 { limit } else { std.num.min(limit, deadline) }
+}
+
+priv fn local_v6_announce(base: str, target: str, pooled: bool, timeout: u64, deadline: u64, terminal: bool)
+    -> artery.TrackerReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { artery.Invalid } {
+    let peer = local_v6_endpoint(base)?
+    if !target.starts_with("$base?") || std.tasks.scope_cancelled() { fail artery.Invalid {} }
+    let req = http.ClientRequest.get(target).with_max_response_bytes(65536)
+    let now = std.sys.Clock.now()
+    let until = local_v6_deadline(timeout, deadline, now)?
+    let connect = tracker_timeout_ms(http.ClientTimeout.default().connect_ms, until, now)?
+    let span = std.os.Timespec { sec: (connect / 1000).to_i64(), nsec: ((connect % 1000) * 1000000).to_i64() }
+    let fd = std.sys.Net.connect(peer, .Some(span)) catch { _ => fail artery.Invalid {} }
+    let total_ms = tracker_timeout_ms(0, until, std.sys.Clock.now()) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail artery.Invalid {}
+        }
+    }
+    provide { http.TlsNone } {
+        let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(65536) }
+        let stream = http.HttpStream.open_fd(move fd, req.with_timeout(http.ClientTimeout { total_ms }), config) catch { _ => fail artery.Invalid {} }
+        defer http.HttpStream.close(move stream)
+        if stream.status() != 200 { fail artery.Invalid {} }
+        let body = stream.read_all_bytes() catch { _ => fail artery.Invalid {} }
+        tracker_body(body, true, pooled, terminal)?
+    }
+}

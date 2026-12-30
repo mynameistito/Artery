@@ -1,0 +1,121 @@
+namespace performance
+
+priv const CANCEL_BACKUP_HOST: str = "192.0.2.21"
+priv const CANCEL_BACKUP_PORT: u64 = 49376
+priv const CANCEL_PIECE: u64 = 16384
+priv const CANCEL_TAIL: u64 = 13
+
+priv fn cancel_fixture(p: SeedPrograms, root: str, base: str, dir: str, deadline: u64) -> Fixture needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError } {
+    let source = "$base/cancel-source.bin"
+    let torrent = "$dir/source.torrent"
+    let bytes = std.bytes.Bytes.with_capacity(CANCEL_PIECE + CANCEL_TAIL)
+    for i in 0..(CANCEL_PIECE + CANCEL_TAIL) { bytes.push_byte((i % 251).to_u8()) }
+    let file = std.sys.Fs.open(source, .CreateNew)?
+    defer std.sys.close_quiet(move file)
+    artery.store(file, 0, bytes)?
+    let meta = std.bytes.Bytes.new()
+    meta.push_str("d4:infod6:lengthi${bytes.len()}e4:name12:receiver.bin12:piece lengthi${CANCEL_PIECE}e6:pieces40:")
+    meta.push_bytes(std.crypto.sha1(bytes.view_of()[0..CANCEL_PIECE]))
+    meta.push_bytes(std.crypto.sha1(bytes.view_of()[CANCEL_PIECE..bytes.len()]))
+    meta.push_str("ee")
+    artery.publish_metainfo(torrent, meta)?
+    recovery_adopt(p, root, source, torrent, deadline)?
+}
+
+priv fn cancel_add_peer(f: Fixture, endpoint: str, deadline: u64) needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let key = f.digest
+    let result = run(qapi("torrents/addPeers", ["--data", "hashes=$key", "--data", "peers=$endpoint"]), deadline)?
+    let added: Option<u64> = try { std.json.Cursor.new(result).field(key)?.field("added")?.as_u64()? }
+    if added != .Some(1) { fail rejection("qBittorrent rejected the adaptive cancel endpoint $endpoint") }
+}
+
+priv fn cancel_qbit(p: SeedPrograms, primary: std.os.Fd, backup: std.os.Fd, root: str, f: Fixture, rival: Fixture, dir: str, deadline: u64, cleanup: u64) -> CancelResult needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let cmd = qbit_command(p.qbit, dir, PEER_PORT, WEB_PORT, "192.0.2.19")?
+    cmd.timeout_ns = time_remaining(cleanup, std.u64.MAX)?
+    let client = launch(cmd)?
+    defer client.abort()
+    contention_import(ContentionReceiver { fixture: f.clone(), dir: dir.clone(), name: "receiver.bin", web: WEB_PORT }, deadline)?
+    cancel_add_peer(f, "$RECOVERY_HOST:$RECOVERY_PORT", deadline)?
+    cancel_add_peer(f, "$CANCEL_BACKUP_HOST:$CANCEL_BACKUP_PORT", deadline)?
+    let result = cancel_relay(primary, backup, root, f, rival, deadline)?
+    let finish = std.num.min(cleanup, std.perf.now_ns() + 20000000000)
+    qbit_wait(f, "seeding", WEB_PORT, finish)?
+    let _ = run(qapi("app/shutdown", ["-X", "POST"]), finish)?
+    if !(client.wait_within(time_remaining(finish, 5000000000)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("qBittorrent adaptive cancel receiver did not exit cleanly")
+    }
+    result
+}
+
+priv fn cancel_transmission(p: SeedPrograms, primary: std.os.Fd, backup: std.os.Fd, root: str, f: Fixture, rival: Fixture, dir: str, deadline: u64, cleanup: u64) -> CancelResult needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let tracker = recovery_referral(p, f, dir, deadline, true)?
+    defer tracker.abort()
+    let client = transmission_peer(p.transmission, dir, "$dir/local.torrent", false, time_remaining(cleanup, std.u64.MAX)?)?
+    defer client.abort()
+    let result = cancel_relay(primary, backup, root, f, rival, deadline)?
+    let target = "$dir/receiver.bin"
+    let data = std.sys.Fs.read(f.source)?
+    while !std.sys.Fs.exists(target)? || std.sys.Fs.lstat(target)?.len != data.len() ||
+        !data.view_of().eq(std.sys.Fs.read(target)?) {
+        let _ = time_remaining(deadline, 1)?
+        tick_before(deadline)
+    }
+    finish_transmission_relay(mut tracker, mut client, cleanup)?
+    result
+}
+
+priv fn adaptive_cancel(p: SeedPrograms, receiver_name: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    if receiver_name != "qbit" && receiver_name != "transmission" { fail rejection("Cancel receiver must be qbit or transmission") }
+    let setup = std.perf.now_ns() + 45000000000
+    let deadline = setup + 90000000000
+    let cleanup = if receiver_name == "transmission" { deadline + 85000000000 } else { deadline + 20000000000 }
+    verify_peer_isolation(p, setup)?
+    let route = run(command("/usr/sbin/ip", ["-4", "route", "get", CANCEL_BACKUP_HOST]), setup)?
+    if !route.starts_with("local $CANCEL_BACKUP_HOST dev lo ") { fail rejection("Adaptive cancel needs the backup alias on lo") }
+    let temp = std.r#test.TempDir.with_prefix("artery-adaptive-cancel")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let base = temp.path()
+    let root = "$base/queue"
+    let dir = "$base/receiver"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    artery.queue_init(root)?
+    artery.set_upload_limit(root, "$CONTENTION_RATE")?
+    if artery.upload_limit(root)? != CONTENTION_RATE { fail rejection("Adaptive cancel upload ceiling was not retained") }
+    let f = cancel_fixture(p, root, base, dir, setup)?
+    let shared = create_fixture(base)?
+    let rival = recovery_job(p, root, shared.source, RecoveryJobSpec { torrent: "$base/contender.torrent", name: "contender.bin" }, setup)?
+    {
+        let init = command(p.daemon, ["queue", root.clone(), "2"])
+        init.timeout_ns = time_remaining(setup, DEADLINE_NS)?
+        let prepare = launch(quiet(init, base))?
+        defer prepare.abort()
+        wait_seed_ready(root, f.digest, setup)?
+        wait_seed_ready(root, rival.digest, setup)?
+        stop_seed_daemon(mut prepare, root, setup)?
+    }
+    let primary_addr = std.sys.SocketAddr.parse_ip(RECOVERY_HOST, RECOVERY_PORT.to_u16())?
+    let primary = std.sys.Net.listen(primary_addr, std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move primary)
+    let backup_addr = std.sys.SocketAddr.parse_ip(CANCEL_BACKUP_HOST, CANCEL_BACKUP_PORT.to_u16())?
+    let backup = std.sys.Net.listen(backup_addr, std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move backup)
+    let server = command(p.daemon, ["queue", root.clone(), "2", "$RECOVERY_HOST:$ARTERY_PORT", "2000", "--adaptive-choking"])
+    server.timeout_ns = time_remaining(cleanup, std.u64.MAX)?
+    let daemon = launch(quiet(server, base))?
+    defer daemon.abort()
+    wait_listening(ARTERY_PORT, "adaptive cancel seed", "140200C0", setup)?
+    let result = if receiver_name == "qbit" { cancel_qbit(p, primary, backup, root, f, rival, dir, deadline, cleanup)? }
+        else { cancel_transmission(p, primary, backup, root, f, rival, dir, deadline, cleanup)? }
+    let finish = std.num.min(cleanup, std.perf.now_ns() + 20000000000)
+    stop_seed_daemon(mut daemon, root, finish)?
+    let target = "$dir/receiver.bin"
+    if !std.sys.Fs.read(f.source)?.view_of().eq(std.sys.Fs.read(target)?) { fail rejection("Adaptive cancel copy differs from the source") }
+    let _ = run(command(p.bt, ["recheck", f.torrent.clone(), target]), finish)?
+    let receiver = artery.uploaded(root, f.digest)?
+    let contenders = artery.uploaded(root, rival.digest)?
+    if receiver != result.primary || contenders != result.contenders || result.backup != CANCEL_TAIL ||
+        artery.queue_uploads(root)?.is_some() {
+        fail rejection("Adaptive cancel counters did not settle to the verified per-source bytes")
+    }
+    output("adaptive-cancel,pass,$receiver_name,1,0,$CANCEL_TAIL,primary-bytes,$receiver,backup-bytes,${result.backup},contender-bytes,$contenders")?
+}

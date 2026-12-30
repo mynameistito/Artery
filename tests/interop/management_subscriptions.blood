@@ -1,0 +1,152 @@
+namespace interop
+
+priv struct SubscriptionView {
+    revision: u64
+    paused: bool
+    start_paused: bool
+}
+
+priv fn subscription_redacted(text: str, key: str) fails { artery.Invalid } {
+    for hidden in [key.clone(), "127.0.0.1", "feed.rss", "payload.torrent", "fixture-private", std.text.repeat("f", 64)] {
+        if text.contains(hidden) { fail artery.Invalid {} }
+    }
+}
+
+priv fn subscription_row(row: std.json.Cursor, expected: SubscriptionView) fails { artery.Invalid, std.json.Bad } {
+    if row.field("name")?.as_str()? != "releases" || row.field("revision")?.as_str()? != "${expected.revision}" ||
+        row.field("paused")?.as_bool()? != expected.paused || row.field("start_paused")?.as_bool()? != expected.start_paused ||
+        row.field("approved")?.as_u64()? != 1 || row.field("received")?.as_u64()? != 1 ||
+        !row.field("includes_title")?.as_bool()? || !row.field("has_category")?.as_bool()? { fail artery.Invalid {} }
+}
+
+priv fn subscription_list(move rows: std.json.Cursor, expected: SubscriptionView) fails { artery.Invalid, std.json.Bad } {
+    let .Some(row) = rows.next_elem()? else { fail artery.Invalid {} }
+    subscription_row(row, expected)?
+    if rows.next_elem()?.is_some() { fail artery.Invalid {} }
+}
+
+priv fn subscription_mcp(program: str, move args: Vec<str>, log: str, key: str, params: str, polling: bool, granted: bool, expected: SubscriptionView)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError, std.json.Bad } {
+    let setter = if polling { "set_subscription_polling" } else { "set_subscription_start_paused" }
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .File { path: log.clone() }, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move child)
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$setter\",\"arguments\":$params}}\n")?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"subscriptions\",\"arguments\":{}}}\n")?
+    child.close_stdin()
+    if !(child.wait_within(8000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let reply = private_read_text(log)?
+    subscription_redacted(reply, key)?
+    let seen = 0u64
+    for line in reply.split("\n") {
+        if line.trim().is_empty() { continue }
+        let view = std.json.Cursor.new(line)
+        seen += 1
+        if view.field("id")?.as_u64()? != seen { fail artery.Invalid {} }
+        if seen == 1 {
+            if view.field("result")?.field("protocolVersion")?.as_str()? != "2025-06-18" { fail artery.Invalid {} }
+            continue
+        }
+        if seen == 2 && !granted {
+            native_share_denied(view)?
+            continue
+        }
+        let text = view.field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+        if seen == 2 { subscription_row(std.json.Cursor.new(text), expected)? }
+        else { subscription_list(std.json.Cursor.new(text), expected)? }
+    }
+    if seen != 3 { fail artery.Invalid {} }
+}
+
+priv fn management_subscriptions(bt: str, daemon: str, program: str, dir: str, key: str, key_path: str, wrong: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "set up an offline subscription"
+    errdefer { std.sys.Stdio.eprintln("Subscription management failed during $stage") }
+    let root = std.path.join(dir, "managed-feeds")
+    artery.queue_init(root)?
+    let listener = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let receipt = std.text.repeat("f", 64)
+    artery.add_feed(root, artery.FeedSubscription {
+        name: "releases", source: "$base/feed.rss", peers: "127.0.0.1:${std.sys.Net.local_port(listener)?}",
+        title_contains: "fixture-private", labels: artery.Labels { category: "fixture-private" },
+        enclosures: ["$base/payload.torrent"]
+    })?
+    {
+        let poll = artery.begin_feed_poll(root)?
+        defer artery.FeedPoll.close(move poll)
+        poll.record(0, artery.FeedMatch { enclosure: 0, key: receipt.clone() })?
+    }
+    let first = r#"{"name":"releases","revision":"1","paused":true}"#
+    let second = r#"{"name":"releases","revision":"2","paused":true}"#
+    let third = r#"{"name":"releases","revision":"3","paused":false}"#
+    let fourth = r#"{"name":"releases","revision":"4","paused":true}"#
+    let paused = SubscriptionView { revision: 2, paused: true, start_paused: false }
+    let stopped = SubscriptionView { revision: 3, paused: true, start_paused: true }
+    let active = SubscriptionView { revision: 4, paused: false, start_paused: true }
+
+    try {
+        for control in [true, false] {
+            stage = "start management daemon with control=$control"
+            let port = storage_port()?
+            let args: Vec<str> = ["queue", root.clone(), "1", "--api", "$port", key_path.clone()]
+            if control { args.push("--control") }
+            let worker = storage_child(daemon, move args, "$root-$control.log")?
+            defer std.sys.IoChild.abort(move worker)
+            private_wait_listener(port)?
+            let remote: Vec<str> = ["mcp", "--connect", "$port", key_path.clone(), "--allow", "set_subscription_polling"]
+            if control {
+                stage = "check authentication, pause and reject a stale revision"
+                let _ = native_share_exchange(port, wrong, "subscriptions", "{}", 401)?
+                let saved = native_share_exchange(port, key, "set_subscription_polling", first, 200)?
+                subscription_redacted(saved, key)?
+                subscription_row(std.json.Cursor.new(saved).field("result")?, paused)?
+                let stale = native_share_exchange(port, key, "set_subscription_start_paused", first, 200)?
+                native_share_denied(std.json.Cursor.new(stale))?
+                stage = "require distinct local and connected MCP grants"
+                subscription_mcp(program, ["mcp", root.clone(), "--control"], "$root-default.log", key, second, false, false, paused)?
+                subscription_mcp(program, remote.clone(), "$root-scope.log", key, second, false, false, paused)?
+                subscription_mcp(program, ["mcp", root.clone(), "--allow", "set_subscription_start_paused"],
+                    "$root-local.log", key, second, false, true, stopped)?
+                subscription_mcp(program, move remote, "$root-remote.log", key, third, true, true, active)?
+            } else {
+                stage = "reject writes after restart without daemon control"
+                let denied = native_share_exchange(port, key, "set_subscription_polling", fourth, 200)?
+                native_share_denied(std.json.Cursor.new(denied))?
+                native_speed_grant_denied(program, move remote, key)?
+            }
+            stage = "read the redacted revision through the CLI"
+            let reply = storage_command(bt, ["rpc", "$port", key_path.clone(), "subscriptions", "{}"])?
+            subscription_redacted(reply, key)?
+            subscription_list(std.json.Cursor.new(reply).field("result")?, active)?
+            private_stop(mut worker, root)?
+        }
+        stage = "verify approvals, receipts and exactly three redacted audits"
+        let rows = artery.list_feeds(root)?
+        if rows.len() != 1 || rows[0].receipts != [receipt] || rows[0].subscription.enclosures != ["$base/payload.torrent"] ||
+            rows[0].paused || !rows[0].subscription.start_paused { fail artery.Invalid {} }
+        let audit = std.path.join(root, "audit")
+        let changes = 0u64
+        let defaults = 0u64
+        for entry in std.sys.Fs.list(audit)? {
+            let log = private_read_text(std.path.join(audit, entry.name))?
+            subscription_redacted(log, key)?
+            let view = std.json.Cursor.new(log)
+            if view.field("id")?.as_str()? != "subscription" { fail artery.Invalid {} }
+            match view.field("request")?.as_str()? {
+                "set_subscription_polling" => changes += 1
+                "set_subscription_start_paused" => defaults += 1
+                _ => fail artery.Invalid {}
+            }
+        }
+        if changes != 2 || defaults != 1 { fail artery.Invalid {} }
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+    require_quiet(listener)?
+    std.sys.Stdio.write_out("RPC and scoped local and connected MCP retained one approval and receipt across restart. Three writes audited and no feed requests.\n")?
+}

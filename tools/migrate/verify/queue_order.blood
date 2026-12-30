@@ -1,0 +1,62 @@
+namespace migration_verify
+
+priv fn source_priority(storage: str, hash: str) -> Option<u64> needs { std.sys.Host } fails { Failed } {
+    let listing = fetch(storage, "torrents/info", "?hashes=$hash")?
+    let .Some(job) = matching_torrent(listing, hash) else { return .None }
+    let rank: Option<u64> = try { job.field("priority")?.as_u64()? }
+    rank
+}
+
+priv fn set_qbit_order(storage: str, fixtures: Vec<Fixture>) needs { std.sys.Host } fails { Failed } {
+    let first = fixtures[2].qbit_id
+    let second = fixtures[1].qbit_id
+    submit(storage, "torrents/topPrio", [("hashes", first.clone())])?
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 5_000_000_000 {
+        if source_priority(storage, first)? == .Some(1) && source_priority(storage, second)? == .Some(2) { return }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail Failed { message: "qBittorrent did not publish the requested order for the two incomplete fixtures" }
+}
+
+priv fn require_queue_order(queue: str, expected: Vec<str>, stage: str)
+    needs { std.sys.Fs } fails { Failed, std.sys.IoError, artery.Invalid } {
+    let ranks = artery.download_priorities(queue, artery.public_catalog(queue)?)?
+    require(ranks.get_cloned(expected[0]) == .Some(1) && ranks.get_cloned(expected[1]) == .Some(2),
+        "Unexpected queue order after $stage")?
+}
+
+priv fn verify_queue_order(migrate: str, queue: str, database: str, fixtures: Vec<Fixture>)
+    needs { std.sys.Host } fails { Failed, std.sys.IoError, artery.Invalid } {
+    let first = fixtures[2].id
+    let second = fixtures[1].id
+    // Establish an opposing order independently of directory enumeration.
+    for id in [first.clone(), second.clone()] {
+        artery.move_public_download(queue, id, .Top) { target => require(target == id, "Unexpected local move target")? }?
+    }
+    let preview = command(migrate, ["sqlite-queue-order", queue.clone(), database.clone(), "--preview"])
+    let apply = command(migrate, ["sqlite-queue-order", queue.clone(), database.clone(), "--apply"])
+    let expected: Vec<str> = [first.clone(), second.clone()]
+    let original: Vec<str> = [second.clone(), first.clone()]
+    let plan = run(preview)?
+    require(plan.trim() == std.json.encode(expected), "SQLite order preview differed from the live WebUI: $plan")?
+    require_queue_order(queue, original, "preview")?
+    {
+        let lease = artery.acquire_queue(queue)?
+        defer artery.release_queue(move lease)
+        for cmd in [preview.clone(), apply.clone()] {
+            let refused = try {
+                let _ = std.sys.Process.run(cmd)?
+                false
+            } catch {
+                std.sys.Nonzero { output } => output.stderr.contains("migration refused: check the queue"),
+                _ => ?
+            }
+            require(refused, "Migration did not refuse a live queue")?
+        }
+    }
+    require_queue_order(queue, original, "live queue refusal")?
+    require(run(apply)?.trim() == plan.trim(), "SQLite order apply differed from preview")?
+    require_queue_order(queue, expected, "apply")?
+    output("SQLite restored both incomplete downloads in WebUI order, preserved preview order and refused a live queue")?
+}

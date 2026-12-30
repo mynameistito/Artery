@@ -1,0 +1,168 @@
+namespace migrate
+
+priv const DATABASE_LIMIT: u64 = 67108864
+priv const ROW_LIMIT: u64 = 10000
+
+priv fn text_cell(cell: bsqlite.OwnedVal, limit: u64, nullable: bool) -> str fails { artery.Invalid } {
+    if nullable && cell is .Null { return "" }
+    let .Text(bytes) = cell else { fail artery.Invalid {} }
+    if bytes.len() > limit { fail artery.Invalid {} }
+    std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => fail artery.Invalid {} }
+}
+
+priv fn check_columns(rows: bsqlite.RowSet, mut expected: Vec<str>) fails { artery.Invalid } {
+    if rows.len() != expected.len() { fail artery.Invalid {} }
+    let names: Vec<str> = []
+    for row in rows.rows {
+        if row.vals.len() != 7 || !(row.vals[6] is .Int(0)) { fail artery.Invalid {} }
+        let name = text_cell(row.vals[1], 32, false)?
+        let kind = text_cell(row.vals[2], 16, false)?
+        names.push("$name $kind")
+    }
+    names.sort()
+    expected.sort()
+    if names != expected { fail artery.Invalid {} }
+}
+
+priv fn check_schema(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { artery.Invalid, bsqlite.Error } {
+    let objects = db.query("SELECT name, type, rootpage FROM sqlite_schema WHERE type <> 'index' ORDER BY name LIMIT 3")?
+    if objects.len() != 2 { fail artery.Invalid {} }
+    for i in 0..objects.len() {
+        let row = objects.rows[i].vals
+        let expected = if i == 0 { "meta" } else { "torrents" }
+        if row.len() != 3 || text_cell(row[0], 8, false)? != expected || text_cell(row[1], 5, false)? != "table" { fail artery.Invalid {} }
+        let .Int(root) = row[2] else { fail artery.Invalid {} }
+        if root <= 1 { fail artery.Invalid {} }
+    }
+    let meta: Vec<str> = ["id INTEGER", "name TEXT", "value BLOB"]
+    check_columns(db.query("PRAGMA table_xinfo(meta)")?, mut meta)?
+    let version = db.query("SELECT name, value FROM meta NOT INDEXED LIMIT 2")?
+    if version.len() != 1 { fail artery.Invalid {} }
+    let row = version.rows[0].vals
+    if row.len() != 2 || text_cell(row[0], 7, false)? != "version" { fail artery.Invalid {} }
+    let .Int(number) = row[1] else { fail artery.Invalid {} }
+    if number != 8 && number != 10 { fail artery.Invalid {} }
+    let torrents: Vec<str> = [
+        "id INTEGER", "torrent_id BLOB", "queue_position INTEGER", "name TEXT", "category TEXT", "tags TEXT",
+        "target_save_path TEXT", "download_path TEXT", "content_layout TEXT", "ratio_limit INTEGER", "seeding_time_limit INTEGER",
+        "inactive_seeding_time_limit INTEGER", "share_limit_action TEXT", "has_outer_pieces_priority INTEGER",
+        "has_seed_status INTEGER", "operating_mode TEXT", "stopped INTEGER", "stop_condition TEXT", "ssl_certificate TEXT",
+        "ssl_private_key TEXT", "ssl_dh_params TEXT", "libtorrent_resume_data BLOB", "metadata BLOB"
+    ]
+    if number == 10 {
+        torrents.push("comment TEXT")
+        torrents.push("share_limits_mode TEXT")
+    }
+    check_columns(db.query("PRAGMA table_xinfo(torrents)")?, mut torrents)?
+    number
+}
+
+priv fn row_share_limits(cells: Vec<bsqlite.OwnedVal>) -> artery.JobShareLimits fails { artery.Invalid } {
+    let .Int(ratio) = cells[6] else { fail artery.Invalid {} }
+    let .Int(seeding) = cells[7] else { fail artery.Invalid {} }
+    let .Int(inactive) = cells[8] else { fail artery.Invalid {} }
+    let limits = artery.JobShareLimits {
+        ratio_milli: artery.qbittorrent_share_ratio(ratio)?,
+        seeding_time: seeding,
+        inactive_time: inactive,
+        action: text_cell(cells[9], 7, false)?,
+        mode: text_cell(cells[10], 8, false)?,
+    }
+    artery.check_share_limits(limits)?
+    limits
+}
+
+priv fn describe_row(cells: Vec<bsqlite.OwnedVal>) -> artery.QbittorrentRow fails { artery.Invalid } {
+    let id = text_cell(cells[0], 40, false)?
+    let category = text_cell(cells[1], 64, true)?
+    let tags = text_cell(cells[2], 1039, true)?
+    let .Int(priority) = cells[5] else { fail artery.Invalid {} }
+    if priority != 0 && priority != 1 { fail artery.Invalid {} }
+    artery.QbittorrentRow {
+        id: move id, category: move category, tags: move tags, first_last: priority == 1,
+    }
+}
+
+priv fn import_row(root: str, peers: str, cells: Vec<bsqlite.OwnedVal>, display_names: bool) -> (bool, bool) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let expected: u64 = if display_names { 12 } else { 11 }
+    if cells.len() != expected { fail artery.Invalid {} }
+    let row = describe_row(cells)?
+    let .Blob(metadata) = cells[3] else { fail artery.Invalid {} }
+    let .Blob(resume) = cells[4] else { fail artery.Invalid {} }
+    artery.import_qbittorrent_row_with_settings(root, peers, row, metadata.view_of(), resume.view_of(), || {
+        let limits = row_share_limits(cells)?
+        let name = if display_names { text_cell(cells[11], 255, true)? } else { "" }
+        (.Some(move limits), move name)
+    })?
+}
+
+priv fn read_sqlite_rows(root: str, path: str, key: std.crypto.SipKey, ranked: bool, display_names: bool = false) -> bsqlite.RowSet needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError, bsqlite.Error } {
+    check_source_directory(root, path)?
+    let rows = {
+        let image = read_source(path, DATABASE_LIMIT, true)?
+        let db = bsqlite.Database.open_memory_with_key(image.view_of(), .Reader, key)?
+        defer bsqlite.Database.close(move db)
+        let version = check_schema(mut db)?
+        let mode = if version == 8 { "'MatchAny'" } else { "share_limits_mode" }
+        let extra = if ranked { ", queue_position, rowid, has_seed_status" } else if display_names { ", name" } else { "" }
+        db.query("SELECT torrent_id, category, tags, metadata, libtorrent_resume_data, has_outer_pieces_priority, ratio_limit, seeding_time_limit, inactive_seeding_time_limit, share_limit_action, $mode$extra FROM torrents NOT INDEXED LIMIT ${ROW_LIMIT + 1}")?
+    }
+    if rows.len() > ROW_LIMIT { fail artery.Invalid {} }
+    rows
+}
+
+priv fn import_sqlite(root: str, path: str, peers: str, key: std.crypto.SipKey, display_names: bool = false) -> artery.ImportReport needs { std.sys.Fs, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError, bsqlite.Error } {
+    artery.check_root(root)?
+    let _ = artery.endpoints(peers)?
+    let rows = read_sqlite_rows(root, path, key, false, display_names)?
+    let report = artery.ImportReport {}
+    let inherited = false
+    for row in rows.rows {
+        let added: Option<(bool, bool)> = try { .Some(import_row(root, peers, row.vals, display_names)?) } catch { artery.Invalid {} => .None, _ => ? }
+        match added {
+            .Some((true, inherits)) => { report.added += 1; inherited = inherited || inherits }
+            .Some((false, _)) => report.existing += 1
+            .None => report.rejected += 1
+        }
+    }
+    if inherited { std.sys.Stdio.eprintln(artery.IMPORT_SHARE_INHERITANCE_NOTICE) }
+    report
+}
+
+priv fn order_identity(cells: Vec<bsqlite.OwnedVal>) -> str fails { artery.Invalid } {
+    let row = describe_row(cells)?
+    let .Blob(metadata) = cells[3] else { fail artery.Invalid {} }
+    let .Blob(resume) = cells[4] else { fail artery.Invalid {} }
+    let _ = row_share_limits(cells)?
+    artery.qbittorrent_order_identity(row, metadata.view_of(), resume.view_of())?
+}
+
+priv struct RankedImport {
+    position: i64
+    row_id: i64
+    id: str
+}
+
+priv fn restore_sqlite_order(root: str, path: str, key: std.crypto.SipKey, preview: bool) -> Vec<str> needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError, bsqlite.Error } {
+    artery.check_root(root)?
+    let rows = read_sqlite_rows(root, path, key, true)?
+    let ranked: Vec<RankedImport> = []
+    for row in rows.rows {
+        let cells = row.vals
+        if cells.len() != 14 { fail artery.Invalid {} }
+        let .Int(position) = cells[11] else { fail artery.Invalid {} }
+        let .Int(row_id) = cells[12] else { fail artery.Invalid {} }
+        let .Int(seed) = cells[13] else { fail artery.Invalid {} }
+        if position < -1 || position > 2147483647 { fail artery.Invalid {} }
+        if seed != 0 && seed != 1 { fail artery.Invalid {} }
+        if position == -1 || seed == 1 { continue }
+        let id: Option<str> = try order_identity(cells)
+        if id is .Some(eligible) { ranked.push(RankedImport { position, row_id, id: move eligible }) }
+    }
+    ranked.sort_by { a, b =>
+        if a.position != b.position { a.position.cmp(b.position) } else { a.row_id.cmp(b.row_id) }
+    }
+    let ids: Vec<str> = []
+    for entry in ranked { ids.push(entry.id.clone()) }
+    artery.restore_public_download_order(root, ids, preview)?
+}

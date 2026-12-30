@@ -1,0 +1,7 @@
+# 0054. Start an operator's Windows queue at logon
+
+The foreground queue runner already owns the lease and handles cooperative stop. Generate a Task Scheduler definition that starts this same command when the specified Windows user logs on. The CLI writes the definition to stdout. Registration and removal are explicit operator actions.
+
+Use the same user SID in the interactive principal and the logon trigger. Request the Task Scheduler `LeastPrivilege` run level. A standard user registers the task for their own account. Start the executable directly, pass the absolute local queue path as a quoted argument, and preserve an explicitly selected network interface. Refuse relative paths, dot components and scheduler substitutions before writing XML. Ignore overlapping starts, allow a long-running queue, and set the scheduler failure policy to three attempts one minute apart. Cooperative shutdown continues to use `bt daemon stop --wait`.
+
+This route uses Windows Task Scheduler with the user's interactive token. Machine boot and unattended execution without a logged-on user require a different service design. The generator needs no new OS call, package or capability grant. [Microsoft logon trigger](https://learn.microsoft.com/en-us/windows/win32/taskschd/logon-trigger-example--xml-) and [Task Scheduler schema](https://learn.microsoft.com/en-us/windows/win32/taskschd/task-scheduler-schema).

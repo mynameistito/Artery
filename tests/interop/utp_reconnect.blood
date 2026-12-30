@@ -1,0 +1,227 @@
+namespace interop
+
+priv const RECONNECT_BASE: u64 = 1024
+
+@derive(Copy)
+priv struct ReconnectPacket {
+    kind: u8
+    id: u16 = 0
+    seq: u16
+    ack: u16
+    body: u64
+    padded: bool
+    sack: bool
+}
+
+priv fn reconnect_packet(data: [u8]) -> ReconnectPacket fails { artery.Invalid } {
+    if data.len() < 20 || data.len() > 1500 || data[0] & 15 != 1 { fail artery.Invalid {} }
+    let kind = data[0] >> 4
+    if kind > 4 { fail artery.Invalid {} }
+    let body: u64 = 20
+    let extension = data[1]
+    let padded = false
+    let sack = false
+    while extension != 0 {
+        if data.len() - body < 2 { fail artery.Invalid {} }
+        let length = data[body + 1].to_u64()
+        if length > data.len() - body - 2 { fail artery.Invalid {} }
+        if extension == 1 {
+            if sack || length < 4 || length % 4 != 0 { fail artery.Invalid {} }
+            sack = true
+        }
+        if extension == 255 {
+            if padded || kind != 0 { fail artery.Invalid {} }
+            padded = true
+        }
+        extension = data[body]
+        body += 2 + length
+    }
+    if (kind == 0 && body == data.len()) || (kind >= 2 && body != data.len()) { fail artery.Invalid {} }
+    if padded && (data.len() != 1226 || data.len() - body != RECONNECT_BASE) { fail artery.Invalid {} }
+    ReconnectPacket {
+        kind, id: std.bytes.load_u16_be(data, 2), seq: std.bytes.load_u16_be(data, 16),
+        ack: std.bytes.load_u16_be(data, 18), body, padded, sack
+    }
+}
+
+priv struct ReconnectLoss {
+    probe: Option<u16> = .None
+    acked: bool = false
+    dropped: Map<u16, std.bytes.Bytes> = Map.new()
+    missing: Option<u16> = .None
+    cumulative: Option<u16> = .None
+    retried: bool = false
+}
+
+priv fn reconnect_drop(mut loss: ReconnectLoss, header: ReconnectPacket, payload: [u8], first: bool) -> bool fails { artery.Invalid } {
+    if header.kind != 0 { return false }
+    if !first {
+        if header.padded || payload.len() > RECONNECT_BASE { fail artery.Invalid {} }
+        return false
+    }
+    if loss.dropped.get_view(header.seq) is .Some(original) {
+        if header.padded || !payload.eq(original.view_of()) { fail artery.Invalid {} }
+        if loss.missing == .Some(header.seq) { loss.retried = true }
+        return true
+    }
+    if header.padded {
+        if loss.probe.is_some() && loss.probe != .Some(header.seq) { fail artery.Invalid {} }
+        loss.probe = .Some(header.seq)
+    }
+    if payload.len() <= RECONNECT_BASE { return false }
+    if !loss.acked || loss.dropped.len() >= 32 { fail artery.Invalid {} }
+    if loss.missing.is_none() { loss.missing = .Some(header.seq) }
+    let original = std.bytes.Bytes.new()
+    original.push_bytes(payload)
+    loss.dropped.insert(header.seq, move original)
+    true
+}
+
+priv fn reconnect_first_complete(loss: ReconnectLoss, failed: bool, verified: bool, exact: bool) -> bool {
+    loss.acked && loss.retried && failed && !verified && !exact
+}
+
+@overflow(wrap)
+priv fn reconnect_distance(seq: u16, base: u16) -> u16 { seq - base }
+
+@overflow(wrap)
+priv fn reconnect_id(syn: ReconnectPacket, header: ReconnectPacket, from_seed: bool) -> bool {
+    if header.kind == 4 { return !from_seed && header.id == syn.id && header.seq == syn.seq }
+    header.id == (if from_seed { syn.id } else { syn.id + 1 })
+}
+
+priv fn reconnect_forward(loss: ReconnectLoss, header: ReconnectPacket) -> bool {
+    let .Some(missing) = loss.missing else { return true }
+    let .Some(previous) = loss.cumulative else { return false }
+    if header.kind >= 3 || header.sack { return false }
+    let advance = reconnect_distance(header.ack, previous)
+    // Permit only cumulative progress up to the packet preceding the first hole.
+    advance > 0 && advance < reconnect_distance(missing, previous)
+}
+
+priv fn reconnect_ack(mut loss: ReconnectLoss, header: ReconnectPacket) {
+    if header.kind >= 3 { return }
+    if loss.cumulative is .Some(previous) {
+        if reconnect_distance(header.ack, previous) >= 32768 { return }
+    }
+    loss.cumulative = .Some(header.ack)
+    if header.kind == 2 && loss.probe == .Some(header.ack) { loss.acked = true }
+}
+
+priv fn reconnect_client(bt: str, meta: str, dir: str, relay: std.os.Fd, seed: std.sys.SocketAddr, data: [u8], first: bool)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let phase = if first { "loss" } else { "reconnect" }
+    let stage = "start downloader"
+    let loss = ReconnectLoss {}
+    errdefer {
+        std.sys.Stdio.eprintln("uTP $phase failed during $stage (probe=${loss.probe.is_some()}, ACK=${loss.acked}, oversized=${loss.dropped.len()}, retry=${loss.retried})")
+    }
+    let port = std.sys.Net.local_port(relay)?
+    let path = std.path.join(dir, phase)
+    let log = "$path.log"
+    let child = storage_child(bt, ["utp-get", meta.clone(), path.clone(), "$port"], log)?
+    defer std.sys.IoChild.abort(move child)
+    stage = "relay datagrams before the client deadline"
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, relay.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let packet = std.bytes.Bytes.new()
+    let client: Option<std.sys.SocketAddr> = .None
+    let syn: Option<ReconnectPacket> = .None
+    let until = std.sys.Clock.now() + 25000000000
+    let status = for _ in 0..100000u64 {
+        let now = std.sys.Clock.now()
+        if now >= until { fail std.sys.io(.TimedOut, phase) }
+        events.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(std.num.min(until - now, 20000000)))? == 0 {
+            if child.wait_within(1000000)? is .Some(exit) { break exit }
+            continue
+        }
+        packet.clear()
+        let from = std.sys.Net.recv_from(relay, mut packet, 1501)?.addr
+        if from != std.sys.SocketAddr.localhost(from.port()) { continue }
+        if client.is_some() && from != seed && client != .Some(from) { continue }
+        let header = reconnect_packet(packet)?
+        if client.is_none() && from != seed && header.kind == 4 {
+            client = .Some(from)
+            syn = .Some(header)
+        }
+        let .Some(peer) = client else { continue }
+        let .Some(initial) = syn else { fail artery.Invalid {} }
+        stage = "verify the SYN-derived connection ID"
+        if !reconnect_id(initial, header, from == seed) { fail artery.Invalid {} }
+        if from == seed {
+            stage = "check seeder DATA size and sequence"
+            let payload = packet.view_range(header.body, packet.len())
+            let drop = reconnect_drop(mut loss, header, payload, first) catch {
+                artery.Invalid {} => {
+                    std.sys.Stdio.eprintln("uTP $phase rejected seeder sequence ${header.seq} with ${payload.len()} stream bytes (padded=${header.padded})")
+                    fail artery.Invalid {}
+                }
+            }
+            if drop { continue }
+            if std.sys.Net.send_to(relay, peer, packet)? != packet.len() { fail artery.Invalid {} }
+        } else {
+            stage = "forward downloader traffic"
+            if !reconnect_forward(loss, header) { continue }
+            if std.sys.Net.send_to(relay, seed, packet)? != packet.len() { fail artery.Invalid {} }
+            reconnect_ack(mut loss, header)
+        }
+        stage = "relay datagrams before the client deadline"
+    } else { fail artery.Invalid {} }
+    stage = "verify client exit and output"
+    let verified = private_read_text(log)?.contains("Verified ")
+    let exact = std.sys.Fs.exists(path)? && std.sys.Fs.lstat(path)?.len == data.len() && data.eq(std.sys.Fs.read(path)?)
+    if first {
+        let failed = status is .Code { code } && code != 0
+        if !reconnect_first_complete(loss, failed, verified, exact) { fail artery.Invalid {} }
+    } else if !(status is .Code { code: 0 }) || !verified || !exact { fail artery.Invalid {} }
+}
+
+priv fn utp_reconnect_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "require native Linux or Windows"
+    errdefer { std.sys.Stdio.eprintln("uTP reconnect fixture failed during $stage") }
+    if !(std.os.target() is .Linux || std.os.target() is .Windows) { fail artery.Invalid {} }
+    stage = "create fixture files and adopt the seed"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source")
+    let meta = std.path.join(dir, "source.torrent")
+    let root = std.path.join(dir, "queue")
+    let data = Vec.zeroed_u8(700013)
+    for i in 0..data.len() { data[i] = ((i + i / 16384) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    artery.queue_init(root)?
+    let unused = storage_port()?
+    let id = artery.enqueue(root, artery.load(meta)?, "$unused")?
+    artery.control(root, id, "pause")?
+    let _ = storage_command(bt, ["queue", root.clone(), "adopt", id.clone(), source.clone()])?
+    artery.control(root, id, "resume")?
+    stage = "select a shared TCP and UDP loopback port"
+    let port = sharing_port()?
+    stage = "start the opt-in queue seeder on port $port"
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "4000", "--utp-seeds"], std.path.join(dir, "daemon.log"))?
+    defer std.sys.IoChild.abort(move service)
+    stage = "wait for the daemon listener on port $port (see daemon.log and stderr for bind errors)"
+    private_wait_listener(port)?
+    stage = "wait for the adopted job to become complete"
+    storage_phase(root, id, "complete")?
+    let seed = std.sys.SocketAddr.localhost(port)
+    stage = "bind two distinct relay ports"
+    let first = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move second)
+    let first_port = std.sys.Net.local_port(first)?
+    let second_port = std.sys.Net.local_port(second)?
+    if first_port == second_port || first_port == port || second_port == port { fail artery.Invalid {} }
+    stage = "confirm promotion, drop oversized DATA and verify failed transfer"
+    reconnect_client(bt, meta, dir, first, seed, data, true)?
+    std.sys.Stdio.write_out("Relayed the probe and ACK on port $first_port, dropped oversized DATA and its identical retry, and observed a failed download.\n")?
+    stage = "verify the new port stays at the base ceiling and downloads exact bytes"
+    reconnect_client(bt, meta, dir, second, seed, data, false)?
+    stage = "stop the queue seeder"
+    private_stop(mut service, root)?
+    std.sys.Stdio.write_out("Verified ${data.len()} bytes on reconnect port $second_port with no padded probe and at most 1,024 stream bytes per DATA packet.\n")?
+}

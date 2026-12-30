@@ -1,0 +1,141 @@
+namespace artery
+
+priv const DOWNLOAD_ORDER_LIMIT: u64 = QUEUE_ENTRY_LIMIT
+priv const DOWNLOAD_ORDER_BYTES: u64 = DOWNLOAD_ORDER_LIMIT * 67 + 2
+priv const DOWNLOAD_ORDER_FILE: str = "download-order.json"
+pub const DOWNLOAD_GROUP_LIMIT: u64 = 32
+
+@derive(Copy)
+pub enum DownloadMove {
+    Up
+    Down
+    Top
+    Bottom
+}
+
+priv fn download_order_stamp(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => ?
+    }
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > DOWNLOAD_ORDER_BYTES { fail Invalid {} }
+    .Some(stat)
+}
+
+priv fn read_download_order(path: str) -> Vec<str> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let text = read_record(path, DOWNLOAD_ORDER_BYTES)?
+    parse_download_order(text) catch { std.json.Bad { .. } => fail Invalid {}, _ => ? }
+}
+
+priv fn parse_download_order(text: str) -> Vec<str> fails { Invalid, std.json.Bad } {
+    let input = std.json.Pull.new(text)
+    input.enter_array()?
+    let ids: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    while input.next_elem_kind()?.is_some() {
+        if ids.len() == DOWNLOAD_ORDER_LIMIT { fail Invalid {} }
+        let id = input.read_str()?
+        if !valid_id(id) || !seen.insert(id.clone()) { fail Invalid {} }
+        ids.push(move id)
+    }
+    if !input.at_end() { fail Invalid {} }
+    ids
+}
+
+priv fn incomplete_download(row: Status) -> bool {
+    row.phase != "removed" && row.phase != "damaged" && row.phase != "complete" && row.phase != "selected" &&
+        (row.bytes < row.total || row.verified < row.pieces)
+}
+
+priv fn ordered_public_downloads(catalog: PublicCatalog, saved: Vec<str>) -> Vec<str> {
+    let eligible: std.BTreeSet<str> = std.BTreeSet.new()
+    for item in catalog.items {
+        if incomplete_download(item.row) { let _ = eligible.insert(item.row.id.clone()) }
+    }
+    let ids: Vec<str> = []
+    for id in saved {
+        if eligible.remove(id) { ids.push(id.clone()) }
+    }
+    for item in catalog.items {
+        if eligible.remove(item.row.id) { ids.push(item.row.id.clone()) }
+    }
+    ids
+}
+
+pub fn download_priorities(root: str, catalog: PublicCatalog) -> std.BTreeMap<str, u64> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, DOWNLOAD_ORDER_FILE)
+    let saved = if download_order_stamp(path)?.is_some() { read_download_order(path)? } else { [] }
+    let ids = ordered_public_downloads(catalog, saved)
+    let ranks: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..ids.len() { ranks.insert(ids[i].clone(), i + 1) }
+    ranks
+}
+
+priv fn reorder_downloads(ids: Vec<str>, selected: std.BTreeSet<str>, direction: DownloadMove) -> Vec<str> {
+    match direction {
+        .Up => {
+            let ordered = ids.clone()
+            for i in 1..ordered.len() {
+                if selected.contains(ordered[i]) && !selected.contains(ordered[i - 1]) {
+                    ordered.swap(i, i - 1)
+                }
+            }
+            ordered
+        },
+        .Down => {
+            let ordered = ids.clone()
+            for offset in 1..ordered.len() {
+                let i = ordered.len() - offset
+                if !selected.contains(ordered[i]) && selected.contains(ordered[i - 1]) {
+                    ordered.swap(i, i - 1)
+                }
+            }
+            ordered
+        },
+        _ => {
+            let selected_first = direction is .Top
+            let ordered: Vec<str> = []
+            for id in ids {
+                if selected.contains(id) == selected_first { ordered.push(id.clone()) }
+            }
+            for id in ids {
+                if selected.contains(id) != selected_first { ordered.push(id.clone()) }
+            }
+            ordered
+        },
+    }
+}
+
+pub fn move_public_download(root: str, key: str, direction: DownloadMove, audit: (str) -> () fails E) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+    move_public_downloads(root, [key.clone()], direction) { ids => audit(ids[0])? }?
+}
+
+pub fn move_public_downloads(root: str, keys: Vec<str>, direction: DownloadMove, audit: (Vec<str>) -> () fails E) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+    if keys.is_empty() || keys.len() > DOWNLOAD_GROUP_LIMIT { fail Invalid {} }
+    check_root(root)?
+    let commands = record_command_lock(root, DOWNLOAD_ORDER_FILE)?
+    defer std.sys.close_quiet(move commands)
+    let catalog = public_catalog(root)?
+    let selected: std.BTreeSet<str> = std.BTreeSet.new()
+    for key in keys {
+        let .Some(id) = catalog.resolve(key) else { fail Invalid {} }
+        if !selected.insert(move id) { fail Invalid {} }
+    }
+    let path = std.path.join(root, DOWNLOAD_ORDER_FILE)
+    let saved = if download_order_stamp(path)?.is_some() { read_download_order(path)? } else { [] }
+    let ids = ordered_public_downloads(catalog, saved)
+    let targets: Vec<str> = []
+    for id in ids {
+        if selected.contains(id) { targets.push(id.clone()) }
+    }
+    if targets.len() != keys.len() { fail Invalid {} }
+    let ordered = reorder_downloads(ids, selected, direction)
+    if ids == ordered {
+        audit(targets)?
+        return
+    }
+    let data = std.json.encode(ordered)
+    if data.len() > DOWNLOAD_ORDER_BYTES { fail Invalid {} }
+    audit(targets)?
+    std.sys.Fs.write_durable(path, data, .Stable)?
+}

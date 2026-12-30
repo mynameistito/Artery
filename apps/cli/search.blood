@@ -1,0 +1,334 @@
+namespace bt
+
+priv const SEARCH_USAGE: str = "bt search CONFIG --list | bt search CONFIG {PROVIDER | --providers=NAME,NAME} QUERY [--json] [--min-seeders=N] [--min-bytes=N] [--max-bytes=N] [--include-title=TEXT] [--exclude-title=TEXT] [--sort=seeders|size|title] [--limit=1..512]"
+priv const SEARCH_PROVIDER_PREFIX: str = "--providers="
+priv const SEARCH_INCLUDE_PREFIX: str = "--include-title="
+priv const SEARCH_EXCLUDE_PREFIX: str = "--exclude-title="
+priv const SEARCH_PAGING_USAGE: str = "Pagination: append --pages=2..4 and --page-size=1..32 together after QUERY"
+priv const SEARCH_REQUEST_MS: u64 = 10000
+
+@derive(Copy)
+priv struct SearchRequestFailed {}
+
+@derive(Copy)
+priv struct SearchResponseInvalid {}
+
+@derive(std.Json)
+priv struct SearchReport {
+    provider: str
+    results: Vec<artery.SearchResult>
+}
+
+@derive(std.Json)
+priv struct SearchProviderStatus {
+    provider: str
+    status: str
+    candidates: u64
+}
+
+@derive(std.Json)
+priv struct MultiSearchReport {
+    providers: Vec<SearchProviderStatus>
+    results: Vec<artery.AttributedSearchResult>
+}
+
+priv struct SelectedSearch {
+    name: str
+    target: artery.SearchTarget
+}
+
+priv struct SearchOptions {
+    json: bool = false
+    min_seeders: Option<u64> = .None
+    min_bytes: Option<u64> = .None
+    max_bytes: Option<u64> = .None
+    include_title: Option<str> = .None
+    exclude_title: Option<str> = .None
+    sort: Option<artery.SearchSort> = .None
+    limit: Option<u64> = .None
+    pages: Option<u64> = .None
+    page_size: Option<u64> = .None
+}
+
+priv fn search_limit(arg: str, prefix: str, previous: Option<u64>) -> Option<u64> fails { Usage } {
+    let digits = arg[prefix.len()..arg.len()]
+    if previous.is_some() || digits.is_empty() { fail Usage {} }
+    for i in 0..digits.len() {
+        let byte = digits.byte(i)
+        if byte < 48 || byte > 57 { fail Usage {} }
+    }
+    let value = std.num.parse_u64(digits) catch { _ => fail Usage {} }
+    .Some(value)
+}
+
+priv fn search_title_filter(bytes: [u8], previous: Option<str>) -> Option<str> fails { Usage } {
+    if previous.is_some() || bytes.len() == 0 || bytes.len() > 128 { fail Usage {} }
+    let filter = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail Usage {} }
+    for c in filter.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { fail Usage {} }
+    }
+    .Some(std.text.ascii_lower_str(filter))
+}
+
+priv fn parse_search_options(args: Vec<str>) -> SearchOptions fails { Usage } {
+    if args.len() < 4 || args.len() > 14 || args[2] == "--list" { fail Usage {} }
+    let options = SearchOptions {}
+    for i in 4..args.len() {
+        let arg = args[i]
+        if arg == "--json" && !options.json {
+            options.json = true
+        } else if arg.starts_with("--min-seeders=") {
+            options.min_seeders = search_limit(arg, "--min-seeders=", options.min_seeders)?
+        } else if arg.starts_with("--min-bytes=") {
+            options.min_bytes = search_limit(arg, "--min-bytes=", options.min_bytes)?
+        } else if arg.starts_with("--max-bytes=") {
+            options.max_bytes = search_limit(arg, "--max-bytes=", options.max_bytes)?
+        } else if arg.starts_with(SEARCH_INCLUDE_PREFIX) {
+            options.include_title = search_title_filter(arg[SEARCH_INCLUDE_PREFIX.len()..arg.len()], options.include_title)?
+        } else if arg.starts_with(SEARCH_EXCLUDE_PREFIX) {
+            options.exclude_title = search_title_filter(arg[SEARCH_EXCLUDE_PREFIX.len()..arg.len()], options.exclude_title)?
+        } else if arg.starts_with("--limit=") {
+            options.limit = search_limit(arg, "--limit=", options.limit)?
+            if (options.limit ?? 0) < 1 || (options.limit ?? 0) > 512 { fail Usage {} }
+        } else if arg.starts_with("--pages=") {
+            options.pages = search_limit(arg, "--pages=", options.pages)?
+            let pages = options.pages ?? 0
+            if pages < 2 || pages > artery.SEARCH_PAGE_LIMIT { fail Usage {} }
+        } else if arg.starts_with("--page-size=") {
+            options.page_size = search_limit(arg, "--page-size=", options.page_size)?
+            let size = options.page_size ?? 0
+            if size < 1 || size > artery.SEARCH_PAGE_SIZE_LIMIT { fail Usage {} }
+        } else if options.sort.is_none() && arg.starts_with("--sort=") {
+            options.sort = .Some(match arg {
+                "--sort=seeders" => .Seeders
+                "--sort=size" => .Size
+                "--sort=title" => .Title
+                _ => fail Usage {}
+            })
+        } else {
+            fail Usage {}
+        }
+    }
+    if (options.min_bytes ?? 0) > (options.max_bytes ?? std.u64.MAX) { fail Usage {} }
+    if options.pages.is_some() != options.page_size.is_some() { fail Usage {} }
+    options
+}
+
+priv fn search_matches(result: artery.SearchResult, options: SearchOptions) -> bool {
+    if options.min_seeders is .Some(minimum) {
+        let .Some(count) = result.seeders else { return false }
+        if count < minimum { return false }
+    }
+    if options.min_bytes.is_some() || options.max_bytes.is_some() {
+        let .Some(size) = result.size_bytes else { return false }
+        if size < (options.min_bytes ?? 0) || size > (options.max_bytes ?? std.u64.MAX) { return false }
+    }
+    if options.include_title.is_some() || options.exclude_title.is_some() {
+        let title = std.text.ascii_lower_str(result.title)
+        if options.include_title is .Some(needle) {
+            if !title.contains(needle) { return false }
+        }
+        if options.exclude_title is .Some(needle) {
+            if title.contains(needle) { return false }
+        }
+    }
+    true
+}
+
+priv fn fetch_search(url: str, total_ms: u64) -> Vec<u8> needs { http.Client } fails { SearchRequestFailed } {
+    let request = http.ClientRequest.get(url)
+        .with_max_response_bytes(artery.SEARCH_BYTES)
+        .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 3000, idle_ms: 2000, total_ms })
+    let identity = request.with_header("Accept-Encoding", "identity") catch { _ => fail SearchRequestFailed {} }
+    let reply = http.Client.execute(identity) catch { _ => fail SearchRequestFailed {} }
+    if reply.status != 200 || reply.body.len() > artery.SEARCH_BYTES || reply.headers.contains("Content-Range") {
+        fail SearchRequestFailed {}
+    }
+    for header in reply.headers.entries() {
+        if !std.text.eq_ignore_ascii_case(header.name, "Content-Encoding") { continue }
+        let encoding = std.text.from_utf8_slice(header.value) catch { std.Malformed { .. } => fail SearchRequestFailed {} }
+        if !std.text.eq_ignore_ascii_case(encoding.trim(), "identity") { fail SearchRequestFailed {} }
+    }
+    move reply.body
+}
+
+priv fn fetch_search_target(target: artery.SearchTarget, total_ms: u64) -> Vec<u8> needs { std.sys.Host } fails { SearchRequestFailed } {
+    if target.loopback {
+        provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            fetch_search(target.url, total_ms)?
+        }
+    } else {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } {
+            fetch_search(target.url, total_ms)?
+        }
+    }
+}
+
+priv fn fetch_search_batch(name: str, target: artery.SearchTarget, options: SearchOptions) -> artery.SearchBatch needs { std.sys.Host } fails { SearchRequestFailed, SearchResponseInvalid } {
+    let .Some(size) = options.page_size else {
+        let body = fetch_search_target(target, SEARCH_REQUEST_MS)?
+        return artery.parse_search_batch(name, body) catch { artery.Invalid {} => fail SearchResponseInvalid {} }
+    }
+    let batch = artery.empty_search_batch(name)
+    let bodies: Vec<Vec<u8>> = []
+    let identities: Vec<Vec<str>> = []
+    let pages = options.pages ?? 0
+    let started = std.sys.Clock.now()
+    let budget_ms = pages * SEARCH_REQUEST_MS
+    for index in 0..pages {
+        let request = artery.search_page_target(target, size, index) catch { artery.Invalid {} => fail SearchRequestFailed {} }
+        let now = std.sys.Clock.now()
+        if now < started { fail SearchRequestFailed {} }
+        let elapsed_ms = (now - started) / 1000000
+        if elapsed_ms >= budget_ms { fail SearchRequestFailed {} }
+        let body = fetch_search_target(request, std.num.min(SEARCH_REQUEST_MS, budget_ms - elapsed_ms))?
+        let finished = std.sys.Clock.now()
+        if finished < now || (finished - started) / 1000000 >= budget_ms { fail SearchRequestFailed {} }
+        let page = artery.parse_search_page(name, body) catch { artery.Invalid {} => fail SearchResponseInvalid {} }
+        if page.items > size { fail SearchResponseInvalid {} }
+        if page.items == 0 || bodies.contains(body) { break }
+        let magnets = artery.search_page_identities(page.batch)
+        if !magnets.is_empty() && identities.contains(magnets) { break }
+        artery.append_search_batch(mut batch, page.batch) catch { artery.Invalid {} => fail SearchResponseInvalid {} }
+        if page.items < size { break }
+        identities.push(move magnets)
+        bodies.push(move body)
+    }
+    batch
+}
+
+priv fn search_provider(provider: artery.SearchProvider, query: str, options: SearchOptions) -> SearchReport needs { std.sys.Host } fails { artery.Invalid, SearchRequestFailed, SearchResponseInvalid } {
+    let batch = fetch_search_batch(provider.name, artery.search_target(provider, query)?, options)?
+    let results = artery.search_batch_results(batch)
+    let filtered = results.filter { hit => search_matches(hit, options) }
+    if options.sort is .Some(sort) {
+        filtered.sort_by { a, b => artery.compare_search_results(sort, a, b) }
+    }
+    let count = options.limit ?? filtered.len()
+    let output = if count < filtered.len() { filtered.slice(0, count) } else { move filtered }
+    SearchReport { provider: provider.name.clone(), results: move output }
+}
+
+priv fn append_search_result(mut text: str, result: artery.SearchResult) {
+    text.push(result.title)
+    if result.size_bytes is .Some(size) { text.push(" ($size bytes)") }
+    if result.seeders is .Some(count) { text.push(" [$count seeders]") }
+    text.push("\n  ${result.magnet}\n")
+}
+
+priv fn search_text(report: SearchReport) -> str {
+    if report.results.is_empty() { return "No public magnet results from ${report.provider}\n" }
+    let text = ""
+    for result in report.results {
+        append_search_result(mut text, result)
+    }
+    text
+}
+
+priv fn select_search_targets(providers: Vec<artery.SearchProvider>, selection: str, query: str) -> Vec<SelectedSearch> fails { artery.Invalid } {
+    if selection.len() > artery.SEARCH_PROVIDER_LIMIT * 33 - 1 { fail artery.Invalid {} }
+    let names = selection.split(",")
+    if names.len() < 2 || names.len() > artery.SEARCH_PROVIDER_LIMIT { fail artery.Invalid {} }
+    let selected: Vec<SelectedSearch> = []
+    let seen: Vec<str> = []
+    for name in names {
+        if seen.contains(name) { fail artery.Invalid {} }
+        seen.push(name.clone())
+        for provider in providers {
+            if provider.name == name {
+                selected.push(SelectedSearch { name: name.clone(), target: artery.search_target(provider, query)? })
+                break
+            }
+        }
+        if selected.len() != seen.len() { fail artery.Invalid {} }
+    }
+    selected
+}
+
+priv fn multi_search_text(report: MultiSearchReport) -> str {
+    let text = ""
+    for provider in report.providers {
+        if provider.status == "ok" { text.push("${provider.provider}: ${provider.candidates} public magnet candidates\n") }
+        else { text.push("${provider.provider}: ${provider.status}\n") }
+    }
+    if report.results.is_empty() { text.push("No public magnet results\n") }
+    for hit in report.results {
+        text.push("[${std.text.join(hit.providers, ", ")}] ")
+        append_search_result(mut text, hit.result)
+    }
+    text
+}
+
+priv fn run_multi_search(args: Vec<str>, options: SearchOptions) -> u8 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let providers = artery.load_search_config(args[1])?
+    let selection = args[2][SEARCH_PROVIDER_PREFIX.len()..args[2].len()].clone()
+    let selected = select_search_targets(providers, selection, args[3])?
+    let statuses: Vec<SearchProviderStatus> = []
+    let batches: Vec<artery.SearchBatch> = []
+    let exit_code: u8 = 0
+    for selection in selected {
+        let batch = fetch_search_batch(selection.name, selection.target, options) catch {
+            SearchRequestFailed {} => {
+                statuses.push(SearchProviderStatus { provider: selection.name.clone(), status: "request failed", candidates: 0 })
+                exit_code = 7
+                continue
+            }
+            SearchResponseInvalid {} => {
+                statuses.push(SearchProviderStatus { provider: selection.name.clone(), status: "invalid RSS", candidates: 0 })
+                exit_code = 7
+                continue
+            }
+        }
+        statuses.push(SearchProviderStatus { provider: selection.name.clone(), status: "ok", candidates: artery.search_batch_count(batch) })
+        batches.push(move batch)
+    }
+    let results = artery.merge_search_batches(batches)?
+    let filtered = results.filter { hit => search_matches(hit.result, options) }
+    if options.sort is .Some(sort) {
+        filtered.sort_by { a, b => artery.compare_search_results(sort, a.result, b.result) }
+    }
+    let count = options.limit ?? filtered.len()
+    let limited = if count < filtered.len() { filtered.slice(0, count) } else { move filtered }
+    let report = MultiSearchReport { providers: move statuses, results: move limited }
+    let output = if options.json { "${std.json.encode(report)}\n" } else { multi_search_text(report) }
+    std.sys.Stdio.write_out(output)?
+    exit_code
+}
+
+priv fn run_search(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Usage, artery.Invalid, std.sys.IoError, SearchRequestFailed, SearchResponseInvalid } {
+    if args.len() == 3 && args[2] == "--list" {
+        let providers = artery.load_search_config(args[1])?
+        for provider in providers { std.sys.Stdio.write_out("${provider.name}\n")? }
+        return 0
+    }
+    let options = parse_search_options(args)?
+    if args[2].starts_with(SEARCH_PROVIDER_PREFIX) { return run_multi_search(args, options)? }
+    let providers = artery.load_search_config(args[1])?
+    for provider in providers {
+        if provider.name != args[2] { continue }
+        let report = search_provider(provider, args[3], options)?
+        let output = if options.json { "${std.json.encode(report)}\n" } else { search_text(report) }
+        std.sys.Stdio.write_out(output)?
+        return 0
+    }
+    fail artery.Invalid {}
+}
+
+priv fn search_main(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    run_search(args) catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(SEARCH_USAGE)
+            for arg in args {
+                if arg.starts_with("--pages") || arg.starts_with("--page-size") {
+                    std.sys.Stdio.eprintln(SEARCH_PAGING_USAGE)
+                    break
+                }
+            }
+            2
+        }
+        artery.Invalid {} => { std.sys.Stdio.eprintln("Invalid search configuration, provider or query"); 3 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Search could not read configuration or write results"); 4 }
+        SearchRequestFailed {} => { std.sys.Stdio.eprintln("Search request failed or returned an unsupported HTTP response"); 5 }
+        SearchResponseInvalid {} => { std.sys.Stdio.eprintln("Search provider returned invalid RSS"); 6 }
+    }
+}

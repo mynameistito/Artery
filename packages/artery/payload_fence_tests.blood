@@ -1,0 +1,146 @@
+namespace artery
+
+test "a damaged move receipt blocks reuse while the queue still processes other jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("damaged-move")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let meta = dir.join("meta")?
+        queue_init(root)?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let t = load(meta)?
+        let id = enqueue(root, t, "51501")?
+        let path = folder(root, id)?
+        let marker = std.path.join(path, "payload-moved")
+        std.sys.write_text(marker, "{}")?
+        let expected = job_at(path)?.revision
+        let other = complete_fixture(root, dir.join("other")?, dir.join("other-meta")?, "defg")?
+        queue_tick(root)?
+        assert status(root, other)?.phase == "complete"
+        let failed = status(root, id)?
+        assert failed.phase == "error" && failed.revision == expected
+        assert std.sys.Fs.lstat(std.path.join(path, "payload"))?.len == 0
+        assert public_queue_job(root, id)
+        control(root, id, "pause")?
+        let revision = job_at(path)?.revision
+        let resume_attempt: Option<()> = try control(root, id, "resume")
+        assert resume_attempt.is_none()
+        let recheck_attempt: Option<()> = try control(root, id, "recheck")
+        assert recheck_attempt.is_none()
+        assert job_at(path)?.revision == revision
+        let adopted_attempt: Option<Status> = try adopt(root, id, source)
+        assert adopted_attempt.is_none()
+        control(root, id, "remove")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "removed"
+        let reenqueued_attempt: Option<str> = try enqueue(root, t, "51501")
+        assert reenqueued_attempt.is_none()
+        assert read_record(marker)? == "{}"
+        let budget_attempt: Option<u64> = try observed_payloads(root, std.BTreeMap.new())
+        assert budget_attempt.is_none()
+    }
+}
+
+test "move budgets keep the logical charge across rename and removal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        if !std.os.linux() || !std.sys.allows_native_watch() { return }
+        let dir = std.r#test.TempDir.with_prefix("move-budget")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let out = dir.join("out")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(out, 448)?
+        let id = complete_fixture(root, dir.join("source")?, dir.join("meta")?, "abcdef")?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        let target = std.path.join(out, "image")
+        let stage = std.path.join(path, "payload.pending-0")
+        let journal = std.path.join(path, "payload-location.json")
+        let marker = std.path.join(path, "payload-moved")
+        let stamp = std.sys.Fs.lstat(payload)?
+        let entry = PayloadLocation {
+            version: 1, id: id.clone(), revision: job_at(path)?.revision, target: target.clone(), dev: stamp.dev,
+            source: std.sys.Fs.lstat(path)?.inode, destination: std.sys.Fs.lstat(out)?.inode,
+            inode: stamp.inode, length: stamp.len, modified: stamp.modified.ns,
+        }
+        let text = std.json.encode(entry)
+        write_move_record(journal, text)?
+        let promises = std.BTreeMap.new<str, u64>()
+        assert observed_payloads(root, promises)? == 6
+        let resume_attempt: Option<()> = try control(root, id, "resume")
+        assert resume_attempt.is_none()
+        let recheck_attempt: Option<()> = try control(root, id, "recheck")
+        assert recheck_attempt.is_none()
+        std.sys.Fs.rename(payload, target)?
+        queue_tick(root)?
+        assert !std.sys.Fs.exists(payload)?
+        assert observed_payloads(root, promises)? == 6
+        std.sys.write_text(stage, "yz")?
+        assert observed_payloads(root, promises)? == 8
+        let changed = std.sys.Fs.lstat(target)?.changed.ns
+        let receipt = std.json.encode(PayloadReceipt { journal: std.enc.hex_str(std.crypto.sha256(text)), changed })
+        write_move_record(marker, receipt)?
+        control(root, id, "recheck")?
+        std.sys.write_text(payload, "x")?
+        let fallback_attempt: Option<()> = try control(root, id, "resume")
+        assert fallback_attempt.is_none()
+        assert observed_payloads(root, promises)? == 9
+        control(root, id, "remove")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "removed"
+        let reused_attempt: Option<str> = try enqueue(root, load(dir.join("meta")?)?, "51501")
+        assert reused_attempt.is_none()
+        assert read_record(target)? == "abcdef"
+        std.sys.Fs.remove(payload)?
+        std.sys.Fs.remove(target)?
+        assert observed_payloads(root, promises)? == 8
+        let replaced_attempt: Option<str> = try enqueue(root, load(dir.join("meta")?)?, "51501")
+        assert replaced_attempt.is_none()
+        assert read_record(journal)? == text && read_record(marker)? == receipt
+    }
+}
+
+test "an accepted recheck reports loss of the moved payload without blocking other jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !std.os.linux() || !completion_supported() { return }
+        for scenario in 0..4u64 {
+            let replacement = scenario % 2 == 1
+            let temp = std.r#test.TempDir.with_prefix("recheck-moved")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let root = temp.join("queue")?
+            let out = temp.join("files")?
+            let target = std.path.join(out, "moved")
+            queue_init(root)?
+            std.sys.Fs.create_dir_mode(out, 448)?
+            let id = complete_fixture(root, temp.join("src")?, temp.join("meta")?, "abcdef")?
+            let path = folder(root, id)?
+            tick_with_completion(root)?
+            move_payload(root, id, target)?
+            control(root, id, "recheck")?
+            let requested = job_at(path)?.revision
+            if scenario >= 2 {
+                // Model a daemon exit immediately after publishing the recheck.
+                let checking = status(root, id)?
+                checking.revision = requested
+                checking.phase = "checking"
+                checking.bytes = 0
+                checking.verified = 0
+                publish(path, checking)?
+            }
+            let retained = temp.join("retained")?
+            std.sys.Fs.rename(target, retained)?
+            if replacement { std.sys.write_text(target, "abcdef")? }
+            let other = complete_fixture(root, temp.join("other")?, temp.join("other-meta")?, "abcd")?
+            tick_with_completion(root)?
+            let failed = status(root, id)?
+            assert failed.revision == requested && failed.phase == "error"
+            assert failed.verified == 0 && failed.bytes == 0
+            assert !std.sys.Fs.exists(std.path.join(path, "payload"))?
+            assert std.sys.Fs.read_text(retained)? == "abcdef"
+            assert std.sys.Fs.exists(target)? == replacement
+            assert status(root, other)?.phase == "complete"
+        }
+    }
+}

@@ -1,0 +1,463 @@
+namespace artery
+
+priv fn seed_time_job(active: i64, idle: i64, mode: str) -> Job {
+    Job {
+        id: "test", peers: "51420", action: "resume", revision: 1, share_generation: 1,
+        seed_time_initialized: true, share_limits: .Some(JobShareLimits {
+            seeding_time: active, inactive_time: idle, mode: mode.clone()
+        })
+    }
+}
+
+priv fn seed_time_zero() -> SeedTimeRecord {
+    SeedTimeRecord { generation: 1, seeded: 0, idle: 0 }
+}
+
+test "seeding minutes are bounded canonical whole numbers with two sentinels" {
+    assert parse_share_minutes("-2")? == -2 && parse_share_minutes("-1")? == -1
+    assert parse_share_minutes("0")? == 0 && parse_share_minutes("525600")? == 525600
+    for input in ["", " 2", "2 ", "01", "+1", "-3", "-0", "1.0", "00", "525601", "18446744073709551616"] {
+        let parsed: Option<i64> = try parse_share_minutes(input)
+        assert parsed.is_none()
+    }
+    let incompatible: Option<()> = try check_share_limits(JobShareLimits { ratio_milli: 500, seeding_time: 1, mode: "MatchAll" })
+    assert incompatible.is_none()
+    check_share_limits(JobShareLimits { ratio_milli: 500, seeding_time: 1, mode: "MatchAny" })?
+    check_share_limits(JobShareLimits { ratio_milli: 500, mode: "MatchAll" })?
+}
+
+test "seed time observes both matching modes and latches the exact deadline before delivery" {
+    let zero = seed_time_zero()
+    for mode in ["Default", "MatchAny"] {
+        let clock = start_seed_clock(seed_time_job(2, 1, mode), .Some(zero), 10)?
+        assert advance_seed_time(mut clock, 9 + SEED_MINUTE_NS, false)
+        assert seed_time_left(clock) == 1
+        assert !advance_seed_time(mut clock, 10 + SEED_MINUTE_NS, true)
+        assert !advance_seed_time(mut clock, 11 + SEED_MINUTE_NS, true)
+        assert clock.age.idle == SEED_MINUTE_NS && clock.age.seeded == SEED_MINUTE_NS
+    }
+    let both = start_seed_clock(seed_time_job(1, 2, "MatchAll"), .Some(zero), 20)?
+    assert advance_seed_time(mut both, SEED_MINUTE_NS + 20, true)
+    assert seed_time_left(both) == 2 * SEED_MINUTE_NS
+    assert !advance_seed_time(mut both, 3 * SEED_MINUTE_NS + 20, true)
+    assert both.age.seeded == 3 * SEED_MINUTE_NS && both.age.idle == 2 * SEED_MINUTE_NS
+    let single = start_seed_clock(seed_time_job(-1, 0, "MatchAll"), .Some(zero), 0)?
+    assert !advance_seed_time(mut single, 0, true)
+    let mixed = start_seed_clock(seed_time_job(1, 0, "MatchAll"), .Some(zero), 0)?
+    assert advance_seed_time(mut mixed, 0, false)
+    assert !advance_seed_time(mut mixed, SEED_MINUTE_NS, false)
+}
+
+test "seed clocks saturate at one year and fail closed on monotonic regression or invalid history" {
+    let job = seed_time_job(-2, 1, "MatchAny")
+    let previous = SeedTimeRecord { generation: 1, seeded: SEED_YEAR_NS - 1, idle: 0 }
+    let clock = start_seed_clock(job, .Some(previous), 20)?
+    assert advance_seed_time(mut clock, 25, true)
+    assert clock.age.seeded == SEED_YEAR_NS && clock.age.idle == 0
+    assert !advance_seed_time(mut clock, 24, false)
+    assert !advance_seed_time(mut clock, 26, true) && clock.failed
+    let missing: Option<SeedClock> = try start_seed_clock(job, .None, 0)
+    assert missing.is_none()
+    for record in [
+        SeedTimeRecord { generation: 2, seeded: 0, idle: 0 },
+        SeedTimeRecord { generation: 0, seeded: 1, idle: 1 },
+        SeedTimeRecord { generation: 1, seeded: 0, idle: 1 },
+        SeedTimeRecord { generation: 1, seeded: SEED_YEAR_NS + 1, idle: 0 }
+    ] {
+        let accepted: Option<SeedClock> = try start_seed_clock(job, .Some(record), 0)
+        assert accepted.is_none()
+    }
+}
+
+priv fn seed_time_queue(root: str, active: i64, idle: i64) -> (str, str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    queue_init(root)?
+    let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+    let path = folder(root, id)?
+    std.sys.write_text(std.path.join(path, "payload"), "data")?
+    set_job_share_limits(root, id, JobShareLimits { seeding_time: active, inactive_time: idle, mode: "MatchAny" })?
+    (move id, move path)
+}
+
+priv layer SeedTestAt(instant: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { instant }
+    ..
+}
+
+priv fn admit_at(mut pool: UploadBudget, path: str, job: Job, stamp: std.sys.Stat, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    provide { SeedTestAt(now) } { seed_time_allowed(mut pool, path, job, stamp)? }
+}
+
+priv fn current_at(mut pool: UploadBudget, path: str, revision: u64, generation: Option<u64>, now: u64, delivered: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    provide { SeedTestAt(now) } { seed_time_current(mut pool, path, revision, generation, delivered) }
+}
+
+priv layer SlowSeedLedger(delay: u64): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if to.display_safe().ends_with("seed-time-v1") { std.sys.Clock.sleep(std.time.nanos(delay)) }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "seed time rechecks a deadline crossed while saving a renewal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-slow-renew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (_, path) = seed_time_queue(dir.join("root")?, 1, -1)?
+        let pool = UploadBudget {}
+        let job = job_at(path)?
+        let stamp = queue_payload_stamp(path)?
+        provide { std.sys.Clock.Test } {
+            let start = std.sys.Clock.now()
+            assert seed_time_allowed(mut pool, path, job, stamp)?
+            std.sys.Clock.sleep(std.time.nanos(SEED_MINUTE_NS - 1))
+            provide { SlowSeedLedger(2) } {
+                assert !seed_time_current(mut pool, path, job.revision, .Some(1), false)
+            }
+            assert std.sys.Clock.now() == start + SEED_MINUTE_NS + 1
+            assert !seed_time_allowed(mut pool, path, job, stamp)?
+            assert freeze_seed_time(mut pool, path, std.sys.Clock.now())
+            let .Some(saved) = saved_seed_time(path)? else { fail Invalid {} }
+            assert saved.seeded == SEED_MINUTE_NS && saved.idle == SEED_MINUTE_NS
+        }
+    }
+}
+
+test "seed time refuses initial publication if checkpointing used the whole reservation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-slow-first")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (_, path) = seed_time_queue(dir.join("root")?, 3, -1)?
+        let pool = UploadBudget {}
+        let job = job_at(path)?
+        let stamp = queue_payload_stamp(path)?
+        provide { std.sys.Clock.Test } {
+            let start = std.sys.Clock.now()
+            provide { SlowSeedLedger(SEED_MINUTE_NS + 1) } {
+                assert !seed_time_allowed(mut pool, path, job, stamp)?
+            }
+            assert std.sys.Clock.now() == start + SEED_MINUTE_NS + 1
+            std.sys.Clock.sleep(std.time.nanos(99))
+            assert seed_time_allowed(mut pool, path, job, stamp)?
+            let .Some(clock) = pool.seed_clocks.get_cloned(path) else { fail Invalid {} }
+            assert clock.age.seeded == SEED_MINUTE_NS && clock.age.idle == SEED_MINUTE_NS
+            assert clock.reserved_until == start + 2 * SEED_MINUTE_NS + 100
+        }
+    }
+}
+
+test "idle reset cannot outlive the active time reserved before a crash" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-time-crash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("root")?
+        let (id, path) = seed_time_queue(root, 3, 1)?
+        let job = job_at(path)?
+        let stamp = queue_payload_stamp(path)?
+        let age = SeedTimeRecord { generation: 1, seeded: 65000000000, idle: 58000000000 }
+        write_seed_time(path, .Some(seed_time_zero()), age)?
+        let live = UploadBudget {}
+        assert admit_at(mut live, path, job, stamp, 0)?
+        assert current_at(mut live, path, job.revision, .Some(1), 1000000000, true)
+        assert current_at(mut live, path, job.revision, .Some(1), 10000000000, false)
+        let saved = saved_seed_time(path)?
+        assert saved == .Some(SeedTimeRecord { generation: 1, seeded: 125000000000, idle: 118000000000 })
+        // Discard the live state before renewal. A new process can only use the ledger.
+        set_job_share_limits(root, id, JobShareLimits { seeding_time: 3 })?
+        let cold = UploadBudget {}
+        let current = job_at(path)?
+        assert admit_at(mut cold, path, current, stamp, 0)?
+        assert current_at(mut cold, path, current.revision, .Some(2), 54999999999, false)
+        assert !current_at(mut cold, path, current.revision, .Some(2), 55000000000, false)
+        assert saved_seed_time(path)? == .Some(SeedTimeRecord { generation: 2, seeded: 180000000000, idle: 173000000000 })
+    }
+}
+
+test "seed ledger initialization survives interruption and refuses missing or malformed history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-time-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+        let path = folder(root, id)?
+        let name = std.path.join(path, "seed-time-v1")
+        std.sys.write_text(std.path.join(path, "payload"), "data")?
+        let stamp = queue_payload_stamp(path)?
+        assert saved_seed_time(path)?.is_none()
+        // A crash can leave the initial zero ledger just before job publication.
+        write_seed_time(path, .None, seed_time_zero())?
+        set_job_share_limits(root, id, JobShareLimits { inactive_time: 1 })?
+        assert job_at(path)?.seed_time_initialized && saved_seed_time(path)? == .Some(seed_time_zero())
+        set_job_share_limits(root, id, JobShareLimits {})?
+        assert job_at(path)?.seed_time_initialized && !timed_share(job_at(path)?)
+        std.sys.Fs.remove(name)?
+        set_job_share_limits(root, id, JobShareLimits { seeding_time: 2 })?
+        let job = job_at(path)?
+        let pool = UploadBudget {}
+        let absent: Option<bool> = try admit_at(mut pool, path, job, stamp, 0)
+        assert absent.is_none() && pool.seed_clocks.is_empty() && !std.sys.Fs.exists(name)?
+        for broken in ["{}", "${std.json.encode(seed_time_zero())} ", std.json.encode(SeedTimeRecord { generation: 1, seeded: 0, idle: 1 })] {
+            std.sys.write_text(name, broken)?
+            let opened: Option<bool> = try admit_at(mut pool, path, job, stamp, 1)
+            assert opened.is_none() && pool.seed_clocks.is_empty() && read_record(name, 128)? == broken
+        }
+    }
+}
+
+test "seed time survives an older writer dropping the disabled command marker" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-time-old-writer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("root")?
+        let (id, path) = seed_time_queue(root, 1, -1)?
+        let pool = UploadBudget {}
+        let stamp = queue_payload_stamp(path)?
+        assert admit_at(mut pool, path, job_at(path)?, stamp, 10)?
+        assert freeze_seed_time(mut pool, path, 17)
+        let original = saved_seed_time(path)?
+        assert original == .Some(SeedTimeRecord { generation: 1, seeded: 7, idle: 7 })
+        for missing in [false, true] {
+            set_job_share_limits(root, id, JobShareLimits {})?
+            let old = job_at(path)?
+            old.seed_time_initialized = false
+            old.revision += 1
+            std.sys.Fs.write_atomic(std.path.join(path, "job.json"), std.json.encode(old))?
+            if missing { std.sys.Fs.remove(std.path.join(path, "seed-time-v1"))? }
+            set_job_share_limits(root, id, JobShareLimits { seeding_time: 1 })?
+            let current = job_at(path)?
+            assert current.seed_time_initialized && seed_time_guarded(path)?
+            if missing {
+                assert saved_seed_time(path)?.is_none()
+                let allowed: Option<bool> = try admit_at(mut pool, path, current, stamp, 110)
+                assert allowed.is_none()
+            } else {
+                assert saved_seed_time(path)? == original
+                assert admit_at(mut pool, path, current, stamp, 100)?
+                let .Some(clock) = pool.seed_clocks.get_cloned(path) else { fail Invalid {} }
+                assert seed_time_left(clock) == SEED_MINUTE_NS - 7
+                assert freeze_seed_time(mut pool, path, 100)
+            }
+        }
+    }
+}
+
+test "seed clock refuses damaged guards and stale payload stamps" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-time-guard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("root")?
+        let (_, path) = seed_time_queue(root, 1, -1)?
+        let pool = UploadBudget {}
+        let job = job_at(path)?
+        let stamp = queue_payload_stamp(path)?
+        assert admit_at(mut pool, path, job, stamp, 0)?
+        let target = limit_test_target(job, path)?
+        let stale = std.sys.Fs.lstat(std.path.join(path, "meta.torrent"))?
+        provide { SeedTestAt(12) } {
+            assert !timed_seed_active(mut pool, target, stale)
+            assert timed_seed_active(mut pool, target, stamp)
+        }
+        let guard = std.path.join(path, SEED_TIME_GUARD)
+        std.sys.write_text(guard, "broken")?
+        assert !current_at(mut pool, path, job.revision, .Some(1), SEED_RENEW_NS, false)
+        assert !freeze_seed_time(mut pool, path, SEED_RENEW_NS)
+        let cold = UploadBudget {}
+        let allowed: Option<bool> = try admit_at(mut cold, path, job, stamp, 0)
+        assert allowed.is_none()
+        assert cold.seed_clocks.is_empty() && read_record(guard)? == "broken"
+    }
+}
+
+test "seed time observer freezes pauses during a busy scan and ignores stale wake hints" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-time-observer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("root")?
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        provide { std.sys.Clock.Test } {
+            let target = timed_write_target(root, pool)?
+            std.sys.write_text(std.path.join(root, "daemon.lock"), "")?
+            write_wake(root, target.id)?
+            let cursor = observe_seed_changes(root, pool, 0)
+            assert cursor > 0 && pool.with({ p => p.seed_clocks.len() == 1 })
+            std.sys.Clock.sleep(std.time.nanos(75))
+            control(root, target.id, "pause")?
+            let next = observe_seed_changes(root, pool, cursor)
+            assert next > cursor && pool.with({ p => p.seed_clocks.is_empty() })
+            std.sys.Clock.sleep(std.time.nanos(2 * SEED_MINUTE_NS))
+            assert saved_seed_time(target.path)? == .Some(SeedTimeRecord { generation: 1, seeded: 75, idle: 75 })
+            control(root, target.id, "resume")?
+            let job = job_at(target.path)?
+            let stamp = queue_payload_stamp(target.path)?
+            assert pool.with({ mut p => seed_time_allowed(mut p, target.path, job, stamp)? })
+            assert observe_seed_changes(root, pool, cursor) > next
+            assert pool.with({ p => p.seed_clocks.len() == 1 })
+        }
+    }
+}
+
+test "failed seed time renewal poisons the clock even after the ledger reappears" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-time-renew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("root")?
+        let (_, path) = seed_time_queue(root, 3, -1)?
+        let job = job_at(path)?
+        let pool = UploadBudget {}
+        let stamp = queue_payload_stamp(path)?
+        assert admit_at(mut pool, path, job, stamp, 0)?
+        let name = std.path.join(path, "seed-time-v1")
+        let reserved = read_record(name, 128)?
+        std.sys.write_text(name, std.json.encode(seed_time_zero()))?
+        assert !current_at(mut pool, path, job.revision, .Some(1), SEED_RENEW_NS, false)
+        assert saved_seed_time(path)? == .Some(seed_time_zero())
+        std.sys.write_text(name, reserved)?
+        assert !admit_at(mut pool, path, job, stamp, SEED_MINUTE_NS)?
+        assert !freeze_seed_time(mut pool, path, 2 * SEED_MINUTE_NS)
+        assert read_record(name, 128)? == reserved
+    }
+}
+
+test "freeze excludes paused time and a stale observation cannot erase the resumed clock" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-time-pause")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("root")?
+        let (id, path) = seed_time_queue(root, 1, -1)?
+        let job = job_at(path)?
+        let stamp = queue_payload_stamp(path)?
+        let pool = UploadBudget {}
+        assert admit_at(mut pool, path, job, stamp, 10)?
+        control(root, id, "pause")?
+        let stale = pool.seed_clocks.get_cloned(path)
+        freeze_observed_clock(mut pool, path, stale, 20)
+        assert pool.seed_clocks.is_empty()
+        assert saved_seed_time(path)? == .Some(SeedTimeRecord { generation: 1, seeded: 10, idle: 10 })
+        control(root, id, "resume")?
+        let resumed = job_at(path)?
+        let start = 5 * SEED_MINUTE_NS
+        assert admit_at(mut pool, path, resumed, stamp, start)?
+        freeze_observed_clock(mut pool, path, stale, start + 30)
+        freeze_observed_clock(mut pool, path, .None, start + 40)
+        assert !current_at(mut pool, path, job.revision, .Some(1), start + 50, false)
+        assert current_at(mut pool, path, resumed.revision, .Some(1), start + SEED_MINUTE_NS - 11, true)
+        assert !current_at(mut pool, path, resumed.revision, .Some(1), start + SEED_MINUTE_NS - 10, false)
+    }
+}
+
+test "clean seed stop freezes before draining and cannot readmit an old peer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-time-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        provide { std.sys.Clock.Test } {
+            let target = timed_write_target(root, pool)?
+            std.sys.Clock.sleep(std.time.nanos(SEED_MINUTE_NS - 1))
+            assert stop_seed_times(pool)
+            std.sys.Clock.sleep(std.time.nanos(7 * SEED_MINUTE_NS))
+            assert stop_seed_times(pool)
+            let job = job_at(target.path)?
+            let stamp = queue_payload_stamp(target.path)?
+            let now = std.sys.Clock.now()
+            let open = pool.with { mut budget => admit_at(mut budget, target.path, job, stamp, now)? }
+            assert !open
+            let fresh = UploadBudget {}
+            assert admit_at(mut fresh, target.path, job, stamp, now)?
+            assert !current_at(mut fresh, target.path, job.revision, .Some(1), now + 1, false)
+        }
+    }
+}
+
+test "seed clock renews without polling the busy image scanner or seeing a peer before restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-renew-scan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("root")?
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let stopping = std.sync.Atomic.new(false)
+        provide { std.sys.Clock.Test } {
+            let target = timed_write_target(root, pool, 2)?
+            let other = enqueue(root, one_piece_torrent(b"another")?, "51420")?
+            schedule.with { mut s =>
+                s.sharing = true
+                share_alias(mut s.shares, target.id, target.id)
+                s.time_jobs.insert(other.clone(), true)
+            }
+            for step in 1..3u64 {
+                std.sys.Clock.sleep(std.time.nanos(SEED_RENEW_NS))
+                renew_seed_times(Sharing {}, schedule, stopping, pool)
+                let .Some(saved) = saved_seed_time(target.path)? else { fail Invalid {} }
+                assert saved.seeded == step * SEED_RENEW_NS + SEED_MINUTE_NS && saved.idle == saved.seeded
+            }
+            assert schedule.with({ s => s.time_jobs.len() == 1 && s.time_jobs.get_cloned(other) == .Some(true) })
+            std.sys.Clock.sleep(std.time.nanos(30000000001))
+            // Lose the live state without an orderly freeze or a final expiry check.
+            let cold = UploadBudget {}
+            let job = job_at(target.path)?
+            assert !admit_at(mut cold, target.path, job, queue_payload_stamp(target.path)?, 0)?
+        }
+    }
+}
+
+test "seed clock reconciles a pause outside the wake window and a removed exhausted job without a wake" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-wakes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("root")?
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let stopping = std.sync.Atomic.new(false)
+        provide { std.sys.Clock.Test } {
+            let target = timed_write_target(root, pool)?
+            let other = enqueue(root, one_piece_torrent(b"other")?, "51420")?
+            std.sys.write_text(std.path.join(root, "daemon.lock"), "")?
+            std.sys.Clock.sleep(std.time.nanos(9001))
+            control(root, target.id, "pause")?
+            let wakes = read_wakes(root)?
+            for _ in 0..WAKE_WINDOW { push_wake(mut wakes, other) }
+            std.sys.Fs.write_atomic(std.path.join(root, "wake.json"), std.json.encode(wakes))?
+            assert wake_changes(wakes, 0).is_none()
+            assert observe_seed_changes(root, pool, 0) == wakes.serial
+            assert pool.with({ p => p.seed_clocks.is_empty() })
+            assert saved_seed_time(target.path)? == .Some(SeedTimeRecord { generation: 1, seeded: 9001, idle: 9001 })
+            control(root, target.id, "resume")?
+            set_job_share_limits(root, target.id, JobShareLimits { seeding_time: 0 })?
+            let current = job_at(target.path)?
+            let stamp = queue_payload_stamp(target.path)?
+            let open = pool.with { mut p => seed_time_allowed(mut p, target.path, current, stamp)? }
+            assert !open && pool.with({ p => p.seed_clocks.len() == 1 })
+            std.sys.Fs.remove(std.path.join(root, "daemon.lock"))?
+            control(root, target.id, "remove")?
+            std.sys.Clock.sleep(std.time.nanos(SEED_MINUTE_NS))
+            renew_seed_times(Sharing {}, schedule, stopping, pool)
+            assert pool.with({ p => p.seed_clocks.is_empty() })
+        }
+    }
+}
+
+test "a late seed renewal does not charge unreserved time or accept activity from that gap" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("seed-late-lease")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("root")?
+        let (_, path) = seed_time_queue(root, 3, 2)?
+        let job = job_at(path)?
+        let pool = UploadBudget {}
+        assert admit_at(mut pool, path, job, queue_payload_stamp(path)?, 0)?
+        assert current_at(mut pool, path, job.revision, .Some(1), 2 * SEED_MINUTE_NS, true)
+        let .Some(clock) = pool.seed_clocks.get_cloned(path) else { fail Invalid {} }
+        assert clock.age.idle == SEED_MINUTE_NS && clock.age.seeded == SEED_MINUTE_NS
+        assert freeze_seed_time(mut pool, path, 2 * SEED_MINUTE_NS + 1)
+        let .Some(saved) = saved_seed_time(path)? else { fail Invalid {} }
+        assert saved.idle == SEED_MINUTE_NS + 1 && saved.seeded == saved.idle
+    }
+}

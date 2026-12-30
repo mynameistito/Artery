@@ -1,0 +1,113 @@
+namespace trackerclient
+
+priv layer DeadlineAtClose: http.Client needs { http.Client, std.sys.Clock.TestControl } {
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+        std.sys.Clock.Test.advance(std.time.millis(100))
+    }
+    ..
+}
+
+test "HTTP tracker keeps the completed reply if cleanup consumes the remaining time" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/tracker", 200, "d8:intervali60ee")
+        let deadline = std.sys.Clock.now() + 100000000
+        provide { DeadlineAtClose } {
+            let reply = fetch_announce("https://example.test/tracker", false, false, 1000, deadline, true)?
+            assert reply.interval == 60 && reply.peers.is_empty()
+            assert std.sys.Clock.now() == deadline
+            assert (try fetch_announce("https://example.test/tracker", false, false, 1000, deadline, true)).is_err()
+        }
+    }
+}
+
+test "HTTP tracker deadline floors the dispatch budget and preserves the configured ceiling" {
+    assert tracker_timeout_ms(0, 0, 2000000)? == 0
+    assert tracker_timeout_ms(15, 0, 2000000)? == 15
+    assert (try tracker_timeout_ms(0, 2000000, 2000000)).is_err()
+    assert (try tracker_timeout_ms(15, 2000000, 2000001)).is_err()
+    assert (try tracker_timeout_ms(15, 2999999, 2000000)).is_err()
+    assert tracker_timeout_ms(15, 3000000, 2000000)? == 1
+    assert tracker_timeout_ms(0, 3999999, 2000000)? == 1
+    assert tracker_timeout_ms(15, 20000000, 2000000)? == 15
+}
+
+test "HTTP tracker announces preserve the approved query and encode each lifecycle event" {
+    let hash = b"\x00+&?0123456789012345"
+    let id = "01234567890123456789"
+    let base = "https://tracker.example/announce?passkey=abc%2Fxyz"
+    let starting = artery.TrackerStats { left: 12 }
+    let initial = announce_url(base, hash, id, 51492, 321, .Started, starting, announce_numwant(.Started, starting))?
+    assert initial.starts_with("$base&info_hash=%00%2B%26%3F")
+    assert initial.ends_with("&left=12&compact=1&numwant=8&key=321&event=started")
+    let pooling = artery.TrackerStats { left: 12, queue_pool: true }
+    let pool = announce_url(base, hash, id, 51492, 321, .Started, pooling, announce_numwant(.Started, pooling))?
+    assert pool.ends_with("&left=12&compact=1&numwant=32&key=321&event=started")
+    let stats = artery.TrackerStats { left: 0, downloaded: 15, uploaded: 0 }
+    let update = announce_url(base, hash, id, 51492, 321, .Regular, stats, announce_numwant(.Regular, stats))?
+    let complete = announce_url(base, hash, id, 51492, 321, .Completed, stats, announce_numwant(.Completed, stats))?
+    let stop = announce_url(base, hash, id, 51492, 321, .Stopped, stats, announce_numwant(.Stopped, stats))?
+    assert update.ends_with("&downloaded=15&left=0&compact=1&numwant=8&key=321")
+    assert complete.ends_with("&numwant=0&key=321&event=completed")
+    assert stop.ends_with("&numwant=0&key=321&event=stopped")
+    assert (try tracker_separator("https://tracker.example/announce?%65vent=stopped")).is_err()
+    assert (try tracker_separator("https://tracker.example/announce?Peer_ID=unrelated")).is_err()
+    assert (try tracker_separator("https://tracker.example/announce?passkey=x;event=started")).is_err()
+}
+
+test "HTTP tracker accepts the opentracker completed wire shape only for a terminal acknowledgement" {
+    let completed = "d8:completei2e10:downloadedi1e10:incompletei0e8:intervali1840e12:min intervali920ee"
+    assert (try tracker_body(completed, true)).is_err()
+    let reply = tracker_body(completed, true, false, true)?
+    assert reply.interval == 1840 && reply.peers.is_empty()
+
+    let stopped = "d8:completei0e10:incompletei0e8:intervali1800e12:min intervali900e5:peers0:e"
+    let stop = tracker_body(stopped, true, false, true)?
+    assert stop.interval == 1800 && stop.peers.is_empty()
+}
+
+test "HTTP tracker terminal acknowledgements still reject malformed replies" {
+    for body in [
+        "de",
+        "d8:intervali0ee",
+        "d8:interval2:60e",
+        "d8:intervali60e12:min intervali-1ee",
+        "d14:failure reason6:denied8:intervali60ee",
+        "d8:completei-1e8:intervali60ee",
+        "d10:downloaded1:18:intervali60ee",
+        "d10:incompletele8:intervali60ee",
+        "d8:intervali60e5:peersi0ee",
+        "d8:intervali60e5:peers1:xe",
+        "d8:intervali60e5:peers0:6:peers61:xe",
+        "d8:intervali60e5:peersld2:ip9:127.0.0.14:porti65536eeee",
+        "d8:intervali60e8:completei1ee",
+        "d8:intervali60e8:intervali60ee",
+    ] {
+        assert (try tracker_body(body, true, false, true)).is_err()
+    }
+}
+
+test "HTTP tracker pool decodes past the connection ceiling within the compact wire bound" {
+    let response = std.bytes.Bytes.new()
+    response.push_str("d8:intervali60e5:peers240:")
+    for port in 51501u64..51541u64 {
+        response.push_u32_be(0x7f000001)
+        response.push_u16_be(port.to_u16())
+    }
+    response.push_str("e")
+    assert tracker_body(response, true)?.peers.len() == 8
+    let pool = tracker_body(response, true, true)?
+    assert pool.peers.len() == 40 && pool.peers[39].port() == 51540
+    let oversized = std.buf.filled<u8>(4098, 0u8)
+    assert (try compact_peers(oversized.view_of(), true, 1364)).is_err()
+}
+
+test "tracker accepts empty and dictionary peer lists and keeps minimum interval" {
+    let empty = tracker_body("d8:intervali1e12:min intervali60e5:peerslee", true)?
+    assert empty.interval == 60 && empty.peers.is_empty()
+    let response = tracker_body("d8:intervali10e5:peersld2:ip9:127.0.0.14:porti51492eed2:ip7:8.8.8.84:porti51492eed2:ip9:localhost4:porti51492eeee", true)?
+    assert response.peers.len() == 1 && response.peers[0] == std.sys.SocketAddr.localhost(51492)
+    assert (try tracker_body("d14:failure reason6:denied8:intervali1e5:peers0:e", true)).is_err()
+    assert (try tracker_body("d8:intervali0e5:peers0:e", true)).is_err()
+    assert (try tracker_body("d8:intervali1e5:peersld2:ip9:127.0.0.14:porti65536eeee", true)).is_err()
+}

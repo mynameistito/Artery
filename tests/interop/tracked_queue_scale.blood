@@ -1,0 +1,203 @@
+namespace interop
+
+priv struct ScaleSeed {
+    id: str
+    hash: [u8; 20]
+    registration: FixtureIdentity
+}
+
+priv fn scale_tracker_phase(root: str, id: str, phase: str, completed: u64) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    for _ in 0..300u64 {
+        let status = artery.queue_tracker_status(root, id)?
+        if status.last is .Some(report) && report.phase == phase && report.started > 0 {
+            let stopped: u64 = if phase == "closed" { 1 } else { 0 }
+            if status.approved != 1 || report.started != 1 || report.completed != completed ||
+                report.stopped != stopped || report.regular != 0 || report.failures != 0 { fail artery.Invalid {} }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail std.sys.io(.TimedOut, "tracker phase $phase for $id")
+}
+
+priv fn scale_download(bt: str, root: str, tracker: std.os.Fd, port: u16, url: str, base: str, data: Vec<u8>, waiting: bool) -> ScaleSeed needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let source = "$base.source"
+    let meta = "$base.torrent"
+    std.sys.Fs.write(source, data)?
+    let _ = storage_command(bt, ["create", source.clone(), meta.clone(), "--tracker", url.clone()])?
+    let torrent = artery.load(meta)?
+    if torrent.restricted || torrent.count != 3 { fail artery.Invalid {} }
+    let id = artery.identifier(torrent)
+    let origin_port = storage_port()?
+    let origin = storage_seed(bt, source, meta, origin_port, "$base.origin")?
+    defer std.sys.IoChild.abort(move origin)
+    let _ = storage_command(bt, ["queue", root.clone(), "add-tracked", meta.clone(), url.clone()])?
+    let registration = daemon_announce(tracker, torrent.hash, 2, 0, 0, data.len(), 300, origin_port)?
+    if registration.port != port { fail artery.Invalid {} }
+    same_private_identity(registration, daemon_announce(tracker, torrent.hash, 1, data.len(), 0, 0, 300)?)?
+    if waiting {
+        same_private_identity(registration, daemon_announce(tracker, torrent.hash, 3, data.len(), 0, 0, 300)?)?
+    }
+    storage_phase(root, id, "complete")?
+    scale_tracker_phase(root, id, if waiting { "closed" } else { "seeding" }, 1)?
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    if !data.eq(std.sys.Fs.read(payload)?) { fail artery.Invalid {} }
+    ScaleSeed { id: move id, hash: torrent.hash, registration: move registration }
+}
+
+priv fn scale_copy(bt: str, root: str, port: u16, base: str, seed: ScaleSeed, identity: FixtureIdentity, data: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    registered_probe(port, seed.hash, identity, true)?
+    let copy = "$base.copy"
+    let _ = storage_command(bt, ["get", "$base.torrent", copy.clone(), "$port"])?
+    if !data.eq(std.sys.Fs.read(copy)?) { fail artery.Invalid {} }
+    for _ in 0..300u64 {
+        let uploaded = artery.uploaded(root, seed.id)?
+        if uploaded == data.len() { return }
+        if uploaded > data.len() { fail artery.Invalid {} }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail std.sys.io(.TimedOut, "upload accounting for ${seed.id}")
+}
+
+priv fn scale_pause(bt: str, root: str, tracker: std.os.Fd, seed: ScaleSeed, identity: FixtureIdentity, downloaded: u64, uploaded: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", seed.id.clone()])?
+    same_private_identity(identity, daemon_announce(tracker, seed.hash, 3, downloaded, uploaded, 0, 300)?)?
+    storage_phase(root, seed.id, "paused")?
+    scale_tracker_phase(root, seed.id, "closed", if downloaded == 0 { 0 } else { 1 })?
+}
+
+priv fn scale_budget(since: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Clock.now() - since >= 240000000000 {
+        fail std.sys.io(.TimedOut, "sixteen-job tracker rotation")
+    }
+}
+
+priv fn scale_rotation_start(request: str, seeds: [ScaleSeed], served: [bool], port: u16) -> (u64, FixtureIdentity) fails { artery.Invalid } {
+    for i in 4..seeds.len() {
+        let parsed: Option<FixtureAnnounce> = try parse_http_announce(request, seeds[i].hash)
+        if parsed is .Some(actual) {
+            if served[i] || actual.event != 2 || actual.port != port ||
+                actual.downloaded != 0 || actual.uploaded != 0 || actual.left != 0 {
+                fail artery.Invalid {}
+            }
+            for seed in seeds {
+                if actual.peer.view_of().eq(seed.registration.peer) { fail artery.Invalid {} }
+            }
+            return (i, announce_identity(actual))
+        }
+    }
+    fail artery.Invalid {}
+}
+
+priv fn scale_admit(tracker: std.os.Fd, seeds: [ScaleSeed], served: [bool], port: u16, prior: [FixtureIdentity]) -> (u64, FixtureIdentity) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(tracker)?
+    let fd = std.sys.Net.accept(tracker)?
+    defer std.sys.Net.close_quiet(move fd)
+    let (i, identity) = scale_rotation_start(read_request(fd)?, seeds, served, port)?
+    for previous in prior {
+        if identity.peer.view_of().eq(previous.peer) { fail artery.Invalid {} }
+    }
+    seed_http_reply(fd, 300, 0)?
+    (i, move identity)
+}
+
+priv fn scale_rotate(bt: str, root: str, dir: str, tracker: std.os.Fd, port: u16, seeds: [ScaleSeed], mut data: Vec<u8>, since: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let served: Vec<bool> = []
+    let prior: Vec<FixtureIdentity> = []
+    for i in 0..seeds.len() { served.push(i < 4) }
+    require_quiet(tracker)?
+    let first = seeds[0]
+    scale_pause(bt, root, tracker, first, first.registration, data.len(), data.len())?
+    for _ in 4..seeds.len() {
+        scale_budget(since)?
+        let (i, identity) = scale_admit(tracker, seeds, served, port, prior)?
+        let seed = seeds[i]
+        errdefer { std.sys.Stdio.eprintln("Tracker rotation failed for seed-$i") }
+        scale_tracker_phase(root, seed.id, "seeding", 0)?
+        require_quiet(tracker)?
+        data[0] = i.to_u8()
+        scale_copy(bt, root, port, std.path.join(dir, "seed-$i"), seed, identity, data)?
+        require_quiet(tracker)?
+        scale_pause(bt, root, tracker, seed, identity, 0, data.len())?
+        served[i] = true
+        prior.push(move identity)
+    }
+    require_quiet(tracker)?
+    for i in 1..4u64 {
+        scale_budget(since)?
+        let seed = seeds[i]
+        scale_tracker_phase(root, seed.id, "seeding", 1)?
+        scale_pause(bt, root, tracker, seed, seed.registration, data.len(), data.len())?
+        require_quiet(tracker)?
+    }
+    scale_budget(since)?
+}
+
+priv fn tracked_queue_scale_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let rotation = std.sys.Env.var("ARTERY_TRACKED_SCALE") == .Some("16")
+    let count: u64 = if rotation { 16 } else { 5 }
+    let since = std.sys.Clock.now()
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let tracker = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move tracker)
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(tracker)?}/announce"
+    let root = std.path.join(dir, "jobs")
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let port = storage_port()?
+    let child = storage_child(daemon, ["queue", root.clone(), "1", "$port", "3000", "--announce-seeds"], std.path.join(dir, "daemon.log"))?
+    defer std.sys.IoChild.abort(move child)
+    private_wait_listener(port)?
+    let data = Vec.zeroed_u8(540013)
+    for i in 0..data.len() { data[i] = ((i * 97 + i / 77) % 251).to_u8() }
+    let active: Vec<ScaleSeed> = []
+    for i in 0..count {
+        if rotation { scale_budget(since)? }
+        data[0] = i.to_u8()
+        let base = std.path.join(dir, "seed-$i")
+        let seed = scale_download(bt, root, tracker, port, url, base, data, i >= 4)?
+        for other in active {
+            if seed.hash == other.hash || seed.registration.peer.view_of().eq(other.registration.peer) { fail artery.Invalid {} }
+        }
+        active.push(move seed)
+    }
+    require_quiet(tracker)?
+    if rotation {
+        std.sys.Stdio.write_out("Four public seeds retained their download registrations. Twelve completed and closed their download registrations.\n")?
+    } else {
+        std.sys.Stdio.write_out("Four public seeds retained their download registrations. The fifth completed and closed its download registration.\n")?
+    }
+    let waiting = active[4]
+    for i in 0..4u64 {
+        if rotation { scale_budget(since)? }
+        let seed = active[i]
+        data[0] = i.to_u8()
+        scale_copy(bt, root, port, std.path.join(dir, "seed-$i"), seed, seed.registration, data)?
+    }
+    if rotation {
+        scale_budget(since)?
+        scale_rotate(bt, root, dir, tracker, port, active, mut data, since)?
+        private_stop(mut child, root)?
+        require_quiet(tracker)?
+        scale_budget(since)?
+        std.sys.Stdio.write_out("All sixteen public seeds served ${data.len()} verified bytes with exact transfer and tracker accounting.\n")?
+        return
+    }
+    let first = active[0]
+    scale_pause(bt, root, tracker, first, first.registration, data.len(), data.len())?
+    let admitted = daemon_announce(tracker, waiting.hash, 2, 0, 0, 0, 300)?
+    if admitted.port != port { fail artery.Invalid {} }
+    for seed in active {
+        if admitted.peer.view_of().eq(seed.registration.peer) { fail artery.Invalid {} }
+    }
+    scale_tracker_phase(root, waiting.id, "seeding", 0)?
+    data[0] = 4
+    scale_copy(bt, root, port, std.path.join(dir, "seed-4"), waiting, admitted, data)?
+    scale_pause(bt, root, tracker, waiting, admitted, 0, data.len())?
+    for i in 1..4u64 {
+        let seed = active[i]
+        scale_pause(bt, root, tracker, seed, seed.registration, data.len(), data.len())?
+    }
+    private_stop(mut child, root)?
+    require_quiet(tracker)?
+    std.sys.Stdio.write_out("Pausing one seed admitted the fifth under a fresh peer ID. All five served ${data.len()} verified bytes with exact upload accounting.\n")?
+}

@@ -1,0 +1,128 @@
+namespace artery
+
+priv fn display_space(c: u32) -> bool {
+    c == 0x20 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+        c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn unsafe_display_codepoint(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0xad || c == 0x34f ||
+        (c >= 0x600 && c <= 0x605) || c == 0x61c || c == 0x6dd || c == 0x70f ||
+        (c >= 0x890 && c <= 0x891) || c == 0x8e2 ||
+        (c >= 0x115f && c <= 0x1160) || (c >= 0x17b4 && c <= 0x17b5) ||
+        (c >= 0x180b && c <= 0x180f) || (c >= 0x200b && c <= 0x200f) ||
+        (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) ||
+        c == 0x3164 || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || c == 0xffa0 ||
+        (c >= 0xfff0 && c <= 0xfffb) || c == 0x110bd || c == 0x110cd ||
+        (c >= 0x13430 && c <= 0x1343f) || (c >= 0x1bca0 && c <= 0x1bca3) ||
+        (c >= 0x1d173 && c <= 0x1d17a) || (c >= 0xe0000 && c <= 0xe0fff)
+}
+
+pub fn valid_display_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 { return false }
+    let first = true
+    let trailing_space = false
+    for c in name.chars() {
+        if unsafe_display_codepoint(c) { return false }
+        trailing_space = display_space(c)
+        if first && trailing_space { return false }
+        first = false
+    }
+    !trailing_space
+}
+
+@derive(std.Json)
+priv struct DisplayNameRecord {
+    name: str
+    generation: u64
+}
+
+priv fn save_display_name_record(path: str, name: str, generation: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let record = DisplayNameRecord { name: name.clone(), generation }
+    std.sys.Fs.write_atomic(std.path.join(path, "display-name.json"), std.json.encode(record))?
+}
+
+@derive(Copy, Eq)
+pub struct DisplayNameVersion {
+    priv revision: u64
+    priv generation: u64
+}
+
+priv fn display_name_record_at(path: str) -> Option<DisplayNameRecord> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let text = read_record(std.path.join(path, "display-name.json"), 1600) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => ?
+    }
+    let legacy: Option<str> = try std.json.decode<str>(text)
+    if legacy is .Some(name) {
+        if !valid_display_name(name) { fail Invalid {} }
+        return .Some(DisplayNameRecord { name: move name, generation: 0 })
+    }
+    let record = std.json.decode<DisplayNameRecord>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    // Accept only the writer's format, including exactly one of each field.
+    if record.generation == 0 || !valid_display_name(record.name) || std.json.encode(record) != text { fail Invalid {} }
+    .Some(move record)
+}
+
+priv fn display_name_at(path: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let .Some(record) = display_name_record_at(path)? else { fail Invalid {} }
+    record.name.clone()
+}
+
+priv fn current_display_job(path: str, id: str) -> Job needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let job = job_at(path)?
+    if job.id != id || job.revision == 0 || job.private_tracker.is_some() || job.action == "remove" { fail Invalid {} }
+    job
+}
+
+priv fn project_display_name(path: str, move row: Status) -> Status needs { std.sys.Fs } {
+    if row.phase == "removed" { return row }
+    let alias: Option<str> = try {
+        let name = display_name_at(path)?
+        let job = current_display_job(path, row.id)?
+        let _ = load_queue_torrent(path, job)?
+        name
+    }
+    if alias is .Some(name) { row.name = name }
+    row
+}
+
+pub fn set_display_name(root: str, id: str, name: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let _ = write_display_name(root, id, name, .None)?
+}
+
+// The caller supplies the public projection it is displaying.
+pub fn observe_display_name(root: str, id: str, projected_name: str) -> DisplayNameVersion needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = folder(root, id)?
+    let job = current_display_job(path, id)?
+    let generation: u64 = if display_name_record_at(path)? is .Some(alias) {
+        if alias.name != projected_name || alias.generation == std.u64.MAX { fail Invalid {} }
+        alias.generation
+    } else { 0 }
+    DisplayNameVersion { revision: job.revision, generation }
+}
+
+// False means the observed committed job or alias no longer matches.
+pub fn set_display_name_if_current(root: str, id: str, name: str, version: DisplayNameVersion, previous_name: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    write_display_name(root, id, name, .Some((version, previous_name.clone())))?
+}
+
+priv fn write_display_name(root: str, id: str, name: str, expected: Option<(DisplayNameVersion, str)>) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if !valid_id(id) || !valid_display_name(name) { fail Invalid {} }
+    check_root(root)?
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let path = folder(root, id)?
+    let job = current_display_job(path, id)?
+    let t = load_queue_torrent(path, job)?
+    let alias = display_name_record_at(path)?
+    let generation: u64 = if alias is .Some(record) { record.generation } else { 0 }
+    if expected is .Some((version, previous_name)) {
+        if job.revision != version.revision || generation != version.generation { return false }
+        let current = if alias is .Some(record) { record.name.clone() } else { new_status(t, id)?.name }
+        if current != previous_name { return false }
+    }
+    if generation == std.u64.MAX { fail Invalid {} }
+    save_display_name_record(path, name, generation + 1)?
+    true
+}

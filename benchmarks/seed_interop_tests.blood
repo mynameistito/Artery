@@ -1,0 +1,125 @@
+namespace performance
+
+priv fn seed_sender() -> artery.UploadPeer {
+    artery.UploadPeer {
+        id: "receiver", revision: 7, slot: 1, ip: .None, sent: 1,
+        bytes_per_second: 0, connected_ms: 0, v2: false, fast: false
+    }
+}
+
+test "adaptive receiver negotiation requires payload evidence for the exact TCP v1 job" {
+    let sample = artery.UploadActivity { run: "", sampled_ms: 0, sent: 32, peers: [seed_sender()] }
+    assert observe_seed_negotiation(.Unknown, sample, "receiver", 7) is .Legacy
+    sample.peers[0].fast = true
+    assert observe_seed_negotiation(.Legacy, sample, "receiver", 7) is .Fast
+    assert observe_seed_negotiation(.Unknown, sample, "other", 7) is .Unknown
+    assert observe_seed_negotiation(.Unknown, sample, "receiver", 8) is .Unknown
+    sample.peers[0].transport = "utp"
+    assert observe_seed_negotiation(.Unknown, sample, "receiver", 7) is .Unknown
+    sample.peers[0].transport = "tcp"
+    sample.peers[0].v2 = true
+    assert observe_seed_negotiation(.Unknown, sample, "receiver", 7) is .Unknown
+    sample.peers[0].v2 = false
+    sample.peers[0].sent = 0
+    assert observe_seed_negotiation(.Unknown, sample, "receiver", 7) is .Unknown
+    sample.peers[0].sent = 33
+    assert observe_seed_negotiation(.Unknown, sample, "receiver", 7) is .Unknown
+}
+
+test "adaptive receiver negotiation retains a valid Fast write after its sender disconnects" {
+    let sample = artery.UploadActivity {
+        run: "", sampled_ms: 0, sent: 32,
+        adaptive_progress: [artery.AdaptiveUploadProgress { id: "receiver", first_at: 8 }]
+    }
+    assert observe_seed_negotiation(.Unknown, sample, "receiver", 7) is .Unknown
+    sample.adaptive_progress[0].fast_at = 7
+    assert observe_seed_negotiation(.Unknown, sample, "receiver", 7) is .Unknown
+    sample.adaptive_progress[0].fast_at = 33
+    assert observe_seed_negotiation(.Unknown, sample, "receiver", 7) is .Unknown
+    sample.adaptive_progress[0].fast_at = 32
+    assert observe_seed_negotiation(.Unknown, sample, "other", 7) is .Unknown
+    assert observe_seed_negotiation(.Unknown, sample, "receiver", 7) is .Fast
+    sample.adaptive_progress.clear()
+    sample.peers.push(seed_sender())
+    assert observe_seed_negotiation(.Fast, sample, "receiver", 7) is .Fast
+}
+
+test "adaptive receiver negotiation accepts legacy only when Fast is optional" {
+    assert seed_negotiation_ok(.Fast, true)
+    assert seed_negotiation_ok(.Fast, false)
+    assert seed_negotiation_ok(.Legacy, false)
+    assert !seed_negotiation_ok(.Legacy, true)
+    assert !seed_negotiation_ok(.Unknown, true)
+    assert !seed_negotiation_ok(.Unknown, false)
+}
+
+test "adaptive legacy bitfield requires every piece and zero padding" {
+    check_adaptive_bitfield([255u8, 128], 9)?
+    check_adaptive_bitfield([255u8], 8)?
+    assert (try check_adaptive_bitfield([255u8], 9)).is_err()
+    assert (try check_adaptive_bitfield([255u8, 129], 9)).is_err()
+    assert (try check_adaptive_bitfield([254u8, 128], 9)).is_err()
+}
+
+priv fn adaptive_greeting_fixture(reserved: u64, length: u32, kind: u8) -> std.bytes.Bytes {
+    let reply = std.bytes.Bytes.new()
+    reply.push_byte(19)
+    reply.push_str("BitTorrent protocol")
+    reply.push_u64_be(reserved)
+    reply.push_str("01234567890123456789")
+    reply.push_str("-SEED-test0000000000")
+    reply.push_u32_be(length)
+    reply.push_byte(kind)
+    reply
+}
+
+test "adaptive greeting advertises Fast to both peers but uses the negotiated availability frame" {
+    let hash = "01234567890123456789"
+    let legacy = adaptive_greeting_fixture(4, 3, 5)
+    let fast = adaptive_greeting_fixture(4, 1, 14)
+    check_adaptive_greeting(legacy, hash, 9, false)?
+    check_adaptive_greeting(fast, hash, 9, true)?
+    let unexpected_legacy: Option<()> = try check_adaptive_greeting(legacy, hash, 9, true)
+    let unexpected_fast: Option<()> = try check_adaptive_greeting(fast, hash, 9, false)
+    let wrong_length: Option<()> = try check_adaptive_greeting(legacy, hash, 8, false)
+    assert unexpected_legacy.is_none() && unexpected_fast.is_none() && wrong_length.is_none()
+}
+
+test "adaptive greeting refuses missing Fast, unsupported bits and a different info hash" {
+    let hash = "01234567890123456789"
+    for reserved in [0u64, 0x100004, 0x8000000000000004] {
+        let reply = adaptive_greeting_fixture(reserved, 1, 14)
+        let invalid: Option<()> = try check_adaptive_greeting(reply, hash, 9, true)
+        assert invalid.is_none()
+    }
+    let reply = adaptive_greeting_fixture(4, 1, 14)
+    let wrong_hash: Option<()> = try check_adaptive_greeting(reply, "01234567890123456788", 9, true)
+    let truncated: Option<()> = try check_adaptive_greeting(std.bytes.Bytes.new(), hash, 9, true)
+    assert wrong_hash.is_none() && truncated.is_none()
+}
+
+test "peer import checks both digests before trusting a hybrid WebUI ID" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("check-peer-hash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("src")?
+        let meta = dir.join("t")?
+        std.sys.write_text(source, "Artery")?
+        artery.create_v2(source, meta, true)?
+        let t = artery.load(meta)?
+        let .Some(tree) = t.merkle else { fail rejection("Fixture is missing a Merkle tree") }
+        let v1 = artery.identifier(t)
+        let v2 = tree.digest
+        let wire = v2[0..40].clone()
+        for key in [v1.clone(), wire.clone()] {
+            let row = "{\"hash\":\"$key\",\"infohash_v1\":\"$v1\",\"infohash_v2\":\"$v2\"}"
+            assert qbit_seed_key(std.json.Cursor.new(row), t)? == key
+        }
+        let wrong = "{\"hash\":\"$wire\",\"infohash_v1\":\"$v1\",\"infohash_v2\":\"${wire}000000000000000000000000\"}"
+        let changed: Option<str> = try qbit_seed_key(std.json.Cursor.new(wrong), t)
+        assert changed.is_none()
+        let mismatch = "{\"hash\":\"0000000000000000000000000000000000000000\",\"infohash_v1\":\"$v1\",\"infohash_v2\":\"$v2\"}"
+        let invalid: Option<str> = try qbit_seed_key(std.json.Cursor.new(mismatch), t)
+        assert invalid.is_none()
+    }
+}

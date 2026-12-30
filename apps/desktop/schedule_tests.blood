@@ -1,0 +1,320 @@
+namespace desktop
+
+priv layer DesktopSpeedClock(ns: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns } }
+    ..
+}
+
+test "desktop speed mode switches the saved profile without losing edits and refreshes at the UTC transition" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-desktop-speed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let rule = artery.speed_schedule("daily", "23:00", "23:01", artery.JobRates {})?
+        let s = State { screen: .Preferences, bandwidth_open: true, queue: QueueView { root: root.clone() } }
+        let cmds = ui.Cmds.new<Msg>()
+        let start: i64 = 82800000000000
+        provide { DesktopSpeedClock(start - 1) } {
+            queue_request(mut s, .Open)
+            finish_request(mut s, mut cmds)
+            assert s.queue.schedule.alternate == .Some(false) && !can_switch_speed_mode(s)
+            update(mut s, .SwitchSpeedMode, mut cmds)
+            assert s.pending.is_none()
+            artery.set_queue_schedule(root, .Some(rule))?
+            queue_request(mut s, .Refresh)
+            finish_request(mut s, mut cmds)
+            assert can_switch_speed_mode(s)
+            update(mut s, .Limit("65536"), mut cmds)
+            update(mut s, .UploadLimit("32768"), mut cmds)
+            update(mut s, .EditSchedule(.Start, "22:00"), mut cmds)
+            update(mut s, .SwitchSpeedMode, mut cmds)
+            assert s.active_work == .Some(.SpeedMode)
+            update(mut s, .SwitchSpeedMode, mut cmds)
+            finish_request(mut s, mut cmds)
+            assert s.active_work == .Some(.Refresh) && s.queue.schedule.alternate == .Some(true)
+            assert artery.queue_alternate_rates(root, start - 1)?.is_some()
+            assert s.queue.limit_dirty && s.queue.limit == "65536" && s.queue.upload_draft == .Some("32768")
+            assert (s.queue.schedule.draft ?? ScheduleDraft {}).start == "22:00"
+            assert same_schedule(artery.queue_schedule(root)?, .Some(rule))
+        }
+        provide { DesktopSpeedClock(start + 60000000000) } {
+            finish_request(mut s, mut cmds)
+            assert s.queue.schedule.alternate == .Some(false) && can_switch_speed_mode(s)
+            // A management client switches the same rule after this view issued its request.
+            update(mut s, .SwitchSpeedMode, mut cmds)
+            assert artery.set_queue_speed_mode(root, .Some(true), std.time.wall_ns()) {}?
+            finish_request(mut s, mut cmds)
+            assert s.queue.schedule.mode_note.contains("speed mode changed")
+            finish_request(mut s, mut cmds)
+            assert s.queue.schedule.alternate == .Some(true) && can_switch_speed_mode(s)
+            assert (s.queue.schedule.draft ?? ScheduleDraft {}).start == "22:00"
+        }
+    }
+}
+
+test "desktop speed mode refuses a corrupt saved schedule and recovers after a readable refresh" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-desktop-speed-invalid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let rule = artery.speed_schedule("daily", "23:00", "23:01", artery.JobRates {})?
+        artery.set_queue_schedule(root, .Some(rule))?
+        let s = State { screen: .Preferences, bandwidth_open: true, queue: QueueView { root: root.clone() } }
+        let cmds = ui.Cmds.new<Msg>()
+        queue_request(mut s, .Open)
+        finish_request(mut s, mut cmds)
+        assert can_switch_speed_mode(s)
+        update(mut s, .EditSchedule(.Start, "22:00"), mut cmds)
+        update(mut s, .SwitchSpeedMode, mut cmds)
+        let record = std.path.join(root, "speed-schedule")
+        std.sys.Fs.write_atomic(record, "invalid")?
+        finish_request(mut s, mut cmds)
+        assert s.queue.schedule.mode_note.contains("Could not switch speed mode")
+        assert s.queue.schedule.alternate.is_none() && !can_switch_speed_mode(s)
+        finish_request(mut s, mut cmds)
+        assert !s.queue.schedule.readable && s.queue.schedule.alternate.is_none()
+        update(mut s, .SwitchSpeedMode, mut cmds)
+        assert s.pending.is_none() && std.sys.Fs.read_text(record)? == "invalid"
+        assert (s.queue.schedule.draft ?? ScheduleDraft {}).start == "22:00"
+
+        let changed = artery.speed_schedule("fri", "23:00", "23:01", artery.JobRates {})?
+        artery.set_queue_schedule(root, .Some(changed))?
+        queue_request(mut s, .Refresh)
+        finish_request(mut s, mut cmds)
+        assert s.queue.schedule.readable && s.queue.schedule.alternate.is_some()
+        assert schedule_stale(s.queue.schedule) && !can_switch_speed_mode(s)
+        update(mut s, .ResetSchedule, mut cmds)
+        assert can_switch_speed_mode(s)
+    }
+}
+
+test "desktop weekly schedule repairs action focus after saves, failures and conflicts" {
+    let rule = artery.speed_schedule("daily", "08:00", "10:00", artery.JobRates {})?
+    let changed = artery.speed_schedule("fri", "08:00", "10:00", artery.JobRates {})?
+    let page = schedule_key()
+    let days = page.child("days").child("field")
+    let start = page.child("times").child("start").child("field")
+    let actions = page.child("actions")
+    for scenario in ["save", "disable", "write failure", "conflict"] {
+        let s = State { screen: .Preferences, bandwidth_open: true, schedule_open: true, active_work: .Some(.Schedule) }
+        s.queue.opened = true
+        s.queue.schedule = ScheduleEditor { readable: true, saved: .Some(rule), draft: .Some(schedule_form(.Some(rule))) }
+        let scene = ui.Scene.new<Msg>(520.0, 440.0)
+        let backend = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(s, mut backend, text, draw)
+        let action = actions.child(if scenario == "disable" { "disable" } else { "save" })
+        for key in ["save", "disable", "reset"] {
+            let rect = scene.rect_of(actions.child(key)).unwrap_or(ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+            assert rect.w > 0.0 && rect.h > 0.0 && rect.y + rect.h <= 440.0 && rect.x + rect.w <= 520.0
+        }
+        scene.input_with(mut s, .Focus { id: action }, draw, test_update)
+        assert scene.focused() == action
+        let outcome = match scenario {
+            "save" => Outcome.ScheduleSaved(.Some(rule))
+            "disable" => Outcome.ScheduleSaved(.None)
+            "conflict" => Outcome.Error("The saved schedule changed. Review it before trying again.")
+            _ => Outcome.Error("Could not read or save the queue schedule.")
+        }
+        let result = Completion { epoch: s.epoch, kind: .Schedule, outcome: move outcome }
+        ui.dispatch_with(mut scene, mut s, .WorkReady(move result, 0, action), draw, test_update)
+        let _ = scene.step_with(s, mut backend, text, draw)
+        assert scene.focused() == days
+        scene.input_with(mut s, .Key { key: .Tab }, draw, test_update)
+        assert scene.focused() == start
+        if scenario == "conflict" {
+            let snapshot = Snapshot { jobs: [], labels: [], uploads: [], online: false, limit: .None, at: 0, schedule: .Some(.Some(changed)) }
+            let refresh = Completion { epoch: s.epoch, kind: .Refresh, outcome: .Queue(move snapshot, "") }
+            ui.dispatch_with(mut scene, mut s, .WorkReady(move refresh, 0, start), draw, test_update)
+            let _ = scene.step_with(s, mut backend, text, draw)
+            assert schedule_stale(s.queue.schedule) && scene.focused() == start
+            let reset = actions.child("reset")
+            let size = scene.rect_of(reset).unwrap_or(ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+            assert size.w > 0.0 && size.h > 0.0 && size.y + size.h <= 440.0 && size.x + size.w <= 520.0
+            scene.input_with(mut s, .Focus { id: reset }, draw, test_update)
+            scene.input_with(mut s, .Key { key: .Enter }, draw, test_update)
+            let _ = scene.step_with(s, mut backend, text, draw)
+            assert scene.focused() == days && s.queue.schedule.draft.is_none()
+            assert schedule_action_enabled(s, "disable") && !schedule_action_enabled(s, "save")
+            scene.input_with(mut s, .Key { key: .Escape }, draw, test_update)
+            let _ = scene.step_with(s, mut backend, text, draw)
+            let entry = queue_bandwidth_key().child("schedule")
+            assert scene.focused() == entry
+            let late = Completion { epoch: s.epoch, kind: .Schedule, outcome: .ScheduleSaved(.None) }
+            ui.dispatch_with(mut scene, mut s, .WorkReady(move late, 0, reset), draw, test_update)
+            let _ = scene.step_with(s, mut backend, text, draw)
+            assert !s.schedule_open && scene.focused() == entry
+        }
+    }
+}
+
+test "desktop weekly schedule opens and reaches every field and action by keyboard in a compact window" {
+    let s = State {
+        screen: .Preferences, queue: QueueView { opened: true, schedule: ScheduleEditor { readable: true } }
+    }
+    let scene = ui.Scene.new<Msg>(520.0, 440.0)
+    let prefs = ui.key("app").child("preferences")
+    let jump = prefs.child("heading").child("bandwidth")
+    let limits = queue_bandwidth_key()
+    let entry = queue_bandwidth_key().child("schedule")
+    let page = schedule_key()
+    let days = page.child("days").child("field")
+    let start = page.child("times").child("start").child("field")
+    let end = page.child("times").child("end").child("field")
+    let download = page.child("rates").child("download").child("field")
+    let upload = page.child("rates").child("upload").child("field")
+    let save = page.child("actions").child("save")
+    let backend = TransferSemantics { ids: [days, start, end, download, upload, save] }
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(s, mut backend, text, draw)
+    scene.input_with(mut s, .Focus { id: ui.key("app").child("nav").child("preferences") }, draw, test_update)
+    scene.input_with(mut s, .Key { key: .Tab }, draw, test_update)
+    let _ = scene.step_with(s, mut backend, text, draw)
+    expect_bandwidth_focus(scene, jump, prefs, "compact bandwidth shortcut")?
+    scene.input_with(mut s, .Key { key: .Enter }, draw, test_update)
+    let _ = scene.step_with(s, mut backend, text, draw)
+    expect_bandwidth_focus(scene, limits.child("download-limit").child("limit"), bandwidth_page_key(), "compact download limit")?
+    for id in [limits.child("upload-limit").child("limit"), limits.child("save-both"), entry] {
+        scene.input_with(mut s, .Key { key: .Tab }, draw, test_update)
+        let _ = scene.step_with(s, mut backend, text, draw)
+        expect_bandwidth_focus(scene, id, bandwidth_page_key(), "compact bandwidth tab order")?
+    }
+    scene.input_with(mut s, .Key { key: .Enter }, draw, test_update)
+    let _ = scene.step_with(s, mut backend, text, draw)
+    assert s.schedule_open && scene.focused() == days
+    scene.input_with(mut s, .Commit { text: "daily" }, draw, test_update)
+    let _ = scene.step_with(s, mut backend, text, draw)
+    for id in [start, end, download, upload, save] {
+        scene.input_with(mut s, .Key { key: .Tab }, draw, test_update)
+        assert scene.focused() == id
+    }
+    assert (s.queue.schedule.draft ?? ScheduleDraft {}).days == "daily"
+    assert backend.descriptions[0] == "Start days (daily or e.g. mon,wed), text field, daily"
+    assert backend.descriptions[1] == "Start (HH:MM UTC), text field"
+    assert backend.descriptions[2] == "End (HH:MM UTC), text field"
+    assert backend.descriptions[3] == "Download (bytes/s), text field, 0"
+    assert backend.descriptions[4] == "Upload (bytes/s), text field, 0"
+    assert backend.descriptions[5] == "Save schedule, button"
+    scene.input_with(mut s, .Key { key: .Enter }, draw, test_update)
+    let _ = scene.step_with(s, mut backend, text, draw)
+    assert scene.focused() == start && s.pending.is_none()
+    scene.input_with(mut s, .Key { key: .Escape }, draw, test_update)
+    let _ = scene.step_with(s, mut backend, text, draw)
+    assert !s.schedule_open && scene.focused() == entry
+    expect_bandwidth_focus(scene, entry, bandwidth_page_key(), "compact restored schedule button")?
+    scene.input_with(mut s, .Key { key: .Enter }, draw, test_update)
+    let _ = scene.step_with(s, mut backend, text, draw)
+    scene.input_with(mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } }, draw, test_update)
+    let _ = scene.step_with(s, mut backend, text, draw)
+    expect_bandwidth_focus(scene, page.child("heading").child("back"), page, "compact back to bandwidth")?
+    scene.input_with(mut s, .Key { key: .Enter }, draw, test_update)
+    let _ = scene.step_with(s, mut backend, text, draw)
+    assert !s.schedule_open
+    expect_bandwidth_focus(scene, entry, bandwidth_page_key(), "compact restored schedule button after Back")?
+}
+
+test "desktop weekly schedule keeps unknown rates blank while editing after a failed initial read" {
+    let s = State {
+        screen: .Preferences, bandwidth_open: true, schedule_open: true, queue: QueueView { opened: true }
+    }
+    edit_schedule(mut s, .Days, "daily")
+    assert s.queue.schedule.draft.is_some()
+    let draft = s.queue.schedule.draft ?? ScheduleDraft {}
+    assert draft.days == "daily" && draft.download.is_empty() && draft.upload.is_empty()
+    assert !schedule_action_enabled(s, "save")
+}
+
+test "desktop weekly schedule validates input, saves overnight UTC hours and disables independently of the ceiling" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-schedule")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        artery.set_upload_limit(root, "65536")?
+        let s = State { screen: .Preferences, queue: QueueView { root: root.clone() } }
+        let cmds = ui.Cmds.new<Msg>()
+        queue_request(mut s, .Open)
+        finish_request(mut s, mut cmds)
+        assert s.queue.schedule.readable && s.queue.schedule.saved.is_none()
+
+        update(mut s, .EditSchedule(.Days, "sun,sun"), mut cmds)
+        update(mut s, .SaveSchedule, mut cmds)
+        assert s.pending.is_none() && s.queue.schedule.note.contains("unique day")
+        update(mut s, .EditSchedule(.Days, "sun"), mut cmds)
+        update(mut s, .EditSchedule(.Start, "24:00"), mut cmds)
+        update(mut s, .SaveSchedule, mut cmds)
+        assert s.pending.is_none() && s.queue.schedule.note.contains("UTC start")
+        update(mut s, .EditSchedule(.Start, "22:00"), mut cmds)
+        update(mut s, .EditSchedule(.End, "22:00"), mut cmds)
+        update(mut s, .SaveSchedule, mut cmds)
+        assert s.pending.is_none() && s.queue.schedule.note.contains("UTC end")
+        update(mut s, .EditSchedule(.End, "06:00"), mut cmds)
+        update(mut s, .EditSchedule(.Upload, "32767"), mut cmds)
+        update(mut s, .SaveSchedule, mut cmds)
+        assert s.pending.is_none() && s.queue.schedule.note.contains("upload rate")
+        assert artery.queue_schedule(root)?.is_none()
+        update(mut s, .EditSchedule(.Upload, "32768"), mut cmds)
+        update(mut s, .SaveSchedule, mut cmds)
+        assert s.active_work == .Some(.Schedule)
+        update(mut s, .BackFromPreferences, mut cmds)
+        assert s.screen == .Preferences
+        finish_request(mut s, mut cmds)
+        let expected = artery.speed_schedule("sun", "22:00", "06:00", artery.JobRates { upload: 32768 })?
+        assert same_schedule(artery.queue_schedule(root)?, .Some(expected)) && s.queue.schedule.draft.is_none()
+        let form = schedule_form(s.queue.schedule.saved)
+        assert form.days == "sun" && form.start == "22:00" && form.end == "06:00" && form.upload == "32768"
+        // Monday at 03:00 UTC belongs to the preceding Sunday window.
+        assert artery.queue_alternate_rates(root, 356400000000000)?.is_some()
+        assert artery.queue_alternate_rates(root, 367200000000000)?.is_none()
+        update(mut s, .DisableSchedule, mut cmds)
+        finish_request(mut s, mut cmds)
+        assert s.queue.schedule.saved.is_none() && artery.queue_schedule(root)?.is_none()
+        assert s.queue.upload_limit == .Some(65536u64) && artery.upload_limit(root)? == 65536
+    }
+}
+
+test "desktop weekly schedule keeps its draft through unreadable records and refuses stale edits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery-schedule-stale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let original = artery.speed_schedule("daily", "08:00", "10:00", artery.JobRates {})?
+        artery.set_queue_schedule(root, .Some(original))?
+        let s = State { screen: .Preferences, queue: QueueView { root: root.clone() } }
+        let cmds = ui.Cmds.new<Msg>()
+        queue_request(mut s, .Open)
+        finish_request(mut s, mut cmds)
+        update(mut s, .EditSchedule(.Start, "07:00"), mut cmds)
+
+        let record = std.path.join(root, "speed-schedule")
+        std.sys.Fs.write_atomic(record, "invalid")?
+        queue_request(mut s, .Refresh)
+        finish_request(mut s, mut cmds)
+        assert !s.queue.schedule.readable && same_schedule(s.queue.schedule.saved, .Some(original))
+        update(mut s, .SaveSchedule, mut cmds)
+        update(mut s, .DisableSchedule, mut cmds)
+        assert s.pending.is_none() && std.sys.Fs.read_text(record)? == "invalid"
+
+        artery.set_queue_schedule(root, .Some(original))?
+        queue_request(mut s, .Refresh)
+        finish_request(mut s, mut cmds)
+        update(mut s, .SaveSchedule, mut cmds)
+        assert s.active_work == .Some(.Schedule)
+        let changed = artery.speed_schedule("fri", "08:00", "10:00", artery.JobRates {})?
+        artery.set_queue_schedule(root, .Some(changed))?
+        finish_request(mut s, mut cmds)
+        assert !s.queue.schedule.readable && s.queue.schedule.note.contains("saved schedule changed")
+        finish_request(mut s, mut cmds)
+        assert schedule_stale(s.queue.schedule)
+        assert (s.queue.schedule.draft ?? ScheduleDraft {}).start == "07:00"
+        update(mut s, .DisableSchedule, mut cmds)
+        update(mut s, .SaveSchedule, mut cmds)
+        assert s.pending.is_none() && same_schedule(artery.queue_schedule(root)?, .Some(changed))
+        update(mut s, .ResetSchedule, mut cmds)
+        assert s.queue.schedule.draft.is_none() && !schedule_stale(s.queue.schedule)
+        assert schedule_form(s.queue.schedule.saved).days == "fri"
+    }
+}

@@ -1,0 +1,191 @@
+namespace daemon
+
+priv struct MultipartAdd {
+    fields: Fields = Fields {}
+    files: Vec<std.bytes.Bytes> = []
+}
+
+priv struct MultipartPart {
+    name: str
+    file: bool
+}
+
+priv fn multipart_trim(value: str) -> str {
+    let start = 0u64
+    let end = value.len()
+    while start < end && (value.byte(start) == ' ' || value.byte(start) == '\t') { start += 1 }
+    while end > start && (value.byte(end - 1) == ' ' || value.byte(end - 1) == '\t') { end -= 1 }
+    value[start..end].clone()
+}
+
+priv fn multipart_header_text(raw: [u8]) -> str fails { artery.Invalid } {
+    for byte in raw {
+        if (byte < 32 && byte != '\t') || byte == 127 { fail artery.Invalid {} }
+    }
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail artery.Invalid {} }
+}
+
+priv fn multipart_boundary(media: str) -> str fails { artery.Invalid } {
+    if media.len() > 1024 { fail artery.Invalid {} }
+    let header = multipart_header_text(media)?
+    let pair = header.split_once(";") catch { std.NotFound { .. } => fail artery.Invalid {} }
+    if std.text.ascii_lower_str(multipart_trim(pair.before)) != "multipart/form-data" { fail artery.Invalid {} }
+    let parameter = pair.after.split_once("=") catch { std.NotFound { .. } => fail artery.Invalid {} }
+    if std.text.ascii_lower_str(multipart_trim(parameter.before)) != "boundary" { fail artery.Invalid {} }
+    let value = multipart_trim(parameter.after)
+    let quoted = value.starts_with("\"")
+    let boundary = if quoted {
+        if value.len() < 2 || !value.ends_with("\"") { fail artery.Invalid {} }
+        value[1..value.len() - 1].clone()
+    } else { value.clone() }
+    if boundary.is_empty() || boundary.len() > 70 || boundary.ends_with(" ") { fail artery.Invalid {} }
+    for byte in std.bytes.of_str(boundary) {
+        let alpha = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+        let digit = byte >= '0' && byte <= '9'
+        let safe = byte == '\'' || byte == '+' || byte == '_' || byte == '-' || byte == '.'
+        let quoted_only = byte == '(' || byte == ')' || byte == ',' || byte == '/' ||
+            byte == ':' || byte == '=' || byte == '?' || byte == ' '
+        if !(alpha || digit || safe || (quoted && quoted_only)) { fail artery.Invalid {} }
+    }
+    boundary
+}
+
+priv fn multipart_disposition(value: str) -> MultipartPart fails { artery.Invalid } {
+    let split = value.split_once(";") catch { std.NotFound { .. } => fail artery.Invalid {} }
+    if std.text.ascii_lower_str(multipart_trim(split.before)) != "form-data" { fail artery.Invalid {} }
+    let rest = split.after.clone()
+    let name = ""
+    let file = false
+    loop {
+        let parameter = rest.split_once("=") catch { std.NotFound { .. } => fail artery.Invalid {} }
+        let key = std.text.ascii_lower_str(multipart_trim(parameter.before))
+        let quoted = multipart_trim(parameter.after)
+        if !quoted.starts_with("\"") { fail artery.Invalid {} }
+        let end = 1u64
+        while end < quoted.len() && quoted.byte(end) != '"' {
+            if quoted.byte(end) == '\\' {
+                end += 1
+                if key != "filename" || end >= quoted.len() ||
+                    (quoted.byte(end) != '\\' && quoted.byte(end) != '"') { fail artery.Invalid {} }
+            }
+            end += 1
+        }
+        if end == 1 || end == quoted.len() { fail artery.Invalid {} }
+        if key == "name" && name.is_empty() {
+            name = quoted[1..end].clone()
+            if name.len() > 64 || name.contains("\t") { fail artery.Invalid {} }
+        } else if key == "filename" && !file {
+            file = true
+        } else { fail artery.Invalid {} }
+        let tail = multipart_trim(quoted[end + 1..])
+        if tail.is_empty() { break }
+        if !tail.starts_with(";") { fail artery.Invalid {} }
+        rest = tail[1..].clone()
+    }
+    if name.is_empty() || file != (name == "torrents") { fail artery.Invalid {} }
+    MultipartPart { name, file }
+}
+
+priv fn multipart_text_type(media: str) -> bool {
+    if media == "text/plain" { return true }
+    let pair = media.split_once(";") catch { std.NotFound { .. } => return false }
+    if multipart_trim(pair.before) != "text/plain" { return false }
+    let parameter = pair.after.split_once("=") catch { std.NotFound { .. } => return false }
+    let value = multipart_trim(parameter.after)
+    multipart_trim(parameter.before) == "charset" && (value == "utf-8" || value == "\"utf-8\"")
+}
+
+priv fn multipart_part(raw: [u8]) -> MultipartPart fails { artery.Invalid } {
+    let block = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail artery.Invalid {} }
+    let disposition = ""
+    let media = ""
+    for line in block.split("\r\n") {
+        let pair = line.split_once(":") catch { std.NotFound { .. } => fail artery.Invalid {} }
+        let key = std.text.ascii_lower_str(pair.before)
+        let value = multipart_trim(multipart_header_text(pair.after)?)
+        if value.is_empty() { fail artery.Invalid {} }
+        if key == "content-disposition" && disposition.is_empty() {
+            disposition = move value
+        } else if key == "content-type" && media.is_empty() {
+            media = std.text.ascii_lower_str(value)
+        } else { fail artery.Invalid {} }
+    }
+    let part = multipart_disposition(disposition)?
+    if !media.is_empty() {
+        if part.file {
+            if media != "application/x-bittorrent" && media != "application/octet-stream" { fail artery.Invalid {} }
+        } else if !multipart_text_type(media) { fail artery.Invalid {} }
+    }
+    part
+}
+
+priv fn multipart_payload_end(raw: [u8], start: u64, marker: str) -> u64 fails { artery.Invalid } {
+    let at = std.bytes.find(raw, start, raw.len(), marker)
+    while at < raw.len() {
+        let suffix = at + marker.len()
+        if raw.len() - suffix >= 2 {
+            let pair = raw[suffix..suffix + 2]
+            if std.bytes.cmp(pair, b"\r\n") == .Equal { return at }
+            if std.bytes.cmp(pair, b"--") == .Equal {
+                let close = suffix + 2
+                if close == raw.len() ||
+                    (raw.len() - close >= 2 && std.bytes.cmp(raw[close..close + 2], b"\r\n") == .Equal) { return at }
+            }
+        }
+        at = std.bytes.find(raw, at + 1, raw.len(), marker)
+    }
+    fail artery.Invalid {}
+}
+
+priv fn multipart_add(media: str, raw: [u8]) -> MultipartAdd fails { artery.Invalid } {
+    if raw.len() > 65536 { fail artery.Invalid {} }
+    let boundary = multipart_boundary(media)?
+    let opening = "--$boundary\r\n"
+    let marker = "\r\n--$boundary"
+    if raw.len() < opening.len() || std.bytes.cmp(raw[..opening.len()], opening) != .Equal { fail artery.Invalid {} }
+
+    let result = MultipartAdd {}
+    let start = opening.len()
+    let text_bytes = 0u64
+    for _ in 0..16u64 {
+        // Include room for the separator after the final header byte.
+        let limit = std.num.min(raw.len(), start + 1028)
+        let header_end = std.bytes.find(raw, start, limit, b"\r\n\r\n")
+        if header_end == limit { fail artery.Invalid {} }
+        let part = multipart_part(raw[start..header_end])?
+        let value_start = header_end + 4
+        let value_end = multipart_payload_end(raw, value_start, marker)?
+        let payload = raw[value_start..value_end]
+        if part.file {
+            if payload.is_empty() || result.files.len() >= 8 { fail artery.Invalid {} }
+            for file in result.files {
+                if std.bytes.cmp(file.view_of(), payload) == .Equal { fail artery.Invalid {} }
+            }
+            let file = std.bytes.Bytes.with_capacity(payload.len())
+            file.push_bytes(payload)
+            result.files.push(move file)
+        } else {
+            text_bytes += payload.len()
+            if text_bytes > 16384 || result.fields.names.contains(part.name) { fail artery.Invalid {} }
+            let value = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail artery.Invalid {} }
+            if value.contains("\x00") || (value.contains("\n") && part.name != "urls") { fail artery.Invalid {} }
+            if part.name == "urls" {
+                if value.is_empty() { fail artery.Invalid {} }
+                value = value.replace("\r\n", "\n")
+            }
+            if value.contains("\r") { fail artery.Invalid {} }
+            result.fields.names.push(move part.name)
+            result.fields.values.push(move value)
+        }
+
+        let suffix = value_end + marker.len()
+        start = suffix + 2
+        if std.bytes.cmp(raw[suffix..start], b"--") == .Equal {
+            // Clients may end the body immediately after the closing delimiter.
+            if start != raw.len() && std.bytes.cmp(raw[start..], b"\r\n") != .Equal { fail artery.Invalid {} }
+            if result.fields.names.contains("urls") != result.files.is_empty() { fail artery.Invalid {} }
+            return result
+        }
+    }
+    fail artery.Invalid {}
+}

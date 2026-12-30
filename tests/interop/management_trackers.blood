@@ -1,0 +1,120 @@
+namespace interop
+
+priv fn management_tracker_state(bt: str, root: str, id: str, journal: str, expected: Vec<Vec<str>>, count: u64)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let output = storage_command(bt, ["queue", root.clone(), "tracker-status", id.clone()])?
+    let status = std.json.decode<artery.QueueTrackerStatus>(output) catch { std.json.Bad { .. } => fail artery.Invalid {} }
+    if status.approved != count || status.last.is_some() || output.contains("127.0.0.1") { fail artery.Invalid {} }
+    storage_phase(root, id, "paused", status.revision)?
+    let saved = private_read_text(journal)?
+    try {
+        let tiers = std.json.Cursor.new(saved).field("tracker_approvals")?.field("tiers")?.decode<Vec<Vec<str>>>()?
+        if tiers != expected { fail artery.Invalid {} }
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn management_tracker_audit(audit: str, id: str, key: str)
+    needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let entries = std.sys.Fs.list(audit)?
+    if entries.len() != 3 { fail artery.Invalid {} }
+    let expected: Vec<str> = ["addTrackers", "editTracker", "removeTrackers"]
+    let seen: Vec<str> = []
+    for entry in entries {
+        let saved = private_read_text(std.path.join(audit, entry.name))?
+        if saved.contains("127.0.0.1") || saved.contains(key) { fail artery.Invalid {} }
+        try {
+            let record = std.json.Cursor.new(saved)
+            let op = record.field("request")?.as_str()?
+            if !expected.contains(op) || seen.contains(op) || record.field("id")?.as_str()? != id { fail artery.Invalid {} }
+            seen.push(op.clone())
+        } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+    }
+}
+
+priv fn management_trackers(bt: str, daemon: str, dir: str, key: str, key_path: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare a paused public tracker job"
+    errdefer { std.sys.Stdio.eprintln("Approved trackers fixture failed during $stage") }
+    let origin = "http://127.0.0.1:"
+    let first_socket = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move first_socket)
+    let first = "${origin}${std.sys.Net.local_port(first_socket)?}/announce"
+    let added_socket = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move added_socket)
+    let added = "${origin}${std.sys.Net.local_port(added_socket)?}/announce"
+    let extra_socket = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move extra_socket)
+    let extra = "${origin}${std.sys.Net.local_port(extra_socket)?}/announce"
+    let separate_socket = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move separate_socket)
+    let separate = "${origin}${std.sys.Net.local_port(separate_socket)?}/announce"
+    let replacement_socket = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move replacement_socket)
+    let replacement = "${origin}${std.sys.Net.local_port(replacement_socket)?}/announce"
+    let denied_socket = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move denied_socket)
+    let denied = "${origin}${std.sys.Net.local_port(denied_socket)?}/announce"
+    let root = std.path.join(dir, "approved-trackers")
+    let audit = std.path.join(root, "audit")
+    let source = std.path.join(dir, "approved-trackers.bin")
+    let meta = std.path.join(dir, "approved-trackers.torrent")
+    std.sys.write_text(source, "approved tracker fixture payload")?
+    artery.create_file(source, meta, artery.AuthorOptions { format: .V1, trackers: [first.clone()] })?
+    let id = artery.identifier(artery.load(meta)?)
+    let _ = storage_command(bt, ["queue", root.clone(), "init"])?
+    let _ = storage_command(bt, ["queue", root.clone(), "add-tracked", meta.clone(), first.clone()])?
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+    let journal = std.path.join(std.path.join(root, id), "job.json")
+    let grant = std.path.join(dir, "tracker-updates.txt")
+    let approved = "$added\n$extra\n$separate\n$replacement\n"
+    std.sys.Fs.write_atomic(grant, approved)?
+
+    stage = "start the daemon and verify the startup grant stays fixed"
+    let port = storage_port()?
+    let worker = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$port", key_path.clone(),
+        "--compat", "--control", "--tracker-updates", id.clone(), grant.clone()], "$root.log")?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(port)?
+    management_tracker_state(bt, root, id, journal, [[first.clone()]], 1)?
+    let before = private_read_text(journal)?
+    std.sys.Fs.write_atomic(grant, "$approved$denied\n")?
+    let reject = compat_exchange(port, key, "addTrackers", "hash=$id&urls=$added%0A$denied", 400)?
+    if reject.contains(origin) || private_read_text(journal)? != before || std.sys.Fs.exists(audit)? {
+        fail artery.Invalid {}
+    }
+
+    stage = "add, edit and remove approved tracker URLs"
+    let add = "hash=$id&urls=$added%0A$extra%0A%0A$separate"
+    let edit = "hash=$id&url=$added&newUrl=$replacement"
+    let remove = "hash=$id&urls=$extra%7C$separate"
+    if !compat_exchange(port, key, "addTrackers", add, 200)?.is_empty() { fail artery.Invalid {} }
+    management_tracker_state(bt, root, id, journal, [[first.clone()], [added.clone(), extra.clone()], [separate.clone()]], 4)?
+    if !compat_exchange(port, key, "editTracker", edit, 200)?.is_empty() { fail artery.Invalid {} }
+    management_tracker_state(bt, root, id, journal, [[first.clone()], [replacement.clone(), extra.clone()], [separate.clone()]], 4)?
+    if !compat_exchange(port, key, "removeTrackers", remove, 200)?.is_empty() { fail artery.Invalid {} }
+    management_tracker_state(bt, root, id, journal, [[first.clone()], [replacement.clone()]], 2)?
+    management_tracker_audit(audit, id, key)?
+    private_stop(mut worker, root)?
+
+    stage = "restart with control and without a tracker grant"
+    let next = storage_port()?
+    let restarted = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$next", key_path.clone(),
+        "--compat", "--control"], "$root-restart.log")?
+    defer std.sys.IoChild.abort(move restarted)
+    private_wait_listener(next)?
+    let persisted = private_read_text(journal)?
+    let reject = compat_exchange(next, key, "addTrackers", add, 403)?
+    if reject.contains(origin) || private_read_text(journal)? != persisted { fail artery.Invalid {} }
+    management_tracker_state(bt, root, id, journal, [[first.clone()], [replacement.clone()]], 2)?
+    management_tracker_audit(audit, id, key)?
+    private_stop(mut restarted, root)?
+
+    stage = "verify none of the tracker listeners received a connection"
+    require_quiet(first_socket)?
+    require_quiet(added_socket)?
+    require_quiet(extra_socket)?
+    require_quiet(separate_socket)?
+    require_quiet(replacement_socket)?
+    require_quiet(denied_socket)?
+    std.sys.Stdio.write_out("WebUI tracker edits kept the job paused, persisted exact tiers across restart and audited only the operation and job ID. The startup grant could not be expanded by rewriting the file, and none of the tracker listeners received a connection.\n")?
+}

@@ -1,0 +1,229 @@
+namespace artery
+
+@derive(std.Json, Eq)
+pub struct JobShareLimits {
+    pub ratio_milli: i64 = -2
+    pub seeding_time: i64 = -2
+    pub inactive_time: i64 = -2
+    pub action: str = "Default"
+    pub mode: str = "Default"
+}
+
+pub struct JobShareSnapshot {
+    pub ratio_milli: i64
+    pub limits: JobShareLimits
+    priv root: str
+    priv id: str
+    priv action: str
+    priv revision: u64
+    priv share_generation: u64
+}
+
+pub fn parse_share_ratio(text: str) -> i64 fails { Invalid } {
+    if text == "-2" { return -2 }
+    if text.is_empty() || text.len() > 8 { fail Invalid {} }
+    let whole: i64 = 0
+    let fraction: i64 = 0
+    let digits: u64 = 0
+    let decimal = false
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == '.' && i > 0 && !decimal {
+            decimal = true
+            continue
+        }
+        if byte < '0' || byte > '9' { fail Invalid {} }
+        let digit = (byte - '0').to_i64()
+        if decimal {
+            digits += 1
+            if digits > 3 { fail Invalid {} }
+            fraction = fraction * 10 + digit
+        } else {
+            whole = whole * 10 + digit
+            if whole > 1000 { fail Invalid {} }
+        }
+    }
+    if decimal && digits == 0 { fail Invalid {} }
+    while digits < 3 {
+        fraction *= 10
+        digits += 1
+    }
+    let milli = whole * 1000 + fraction
+    if milli > 1000000 { fail Invalid {} }
+    milli
+}
+
+priv const SHARE_MINUTES_MAX: i64 = 525600
+
+pub fn parse_share_minutes(text: str) -> i64 fails { Invalid } {
+    if text == "-2" { return -2 }
+    if text == "-1" { return -1 }
+    if text.is_empty() || text.len() > 6 || (text.len() > 1 && text.byte(0) == '0') { fail Invalid {} }
+    let minutes: i64 = 0
+    for i in 0..text.len() {
+        let digit = text.byte(i)
+        if digit < '0' || digit > '9' { fail Invalid {} }
+        minutes = minutes * 10 + (digit - '0').to_i64()
+    }
+    if minutes > SHARE_MINUTES_MAX { fail Invalid {} }
+    minutes
+}
+
+priv fn timed_share(job: Job) -> bool {
+    if job.share_limits is .Some(limits) { return limits.seeding_time >= 0 || limits.inactive_time >= 0 }
+    false
+}
+
+pub fn check_share_limits(limits: JobShareLimits) fails { Invalid } {
+    if limits.ratio_milli != -2 && (limits.ratio_milli < 0 || limits.ratio_milli > 1000000) { fail Invalid {} }
+    if limits.seeding_time < -2 || limits.seeding_time > SHARE_MINUTES_MAX { fail Invalid {} }
+    if limits.inactive_time < -2 || limits.inactive_time > SHARE_MINUTES_MAX { fail Invalid {} }
+    if limits.mode == "MatchAll" && limits.ratio_milli >= 0 &&
+        (limits.seeding_time >= 0 || limits.inactive_time >= 0) { fail Invalid {} }
+    if limits.action != "Default" && limits.action != "Stop" { fail Invalid {} }
+    if limits.mode != "Default" && limits.mode != "MatchAny" && limits.mode != "MatchAll" { fail Invalid {} }
+}
+
+priv fn check_job_share_limits(job: Job) fails { Invalid } {
+    if (timed_share(job) && !job.seed_time_initialized) || (job.seed_time_initialized && job.share_generation == 0) { fail Invalid {} }
+    if (job.share_generation != 0) != job.share_limits.is_some() { fail Invalid {} }
+    if job.share_limits is .Some(limits) {
+        if job.private_tracker.is_some() { fail Invalid {} }
+        check_share_limits(limits)?
+    }
+}
+
+priv fn read_share_limits(mut input: std.json.Pull) -> Option<JobShareLimits> fails { Invalid, std.json.Bad } {
+    if input.peek_kind()? is .Null {
+        input.read_null()?
+        return .None
+    }
+    input.enter_object()?
+    let limits = JobShareLimits {}
+    let seen: u8 = 0
+    while input.next_field_key()? is .Some(raw) {
+        let bit: u8 = match std.json.key_str(raw)? {
+            "ratio_milli" => { limits.ratio_milli = input.read_i64()?; 1 },
+            "seeding_time" => { limits.seeding_time = input.read_i64()?; 2 },
+            "inactive_time" => { limits.inactive_time = input.read_i64()?; 4 },
+            "action" => { limits.action = input.read_str()?; 8 },
+            "mode" => { limits.mode = input.read_str()?; 16 },
+            _ => fail Invalid {},
+        }
+        if seen & bit != 0 { fail Invalid {} }
+        seen |= bit
+    }
+    if seen != 31 { fail Invalid {} }
+    .Some(move limits)
+}
+
+priv fn current_share_job(path: str, id: str) -> Job needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let job = job_at(path)?
+    if job.id != id || job.revision == 0 || job.private_tracker.is_some() || job.action == "remove" { fail Invalid {} }
+    let _ = load_queue_torrent(path, job)?
+    job
+}
+
+pub fn job_share_limits(root: str, id: str) -> JobShareLimits needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    current_share_job(folder(root, id)?, id)?.share_limits ?? JobShareLimits {}
+}
+
+pub fn observe_job_share(root: str, id: str) -> JobShareSnapshot needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    // Read one atomic command. Only the writer needs to lock and compare it.
+    require_no_pending_restore(root)?
+    let job = current_share_job(folder(root, id)?, id)?
+    let limits = job.share_limits.clone() ?? JobShareLimits {}
+    JobShareSnapshot {
+        ratio_milli: limits.ratio_milli,
+        limits: move limits,
+        root: root.clone(),
+        id: id.clone(),
+        action: job.action.clone(),
+        revision: job.revision,
+        share_generation: job.share_generation,
+    }
+}
+
+pub fn set_job_share_limits(root: str, id: str, limits: JobShareLimits) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_share_limits(limits)?
+    let _ = update_share_limits(root, id, .Some(limits.clone()), -2, .None)?
+}
+
+pub fn set_job_share_ratio(root: str, id: str, ratio_milli: i64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_share_limits(JobShareLimits { ratio_milli })?
+    let _ = update_share_limits(root, id, .None, ratio_milli, .None)?
+}
+
+// False means the validated job no longer matches the observation.
+pub fn set_job_share_ratio_if_current(root: str, id: str, ratio_milli: i64, expected: JobShareSnapshot) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_share_limits(JobShareLimits { ratio_milli })?
+    update_share_limits(root, id, .None, ratio_milli, .Some(expected.clone()))?
+}
+
+pub fn set_job_share_limits_if_current(root: str, id: str, limits: JobShareLimits, expected: JobShareSnapshot) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_share_limits(limits)?
+    update_share_limits(root, id, .Some(limits.clone()), -2, .Some(expected.clone()))?
+}
+
+priv fn update_share_limits(root: str, id: str, replacement: Option<JobShareLimits>, ratio_milli: i64, expected: Option<JobShareSnapshot>) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let path = folder(root, id)?
+    let job = current_share_job(path, id)?
+    let current = job.share_limits.clone() ?? JobShareLimits {}
+    if expected is .Some(snapshot) {
+        if snapshot.root != root || snapshot.id != id || snapshot.revision != job.revision || snapshot.action != job.action ||
+            snapshot.share_generation != job.share_generation || snapshot.ratio_milli != current.ratio_milli ||
+            snapshot.limits != current { return false }
+    }
+    let limits = if replacement is .Some(limits) { limits.clone() } else {
+        let changed = current.clone()
+        changed.ratio_milli = ratio_milli
+        changed
+    }
+    let write = plan_share_limits(root, path, job, current, limits)?
+    publish_share_limits(root, path, id, write)?
+    true
+}
+
+priv fn plan_share_limits(root: str, path: str, job: Job, current: JobShareLimits, limits: JobShareLimits, group: bool = false) -> Option<SharePolicyWrite> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let eligible = share_defaults_route(job)
+    let inherits = eligible && inherits_share_defaults(.Some(limits.clone()))
+    let binding = if inherits {
+        timer_binding(root, job, share_table(root)?)?
+    } else {
+        if eligible && job.share_defaults_generation != 0 && job.share_defaults_generation > share_defaults(root)?.generation {
+            fail Invalid {}
+        }
+        retain_category(job, ShareDefaults {})
+    }
+    let effective = resolve_share_limits(limits, binding.defaults)?
+    if binding_matches(job, binding) && current == limits {
+        if group && (effective.seeding_time >= 0 || effective.inactive_time >= 0) {
+            if !job.seed_time_initialized { fail Invalid {} }
+            check_seed_history(path, job, job.share_generation, true)?
+        }
+        return .None
+    }
+    .Some(prepare_share_write(path, job, limits, binding, effective, group)?)
+}
+
+priv fn publish_share_limits(root: str, path: str, id: str, write: Option<SharePolicyWrite>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if write is .Some(plan) {
+        publish_share_write(path, plan)?
+        wake_job(root, id)
+    }
+}
+
+priv fn share_remaining(job: Job, length: u64, daemon_ratio: u64, charged: u64) -> u64 fails { Invalid } {
+    if length > 6710886400000 || daemon_ratio > 1000000 { fail Invalid {} }
+    check_job_share_limits(job)?
+    let daemon = allowance(length, daemon_ratio, 0)
+    let maximum = if job.share_limits is .Some(limits) && limits.ratio_milli >= 0 {
+        std.num.min(daemon, length * limits.ratio_milli.to_u64() / 1000)
+    } else { daemon }
+    if charged >= maximum { return 0 }
+    maximum - charged
+}

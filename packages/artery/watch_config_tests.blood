@@ -1,0 +1,116 @@
+namespace artery
+
+test "configured watch isolates routes and preserves initial policy across recovery and duplicate arrivals" {
+    provide { std.sys.Host, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let temp = std.r#test.TempDir.with_prefix("watch-config")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let review = temp.join("review")?
+        let ready = temp.join("ready")?
+        let path = temp.join("watch.tsv")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(review, 448)?
+        std.sys.Fs.create_dir_mode(ready, 448)?
+        std.sys.write_text(path, "artery-watch-v1\r\n$review\t51780\tpaused\tReview\tmanual,batch\r\n$ready\t51781\tqueued\tReady\tautomatic\r\n")?
+        let first = "d4:infod6:lengthi1e4:name1:a12:piece lengthi1e6:pieces20:01234567890123456789ee"
+        let second = "d4:infod6:lengthi1e4:name1:b12:piece lengthi1e6:pieces20:01234567890123456789ee"
+        let a = identifier(parse(first)?)
+        let b = identifier(parse(second)?)
+        let interrupted = std.path.join(root, "$a.pending-0")
+        std.sys.Fs.create_dir_mode(interrupted, 448)?
+        let staged_journal = std.path.join(interrupted, "job.json")
+        std.sys.write_text(staged_journal, "incomplete stage")?
+        std.sys.write_text(std.path.join(review, "arrival.torrent"), first)?
+        std.sys.write_text(std.path.join(review, "arrival.fastresume"), "invalid and ignored")?
+        std.sys.write_text(std.path.join(ready, "arrival.torrent"), second)?
+        std.sys.write_text(std.path.join(ready, "copy.torrent"), first)?
+        let config = load_watch_config(root, path)?
+        let entries: Vec<Vec<str>> = [["arrival.torrent"], ["arrival.torrent", "copy.torrent"]]
+        let initial = configured_watch_tick(mut config, entries)?
+        assert initial[0].added == 0 && initial[1].added == 0
+        assert queue_list(root)?.is_empty()
+        let duplicates: Vec<Vec<str>> = [["arrival.torrent"], ["arrival.torrent", "arrival.torrent"]]
+        let duplicate_refused = try {
+            let _ = configured_watch_tick(mut config, duplicates)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert duplicate_refused
+        assert queue_list(root)?.is_empty()
+        let held = temp.join("held")?
+        std.sys.Fs.rename(ready, held)?
+        std.sys.Fs.create_dir_mode(ready, 448)?
+        let rebound_refused = try {
+            let _ = configured_watch_tick(mut config, entries)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert rebound_refused
+        assert queue_list(root)?.is_empty()
+        std.sys.Fs.remove(ready)?
+        std.sys.Fs.rename(held, ready)?
+        let stable = configured_watch_tick(mut config, entries)?
+        assert stable[0].added == 1 && stable[0].rejected == 0
+        assert stable[1].added == 1 && stable[1].existing == 1
+        assert std.sys.Fs.read_text(staged_journal)? == "incomplete stage"
+        assert status(root, a)?.phase == "paused" && status(root, a)?.revision == 1
+        assert configured_peers(root, a)? == "51780"
+        assert labels(root, a)?.category == "Review" && labels(root, a)?.tags == ["manual", "batch"]
+        assert status(root, b)?.phase == "queued" && configured_peers(root, b)? == "51781"
+        assert labels(root, b)?.category == "Ready" && labels(root, b)?.tags == ["automatic"]
+        std.sys.Fs.remove(std.path.join(folder(root, a)?, "status.json"))?
+        assert status(root, a)?.phase == "paused" && labels(root, a)?.category == "Review"
+        let already_handled = configured_watch_tick(mut config, entries)?
+        assert already_handled[0].existing == 0 && already_handled[1].existing == 0
+    }
+}
+
+priv fn watch_config_refused(root: str, path: str) -> bool needs { std.sys.Fs, std.os.Libc, CompletionPlatform } fails { std.sys.IoError } {
+    try {
+        let _ = load_watch_config(root, path)?
+        false
+    } catch { Invalid {} => true, _ => ? }
+}
+
+test "configured watch rejects invalid policies and overlapping directories before admission" {
+    provide { std.sys.Host, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let temp = std.r#test.TempDir.with_prefix("watch-refused")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let path = temp.join("watch.tsv")?
+        let inbox = temp.join("inbox")?
+        let nested = std.path.join(inbox, "nested")
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(inbox, 448)?
+        std.sys.Fs.create_dir_mode(nested, 448)?
+        let row = "$inbox\t51780\tpaused\tReview\tmanual"
+        let suffix = if std.os.windows() { "\\" } else { "/" }
+        std.sys.write_text(path, "artery-watch-v1\n$row\n")?
+        let plain = load_watch_config(root, path)?
+        std.sys.write_text(path, "artery-watch-v1\n$inbox$suffix\t51780\tpaused\tReview\tmanual\n")?
+        let trailing = load_watch_config("$root$suffix", path)?
+        assert watch_directories(plain) == watch_directories(trailing)
+        assert watch_config_refused(root, "$path$suffix")?
+        for invalid in [
+            "$inbox$suffix\t51781\tqueued\t\t",
+            "$root\t51781\tqueued\t\t",
+            "$nested\t51781\tqueued\t\t",
+            row.clone(),
+            "$inbox/../other\t51781\tqueued\t\t",
+            "$inbox\ttracker.example:51781\tqueued\t\t",
+            "$inbox\t51781\tauto\t\t",
+            "$inbox\t51781\tqueued\t\tdupe,DUPE",
+            "$inbox\t51781\tqueued\t\textra\tcolumn"
+        ] {
+            std.sys.write_text(path, "artery-watch-v1\n$row\n$invalid\n")?
+            assert watch_config_refused(root, path)?
+        }
+        std.sys.write_text(path, "artery-watch-v1\n$row\n\n")?
+        assert watch_config_refused(root, path)?
+        std.sys.write_text(path, "artery-watch-v1\n$row\n")?
+        let _ = load_watch_config(root, path)?
+        let alias = temp.join("alias.tsv")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+        assert watch_config_refused(root, alias)?
+        assert !std.sys.Fs.exists(std.path.join(root, "commands.lock"))?
+        assert queue_list(root)?.is_empty()
+    }
+}

@@ -1,0 +1,148 @@
+namespace artery
+
+@derive(Copy, Eq)
+priv enum UtpPathTrial { ReadStall, KeepAlive, Reset, LostAck, ReplacementStall }
+
+priv fn path_test_request(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, index: u64, start: u64) -> std.bytes.Bytes needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+    let .Some(request) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+    assert request.len() == 13 && request.view_of()[0] == 6
+    assert std.bytes.load_u32_be(request, 1).to_u64() == index
+    assert std.bytes.load_u32_be(request, 5).to_u64() == start
+    request
+}
+
+priv fn path_test_unchoke(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent) needs { std.sys.Clock, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    utp_handshake(fd, peer, mut poll, mut s, t, false)?
+    let .Some(interested) = utp_frame(fd, peer, mut poll, mut s, t)? else { fail Invalid {} }
+    assert interested.view_of().eq([2])
+    utp_write(fd, peer, mut poll, mut s, packet(1, 1), false)?
+}
+
+priv fn path_test_block(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, mut s: UtpState, t: Torrent, bytes: [u8], index: u64, start: u64, require_wide: bool = false) needs { std.sys.Clock, UtpWait } fails { Invalid, std.sys.IoError } {
+    let request = path_test_request(fd, peer, mut poll, mut s, t, index, start)?
+    let offset = index * t.piece + start
+    let size = std.num.min(16384, t.length - offset)
+    let reply = packet(7, 9 + size)
+    reply.push_bytes(request.view_range(1, 9))
+    reply.push_bytes(bytes[offset..offset + size])
+    if require_wide { assert utp_write_size(s, reply.len()) > UTP_PATH_BASE }
+    utp_write(fd, peer, mut poll, mut s, reply, false)?
+}
+
+priv fn path_test_seed(fd: std.os.Fd, t: Torrent, bytes: [u8], trial: UtpPathTrial) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, UtpWait } fails { Invalid, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    utp_setup(fd, mut poll)?
+    let (peer, first) = utp_accept(fd, mut poll, 7, IpFilter.disabled(), std.sys.Clock.now() + UTP_DEADLINE)?
+    path_test_unchoke(fd, peer, mut poll, mut first, t)?
+    for block in 0..(t.piece / 16384) {
+        path_test_block(fd, peer, mut poll, mut first, t, bytes, 0, block * 16384)?
+    }
+    let reconnect_by = std.sys.Clock.now() + 2 * UTP_DEADLINE
+    if trial == .LostAck {
+        path_test_block(fd, peer, mut poll, mut first, t, bytes, 1, 0)?
+        // Consume the request without updating the stream or acknowledging it.
+        let raw = std.bytes.Bytes.new()
+        let until = std.sys.Clock.now() + UTP_DEADLINE
+        while true {
+            raw.clear()
+            assert utp_recv(fd, mut poll, mut raw, until)? == .Some(peer)
+            let header = utp_decode(raw)?
+            if header.kind != UTP_DATA { continue }
+            let body = raw.view_range(header.body, raw.len())
+            assert body.len() == 17 && body[4] == 6 && std.bytes.load_u32_be(body, 9) == 16384
+            break
+        }
+    } else {
+        path_test_block(fd, peer, mut poll, mut first, t, bytes, 1, 0)?
+        let request = path_test_request(fd, peer, mut poll, mut first, t, 1, 16384)?
+        if trial == .KeepAlive {
+            // A new nine-second budget here would miss the replacement window.
+            reconnect_by = std.sys.Clock.now() + 12 * UTP_SECOND
+            std.sys.Clock.sleep(std.time.nanos(5 * UTP_SECOND))
+            utp_write(fd, peer, mut poll, mut first, std.bytes.Bytes.zeroed(4), false)?
+        }
+        let partial = packet(7, 9 + 3)
+        partial.push_bytes(request.view_range(1, 9))
+        partial.push_byte(0xff)
+        utp_write(fd, peer, mut poll, mut first, partial, false)?
+    }
+    if trial == .Reset {
+        utp_abort(fd, peer, first)
+        let accepted: Option<(std.sys.SocketAddr, UtpState)> = try utp_accept(fd, mut poll, 10, IpFilter.disabled(), std.sys.Clock.now() + UTP_SECOND)
+        assert accepted.is_none()
+        return
+    }
+
+    let (replacement, second) = utp_accept(fd, mut poll, 10, IpFilter.disabled(), reconnect_by)?
+    assert second.send_id != first.send_id && second.send_id != first.recv_id
+    assert second.recv_id != first.send_id && second.recv_id != first.recv_id
+    // A second stall must remain terminal even if this peer also sends wide DATA.
+    let wide = trial == .ReplacementStall
+    second.payload_limit = if wide { UTP_PAYLOAD } else { UTP_PATH_BASE }
+    path_test_unchoke(fd, replacement, mut poll, mut second, t)?
+    path_test_block(fd, replacement, mut poll, mut second, t, bytes, 1, 0, wide)?
+    if trial == .ReplacementStall {
+        let _ = path_test_request(fd, replacement, mut poll, mut second, t, 1, 16384)?
+        let third: Option<(std.sys.SocketAddr, UtpState)> = try utp_accept(fd, mut poll, 21, IpFilter.disabled(), std.sys.Clock.now() + UTP_DEADLINE + UTP_SECOND)
+        assert third.is_none()
+        return
+    }
+    path_test_block(fd, replacement, mut poll, mut second, t, bytes, 1, 16384)?
+    let ending = utp_frame(fd, replacement, mut poll, mut second, t)?
+    assert ending.is_none()
+    utp_finish(fd, replacement, mut poll, mut second)?
+}
+
+priv fn path_test_download(trial: UtpPathTrial) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("utp-download-path")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let source = dir.join("source")?
+    let torrent = dir.join("source.torrent")?
+    let image = dir.join("download")?
+    let bytes: Vec<u8> = []
+    for i in 0..278531u64 { bytes.push((i % 251).to_u8()) }
+    std.sys.Fs.write(source, bytes)?
+    create(source, torrent)?
+    let t = load(torrent)?
+    assert t.count == 2 && t.length - t.piece == 16387
+    let listener = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move listener)
+    let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let dest = std.sys.Fs.open(image, .ReadWriteCreateNew)?
+    defer std.sys.close_quiet(move dest)
+    scope {
+        let seeder = fork {
+            provide { StandaloneUtpWait } {
+                let seeded: Option<()> = try path_test_seed(listener, t, bytes, trial)
+                seeded.is_some()
+            }
+        }
+        let result: Option<()> = try utp_get(address, t, dest)
+        assert std.tasks.Task.join_ok(move seeder)
+        assert result.is_some() == (trial == .ReadStall || trial == .KeepAlive || trial == .LostAck)
+    }
+    let size = if trial == .Reset || trial == .ReplacementStall { t.piece } else { t.length }
+    assert std.sys.Fs.size(dest)? == size
+    assert read_range(dest, 0, size)?.view_of().eq(bytes[0..size])
+}
+
+test "explicit uTP resumes a stalled piece on disjoint connection IDs and retains verified bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { path_test_download(.ReadStall)? }
+}
+
+test "explicit uTP keepalive and partial reply cannot renew an outstanding block deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { path_test_download(.KeepAlive)? }
+}
+
+test "explicit uTP does not reconnect on reset despite earlier large DATA" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { path_test_download(.Reset)? }
+}
+
+test "explicit uTP resumes from offset zero when the next block request ACK disappears" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { path_test_download(.LostAck)? }
+}
+
+test "explicit uTP preserves the verified prefix when its one replacement also stalls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { path_test_download(.ReplacementStall)? }
+}

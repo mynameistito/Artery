@@ -1,0 +1,82 @@
+namespace artery
+
+test "BEP 52 upgrade accepts only an offered v2 key or original v1 key" {
+    let v1 = "12345678901234567890"
+    let v2 = "ABCDEFGHIJKLMNOPQRST"
+    let key = std.enc.hex_str(v2)
+    let id = "-ATTEST-123456789012"
+    let hello = offer_handshake(v1, key, id, true)?
+    assert (hello.view_of()[27] & 16) != 0 && (hello.view_of()[25] & 16) != 0
+    let accepted = greeting(v2, id, true, true)?
+    let opt_out = greeting(v1, id, true, true)?
+    let upgraded = check_handshake(hello, accepted, key)?
+    assert upgraded.v2 && upgraded.extended && !upgraded.fast
+    assert !check_handshake(hello, opt_out, key)?.v2
+    let ordinary = offer_handshake(v1, "", id, false)?
+    assert (ordinary.view_of()[27] & 16) == 0
+    assert (try check_handshake(ordinary, accepted, key)).is_err()
+    assert (try check_handshake(hello, accepted, std.enc.hex_str(v1))).is_err()
+    accepted.set(1, 0)
+    assert (try check_handshake(hello, accepted, key)).is_err()
+    accepted.truncate(47)
+    assert (try check_handshake(hello, accepted, key)).is_err()
+}
+
+test "BEP 52 upgrade serves direct v2 or hybrid and leaves legacy connections on v1" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("handshake")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let path = dir.join("hybrid.torrent")?
+        std.sys.Fs.write(source, Vec.zeroed_u8(524289))?
+        create_v2(source, path, true)?
+        let t = load(path)?
+        let key = hybrid_key(t)
+        let v2 = std.enc.hex_decode_vec(key)?
+        let id = peer_id()?
+        let offer = offer_handshake(t.hash, key, id, false)?
+        let (reply, selected) = seed_response(t, offer, id)?
+        assert selected.v2 && selected.fast && !selected.extended
+        assert check_handshake(offer, reply, key)?.v2
+        let legacy = greeting(t.hash, id, true, false)?
+        let (original, session) = seed_response(t, legacy, id)?
+        assert !session.v2 && session.extended && original.view_range(28, 48).eq(t.hash)
+        let direct = greeting(v2, id, true, false)?
+        let (answer, current) = seed_response(t, direct, id)?
+        assert current.v2 && answer.view_range(28, 48).eq(v2)
+        let invalid = offer_handshake("NOT-THE-RIGHT-DIGEST", key, id, false)?
+        assert (try seed_response(t, invalid, id)).is_err()
+    }
+}
+
+test "BEP 52 upgrade fetches a hybrid magnet with authenticated piece layers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("hybrid-magnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source")?
+        let path = dir.join("hybrid.torrent")?
+        let dest = dir.join("image")?
+        let data = Vec.zeroed_u8(524289)
+        data[0] = 128
+        data[262144] = 23
+        data[524288] = 67
+        std.sys.Fs.write(source, data)?
+        create_v2(source, path, true)?
+        let t = load(path)?
+        let .Some(tree) = t.merkle else { fail Invalid {} }
+        let uri = "magnet:?xt=urn:btih:${identifier(t)}&xt=urn:btmh:1220${tree.digest}"
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        scope {
+            let seed = fork { try { seed_once(listener, source, t)?; true } catch { Invalid {} | std.sys.IoError { .. } => false } }
+            let fetched: Option<Torrent> = try fetch_magnet(uri, [endpoint], dest)
+            assert std.tasks.Task.join_ok(move seed)
+            let .Some(resolved) = fetched else { fail Invalid {} }
+            assert identifier(resolved) == identifier(t) && hybrid_key(resolved) == hybrid_key(t)
+            let fd = std.sys.Fs.open(dest, .Read)?
+            defer std.sys.close_quiet(move fd)
+            assert read_range(fd, 0, data.len())?.view_of().eq(data)
+        }
+    }
+}

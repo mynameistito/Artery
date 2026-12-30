@@ -1,0 +1,370 @@
+namespace artery
+
+priv fn valid_rate(n: u64) -> bool {
+    n == 0 || (n >= 32768 && n <= 1099511627776)
+}
+
+pub fn rate_limit(value: str) -> u64 fails { Invalid } {
+    let n = std.num.parse_u64(value) ?? std.u64.MAX
+    if !valid_rate(n) { fail Invalid {} }
+    n
+}
+
+priv fn queue_rates_path(root: str) -> str {
+    std.path.join(root, "normal-rates-v1")
+}
+
+priv fn rate_file_present(path: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        _ => ?
+    }
+    if !(stat.kind is .File) { fail Invalid {} }
+    true
+}
+
+priv fn read_rate_record(path: str, maximum: u64) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.len > maximum { fail Invalid {} }
+    let bytes = read_range(fd, 0, stat.len) catch {
+        Invalid {} => fail std.sys.io(.UnexpectedEof, path),
+        _ => ?
+    }
+    bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+}
+
+priv fn read_queue_rates(root: str) -> Option<JobRates> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = queue_rates_path(root)
+    if !rate_file_present(path)? { return .None }
+    let text = read_rate_record(path, 64)?
+    let rates = std.json.decode<JobRates>(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if std.json.encode(rates) != text { fail Invalid {} }
+    check_rates(rates)?
+    .Some(rates)
+}
+
+priv fn publish_queue_rates(path: str, rates: JobRates) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(path, std.json.encode(rates), .Stable)?
+}
+
+pub fn set_queue_rates(root: str, rates: JobRates, audit: () -> () fails E) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+    check_root(root)?
+    let commands = command_lock(root)?
+    defer std.sys.close_quiet(move commands)
+    check_rates(rates)?
+    let path = queue_rates_path(root)
+    let _ = rate_file_present(path)?
+    audit()?
+    publish_queue_rates(path, rates)?
+}
+
+// Callers hold the command lock, including when replaying a pending restore.
+priv fn write_queue_rate(root: str, upload: bool, n: u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if read_queue_rates(root)? is .Some(saved) {
+        let rates = saved
+        if upload { rates.upload = n } else { rates.download = n }
+        publish_queue_rates(queue_rates_path(root), rates)?
+    } else {
+        let name = if upload { "upload-limit" } else { "download-limit" }
+        std.sys.Fs.write_atomic(std.path.join(root, name), "$n")?
+    }
+}
+
+priv fn set_queue_rate(root: str, upload: bool, value: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let commands = command_lock(root)?
+    defer std.sys.close_quiet(move commands)
+    write_queue_rate(root, upload, rate_limit(value)?)?
+}
+
+pub fn set_download_limit(root: str, value: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    set_queue_rate(root, false, value)?
+}
+
+priv fn legacy_download_limit(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = std.path.join(root, "download-limit")
+    if !std.sys.Fs.exists(path)? { return 0 }
+    rate_limit(read_rate_record(path, 4096)?)?
+}
+
+pub fn download_limit(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if read_queue_rates(root)? is .Some(rates) { return rates.download }
+    legacy_download_limit(root)?
+}
+
+pub fn set_upload_limit(root: str, value: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    set_queue_rate(root, true, value)?
+}
+
+priv fn legacy_upload_limit(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let value = read_rate_record(std.path.join(root, "upload-limit"), 16) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return 0,
+        _ => ?
+    }
+    rate_limit(value)?
+}
+
+pub fn upload_limit(root: str) -> u64 needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    if read_queue_rates(root)? is .Some(rates) { return rates.upload }
+    legacy_upload_limit(root)?
+}
+
+// The CLI and backups require both fields. The WebUI can omit a damaged legacy
+// upload cap. The desktop shows the two unavailable states independently.
+@derive(Copy)
+priv enum RateRead { Required, Preferences, Scheduled, Display, Compare }
+
+priv fn observe_pair(root: str, mode: RateRead) -> Option<(Option<u64>, Option<u64>)> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let pair = read_queue_rates(root) catch {
+        Invalid {} => if mode is .Compare { return .Some((.None, .None)) } else { fail Invalid {} },
+        _ => ?
+    }
+    if pair is .Some(rates) { .Some((.Some(rates.download), .Some(rates.upload))) } else { .None }
+}
+
+priv fn read_rate_fields(root: str, mode: RateRead) -> (Option<u64>, Option<u64>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    if observe_pair(root, mode)? is .Some(rates) { return rates }
+    let download: Option<u64> = if mode is .Scheduled { .None }
+        else if mode is .Display { try legacy_download_limit(root) }
+        else if mode is .Compare { try { .Some(legacy_download_limit(root)?) } catch { Invalid {} => .None, _ => ? } }
+        else { .Some(legacy_download_limit(root)?) }
+    let upload: Option<u64> = if mode is .Required { .Some(legacy_upload_limit(root)?) }
+        else if mode is .Compare { try { .Some(legacy_upload_limit(root)?) } catch { Invalid {} => .None, _ => ? } }
+        else { try legacy_upload_limit(root) }
+    // A first publish can race the legacy reads. Use the complete pair if present now.
+    if observe_pair(root, mode)? is .Some(rates) { return rates }
+    (download, upload)
+}
+
+// Use under the command lock. A read failure must never authorize repair.
+pub fn compare_queue_rate_snapshot(root: str) -> (Option<u64>, Option<u64>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    read_rate_fields(root, .Compare)?
+}
+
+pub fn checked_queue_rates(root: str) -> JobRates needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let (down, up) = read_rate_fields(root, .Required)?
+    let .Some(download) = down else { fail Invalid {} }
+    let .Some(upload) = up else { fail Invalid {} }
+    JobRates { download, upload }
+}
+
+pub fn queue_rate_preferences(root: str, alternate: Option<JobRates> = .None) -> (u64, Option<u64>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let mode: RateRead = if alternate.is_some() { .Scheduled } else { .Preferences }
+    let (down, up) = read_rate_fields(root, mode)?
+    if alternate is .Some(rates) {
+        let ceiling: Option<u64> = if up is .Some(n) { .Some(cap_rate(rates.upload, n)) } else { .None }
+        return (rates.download, ceiling)
+    }
+    let .Some(download) = down else { fail Invalid {} }
+    (download, up)
+}
+
+pub fn queue_rate_snapshot(root: str) -> (Option<u64>, Option<u64>) needs { std.sys.Fs } {
+    read_rate_fields(root, .Display) catch {
+        Invalid {} => (.None, .None),
+        std.sys.IoError { .. } => (.None, .None)
+    }
+}
+
+priv const RATE_SECOND: u64 = 1000000000
+priv const RATE_REFRESH: u64 = 500000000
+priv const RATE_RETRY: u64 = 100000000
+priv const RATE_TURN_RETRY: u64 = 1000000
+// A hash proof reply can be slightly larger than a 16 KiB payload block.
+priv const MAX_PACED_BYTES: u64 = 32768
+
+@derive(Copy)
+priv struct Pacer {
+    rate: u64 = 0
+    updated: u64 = 0
+    credit: u64 = 0
+}
+
+@derive(Copy)
+priv struct PacedBlock {
+    lane: u64
+    size: u64
+    job: u64 = 0
+}
+
+priv fn remove_paced_block(mut pending: Vec<PacedBlock>, lane: u64) {
+    for i in 0..pending.len() {
+        if pending[i].lane != lane { continue }
+        let _ = pending.remove(i) catch { std.NotFound { .. } => return }
+        return
+    }
+}
+
+// Return the time needed to pay for a block. Callers debit only when all
+// relevant buckets can pay, under the same mutex as this probe.
+priv fn pace_delay(mut bucket: Pacer, now: u64, rate: u64, size: u64) -> u64 {
+    let capacity = MAX_PACED_BYTES * RATE_SECOND
+    if bucket.rate != rate {
+        bucket.rate = rate
+        bucket.credit = 0
+        bucket.updated = now
+    }
+    if rate == 0 { return 0 }
+    let elapsed = now - bucket.updated
+    let room = capacity - bucket.credit
+    bucket.credit += if elapsed > room / rate { room } else { elapsed * rate }
+    bucket.updated = now
+    let cost = size * RATE_SECOND
+    if bucket.credit >= cost { return 0 }
+    (cost - bucket.credit + rate - 1) / rate
+}
+
+priv fn pay_block(mut bucket: Pacer, size: u64) {
+    if bucket.rate != 0 { bucket.credit -= size * RATE_SECOND }
+}
+
+priv fn wait_rate(delay: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(std.num.min(RATE_RETRY, delay)))
+}
+
+priv fn wait_for_rate_turn(delay: u64) -> u64 {
+    if delay == 0 { RATE_TURN_RETRY } else { delay }
+}
+
+priv enum ScheduleReading {
+    Rule(Option<SpeedPolicy>)
+    Malformed
+    Unreadable(std.sys.IoError)
+}
+
+priv struct ScheduleCache {
+    checked: Option<u64> = .None
+    reading: ScheduleReading = .Rule(.None)
+}
+
+priv fn rate_recent(checked: Option<u64>, now: u64) -> bool {
+    checked is .Some(at) && now >= at && now - at < RATE_REFRESH
+}
+
+@derive(Copy)
+priv struct ScheduleBlocked {}
+
+priv fn read_schedule(root: str, now: u64) -> ScheduleCache needs { std.sys.Fs } {
+    let reading = try { ScheduleReading.Rule(read_speed_policy(root)?) } catch {
+        Invalid {} => ScheduleReading.Malformed,
+        std.sys.IoError { kind, path } => ScheduleReading.Unreadable(std.sys.io(kind, path))
+    }
+    ScheduleCache { checked: .Some(now), reading: move reading }
+}
+
+priv fn schedule_blocked(cache: ScheduleCache) -> bool {
+    !(cache.reading is .Rule(_))
+}
+
+priv fn live_rates(mut cache: ScheduleCache, root: str, now: u64) -> Option<JobRates> needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    if root.is_empty() { return .None }
+    if !rate_recent(cache.checked, now) { cache = read_schedule(root, now) }
+    match cache.reading {
+        .Rule(policy) => if policy.is_none() { .None } else { alternate_rates(policy, std.time.wall_ns()) },
+        .Malformed => fail Invalid {},
+        .Unreadable(error) => fail std.sys.io(error.kind, error.path)
+    }
+}
+
+priv struct DownloadRate {
+    root: str = ""
+    cached_schedule: ScheduleCache = ScheduleCache {}
+    pair_checked: Option<u64> = .None
+    pair_validity: PairValidity = .Valid
+    slots: u64 = 1
+    job: u64 = 0
+    bucket: Pacer = Pacer {}
+    pending: Vec<PacedBlock> = []
+}
+
+priv enum PairValidity {
+    Valid
+    Malformed
+    Unreadable(std.sys.IoError)
+}
+
+priv fn read_pair_validity(root: str) -> PairValidity needs { std.sys.Fs } {
+    try {
+        let _ = read_queue_rates(root)?
+        PairValidity.Valid
+    } catch {
+        Invalid {} => PairValidity.Malformed,
+        std.sys.IoError { kind, path } => PairValidity.Unreadable(std.sys.io(kind, path))
+    }
+}
+
+priv fn download_policy_blocked(policy: DownloadRate) -> bool {
+    !(policy.pair_validity is .Valid) || schedule_blocked(policy.cached_schedule)
+}
+
+priv fn check_download_pair(mut policy: DownloadRate, now: u64) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if policy.root.is_empty() { return }
+    // Failure is terminal for these lanes. Only a new attempt may adopt a repaired cap.
+    if policy.pair_validity is .Valid && !rate_recent(policy.pair_checked, now) {
+        policy.pair_validity = read_pair_validity(policy.root)
+        policy.pair_checked = .Some(now)
+    }
+    match policy.pair_validity {
+        .Valid => (),
+        .Malformed => fail Invalid {},
+        .Unreadable(error) => fail std.sys.io(error.kind, error.path)
+    }
+}
+
+priv fn download_rate(normal: u64, policy: DownloadRate, selected: Option<JobRates>) -> u64 {
+    let active = selected ?? JobRates { download: normal }
+    cap_rate(active.download / policy.slots, policy.job)
+}
+
+priv fn active_download_rate(mut state: Progress, now: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    check_download_pair(mut state.bandwidth, now)?
+    let rates = live_rates(mut state.bandwidth.cached_schedule, state.bandwidth.root, now)?
+    download_rate(state.limit, state.bandwidth, rates)
+}
+
+priv fn queued_download_delay(mut policy: DownloadRate, now: u64, rate: u64, lane: u64) -> u64 fails { Invalid } {
+    if policy.pending.is_empty() { fail Invalid {} }
+    let block = policy.pending[0]
+    let delay = pace_delay(mut policy.bucket, now, rate, block.size)
+    if block.lane != lane { return wait_for_rate_turn(delay) }
+    if delay == 0 {
+        pay_block(mut policy.bucket, block.size)
+        remove_paced_block(mut policy.pending, lane)
+    }
+    delay
+}
+
+priv fn pace_download(progress: std.sync.Mutex<Progress>, lane: u64, size: u64) needs { std.sys.Clock, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if size > MAX_PACED_BYTES { fail Invalid {} }
+    let queued = progress.with { mut state =>
+        if state.stopping { fail Invalid {} }
+        let now = std.sys.Clock.now()
+        let rate = active_download_rate(mut state, now)?
+        if state.bandwidth.pending.is_empty() {
+            if rate == 0 {
+                state.bandwidth.bucket = Pacer {}
+                return false
+            }
+            // Count elapsed time only while there is pending demand.
+            state.bandwidth.bucket.updated = now
+        }
+        state.bandwidth.pending.push(PacedBlock { lane, size })
+        true
+    }
+    if !queued { return }
+    defer { progress.with { mut state => remove_paced_block(mut state.bandwidth.pending, lane) } }
+    while true {
+        let delay = progress.with { mut state =>
+            if state.stopping { fail Invalid {} }
+            let now = std.sys.Clock.now()
+            let rate = active_download_rate(mut state, now)?
+            queued_download_delay(mut state.bandwidth, now, rate, lane)?
+        }
+        if delay == 0 { return }
+        wait_rate(delay)
+    }
+}

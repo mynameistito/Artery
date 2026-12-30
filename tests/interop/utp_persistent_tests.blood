@@ -1,0 +1,162 @@
+namespace interop
+
+priv fn persistent_test_request(piece: u32, offset: u32 = 0) -> std.bytes.Bytes {
+    let request = std.bytes.Bytes.new()
+    request.push_u32_be(13)
+    request.push_byte(6)
+    request.push_u32_be(piece)
+    request.push_u32_be(offset)
+    request.push_u32_be(16384)
+    request
+}
+
+test "uTP persistent loss starts after piece zero and drops repeated oversized bytes" {
+    let trial = PersistentRelay { loss: ReconnectLoss { acked: true } }
+    let h = ReconnectPacket { kind: 0, id: 9, seq: 10, ack: 2, body: 20, padded: false, sack: false }
+    let data = Vec.zeroed_u8(1200)
+    assert !persistent_seed_data(mut trial, h, data, false)?
+    assert trial.interrupted.is_none() && trial.promoted
+    let request = h
+    request.seq = 33
+    persistent_client_data(mut trial, request, persistent_test_request(1), false)?
+    assert trial.interrupted == .Some(33)
+    assert persistent_seed_data(mut trial, h, data, false)?
+    assert !trial.loss.retried
+    assert persistent_seed_data(mut trial, h, data, false)?
+    assert trial.loss.retried
+    data[0] = 1
+    assert (try persistent_seed_data(mut trial, h, data, false)).is_err()
+    h.seq += 1
+    assert !persistent_seed_data(mut trial, h, Vec.zeroed_u8(1024), false)?
+    assert (try persistent_seed_data(mut trial, h, data, true)).is_err()
+    h.padded = true
+    assert (try persistent_seed_data(mut trial, h, Vec.zeroed_u8(1024), true)).is_err()
+}
+
+test "uTP persistent replacement must handshake and request the interrupted piece from offset zero" {
+    let trial = PersistentRelay {}
+    let h = ReconnectPacket { kind: 0, id: 9, seq: 33, ack: 2, body: 20, padded: false, sack: false }
+    assert (try persistent_client_data(mut trial, h, persistent_test_request(1), true)).is_err()
+    trial.replacement_hello = true
+    trial.seed_hello = true
+    h.padded = true
+    assert (try persistent_client_data(mut trial, h, persistent_test_request(1), true)).is_err()
+    h.padded = false
+    assert (try persistent_client_data(mut trial, h, Vec.zeroed_u8(1025), true)).is_err()
+    assert !trial.resumed
+    assert (try persistent_client_data(mut trial, h, persistent_test_request(0), true)).is_err()
+    assert (try persistent_client_data(mut trial, h, persistent_test_request(1, 16384), true)).is_err()
+    persistent_client_data(mut trial, h, persistent_test_request(1), true)?
+    assert trial.resumed
+}
+
+test "uTP persistent replacement needs a fresh connection ID after a dropped retry" {
+    let trial = PersistentRelay {}
+    let first = ReconnectPacket { kind: 4, id: 9, seq: 10, ack: 0, body: 20, padded: false, sack: false }
+    let next = first
+    next.seq += 1
+    let client = std.sys.SocketAddr.localhost(12800)
+    persistent_syn(mut trial, client, first, false)?
+    persistent_syn(mut trial, client, first, false)?
+    trial.loss.missing = .Some(22)
+    trial.request_acked = true
+    assert (try persistent_syn(mut trial, client, next, false)).is_err()
+    next.id += 2
+    assert (try persistent_syn(mut trial, client, next, false)).is_err()
+    trial.loss.retried = true
+    trial.request_acked = false
+    assert (try persistent_syn(mut trial, client, next, false)).is_err()
+    trial.request_acked = true
+    for neighbor in [8u16, 9, 10] {
+        let overlap = next
+        overlap.id = neighbor
+        assert (try persistent_syn(mut trial, client, overlap, false)).is_err()
+        assert trial.replacement.is_none()
+    }
+    persistent_syn(mut trial, client, next, false)?
+    persistent_syn(mut trial, client, next, false)?
+    assert trial.replacement.is_some()
+}
+
+test "uTP persistent replacement rejects a shared ID at either edge of the sequence ring" {
+    let client = std.sys.SocketAddr.localhost_v6(12800)
+    let replacement = client.with_port(12801)
+    for initial in [0u16, 65535] {
+        let trial = PersistentRelay {}
+        let first = ReconnectPacket { kind: 4, id: initial, seq: 1, ack: 0, body: 20, padded: false, sack: false }
+        persistent_syn(mut trial, client, first, false)?
+        trial.loss.missing = .Some(22)
+        trial.request_acked = true
+        trial.loss.retried = true
+        let next = first
+        next.seq = 2
+        next.id = 65535 - initial
+        assert (try persistent_syn(mut trial, replacement, next, false)).is_err()
+        assert trial.replacement.is_none()
+        next.id = 2
+        persistent_syn(mut trial, replacement, next, false)?
+        assert trial.replacement.is_some()
+        assert trial.replacement_client == .Some(replacement)
+        assert (try persistent_syn(mut trial, client, next, false)).is_err()
+    }
+}
+
+test "uTP persistent IPv6 relay rejects the IPv4 kernel fragment flag" {
+    assert !persistent_fragment(.None, true, true)?
+    assert !persistent_fragment(.None, false, true)?
+    assert persistent_fragment(.Some("1"), true, false)?
+    assert (try persistent_fragment(.Some("1"), true, true)).is_err()
+    assert (try persistent_fragment(.Some("1"), false, false)).is_err()
+    assert (try persistent_fragment(.Some("0"), true, false)).is_err()
+}
+
+priv fn persistent_test_hello() -> std.bytes.Bytes {
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(19)
+    hello.push_bytes(b"BitTorrent protocol")
+    hello.push_bytes(Vec.zeroed_u8(48))
+    hello
+}
+
+test "uTP persistent IPv6 observes a segmented first request across reordered DATA and replay" {
+    let stream = PersistentRequestStream {}
+    let hello = persistent_test_hello()
+    let middle = std.bytes.Bytes.new()
+    middle.push_bytes(hello.view_range(30, 68))
+    middle.push_u32_be(0)
+    middle.push_u32_be(1)
+    middle.push_byte(2)
+    let request = persistent_test_request(1)
+    middle.push_bytes(request.view_range(0, 2))
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(request.view_range(2, 17))
+    tail.push_bytes(persistent_test_request(1, 16384))
+    assert !persistent_stream_request(mut stream, 65534, 0, middle, false)?
+    assert !persistent_stream_request(mut stream, 65534, 65535, hello.view_range(0, 30), false)?
+    assert !persistent_stream_request(mut stream, 65534, 0, middle, false)?
+    assert persistent_stream_request(mut stream, 65534, 1, tail, false)?
+    assert !persistent_stream_request(mut stream, 65534, 1, tail, true)?
+    assert (try persistent_stream_request(mut stream, 65534, 1, request, true)).is_err()
+}
+
+test "uTP persistent IPv6 rejects a wrong first request even with a later correct request" {
+    for wrong_offset in [0u32, 16384] {
+        let stream = PersistentRequestStream {}
+        let packet = persistent_test_hello()
+        // A request-shaped byte sequence inside another frame is outside the message boundary.
+        packet.push_u32_be(18)
+        packet.push_byte(20)
+        packet.push_bytes(persistent_test_request(1))
+        packet.push_bytes(persistent_test_request(if wrong_offset == 0 { 0 } else { 1 }, wrong_offset))
+        packet.push_bytes(persistent_test_request(1))
+        assert (try persistent_stream_request(mut stream, 1, 2, packet, false)).is_err()
+    }
+}
+
+test "uTP persistent IPv6 rejects conflicting replay and an out-of-window sequence" {
+    let stream = PersistentRequestStream {}
+    let request = persistent_test_request(1)
+    assert !persistent_stream_request(mut stream, 1, 3, request, false)?
+    assert (try persistent_stream_request(mut stream, 1, 3, persistent_test_request(0), false)).is_err()
+    assert (try persistent_stream_request(mut stream, 1, 34, request, false)).is_err()
+}

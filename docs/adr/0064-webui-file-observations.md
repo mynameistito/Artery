@@ -1,0 +1,15 @@
+# 0064. Report verified file progress through the WebUI
+
+The [pinned WebUI controller](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/webui/api/torrentscontroller.cpp#L1039-L1077) accepts pipe-separated `indexes` on `torrents/files`. Preserve the requested order and repeated indices. Keep Artery's existing physical indices for consistency with `filePrio`. Exclude padding, reject invalid or hidden indices with HTTP 409, and retain the 16 KiB input, 10,000 file and 16 MiB output bounds. Resolve a visible public job before reporting index errors.
+
+Use the engine's existing [piece observations](../API.md#piece-observations). Count verified bytes intersecting the file, including just its share of a boundary piece. Omit progress when no trustworthy map exists. A zero-length file is complete. Following [qBittorrent's available file fractions](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/base/bittorrent/torrentimpl.cpp#L3049-L3080), availability is the fraction of covering pieces with at least one reporting peer. Use −1 for unknown availability.
+
+Render the same observations for nested `includeFiles` responses. Only the dedicated route adds `is_seed` to the first returned file. Use completion of the selected payload, including a fully verified image. The flag conveys completion and does not grant upload permission. Keep all reads behind the existing authentication and privacy checks. Never read the payload to answer a listing or use observations to grant resume or seeding credit.
+
+Compute the observations once for each file. The metainfo validator guarantees ordered, nonoverlapping file ranges, so the work to traverse pieces is bounded by the piece count plus the number of files. Repeating a requested index must not rescan its pieces.
+
+Extend [the verified display record](0037-piece-views.md) to complete public images, including paused adoptions. All pieces are present in this case, so store the 32-byte tag alone. Validate the same payload identity, timestamps and length as for a partial image. Use the tag for both file and piece queries. Missing records on older complete jobs require a recheck before either query reports verified locations. No display record participates in transfer decisions.
+
+For an empty file, report the [pinned empty range](https://github.com/qbittorrent/qBittorrent/blob/a423f85fc6eac2907716615091979cdde6aa3d3e/src/base/bittorrent/torrentinfo.cpp#L271-L289). Its first index is the file offset divided by piece size and its last index is one less, including −1 at the beginning of the image.
+
+The WebUI must not imply completion when the complete-image tag is absent or stale. Omit the byte, fraction, ratio and verified-piece fields that would imply this, and exclude the entry from the completed filter. Retain independent configuration and upload counters. This rule affects the compatibility view only. It leaves the worker's saved status intact.

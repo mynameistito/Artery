@@ -1,0 +1,145 @@
+namespace interop
+
+priv fn pause_queue_web_seed(bt: str, root: str, id: str, healthy: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(healthy)?
+    let fd = std.sys.Net.accept(healthy)?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = std.text.ascii_lower_str(read_request(fd)?)
+    let last = 2 * AUTO_WEB_PIECE - 1
+    if !request.starts_with("get /data http/1.1\r\n") ||
+        !request.contains("\r\nrange: bytes=${AUTO_WEB_PIECE}-$last\r\n") { fail artery.Invalid {} }
+    // Hold the range open until the queue has acknowledged the pause.
+    let revision = artery.status(root, id)?.revision
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+    storage_phase(root, id, "paused", revision + 1)?
+}
+
+priv fn replace_queue_web_seeds(bt: str, root: str, id: str, torrent: str, approval: str, expected: u8)
+    needs { std.sys.Process } fails { artery.Invalid, std.sys.IoError } {
+    let cmd = std.sys.command(bt)
+    cmd.args = ["queue", root.clone(), "webseeds-replace", id.clone(), torrent.clone(), approval.clone()]
+    std.sys.timeout(mut cmd, 10000000000)
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code } && code == expected) || !result.stdout.is_empty() {
+        fail artery.Invalid {}
+    }
+    if expected == 0 && !result.stderr.is_empty() { fail artery.Invalid {} }
+}
+
+priv fn require_partial_web_seed(root: str, id: str, phase: str, revision: u64)
+    needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let status = artery.status(root, id)?
+    if status.phase != phase || status.revision != revision ||
+        status.verified != 1 || status.bytes != AUTO_WEB_PIECE { fail artery.Invalid {} }
+}
+
+priv fn queue_web_seed(bt: str, daemon: str, root: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    let queue = std.path.join(root, "queue")
+    let torrent = std.path.join(root, "source.torrent")
+    let approval = std.path.join(root, "mirrors.txt")
+    let addr = std.sys.SocketAddr.localhost(0)
+    let options = std.sys.ListenOptions { backlog: 4 }
+    let ignored = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move ignored)
+    let healthy = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move healthy)
+    let corrupt = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move corrupt)
+    let replacement = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move replacement)
+    let ignored_url = auto_web_url(ignored)?
+    let healthy_url = auto_web_url(healthy)?
+    let corrupt_url = auto_web_url(corrupt)?
+    let replacement_url = auto_web_url(replacement)?
+    let payload = std.bytes.Bytes.with_capacity(AUTO_WEB_LENGTH)
+    for i in 0..AUTO_WEB_LENGTH { payload.push_byte((1 + i % 251).to_u8()) }
+    std.sys.Fs.write_atomic(torrent, auto_web_metainfo(payload, [ignored_url.clone(), healthy_url.clone(), corrupt_url.clone()]))?
+    std.sys.Fs.write_atomic(approval, "$corrupt_url\n$healthy_url\n")?
+    let meta = artery.load(torrent)?
+    let id = artery.identifier(meta)
+    let _ = storage_command(bt, ["queue", queue.clone(), "init"])?
+    let added = storage_command(bt, ["queue", queue.clone(), "add-webseed", torrent.clone(), approval.clone()])?
+    if added.trim() != id { fail artery.Invalid {} }
+    std.sys.Fs.write_atomic(approval, "$ignored_url\n")?
+    std.sys.Fs.remove(torrent)?
+
+    let job_dir = std.path.join(queue, id)
+    let job = std.path.join(job_dir, "job.json")
+    let image = std.path.join(job_dir, "payload")
+    let replaced_revision: u64 = 0
+    {
+        let runner = storage_child(daemon, ["queue", queue.clone(), "1"], std.path.join(root, "first.log"))?
+        defer std.sys.IoChild.abort(move runner)
+        auto_web_reply(corrupt, payload, 0, .WrongHash)?
+        auto_web_reply(healthy, payload, 0, .Good)?
+        pause_queue_web_seed(bt, queue, id, healthy)?
+        let paused = artery.status(queue, id)?.revision
+        require_partial_web_seed(queue, id, "paused", paused)?
+        let saved_job = std.sys.Fs.read(job)?
+        let saved_image = std.sys.Fs.read(image)?
+        let replacement_meta = auto_web_metainfo(payload, [ignored_url.clone(), replacement_url.clone()])
+
+        std.sys.Fs.write_atomic(torrent, replacement_meta)?
+        // The approved old mirror is absent from the replacement metadata.
+        std.sys.Fs.write_atomic(approval, "$healthy_url\n")?
+        replace_queue_web_seeds(bt, queue, id, torrent, approval, 3)?
+        if !saved_job.view_of().eq(std.sys.Fs.read(job)?) { fail artery.Invalid {} }
+
+        // This valid torrent lists an approved mirror but identifies a different payload.
+        let other = std.bytes.Bytes.with_capacity(AUTO_WEB_LENGTH)
+        for _ in 0..AUTO_WEB_LENGTH { other.push_byte(42) }
+        std.sys.Fs.write_atomic(torrent, auto_web_metainfo(other, [replacement_url.clone()]))?
+        std.sys.Fs.write_atomic(approval, "$replacement_url\n")?
+        replace_queue_web_seeds(bt, queue, id, torrent, approval, 3)?
+        if !saved_job.view_of().eq(std.sys.Fs.read(job)?) { fail artery.Invalid {} }
+        require_partial_web_seed(queue, id, "paused", paused)?
+
+        std.sys.Fs.write_atomic(torrent, replacement_meta)?
+        replace_queue_web_seeds(bt, queue, id, torrent, approval, 0)?
+        replaced_revision = paused + 1
+        storage_phase(queue, id, "paused", replaced_revision)?
+        require_partial_web_seed(queue, id, "paused", replaced_revision)?
+        let replaced_job = std.sys.Fs.read(job)?
+        replace_queue_web_seeds(bt, queue, id, torrent, approval, 0)?
+        if !replaced_job.view_of().eq(std.sys.Fs.read(job)?) ||
+            !saved_image.view_of().eq(std.sys.Fs.read(image)?) { fail artery.Invalid {} }
+        require_partial_web_seed(queue, id, "paused", replaced_revision)?
+        require_quiet(replacement)?
+        private_stop(mut runner, queue)?
+    }
+    require_quiet(ignored)?
+    require_quiet(corrupt)?
+    require_quiet(healthy)?
+    require_quiet(replacement)?
+    std.sys.Fs.remove(torrent)?
+    std.sys.Fs.remove(approval)?
+
+    let cursor = artery.queue_events(queue, 0)?.cursor
+    let runner = storage_child(daemon, ["queue", queue.clone(), "1"], std.path.join(root, "restart.log"))?
+    defer std.sys.IoChild.abort(move runner)
+    wait_queue_started(queue, cursor)?
+    require_partial_web_seed(queue, id, "paused", replaced_revision)?
+    let _ = storage_command(bt, ["queue", queue.clone(), "recheck", id.clone()])?
+    let rechecked = replaced_revision + 1
+    storage_phase(queue, id, "incomplete", rechecked)?
+    require_partial_web_seed(queue, id, "incomplete", rechecked)?
+    require_quiet(ignored)?
+    require_quiet(corrupt)?
+    require_quiet(healthy)?
+    require_quiet(replacement)?
+
+    let _ = storage_command(bt, ["queue", queue.clone(), "resume", id.clone()])?
+    auto_web_reply(replacement, payload, 1, .Good)?
+    auto_web_reply(replacement, payload, 2, .Good)?
+    storage_phase(queue, id, "complete", rechecked + 1)?
+    let complete = artery.status(queue, id)?
+    let _ = storage_command(bt, ["queue", queue.clone(), "recheck", id.clone()])?
+    storage_phase(queue, id, "complete", complete.revision + 1)?
+    private_stop(mut runner, queue)?
+    require_quiet(ignored)?
+    require_quiet(corrupt)?
+    require_quiet(healthy)?
+    require_quiet(replacement)?
+    if !payload.view_of().eq(std.sys.Fs.read(image)?) { fail artery.Invalid {} }
+}

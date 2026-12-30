@@ -1,0 +1,115 @@
+namespace interop
+
+priv fn group_seed(listener: std.os.Fd, dir: str, number: u64) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let fd = mixed_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let torrent = artery.load(std.path.join(dir, "queue-order-$number.torrent"))?
+    let source = std.sys.Fs.read(std.path.join(dir, "queue-order-$number.bin"))?
+    dispatch_piece(fd, torrent, source)?
+}
+
+// Use the prior ordering trial's source files in a fresh, two-slot queue.
+priv fn management_groups(daemon: str, dir: str, key: str, key_path: str, wrong: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "stage two independent stopped downloads"
+    errdefer { std.sys.Stdio.eprintln("WebUI group control failed during $stage") }
+    let root = std.path.join(dir, "group-control")
+    artery.queue_init(root)?
+    let first = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move first)
+    let second = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move second)
+    let a = artery.enqueue(root, artery.load(std.path.join(dir, "queue-order-0.torrent"))?, "${std.sys.Net.local_port(first)?}")?
+    let b = artery.enqueue(root, artery.load(std.path.join(dir, "queue-order-1.torrent"))?, "${std.sys.Net.local_port(second)?}")?
+    let ids = [a.clone(), b.clone()]
+    for id in ids { artery.control(root, id, "pause")? }
+    let port = storage_port()?
+    let worker = storage_child(daemon, ["queue", root.clone(), "2", "--api", "$port", key_path.clone(),
+        "--compat", "--control"], "$root.log")?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(port)?
+    for id in ids { storage_phase(root, id, "paused")? }
+    let revision = artery.status(root, a)?.revision
+    if revision != artery.status(root, b)?.revision { fail artery.Invalid {} }
+    let group = "hashes=$a%7C$b"
+    stage = "refuse an unauthorized group and a rejected second member"
+    let _ = compat_exchange(port, wrong, "start", group, 401)?
+    let _ = compat_exchange(port, key, "start", "hashes=$a%7C$a", 400)?
+    let _ = compat_exchange(port, key, "start", "hashes=$a%7C0000000000000000000000000000000000000000", 400)?
+    require_quiet(first)?
+    require_quiet(second)?
+
+    stage = "deliver both requested jobs to independent peers"
+    if !compat_exchange(port, key, "start", group, 200)?.is_empty() { fail artery.Invalid {} }
+    group_seed(first, dir, 0)?
+    group_seed(second, dir, 1)?
+    for index in 0..ids.len() {
+        storage_phase(root, ids[index], "complete", revision + 1)?
+        source_matches(std.path.join(std.path.join(root, ids[index]), "payload"), std.path.join(dir, "queue-order-$index.bin"))?
+    }
+    for route in ["stop", "resume", "pause", "recheck"] {
+        stage = "observe both state transitions for $route"
+        let previous = artery.status(root, a)?.revision
+        if previous != artery.status(root, b)?.revision { fail artery.Invalid {} }
+        if !compat_exchange(port, key, route, group, 200)?.is_empty() { fail artery.Invalid {} }
+        let expected = if route == "stop" || route == "pause" { "paused" } else { "complete" }
+        for id in ids {
+            storage_phase(root, id, expected, previous + 1)?
+            if artery.status(root, id)?.revision != previous + 1 { fail artery.Invalid {} }
+        }
+    }
+    stage = "reject a late unknown member before publishing or auditing policy"
+    let audit = std.path.join(root, "audit")
+    let before = std.sys.Fs.list(audit)?.len()
+    let missing = "hashes=$a%7C0000000000000000000000000000000000000000"
+    let _ = compat_exchange(port, key, "setDownloadLimit", "$missing&limit=65536", 400)?
+    let _ = compat_exchange(port, key, "setTags", "hashes=$a%7C$a&tags=blocked", 400)?
+    let _ = compat_exchange(port, wrong, "setCategory", "$group&category=blocked", 401)?
+    let _ = compat_exchange(port, key, "toggleSequentialDownload", missing, 400)?
+    let _ = compat_exchange(port, key, "toggleFirstLastPiecePrio", missing, 400)?
+    let _ = compat_exchange(port, key, "delete", "$missing&deleteFiles=false", 400)?
+    let _ = compat_exchange(port, key, "delete", "$group&deleteFiles=true", 403)?
+    if std.sys.Fs.list(audit)?.len() != before || artery.job_rates(root, a)?.download != 0 { fail artery.Invalid {} }
+    for id in ids {
+        if artery.selection(root, id)? != "rarest" || artery.first_last_piece_priority(root, id)? { fail artery.Invalid {} }
+        let original = artery.labels(root, id)?
+        if !original.category.is_empty() || !original.tags.is_empty() { fail artery.Invalid {} }
+    }
+    stage = "apply seven WebUI policies to both completed public downloads"
+    let _ = compat_exchange(port, key, "setDownloadLimit", "$group&limit=65536", 200)?
+    let _ = compat_exchange(port, key, "setUploadLimit", "$group&limit=32768", 200)?
+    let _ = compat_exchange(port, key, "setShareLimits", "$group&ratioLimit=1.5&seedingTimeLimit=41&inactiveSeedingTimeLimit=17", 200)?
+    let _ = compat_exchange(port, key, "setCategory", "$group&category=library", 200)?
+    let _ = compat_exchange(port, key, "setTags", "$group&tags=one%2Ctwo", 200)?
+    let _ = compat_exchange(port, key, "addTags", "$group&tags=three", 200)?
+    let _ = compat_exchange(port, key, "removeTags", "$group&tags=one", 200)?
+    if std.sys.Fs.list(audit)?.len() != before + 14 { fail artery.Invalid {} }
+    for id in ids {
+        let rates = artery.job_rates(root, id)?
+        let limits = artery.job_share_limits(root, id)?
+        let labels = artery.labels(root, id)?
+        if rates.download != 65536 || rates.upload != 32768 || limits.ratio_milli != 1500 ||
+            limits.seeding_time != 41 || limits.inactive_time != 17 || labels.category != "library" ||
+            labels.tags.len() != 2 || !labels.tags.contains("two") || !labels.tags.contains("three") { fail artery.Invalid {} }
+    }
+    stage = "toggle each job from its own picker settings"
+    artery.set_selection(root, b, "sequential")?
+    artery.set_public_first_last_piece_priority(root, a, true)?
+    let _ = compat_exchange(port, key, "toggleSequentialDownload", group, 200)?
+    let _ = compat_exchange(port, key, "toggleFirstLastPiecePrio", group, 200)?
+    if artery.selection(root, a)? != "sequential" || artery.selection(root, b)? != "rarest" ||
+        artery.first_last_piece_priority(root, a)? || !artery.first_last_piece_priority(root, b)? { fail artery.Invalid {} }
+    stage = "remove both entries and retain both payloads"
+    let _ = compat_exchange(port, key, "delete", "$group&deleteFiles=false", 200)?
+    for id in ids { storage_phase(root, id, "removed")? }
+    if std.sys.Fs.list(audit)?.len() != before + 20 || compat_exchange(port, key, "info", "", 200)? != "[]" {
+        fail artery.Invalid {}
+    }
+    private_stop(mut worker, root)?
+    for index in 0..ids.len() {
+        source_matches(std.path.join(std.path.join(root, ids[index]), "payload"), std.path.join(dir, "queue-order-$index.bin"))?
+    }
+    require_quiet(first)?
+    require_quiet(second)?
+    std.sys.Stdio.write_out("WebUI grouped lifecycle, policies, picker toggles and removal retained both verified payloads.\n")?
+}

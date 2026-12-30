@@ -1,0 +1,106 @@
+namespace artery
+
+test "Windows copy publication and removal require the identified NTFS file" {
+    provide { std.sys.Host, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !windows_move_host() { return }
+        let tmp = std.r#test.TempDir.with_prefix("windows-copy-entry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let stage = tmp.join("stage")?
+        let target = tmp.join("target")?
+        std.sys.write_text(target, "conflict")?
+        let dir = export_dir(std.path.parent(stage.replace("\\", "/")) ?? "")?
+        defer std.os.DirFd.close_quiet(move dir)
+        assert !CompletionPlatform.distinct_windows_volumes(dir, dir)?
+        let written = try {
+            let writer = dir.open_at_bytes("stage", std.sys.open_flags(.ReadWriteNoFollow) | std.os.O_CREAT | std.os.O_EXCL, 384)?
+            defer std.os.close_quiet(move writer)
+            store(writer, 0, "abcdef")?
+            let stamp = std.sys.Fs.stat_fd(writer)?
+            sync_queue_image(writer, stamp)?
+            stamp
+        } catch { _ => ? }
+        let t = relocation_v1_fixture()?
+        let intent = PayloadCopyIntent {
+            id: identifier(t), revision: 1, target: target.clone(), source_dev: written.dev ^ 1,
+            source_dir: 1, source_inode: 1, source_modified: 0, source_changed: 0,
+            dest_dev: written.dev, dest_dir: 1, length: t.length,
+        }
+        written.modified.ns = 0
+        let verified = verify_closed_copy_stage(dir, "stage", intent, t, written)?
+        assert verified == std.sys.Fs.lstat(stage)?
+        let file = open_move_image(dir, "stage")?
+        defer std.os.close_quiet(move file)
+        let stamp = std.sys.Fs.stat_fd(file)?
+        CompletionPlatform.check_windows_copy_file(file, stamp)?
+        let collision: Option<()> = try CompletionPlatform.mutate_windows_copy(dir, "stage", stamp, .Some("target"))
+        assert collision.is_none()
+        assert std.sys.Fs.read_text(target)? == "conflict"
+        let wrong: Option<()> = try CompletionPlatform.mutate_windows_copy(dir, "target", stamp, .None)
+        assert wrong.is_none()
+        assert std.sys.Fs.read_text(target)? == "conflict"
+        std.sys.Fs.remove(target)?
+        CompletionPlatform.mutate_windows_copy(dir, "stage", stamp, .Some("target"))?
+        assert export_stat(dir, "stage")?.is_none()
+        let published = copy_entry_stamp(dir, "target")?
+        assert published.file_id() == stamp.file_id()
+        CompletionPlatform.mutate_windows_copy(dir, "target", published, .None)?
+        assert export_stat(dir, "target")?.is_none()
+        assert std.sys.Fs.stat_fd(file)?.file_id() == stamp.file_id()
+    }
+}
+
+test "Windows copy uses short stage names and skips target aliases" {
+    provide { std.sys.Host, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !windows_move_host() { return }
+        let tmp = std.r#test.TempDir.with_prefix("windows-copy-slots")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let id = "abcdef0123456789abcdef0123456789abcdef01"
+        let path = tmp.join(id)?.replace("\\", "/")
+        std.sys.Fs.create_dir_mode(path, 448)?
+        let dir = export_dir(path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let stamp = std.sys.Fs.lstat(path)?
+        assert copy_stage_name(id, 0) == "ARABCDEF.C0"
+        assert copy_stage_name(id, 63) == "ARABCDEF.C63"
+        assert vacant_copy_slot(dir, id, "arabcdef.c0")? == 1
+        std.sys.write_text(std.path.join(path, "ARABCDEF.C1"), "preserve")?
+        assert vacant_copy_slot(dir, id, "arabcdef.c0")? == 2
+        let intent = PayloadCopyIntent {
+            id: id.clone(), revision: 1, target: "C:/private/arabcdef.c0", source_dev: stamp.dev,
+            source_dir: stamp.inode, source_inode: 1, source_modified: 0, source_changed: 0,
+            dest_dev: stamp.dev ^ 1, dest_dir: 1, length: 1,
+        }
+        let journal = std.path.join(path, COPY_INTENT)
+        std.sys.write_text(journal, std.json.encode(intent))?
+        let rejected: Option<Option<PayloadCopyIntent>> = try payload_copy_intent(path)
+        assert rejected.is_none()
+        intent.stage_slot = 2
+        std.sys.write_text(journal, std.json.encode(intent))?
+        assert payload_copy_intent(path)?.is_some()
+    }
+}
+
+test "Windows copy rejects same-volume targets and reserved aliases" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !windows_move_host() { return }
+        assert !copy_target("C:/private/.ARTERY-COPY-reserved")
+        let tmp = std.r#test.TempDir.with_prefix("windows-copy-same")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("queue")?
+        let output = tmp.join("output")?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        let target = std.path.join(output, "packed.bin")
+        queue_init(root)?
+        let id = complete_fixture(root, tmp.join("src")?, tmp.join("file.torrent")?, "abcdef")?
+        tick_with_completion(root)?
+        assert status(root, id)?.phase == "complete"
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        let stamp = std.sys.Fs.lstat(payload)?
+        let refused: Option<()> = try move_payload_across(root, id, target)
+        assert refused.is_none()
+        assert payload_copy_intent(path)?.is_none()
+        assert !std.sys.Fs.exists(target)?
+        assert std.sys.Fs.lstat(payload)? == stamp
+    }
+}

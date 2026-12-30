@@ -1,0 +1,122 @@
+namespace artery
+
+pub struct WebSeedGrant {
+    pub id: str
+    priv digest: Option<str>
+    priv version: WebEditVersion
+    priv mirrors: Vec<SavedWebMirror>
+}
+
+pub enum ManagedWebSeeds {
+    Add(Vec<str>)
+    Edit(str, str)
+    Remove(Vec<str>)
+}
+
+pub fn load_web_seed_grant(root: str, id: str, source: str, list: str) -> WebSeedGrant
+    needs { std.sys.Fs, QueueWebResolver } fails { Invalid, std.sys.IoError } {
+    let (plan, count) = {
+        let approvals = read_web_approvals(list)?
+        (load_approved_web_seeds(source, approvals)?, approvals.len())
+    } catch {
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: "" },
+        _ => ?,
+    }
+    if plan.mirrors.len() != count || identifier(plan.torrent) != id { fail Invalid {} }
+    let digest = web_edit_digest(plan.torrent)
+    check_root(root)?
+    let path = folder(root, id)?
+    let before = {
+        let lock = command_lock(root)?
+        defer std.sys.close_quiet(move lock)
+        let (version, _) = web_edit_job(root, path, id, digest)?
+        if version.revision == std.u64.MAX { fail Invalid {} }
+        version
+    }
+    let mirrors = resolve_queue_web_mirrors(plan.mirrors)?
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let (after, _) = web_edit_job(root, path, id, digest)?
+    if !same_web_directory(before, after) || before.revision != after.revision { fail Invalid {} }
+    check_web_pins(queue_filter(root)?, mirrors)?
+    WebSeedGrant { id: id.clone(), digest: move digest, version: after, mirrors: move mirrors }
+}
+
+pub fn edit_managed_web_seeds(root: str, key: str, grants: Vec<WebSeedGrant>, change: ManagedWebSeeds, audit: (str) -> () fails E)
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+    check_root(root)?
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let catalog = public_catalog(root)?
+    let .Some(id) = catalog.resolve(key) else { fail Invalid {} }
+    let grant = managed_web_grant(id, grants)?
+    let path = folder(root, id)?
+    let (version, job) = web_edit_job(root, path, id, grant.digest)?
+    if !same_web_directory(grant.version, version) || job.revision == std.u64.MAX { fail Invalid {} }
+    let .Some(previous) = job.web_approvals else { fail Invalid {} }
+    let next = match change {
+        .Add(urls) => append_managed_web_mirrors(previous, urls, grant.mirrors)?,
+        .Edit(source, replacement) => swap_managed_web_mirror(previous, source, replacement, grant.mirrors)?,
+        .Remove(urls) => remove_managed_web_mirrors(previous, urls, grant.mirrors)?,
+    }
+    check_saved_mirrors(next)?
+    check_web_pins(queue_filter(root)?, next)?
+    audit(id)?
+    job.web_approvals = .Some(move next)
+    job.revision += 1
+    publish_job_command(root, path, job)?
+}
+
+priv fn managed_web_grant(id: str, grants: Vec<WebSeedGrant>) -> WebSeedGrant fails { Invalid } {
+    if grants.len() > 8 { fail Invalid {} }
+    let matched: Option<WebSeedGrant> = .None
+    for grant in grants {
+        if grant.id != id { continue }
+        if matched.is_some() { fail Invalid {} }
+        matched = .Some(grant.clone())
+    }
+    let .Some(grant) = matched else { fail Invalid {} }
+    move grant
+}
+
+priv fn find_managed_web_mirror(mirrors: Vec<SavedWebMirror>, url: str) -> Option<u64> {
+    for index in 0..mirrors.len() {
+        if mirrors[index].url == url { return .Some(index) }
+    }
+    .None
+}
+
+priv fn append_managed_web_mirrors(previous: Vec<SavedWebMirror>, urls: Vec<str>, approved: Vec<SavedWebMirror>) -> Vec<SavedWebMirror> fails { Invalid } {
+    if urls.is_empty() || urls.len() > 8 - previous.len() { fail Invalid {} }
+    let next = previous.clone()
+    for url in urls {
+        if find_managed_web_mirror(next, url).is_some() { fail Invalid {} }
+        let .Some(index) = find_managed_web_mirror(approved, url) else { fail Invalid {} }
+        next.push(approved[index].clone())
+    }
+    move next
+}
+
+priv fn swap_managed_web_mirror(previous: Vec<SavedWebMirror>, source: str, replacement: str, approved: Vec<SavedWebMirror>) -> Vec<SavedWebMirror> fails { Invalid } {
+    if find_managed_web_mirror(approved, source).is_none() ||
+        find_managed_web_mirror(previous, replacement).is_some() { fail Invalid {} }
+    let .Some(origin) = find_managed_web_mirror(previous, source) else { fail Invalid {} }
+    let .Some(target) = find_managed_web_mirror(approved, replacement) else { fail Invalid {} }
+    let next = previous.clone()
+    next[origin] = approved[target].clone()
+    move next
+}
+
+priv fn remove_managed_web_mirrors(previous: Vec<SavedWebMirror>, urls: Vec<str>, approved: Vec<SavedWebMirror>) -> Vec<SavedWebMirror> fails { Invalid } {
+    if urls.is_empty() || urls.len() >= previous.len() { fail Invalid {} }
+    check_web_approvals(urls)?
+    for url in urls {
+        if find_managed_web_mirror(previous, url).is_none() ||
+            find_managed_web_mirror(approved, url).is_none() { fail Invalid {} }
+    }
+    let next: Vec<SavedWebMirror> = []
+    for mirror in previous {
+        if !urls.contains(mirror.url) { next.push(mirror.clone()) }
+    }
+    move next
+}

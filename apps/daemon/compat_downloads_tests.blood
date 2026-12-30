@@ -1,0 +1,132 @@
+namespace daemon
+
+priv fn download_fixture(root: str, id: str, run: str, speed: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let path = std.path.join(root, id)
+    let row = artery.status(root, id)?
+    let text = std.sys.Fs.read_text(std.path.join(path, "job.json")) catch { std.Malformed { .. } => fail artery.Invalid {}, _ => ? }
+    let job = std.json.decode<artery.Job>(text) catch { std.json.Bad { .. } => fail artery.Invalid {} }
+    row.phase = "downloading"
+    row.revision = job.revision
+    row.attempt = "cccccccccccccccccccccccc"
+    std.sys.Fs.write_atomic(std.path.join(path, "status.json"), std.json.encode(row))?
+    let file = std.path.join(path, "live.json")
+    let sample = artery.DownloadActivity {
+        run: run.clone(), attempt: row.attempt.clone(), revision: row.revision, sampled_ms: std.sys.Clock.now() / 1000000,
+        verified_per_second: speed, bands: [artery.PieceBand { first: 0, count: row.pieces, selected: row.pieces }]
+    }
+    std.sys.Fs.write_atomic(file, std.json.encode(sample))?
+    file
+}
+
+test "compatibility reports measured download rates and invalidates sync when they expire" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compat-download")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let hot = listing_add(root, "Hot", 10, "", "", 0)?
+        let idle = listing_add(root, "Idle", 10, "", "", 0)?
+        let damaged = listing_add(root, "Malformed", 10, "", "", 0)?
+        let source = dir.join("secret")?
+        let metainfo = dir.join("private.torrent")?
+        let tracker = "http://127.0.0.1:51403/announce"
+        std.sys.write_text(source, "secret")?
+        artery.create_file(source, metainfo, artery.AuthorOptions { trackers: [tracker.clone()], restricted: true })?
+        let hidden = artery.enqueue_private(root, metainfo, tracker)?
+        let lock = std.sys.Fs.open(std.path.join(root, "daemon.lock"), .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        let run = "aaaaaaaaaaaaaaaaaaaaaaaa"
+        let run_file = std.path.join(root, "run-id")
+        std.sys.Fs.write_atomic(run_file, run)?
+        let ready = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move ready)
+        std.sys.Fs.lock(ready, .ExclusiveNonBlocking)?
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            let _ = download_fixture(root, hot, run, 10)?
+            let _ = download_fixture(root, idle, run, 0)?
+            let bad_file = download_fixture(root, damaged, run, 1)?
+            std.sys.Fs.write_atomic(bad_file, "{")?
+            let _ = download_fixture(root, hidden, run, 99)?
+            let policy = Policy {
+                port: 47809, key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                server: admin.Server { root: root.clone(), api: true, listener: true }, compat: true
+            }
+            let host = "Host: 127.0.0.1:47809\r\n"
+            let auth = "${host}Authorization: Bearer ${policy.key}\r\n"
+            provide { Gateway(move policy) } {
+                let info = "/api/v2/torrents/info"
+                let sync = "/api/v2/sync/maindata"
+                assert http.call(.Get, info, host).status == 401
+                let list = http.call(.Get, "$info?sort=dlspeed", auth)
+                assert list.status == 200
+                let rows = std.json.Cursor.new(list.body.as_bytes())
+                assert rows.index(0)?.field("hash")?.as_str()? == idle
+                assert rows.index(0)?.field("dlspeed")?.as_u64()? == 0
+                assert rows.index(1)?.field("hash")?.as_str()? == hot
+                assert rows.index(1)?.field("dlspeed")?.as_u64()? == 10
+                assert rows.index(2)?.get_field("dlspeed")?.is_none()
+                assert !std.text.from_utf8_slice(list.body.as_bytes())?.contains(hidden)
+                let page = http.call(.Get, "$info?hashes=$hot%7C$idle&sort=dlspeed&reverse=1&limit=1", auth)
+                assert std.json.Cursor.new(page.body.as_bytes()).index(0)?.field("hash")?.as_str()? == hot
+                let initial = http.call(.Get, sync, auth)
+                let snapshot = std.json.Cursor.new(initial.body.as_bytes())
+                let rid = snapshot.field("rid")?.as_u64()?
+                assert snapshot.field("torrents")?.field(hot)?.field("dlspeed")?.as_u64()? == 10
+                assert snapshot.field("server_state")?.get_field("dl_info_speed")?.is_none()
+                let transfer_route = "/api/v2/transfer/info"
+                let absent = http.call(.Get, transfer_route, auth)
+                assert std.json.Cursor.new(absent.body.as_bytes()).get_field("dl_info_data")?.is_none()
+                let session_file = std.path.join(root, "downloads.json")
+                let now = std.sys.Clock.now() / 1000000
+                std.sys.Fs.write_atomic(session_file, "{\"run\":\"$run\",\"started_ms\":${now - 500},\"sampled_ms\":$now,\"before\":20,\"received\":35}")?
+                assert http.call(.Get, transfer_route, host).status == 401
+                assert http.call(.Get, sync, host).status == 401
+                let transfer = http.call(.Get, transfer_route, auth)
+                assert transfer.status == 200
+                let measured = std.json.Cursor.new(transfer.body.as_bytes())
+                assert measured.field("dl_info_data")?.as_u64()? == 35
+                assert measured.field("dl_info_speed")?.as_u64()? == 30
+                let changed_session = http.call(.Get, "$sync?rid=$rid", auth)
+                let synced = std.json.Cursor.new(changed_session.body.as_bytes())
+                let measured_rid = synced.field("rid")?.as_u64()?
+                assert measured_rid != rid
+                let server_state = synced.field("server_state")?
+                assert server_state.field("dl_info_data")?.as_u64()? == 35
+                assert server_state.field("dl_info_speed")?.as_u64()? == 30
+                let same = http.call(.Get, "$sync?rid=$measured_rid", auth)
+                assert std.text.from_utf8_slice(same.body.as_bytes())? == "{\"rid\":$measured_rid}"
+                let retry = artery.status(root, hot)?
+                retry.attempt = "dddddddddddddddddddddddd"
+                let retry_status = std.path.join(std.path.join(root, hot), "status.json")
+                std.sys.Fs.write_atomic(retry_status, std.json.encode(retry))?
+                let between = http.call(.Get, "$info?hashes=$hot", auth)
+                assert std.json.Cursor.new(between.body.as_bytes()).index(0)?.get_field("dlspeed")?.is_none()
+                let _ = download_fixture(root, hot, run, 10)?
+                std.sys.Clock.Test.advance(std.time.millis(3501))
+                let expired = http.call(.Get, "$sync?rid=$measured_rid", auth)
+                let updated = std.json.Cursor.new(expired.body.as_bytes())
+                assert updated.field("rid")?.as_u64()? != rid
+                let expired_state = updated.field("server_state")?
+                assert expired_state.get_field("dl_info_data")?.is_none()
+                assert expired_state.get_field("dl_info_speed")?.is_none()
+                assert updated.field("torrents")?.field(hot)?.get_field("dlspeed")?.is_none()
+                assert updated.field("torrents")?.field(idle)?.get_field("dlspeed")?.is_none()
+                assert updated.field("torrents")?.get_field(hidden)?.is_none()
+                let _ = download_fixture(root, hot, run, 10)?
+                artery.control(root, hot, "pause")?
+                let changed = http.call(.Get, "$info?hashes=$hot", auth)
+                assert std.json.Cursor.new(changed.body.as_bytes()).index(0)?.get_field("dlspeed")?.is_none()
+                let _ = download_fixture(root, idle, run, 0)?
+                std.sys.Fs.lock(ready, .Unlock)?
+                std.sys.Fs.lock(lock, .Unlock)?
+                let successor = artery.acquire_queue(root)?
+                defer artery.release_queue(move successor)
+                let restarted = http.call(.Get, "$info?hashes=$idle", auth)
+                assert restarted.status == 200
+                assert std.json.Cursor.new(restarted.body.as_bytes()).index(0)?.get_field("dlspeed")?.is_none()
+            }
+        }
+    }
+}

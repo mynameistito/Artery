@@ -1,0 +1,102 @@
+namespace interop
+
+priv struct SecureRange {
+    payload: std.bytes.Bytes
+    piece: u64
+    offset: u64 = 0
+    mode: str
+    refused: bool = false
+}
+
+priv fn range_reply(mut h: SecureRange, text: str, mut tx: std.bytes.Bytes) fails { artery.Invalid } {
+    let total = h.payload.len()
+    let start = h.offset
+    if start >= total || h.piece == 0 { fail artery.Invalid {} }
+    let size = std.num.min(h.piece, total - start)
+    let last = start + size - 1
+    let request = std.text.ascii_lower_str(text)
+    if !request.starts_with("get /data http/1.1\r\n") || !request.contains("\r\nrange: bytes=$start-$last\r\n") { fail artery.Invalid {} }
+    if h.mode == "redirect" {
+        tx.push_str("HTTP/1.1 302 Found\r\nLocation: /different\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    } else {
+        let length = if h.mode == "wrong" { total + 1 } else { total }
+        tx.push_str("HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Length: $size\r\nContent-Range: bytes $start-$last/$length\r\n")
+        if h.mode == "duplicate" { tx.push_str("content-RANGE: bytes 1-3/4\r\n") }
+        if h.mode == "encoded" { tx.push_str("Content-Encoding: gzip\r\n") }
+        tx.push_str("\r\n")
+        if h.mode == "corrupt" {
+            tx.push_byte(h.payload.view_of()[start] ^ 1)
+            tx.push_bytes(h.payload.view_range(start + 1, last + 1))
+        } else { tx.push_bytes(h.payload.view_range(start, last + 1)) }
+    }
+    h.offset += size
+}
+
+impl http.Handler for SecureRange {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        if rx.len() <= 4096 { return true }
+        h.refused = true
+        http.write_bytes_response(mut tx, 400, "text/plain", b"", date, true)
+        false
+    }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let ok: Option<()> = try {
+            let text = std.text.from_utf8_slice(rx)?
+            range_reply(mut h, text, mut tx)?
+        }
+        if ok.is_none() {
+            h.refused = true
+            http.write_bytes_response(mut tx, 400, "text/plain", b"", date, true)
+        }
+    }
+}
+
+priv fn secure_web_get(bt: str, base: str, meta: str, source: [u8], server: tls.TlsServer, mode: str) needs { std.sys.Host } fails { std.sys.IoError, artery.Invalid } {
+    let torrent = artery.load(meta)?
+    if torrent.restricted || torrent.length != source.len() || torrent.count < 2 { fail artery.Invalid {} }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(TRACKER_ALIAS), 0), std.sys.ListenOptions { backlog: 2 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let url = "https://tracker.artery.test:${std.sys.Net.local_port(listener)?}/data"
+    let output = "$base-$mode.image"
+    let child = storage_child(bt, ["webseed", meta.clone(), output.clone(), url], "$base-$mode.log")?
+    defer std.sys.IoChild.abort(move child)
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(source)
+    let handler = SecureRange { payload: move payload, piece: torrent.piece, mode: mode.clone() }
+    let rounds = if mode == "valid" { torrent.count } else { 1 }
+    for _ in 0..rounds {
+        let before = handler.offset
+        serve_fixture_tls(listener, server, mut handler, mode == "tls")?
+        if handler.refused || (handler.offset == before) != (mode == "tls") { fail artery.Invalid {} }
+    }
+    let .Some(.Code { code }) = child.wait_within(4000000000)? else { fail artery.Invalid {} }
+    require_quiet(listener)?
+    let bytes = std.sys.Fs.read(output)?
+    if mode == "valid" {
+        if code != 0 || !source.eq(bytes) || handler.offset != source.len() { fail artery.Invalid {} }
+        let _ = storage_command(bt, ["recheck", meta.clone(), output.clone()])?
+        std.sys.Stdio.write_out("Verified ${source.len()} HTTPS web-seed bytes in $rounds ranges.\n")?
+    } else {
+        if code == 0 || !bytes.is_empty() { fail artery.Invalid {} }
+        std.sys.Stdio.write_out("Refused $mode web-seed response before writing any payload.\n")?
+    }
+}
+
+priv fn secure_web_fixture(bt: str, dir: str, source: str, data: [u8], server: tls.TlsServer, reject: bool) needs { std.sys.Host } fails { std.sys.IoError, artery.Invalid } {
+    for kind in ["create-hybrid", "create-v2", "create"] {
+        let base = std.path.join(dir, "web-$kind")
+        let meta = "$base.torrent"
+        let _ = storage_command(bt, [kind.clone(), source.clone(), meta.clone()])?
+        if reject {
+            secure_web_get(bt, base, meta, data, server, "tls")?
+            return
+        }
+        secure_web_get(bt, base, meta, data, server, "valid")?
+        if kind == "create-hybrid" {
+            for mode in ["wrong", "corrupt", "redirect", "duplicate", "encoded"] {
+                secure_web_get(bt, base, meta, data, server, mode)?
+            }
+        }
+    }
+}

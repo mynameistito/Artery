@@ -1,0 +1,90 @@
+namespace interop
+
+priv const RENAME_ORIGINAL_NAME: str = "payload.bin"
+priv const RENAME_NAME: str = "FixtureAlias \"Café\" / A&B"
+
+priv fn rename_info(port: u16, key: str, id: str, short: str, full: str, name: str)
+    needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    for alias in [id.clone(), short.clone(), full.clone()] {
+        let details = compat_exchange(port, key, "properties?hash=$alias", "", 200)?
+        if details.contains("passkey") || details.contains("mirror.test") { fail artery.Invalid {} }
+        try {
+            let item = std.json.Cursor.new(details)
+            if item.field("name")?.as_str()? != name || item.field("hash")?.as_str()? != short
+                || item.field("infohash_v1")?.as_str()? != id || item.field("infohash_v2")?.as_str()? != full
+                || !item.field("has_metadata")?.as_bool()? || item.field("private")?.as_bool()?
+                || item.field("is_private")?.as_bool()? { fail artery.Invalid {} }
+        } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+    }
+    let body = compat_exchange(port, key, "info?hashes=$full", "", 200)?
+    try {
+        let row = std.json.Cursor.new(body).index(0)?
+        if row.field("name")?.as_str()? != name || row.field("hash")?.as_str()? != short
+            || row.field("infohash_v1")?.as_str()? != id || row.field("infohash_v2")?.as_str()? != full
+            || row.field("magnet_uri")?.as_str()? != "magnet:?xt=urn:btih:$id&xt=urn:btmh:1220$full" { fail artery.Invalid {} }
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn rename_sync(port: u16, key: str, short: str, rid: u64, name: str) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let body = compat_exchange(port, key, "maindata?rid=$rid", "", 200, "sync")?
+    try {
+        let view = std.json.Cursor.new(body)
+        let revision = view.field("rid")?.as_u64()?
+        if view.field("torrents")?.field(short)?.field("name")?.as_str()? != name { fail artery.Invalid {} }
+        revision
+    } catch { std.json.Bad { .. } => fail artery.Invalid {}, _ => ? }
+}
+
+priv fn management_rename(port: u16, key: str, wrong: str, root: str, id: str, short: str, full: str, hidden: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "capture pre-rename files"
+    errdefer { std.sys.Stdio.eprintln("Management rename failed during $stage") }
+    let path = std.path.join(root, id)
+    let meta = std.path.join(path, "meta.torrent")
+    let command = std.path.join(path, "job.json")
+    let payload = std.path.join(path, "payload")
+    let saved_meta = std.sys.Fs.read(meta)?
+    let saved_command = std.sys.Fs.read(command)?
+    std.sys.write_text(payload, "fixture")?
+    let files_route = "files?hash=$short"
+    let files = compat_exchange(port, key, files_route, "", 200)?
+    let logs = std.path.join(root, "audit")
+    let count = std.sys.Fs.list(logs)?.len()
+    let form = "hash=$short&name=FixtureAlias+%22Caf%C3%A9%22+%2F+A%26B"
+    stage = "check unauthorized and invalid requests"
+    let _ = compat_exchange(port, wrong, "rename", form, 401)?
+    for invalid in ["hash=invalid&name=Denied", "hash=0000000000000000000000000000000000000000&name=Denied",
+        "hash=$hidden&name=Denied", "hash=$short&name=", "hash=$short&name=Denied%0A", "hash=$short&name=Denied&n%61me=Duplicate"] {
+        let _ = compat_exchange(port, key, "rename", invalid, 400)?
+    }
+    if std.sys.Fs.list(logs)?.len() != count { fail artery.Invalid {} }
+    stage = "check original metainfo name in WebUI views"
+    rename_info(port, key, id, short, full, RENAME_ORIGINAL_NAME)?
+    let rid = rename_sync(port, key, short, 0, RENAME_ORIGINAL_NAME)?
+    stage = "check rename and updated WebUI views"
+    if !compat_exchange(port, key, "rename", form, 200)?.is_empty() { fail artery.Invalid {} }
+    rename_info(port, key, id, short, full, RENAME_NAME)?
+    if rename_sync(port, key, short, rid, RENAME_NAME)? == rid { fail artery.Invalid {} }
+    stage = "check file and queue data preservation"
+    if compat_exchange(port, key, files_route, "", 200)? != files || std.sys.Fs.read(meta)? != saved_meta
+        || std.sys.Fs.read(command)? != saved_command || private_read_text(payload)? != "fixture" { fail artery.Invalid {} }
+    stage = "check audit count and redaction"
+    let entries = std.sys.Fs.list(logs)?
+    if entries.len() != count + 1 { fail artery.Invalid {} }
+    let matched = 0u64
+    for entry in entries {
+        let audit = private_read_text(std.path.join(logs, entry.name))?
+        if audit.contains("FixtureAlias") { fail artery.Invalid {} }
+        if audit.contains("\"request\":\"rename\",\"id\":\"$id\"") { matched += 1 }
+    }
+    if matched != 1 { fail artery.Invalid {} }
+}
+
+priv fn management_rename_readonly(port: u16, key: str, id: str, short: str, full: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    let _ = compat_exchange(port, key, "rename", "hash=$full&name=Denied", 403)?
+    rename_info(port, key, id, short, full, RENAME_NAME)?
+    let _ = rename_sync(port, key, short, 0, RENAME_NAME)?
+    std.sys.Stdio.write_out("WebUI rename refused invalid and unauthorized requests, preserved files and identity, and persisted escaped Unicode display text across daemon restart without logging the name.\n")?
+}

@@ -1,0 +1,159 @@
+namespace artery
+
+priv const TEST_SEED_MINUTE: u64 = 60000000000
+
+priv fn timed_write_target(root: str, pool: view std.sync.Mutex<UploadBudget>, minutes: i64 = 1) -> ShareTarget needs { std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    queue_init(root)?
+    let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+    let path = folder(root, id)?
+    std.sys.write_text(std.path.join(path, "payload"), "data")?
+    set_job_share_limits(root, id, JobShareLimits { seeding_time: minutes })?
+    let job = job_at(path)?
+    let row = status_at(path, id)?
+    row.phase = "complete"
+    row.revision = job.revision
+    row.bytes = row.total
+    row.verified = row.pieces
+    publish(path, row)?
+    let allowed = pool.with { mut budget =>
+        seed_time_allowed(mut budget, path, job, queue_payload_stamp(path)?)?
+    }
+    assert allowed
+    let target = limit_test_target(job, path)?
+    target.timed = true
+    target
+}
+
+priv fn timed_write_policy(root: str, target: ShareTarget) -> SharePolicy {
+    SharePolicy {
+        root: root.clone(), path: target.path.clone(), revision: target.revision,
+        share_generation: target.share_generation, maximum: target.maximum, timed: true
+    }
+}
+
+priv layer SeedDeadlineWake(wakes: std.sync.Atomic<u64>): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
+    fn wait(mut _poller: std.sys.Poller, mut _events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        assert (timeout ?? 0) > 0
+        assert wakes.fetch_add(1, .Relaxed) == 0
+        std.sys.Clock.sleep(std.time.nanos(1))
+        1
+    }
+    ..
+}
+
+test "public TCP seed deadline revokes a partially sent frame on writable wake" {
+    let sends = std.sync.Atomic.new(0u64)
+    let wakes = std.sync.Atomic.new(0u64)
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } { verify_timed_tcp_send(sends, wakes)? }
+    }
+}
+
+priv fn verify_timed_tcp_send(sends: std.sync.Atomic<u64>, wakes: std.sync.Atomic<u64>) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("timed-tcp-frame")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("queue")?
+    let schedule = std.sync.Mutex.new(scheduler(1))
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    let pool = std.sync.Mutex.new(UploadBudget {})
+    defer { let _ = std.sync.Mutex.into_inner(move pool) }
+    provide { std.sys.Poll.Test } {
+        let start = std.sys.Clock.now()
+        let target = timed_write_target(root, pool)?
+        let source = limit_test_source(root, target.path)?
+        let fd = std.sys.Fs.open(std.path.join(target.path, "payload"), .Read)?
+        defer std.sys.close_quiet(move fd)
+        let policy = timed_write_policy(root, target)
+        let ticket = UploadTicket {}
+        let frame = packet(7, 13)
+        frame.push_u32_be(0)
+        frame.push_u32_be(0)
+        frame.push_str("data")
+        std.sys.Clock.sleep(std.time.nanos(TEST_SEED_MINUTE - 1))
+        assert reserve_upload(pool, policy, mut ticket, 4)?
+        provide { PublicQueueUpload(schedule, target, source, pool), StalledFrame(sends, 14), SeedDeadlineWake(wakes) } {
+            assert UploadAccess.active()
+            let revoked = try {
+                send_upload_by(fd, frame, 4, CHOKE_IO, mut ticket)?
+                false
+            } catch { Invalid {} => true, _ => ? }
+            assert revoked && !UploadAccess.active()
+        }
+        assert std.sys.Clock.now() - start == TEST_SEED_MINUTE
+        assert wakes.load(.Relaxed) == 1 && sends.load(.Relaxed) == 1
+        finish_upload(pool, target.path, ticket)
+        assert upload_counters(target.path)? == (0u64, 4u64)
+    }
+}
+
+test "public seed deadline refuses already held upload credit at the exact boundary" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("timed-held-credit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        provide { std.sys.Clock.Test } {
+            let target = timed_write_target(root, pool)?
+            let policy = timed_write_policy(root, target)
+            let ticket = UploadTicket {}
+            assert reserve_upload(pool, policy, mut ticket, 4)?
+            assert ticket.reserved == 4
+            std.sys.Clock.sleep(std.time.nanos(TEST_SEED_MINUTE - 1))
+            assert reserve_upload(pool, policy, mut ticket, 4)?
+            std.sys.Clock.sleep(std.time.nanos(1))
+            // Test the held-credit path before any other consumer observes expiry.
+            let granted = try { reserve_upload(pool, policy, mut ticket, 4)? } catch { Invalid {} => false, _ => ? }
+            assert !granted && ticket.reserved == 4
+            assert upload_counters(target.path)? == (0u64, 4u64)
+            finish_upload(pool, target.path, ticket)
+            assert upload_counters(target.path)? == (0u64, 0u64)
+        }
+    }
+}
+
+test "public uTP seed deadline cancels a block waiting for upload pacing" {
+    let endpoint = std.sync.Mutex.new(UtpEndpoint { inboxes: [UtpInbox {}, UtpInbox {}] })
+    defer { let _ = std.sync.Mutex.into_inner(move endpoint) }
+    provide { std.sys.Host, ShareLimitPathOptions } {
+        provide { std.sys.Clock.Test } { verify_timed_utp_pacing(endpoint)? }
+    }
+}
+
+priv fn verify_timed_utp_pacing(endpoint: std.sync.Mutex<UtpEndpoint>) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, UtpPathOptions } fails { Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("timed-utp-pacing")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("queue")?
+    let schedule = std.sync.Mutex.new(scheduler(1))
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    let pool = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}] })
+    defer { let _ = std.sync.Mutex.into_inner(move pool) }
+    provide { StandaloneUtpWait } {
+        let start = std.sys.Clock.now()
+        let target = timed_write_target(root, pool)?
+        let source = limit_test_source(root, target.path)?
+        let policy = timed_write_policy(root, target)
+        policy.utp = true
+        policy.limit = 40
+        let ticket = UploadTicket {}
+        // Four bytes at 40 bytes/s become available at the seeding deadline.
+        std.sys.Clock.sleep(std.time.nanos(TEST_SEED_MINUTE - 100000000))
+        assert reserve_upload(pool, policy, mut ticket, 4)?
+        provide { PublicQueueUpload(schedule, target, source, pool) } {
+            assert UploadAccess.active()
+            provide { UtpSharePayload(endpoint) } {
+                provide { UtpUploadPacing } {
+                    let revoked = try {
+                        pace_upload(pool, policy, 4)?
+                        false
+                    } catch { Invalid {} => true, _ => ? }
+                    assert revoked
+                }
+            }
+        }
+        assert std.sys.Clock.now() - start == TEST_SEED_MINUTE
+        assert pool.with({ state => state.pending.is_empty() })
+        finish_upload(pool, target.path, ticket)
+        assert upload_counters(target.path)? == (0u64, 0u64)
+    }
+}

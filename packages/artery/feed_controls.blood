@@ -1,0 +1,164 @@
+namespace artery
+
+@derive(Copy)
+pub enum FeedControl { PollingPaused(bool), StartPaused(bool) }
+
+priv enum ScopedFeedEdit { Control(FeedControl), Defaults(FeedJobDefaults), Rules(FeedRules) }
+
+pub struct FeedRules {
+    pub include: str
+    pub exclude: str
+    pub min_bytes: Option<u64>
+    pub max_bytes: Option<u64>
+    pub episodes: str
+}
+
+pub struct FeedOverview {
+    pub name: str
+    pub revision: str
+    pub paused: bool
+    pub start_paused: bool
+    pub received: u64
+    pub approved: u64
+    pub includes_title: bool
+    pub excludes_title: bool
+    pub limits_size: bool
+    pub selects_episodes: bool
+    pub has_category: bool
+    pub tag_count: u64
+    pub defaults: FeedJobDefaults
+    subscription: FeedSubscription
+}
+
+priv fn feed_overviews(state: FeedStore) -> Vec<FeedOverview> {
+    let rows: Vec<FeedOverview> = []
+    for i in 0..state.entries.len() {
+        let entry = state.entries[i]
+        let sub = entry.subscription
+        let received = 0u64
+        for receipt in entry.receipts {
+            if !receipt.is_empty() { received += 1 }
+        }
+        rows.push(FeedOverview {
+            name: sub.name.clone(), revision: "${state.revisions[i]}", paused: entry.paused, start_paused: sub.start_paused,
+            received, approved: entry.receipts.len(),
+            includes_title: !sub.title_contains.is_empty(), excludes_title: !sub.title_excludes.is_empty(),
+            limits_size: sub.size_bounds.min_bytes.is_some() || sub.size_bounds.max_bytes.is_some(),
+            selects_episodes: !sub.episodes.is_empty(),
+            has_category: !sub.labels.category.is_empty(), tag_count: sub.labels.tags.len(),
+            subscription: sub.clone(), defaults: state.defaults[i]
+        })
+    }
+    move rows
+}
+
+pub fn feed_overview(root: str) -> Vec<FeedOverview> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    feed_overviews(read_feeds(root)?)
+}
+
+pub fn apply_feed_control(root: str, observed: FeedOverview, control: FeedControl) -> Option<Vec<FeedOverview>> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    apply_scoped_feed_edit(root, observed, .Control(control))?
+}
+
+pub fn can_retry_feed_defaults(observed: FeedOverview, latest: FeedOverview) -> bool {
+    let before = std.num.parse_u64(observed.revision) ?? std.u64.MAX
+    let after = std.num.parse_u64(latest.revision) ?? 0
+    // A single revision increment can recreate a name. Newly added feeds
+    // always start with polling active and standard job defaults.
+    let defaults = latest.defaults
+    latest.name == observed.name && before < std.u64.MAX && after == before + 1 &&
+        std.json.encode(latest.subscription) == std.json.encode(observed.subscription) &&
+        (latest.paused || defaults.sequential || defaults.first_last || defaults.download != 0 || defaults.upload != 0)
+}
+
+pub fn apply_feed_defaults(root: str, observed: FeedOverview, defaults: FeedJobDefaults) -> Option<Vec<FeedOverview>> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_feed_defaults(defaults)?
+    apply_scoped_feed_edit(root, observed, .Defaults(defaults))?
+}
+
+pub fn feed_rules(observed: FeedOverview) -> FeedRules {
+    let sub = observed.subscription
+    FeedRules {
+        include: sub.title_contains.clone(), exclude: sub.title_excludes.clone(),
+        min_bytes: sub.size_bounds.min_bytes, max_bytes: sub.size_bounds.max_bytes,
+        episodes: sub.episodes.clone()
+    }
+}
+
+pub fn validate_feed_rules(rules: FeedRules) fails { Invalid } {
+    validate_title_filter(rules.include)?
+    validate_title_filter(rules.exclude)?
+    validate_feed_size(FeedSizeBounds { min_bytes: rules.min_bytes, max_bytes: rules.max_bytes })?
+    let _ = feed_episode_ranges(rules.episodes)?
+}
+
+pub fn apply_feed_rules(root: str, observed: FeedOverview, rules: FeedRules) -> Option<Vec<FeedOverview>> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    validate_feed_rules(rules)?
+    apply_scoped_feed_edit(root, observed, .Rules(rules.clone()))?
+}
+
+// Receipt updates may land during review. Take them from the locked store.
+priv fn apply_scoped_feed_edit(root: str, observed: FeedOverview, edit: ScopedFeedEdit) -> Option<Vec<FeedOverview>> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        let entry = state.entries[i]
+        if entry.subscription.name != observed.subscription.name { continue }
+        if "${state.revisions[i]}" != observed.revision || entry.paused != observed.paused || state.defaults[i] != observed.defaults ||
+            std.json.encode(entry.subscription) != std.json.encode(observed.subscription) { return .None }
+        match edit {
+            .Control(control) => update_feed_control(mut state, i, control)?,
+            .Defaults(defaults) => {
+                if state.defaults[i] == defaults { return .Some(feed_overviews(state)) }
+                state.defaults[i] = defaults
+                advance_feed_revision(mut state, i)?
+            }
+            .Rules(rules) => {
+                let current = feed_rules(observed)
+                if current.include == rules.include && current.exclude == rules.exclude &&
+                    current.min_bytes == rules.min_bytes && current.max_bytes == rules.max_bytes &&
+                    current.episodes == rules.episodes { return .Some(feed_overviews(state)) }
+                state.entries[i].subscription.title_contains = rules.include.clone()
+                state.entries[i].subscription.title_excludes = rules.exclude.clone()
+                state.entries[i].subscription.size_bounds = FeedSizeBounds { min_bytes: rules.min_bytes, max_bytes: rules.max_bytes }
+                state.entries[i].subscription.episodes = rules.episodes.clone()
+                advance_feed_revision(mut state, i)?
+            }
+        }
+        write_feeds(root, state)?
+        return .Some(feed_overviews(state))
+    }
+    .None
+}
+
+priv fn update_feed_control(mut state: FeedStore, i: u64, control: FeedControl) fails { Invalid } {
+    match control {
+        .PollingPaused(paused) => {
+            if state.entries[i].paused == paused { return }
+            state.entries[i].paused = paused
+        }
+        .StartPaused(paused) => {
+            if state.entries[i].subscription.start_paused == paused { return }
+            state.entries[i].subscription.start_paused = paused
+        }
+    }
+    advance_feed_revision(mut state, i)?
+}
+
+pub fn apply_managed_feed_control(root: str, name: str, revision: u64, control: FeedControl, before_save: () -> () fails E) -> FeedOverview needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        if state.entries[i].subscription.name != name { continue }
+        if state.revisions[i] != revision { fail Invalid {} }
+        let previous = state.revision
+        update_feed_control(mut state, i, control)?
+        let save: Option<str> = if state.revision != previous { .Some(encode_feeds(state)?) } else { .None }
+        before_save()?
+        if save is .Some(text) { save_feed_text(root, text)? }
+        return feed_overviews(state)[i].clone()
+    }
+    fail Invalid {}
+}

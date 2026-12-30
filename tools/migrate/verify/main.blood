@@ -1,0 +1,555 @@
+namespace migration_verify
+
+priv const WEB: str = "http://127.0.0.1:49372"
+priv const PEER: str = "49371"
+priv const SEED: u16 = 49370
+priv struct Failed { message: str }
+
+priv fn require(ok: bool, message: str) fails { Failed } {
+    if !ok { fail Failed { message: message.clone() } }
+}
+
+priv fn output(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn command(program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 30_000_000_000
+    cmd
+}
+
+priv fn run(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Failed, std.sys.IoError } {
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail Failed { message: "${cmd.program} ${cmd.args}: ${output.stdout} ${output.stderr}" }
+        _ => ?
+    }
+    result.stdout
+}
+
+priv fn isolated() needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError, std.Malformed } {
+    require(std.os.linux() && std.sys.Fs.read_text("/proc/self/stat")?.starts_with("1 ("), "Requires Linux PID 1 in a fresh namespace")?
+    let map = std.sys.Fs.read_text("/proc/self/uid_map")?.trim()
+    require(map.starts_with("0 ") && map.ends_with(" 1") && map.lines().len() == 1, "Requires a root-mapped user namespace")?
+    let _ = run(command("/usr/sbin/ip", ["link", "set", "lo", "up"]))?
+    let links = run(command("/usr/sbin/ip", ["-o", "link", "show"]))?.trim().lines()
+    require(links.len() == 1 && links[0].starts_with("1: lo: <LOOPBACK,UP,"), "Expected only an active loopback interface")?
+    for family in ["-4", "-6"] {
+        let routes = run(command("/usr/sbin/ip", [family.clone(), "route", "show", "table", "main"]))?
+        require(routes.trim().is_empty(), "Unexpected main route")?
+    }
+}
+
+priv fn launch(cmd: std.sys.Command, capture: bool = false) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: if capture { .Capture } else { .Null },
+        stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+priv fn webui_error(context: str, error: http.ClientError) -> Failed {
+    let reason = match error {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } => "connect failure",
+            .Timeout { phase } => "timeout ($phase)",
+            .Transport { .. } => "transport failure",
+            .BodyRead { .. } => "body read failure",
+            .Dns { .. } => "DNS failure",
+            .Tls { .. } => "TLS failure",
+            .Cancelled => "cancelled",
+            _ => "request rejected"
+        },
+        .Response { status, kind, .. } => {
+            let category = match kind {
+                .Status => "unexpected status",
+                .BodyTooLarge { .. } => "response too large",
+                .Decode { .. } => "response decode failure",
+                .Malformed { .. } => "malformed response"
+            }
+            "$category (HTTP $status)"
+        }
+    }
+    Failed { message: "$context: $reason" }
+}
+
+priv fn webui(context: str, move request: http.ClientRequest) -> str needs { std.sys.Host } fails { Failed } {
+    let bounded = request.with_timeout(http.ClientTimeout { total_ms: 2000 }).with_max_response_bytes(262144)
+    let referer = bounded.with_header("Referer", "$WEB/") catch { _ => fail Failed { message: "$context: invalid fixture origin" } }
+    let identity = referer.with_header("Accept-Encoding", "identity") catch { _ => fail Failed { message: "$context: invalid encoding" } }
+    provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let response = http.Client.execute(identity) catch { error => fail webui_error(context, error) }
+        require(response.status == 200, "$context: unexpected HTTP status ${response.status}")?
+        response.text() catch { _ => fail Failed { message: "$context: malformed response text" } }
+    }
+}
+
+priv fn post(scope: str, action: str, content_type: str, move body: std.bytes.Bytes) -> str needs { std.sys.Host } fails { Failed } {
+    let context = "$scope WebUI POST $action"
+    let request = http.ClientRequest.post("$WEB/api/v2/$action").with_bytes_body(std.bytes.Bytes.into_vec(move body))
+    let typed = request.with_header("Content-Type", content_type) catch { _ => fail Failed { message: "$context: invalid content type" } }
+    webui(context, move typed)?
+}
+
+priv fn form_body(fields: Vec<(str, str)>) -> str {
+    let body = ""
+    for (key, value) in fields {
+        if !body.is_empty() { body.push("&") }
+        std.enc.push_percent(mut body, key, .Component)
+        body.push("=")
+        std.enc.push_percent(mut body, value, .Component)
+    }
+    body
+}
+
+priv fn submit(scope: str, action: str, fields: Vec<(str, str)>) needs { std.sys.Host } fails { Failed } {
+    let body = std.bytes.Bytes.new()
+    body.push_str(form_body(fields))
+    let _ = post(scope, action, "application/x-www-form-urlencoded", move body)?
+}
+
+priv fn fetch(scope: str, action: str, query: str = "") -> str needs { std.sys.Host } fails { Failed } {
+    webui("$scope WebUI GET $action", http.ClientRequest.get("$WEB/api/v2/$action$query"))?
+}
+
+test "WebUI request fields are encoded exactly once" {
+    assert form_body([]) == ""
+    assert form_body([("tags", "x&y=+%"), ("category", "a b/α")]) == "tags=x%26y%3D%2B%25&category=a%20b%2F%CE%B1"
+}
+
+priv fn wait_api(storage: str) -> str needs { std.sys.Host } fails { Failed } {
+    let start = std.perf.now_ns()
+    let last = "$storage startup WebUI GET app/version"
+    while std.perf.now_ns() - start < 15_000_000_000 {
+        try { return fetch("$storage startup", "app/version")? } catch {
+            Failed { message } => { last = message }
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail Failed { message: "$last (startup deadline expired)" }
+}
+
+priv struct Fixture {
+    torrent: str,
+    id: str,
+    qbit_id: str,
+    image: str,
+    dir: str,
+}
+
+@derive(Copy)
+priv enum FixtureKind { Single, Tree, Hybrid, V2 }
+
+priv fn fixture(bt: str, root: str, name: str, kind: FixtureKind) -> Fixture needs { std.sys.Host } fails { Failed, std.sys.IoError, artery.Invalid } {
+    let dir = "$root/$name"
+    std.sys.Fs.make_dir_all(dir)?
+    let torrent = "$dir/sample.torrent"
+    let image = if kind is .Tree {
+        let source = "$dir/payload"
+        let target = "$dir/payload.image"
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.Fs.write("$source/first", std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(262144)))?
+        std.sys.write_text("$source/second", "separate file")?
+        let _ = run(command(bt, ["create-tree", source, torrent.clone(), target.clone()]))?
+        move target
+    } else {
+        let source = "$dir/payload.bin"
+        let data = std.bytes.Bytes.zeroed(262144)
+        data.push_str(name)
+        std.sys.Fs.write(source, std.bytes.Bytes.into_vec(move data))?
+        let create = match kind {
+            .Hybrid => "create-hybrid",
+            .V2 => "create-v2",
+            _ => "create"
+        }
+        let _ = run(command(bt, [create, source.clone(), torrent.clone()]))?
+        move source
+    }
+    let t = artery.load(torrent)?
+    let id = artery.identifier(t)
+    if kind is .V2 {
+        require(t.hashes.is_empty() && t.merkle.is_some() && id.len() == 64, "Expected a v2-only torrent")?
+    }
+    let qbit_id = if t.merkle.is_some() { std.enc.hex_str(std.crypto.sha256(t.info)[0..20]) } else { id.clone() }
+    Fixture { id: move id, qbit_id: move qbit_id, torrent: move torrent, image: move image, dir: move dir }
+}
+
+priv fn add(storage: str, f: Fixture, dir: str, stopped: bool) needs { std.sys.Host } fails { Failed, std.sys.IoError } {
+    let boundary = "ArterySyntheticFixture8d6dfde72cd9571e"
+    let data = std.sys.Fs.read(f.torrent)?
+    let body = std.bytes.Bytes.new()
+    body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"fixture.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n")
+    body.push_bytes(data)
+    for (field, value) in [("savepath", dir.clone()), ("autoTMM", "false"), ("stopped", "$stopped")] {
+        body.push_str("\r\n--$boundary\r\nContent-Disposition: form-data; name=\"$field\"\r\n\r\n$value")
+    }
+    body.push_str("\r\n--$boundary--\r\n")
+    let result = post("$storage fixture", "torrents/add", "multipart/form-data; boundary=$boundary", move body)?
+    require(result.trim() == "Ok.", "$storage fixture WebUI POST torrents/add: qBittorrent refused synthetic torrent")?
+}
+
+priv fn matching_torrent(listing: str, hash: str) -> Option<std.json.Cursor> {
+    let row: Option<std.json.Cursor> = try std.json.Cursor.new(listing).index(0)
+    let .Some(job) = row else { return .None }
+    let id: Option<str> = try { job.field("hash")?.as_str()? }
+    if id is .Some(actual) && actual == hash { .Some(move job) } else { .None }
+}
+
+priv fn expected_torrent_state(listing: str, hash: str, states: Vec<str>) -> Option<str> {
+    let job = matching_torrent(listing, hash)?
+    let state: Option<str> = try { job.field("state")?.as_str()? }
+    let .Some(actual) = state else { return .None }
+    if states.contains(actual) { .Some(move actual) } else { .None }
+}
+
+priv fn wait_torrent(scope: str, hash: str, states: Vec<str>) -> str needs { std.sys.Host } fails { Failed } {
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 15_000_000_000 {
+        let result = fetch(scope, "torrents/info", "?hashes=$hash")?
+        if expected_torrent_state(result, hash, states) is .Some(state) { return state }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail Failed { message: "$scope WebUI GET torrents/info: torrent did not reach an expected state" }
+}
+
+priv fn scheduler_matches(body: str) -> bool {
+    let preferences = std.json.Cursor.new(body)
+    let enabled: Option<bool> = try { preferences.field("scheduler_enabled")?.as_bool()? }
+    if enabled != .Some(true) { return false }
+    for (key, expected) in [
+        ("scheduler_days", 2u64), ("schedule_from_hour", 22u64), ("schedule_from_min", 30u64),
+        ("schedule_to_hour", 6u64), ("schedule_to_min", 15u64),
+        ("alt_dl_limit", 131072u64), ("alt_up_limit", 196608u64),
+    ] {
+        let actual: Option<u64> = try { preferences.field(key)?.as_u64()? }
+        if actual != .Some(expected) { return false }
+    }
+    true
+}
+
+priv fn set_qbit_schedule(storage: str) needs { std.sys.Host } fails { Failed } {
+    let json = "{\"scheduler_enabled\":true,\"scheduler_days\":2,\"schedule_from_hour\":22,\"schedule_from_min\":30,\"schedule_to_hour\":6,\"schedule_to_min\":15,\"alt_up_limit\":196608,\"alt_dl_limit\":131072}"
+    submit(storage, "app/setPreferences", [("json", json)])?
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 5000000000 {
+        if scheduler_matches(fetch(storage, "app/preferences")?) { return }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail Failed { message: "$storage did not confirm the UTC weekend schedule" }
+}
+
+priv fn verify_schedule_copy(programs: Programs, storage: str, queue: str, ini: str) needs { std.sys.Host } fails { Failed, std.sys.IoError, artery.Invalid } {
+    let cmd = command(programs.migrate, ["ini-import-schedule", queue.clone(), ini.clone(), "--source-clock-is-utc", "--end-exclusive"])
+    require(artery.queue_schedule(queue)?.is_none(), "$storage applied a schedule without explicit consent")?
+    let upload = artery.upload_limit(queue)?
+    for _ in 0..2 {
+        let _ = run(cmd)?
+        let .Some(rule) = artery.queue_schedule(queue)? else { fail Failed { message: "$storage missing schedule" } }
+        require(rule.days == 96 && rule.start_minute == 1350 && rule.end_minute == 375
+            && rule.rates.download == 131072 && rule.rates.upload == 196608, "$storage incorrect saved schedule")?
+        require(artery.download_limit(queue)? == 131072 && artery.upload_limit(queue)? == upload,
+            "$storage schedule import changed a normal rate")?
+    }
+    output("$storage weekend 22:30 to 06:15 UTC exclusive, rates=131072,196608 after repeat")?
+}
+
+priv fn timer_pair_matches(body: str) -> bool {
+    let preferences = std.json.Cursor.new(body)
+    let seeding: Option<u64> = try { preferences.field("max_seeding_time")?.as_u64()? }
+    let inactive: Option<u64> = try { preferences.field("max_inactive_seeding_time")?.as_u64()? }
+    let seed_on: Option<bool> = try { preferences.field("max_seeding_time_enabled")?.as_bool()? }
+    let idle_on: Option<bool> = try { preferences.field("max_inactive_seeding_time_enabled")?.as_bool()? }
+    seeding == .Some(37) && inactive == .Some(13) && seed_on == .Some(true) && idle_on == .Some(true)
+}
+
+priv fn set_qbit_timers(storage: str) needs { std.sys.Host } fails { Failed } {
+    let json = "{\"max_seeding_time_enabled\":true,\"max_seeding_time\":37,\"max_inactive_seeding_time_enabled\":true,\"max_inactive_seeding_time\":13}"
+    submit(storage, "app/setPreferences", [("json", json)])?
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 5000000000 {
+        if timer_pair_matches(fetch(storage, "app/preferences")?) { return }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail Failed { message: "$storage did not confirm both active seeding timers" }
+}
+
+priv fn verify_timer_copy(programs: Programs, storage: str, queue: str, ini: str) needs { std.sys.Host } fails { Failed, std.sys.IoError, artery.Invalid } {
+    let cmd = command(programs.migrate, ["ini-share-defaults", queue.clone(), ini.clone()])
+    require(artery.share_defaults(queue)?.generation == 0, "$storage timer settings were applied without opt-in")?
+    let upload = artery.upload_limit(queue)?
+    for _ in 0..2 {
+        let _ = run(cmd)?
+        let saved = artery.share_defaults(queue)?
+        require(saved.generation == 1 && saved.seeding_time == 37 && saved.inactive_time == 13,
+            "$storage timer defaults did not survive import and repeat")?
+        require(artery.download_limit(queue)? == 131072 && artery.upload_limit(queue)? == upload,
+            "$storage timer import changed an unrelated rate")?
+    }
+    output("$storage seeding timers=37,13 minutes generation=1 after repeat")?
+}
+
+priv fn profile(qbit: str, root: str, fixtures: Vec<Fixture>, storage: str, magnet_only: bool) needs { std.sys.Host } fails { Failed, std.sys.IoError } {
+    let dir = "$root/$storage"
+    let config = "$dir/config/qBittorrent"
+    for path in [config.clone(), "$dir/data", "$dir/cache", "$dir/runtime", "$dir/empty"] { std.sys.Fs.make_dir_all(path)? }
+    let _ = run(command("/usr/bin/chmod", ["700", "$dir/runtime"]))?
+    let ini = "[BitTorrent]\nSession\\ResumeDataStorageType=$storage\nSession\\Port=$PEER\nSession\\Interface=lo\nSession\\InterfaceAddress=127.0.0.1\nSession\\DHTEnabled=false\nSession\\PeXEnabled=false\nSession\\LSDEnabled=false\nSession\\BTProtocol=1\nSession\\Encryption=2\n"
+    ini.push("[Preferences]\nConnection\\UPnP=false\nConnection\\ResolvePeerCountries=false\nWebUI\\Address=127.0.0.1\nWebUI\\LocalHostAuth=false\nWebUI\\UPnP=false\n")
+    std.sys.write_text("$config/qBittorrent.conf", ini)?
+    let env: Vec<str> = ["HOME=$dir", "XDG_CONFIG_HOME=$dir/config", "XDG_DATA_HOME=$dir/data", "XDG_CACHE_HOME=$dir/cache",
+        "XDG_RUNTIME_DIR=$dir/runtime", "LC_ALL=C", "TZ=UTC", "PATH=/usr/bin:/bin"]
+    for key in ["LD_LIBRARY_PATH", "QT_PLUGIN_PATH"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    let cmd = command(qbit, ["--confirm-legal-notice", "--webui-port=49372"])
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(move env)
+    let child = launch(cmd)?
+    {
+        errdefer child.abort()
+        let version = wait_api(storage)?
+        let build = fetch(storage, "app/buildInfo")?
+        submit(storage, "app/setPreferences", [("json", "{\"dl_limit\":65536,\"up_limit\":98304,\"alt_dl_limit\":131072}")])?
+        set_qbit_timers(storage)?
+        if storage == "SQLite" && !magnet_only {
+            submit(storage, "app/setPreferences", [("json", "{\"queueing_enabled\":true}")])?
+        }
+        submit(storage, "torrents/createCategory", [("category", "Local/Fixture")])?
+        for i in 0..fixtures.len() {
+            let save = if i == 1 || i == 2 { "$dir/empty" } else { fixtures[i].dir.clone() }
+            add(storage, fixtures[i], save, i == 1)?
+        }
+        let complete = wait_torrent("$storage complete fixture", fixtures[0].qbit_id, ["stalledUP", "uploading"])?
+        let stopped = wait_torrent("$storage stopped fixture", fixtures[1].qbit_id, ["stoppedDL", "pausedDL"])?
+        let incomplete = wait_torrent("$storage incomplete fixture", fixtures[2].qbit_id, ["stalledDL", "downloading"])?
+        let hybrid = wait_torrent("$storage hybrid fixture", fixtures[3].qbit_id, ["stalledUP", "uploading"])?
+        let v2 = wait_torrent("$storage v2 fixture", fixtures[4].qbit_id, ["stalledUP", "uploading"])?
+        if !magnet_only { rename_qbit_fixture(storage, fixtures[0].qbit_id)? }
+        let hash = fixtures[1].id
+        submit(storage, "torrents/setCategory", [("hashes", hash.clone()), ("category", "Local/Fixture")])?
+        submit(storage, "torrents/addTags", [("hashes", hash.clone()), ("tags", "one,two")])?
+        submit(storage, "torrents/toggleSequentialDownload", [("hashes", hash.clone())])?
+        for i in 0..2u64 {
+            let priority: u64 = if i == 0 { 7 } else { 0 }
+            submit(storage, "torrents/filePrio", [("hash", hash.clone()), ("id", "$i"), ("priority", "$priority")])?
+        }
+        submit(storage, "torrents/toggleFirstLastPiecePrio", [("hashes", hash.clone())])?
+        wait_priority(storage, hash, true)?
+        wait_priority(storage, fixtures[0].id, false)?
+        set_qbit_job_limits(storage, hash)?
+        set_qbit_share_limits(storage, hash)?
+        output("$storage $version ${build.trim()} states=$complete,$stopped,$incomplete,$hybrid,$v2")?
+        if magnet_only { add_magnet(root, storage)? }
+        set_qbit_schedule(storage)?
+        if storage == "SQLite" && !magnet_only { set_qbit_order(storage, fixtures)? }
+        submit(storage, "app/shutdown", [])?
+    }
+    let exit = child.wait()?
+    require(exit == .Code { code: 0 }, "qBittorrent did not stop cleanly")?
+}
+
+priv struct BackupFile {
+    name: str,
+    bytes: Vec<u8>,
+}
+
+priv fn copy_backup(root: str, storage: str) -> Vec<BackupFile> needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let source = backup_directory(root, storage)
+    let dest = "$root/offline-$storage"
+    std.sys.Fs.make_dir_all(dest)?
+    let names: Vec<str> = []
+    if storage == "SQLite" {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            require(!std.sys.Fs.exists("$source/torrents.db$suffix")?, "SQLite backup still has a sidecar after shutdown")?
+        }
+        names.push("torrents.db")
+    } else {
+        for entry in std.sys.Fs.list(source)? {
+            require(entry.kind is .File && artery.safe_component(entry.name), "Unexpected legacy backup entry")?
+            names.push(entry.name.clone())
+        }
+        names.sort()
+    }
+    let files: Vec<BackupFile> = []
+    for name in names {
+        let bytes = std.sys.Fs.read("$source/$name")?
+        std.sys.Fs.write("$dest/$name", bytes)?
+        files.push(BackupFile { name: name.clone(), bytes: move bytes })
+    }
+    let ini = std.sys.Fs.read("$root/$storage/config/qBittorrent/qBittorrent.conf")?
+    std.sys.Fs.write("$dest/qBittorrent.conf", ini)?
+    files.push(BackupFile { name: "qBittorrent.conf", bytes: move ini })
+    files
+}
+
+priv fn backup_directory(root: str, storage: str) -> str {
+    let profile = "$root/$storage/data/qBittorrent"
+    if storage == "SQLite" { move profile } else { "$profile/BT_backup" }
+}
+
+priv fn verify_backups(root: str, storage: str, files: Vec<BackupFile>) needs { std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let dest = "$root/offline-$storage"
+    require(std.sys.Fs.list(dest)?.len() == files.len(), "$storage importer changed the backup directory contents")?
+    for f in files {
+        let leaf = f.name
+        let original = if leaf == "qBittorrent.conf" { "$root/$storage/config/qBittorrent/$leaf" }
+            else { "${backup_directory(root, storage)}/$leaf" }
+        require(std.sys.Fs.read(original)? == f.bytes && std.sys.Fs.read("$dest/$leaf")? == f.bytes, "$storage/$leaf changed")?
+        output("$storage sha256 ${std.enc.hex_str(std.crypto.sha256(f.bytes))} $leaf")?
+    }
+}
+
+priv fn verify_jobs(bt: str, queue: str, fixtures: Vec<Fixture>) needs { std.sys.Host } fails { Failed, std.sys.IoError, artery.Invalid } {
+    for f in fixtures {
+        let state = artery.status(queue, f.id)?
+        require(state.phase == "paused" && state.bytes == 0 && state.verified == 0 &&
+            std.sys.Fs.stat("$queue/${f.id}/payload")?.len == 0 && artery.configured_peers(queue, f.id)? == "$SEED",
+            "Imported job was not paused and empty with the explicit loopback peer")?
+    }
+    let selected = fixtures[1].id
+    let labels = artery.labels(queue, selected)?
+    let tags = labels.tags
+    require(labels.category == "Local/Fixture" && tags.len() == 2 && tags.contains("one") && tags.contains("two"),
+        "Imported labels differ from qBittorrent")?
+    require(artery.selection(queue, selected)? == "sequential" && artery.priorities(queue, selected)? == "20",
+        "Imported file priorities or sequential selection differ from qBittorrent")?
+    for i in [0u64, 3u64, 4u64] {
+        let f = fixtures[i]
+        let _ = run(command(bt, ["queue", queue.clone(), "adopt", f.id.clone(), f.image.clone()]))?
+        let actual = "$queue/${f.id}/payload"
+        let state = artery.status(queue, f.id)?
+        let bytes = std.sys.Fs.read(f.image)?
+        require(state.phase == "paused" && state.verified == state.pieces && state.bytes == bytes.len() &&
+            std.sys.Fs.read(actual)? == bytes, "Adoption failed byte or piece verification")?
+        let checked = run(command(bt, ["recheck", "$queue/${f.id}/meta.torrent", actual]))?
+        output("${f.id} ${checked.trim()} sha256=${std.enc.hex_str(std.crypto.sha256(bytes))}")?
+    }
+}
+
+priv fn verify_transfer(bt: str, queue: str, f: Fixture) needs { std.sys.Host } fails { Failed, std.sys.IoError, artery.Invalid } {
+    let partial = "$queue/partial.input"
+    let want = std.sys.Fs.read(f.image)?
+    let damaged = want.clone()
+    let last = damaged.len() - 1
+    let tail = damaged[last] ^ 255
+    let _ = damaged.replace(last, tail) catch { std.NotFound {} => fail Failed { message: "Missing fixture tail" } }
+    std.sys.Fs.write(partial, damaged)?
+    let _ = run(command(bt, ["queue", queue.clone(), "adopt", f.id.clone(), partial]))?
+    let start = artery.status(queue, f.id)?
+    require(start.phase == "paused" && start.verified == 1 && start.bytes < want.len(), "Adopt must reject the damaged piece")?
+    let session = "$queue.seed.json"
+    let settings = artery.Session { torrent: f.torrent.clone(), source: f.image.clone(), port: SEED }
+    std.sys.write_text(session, std.json.encode(settings))?
+    let seed = launch(command(bt, ["daemon", "start", session.clone()]), true)?
+    {
+        errdefer seed.abort()
+        let ready = std.bytes.Bytes.new()
+        let start_ns = std.perf.now_ns()
+        while std.perf.now_ns() - start_ns < 5_000_000_000 {
+            if seed.read_stdout_within(mut ready, 5_000_000_000)? == 0 { break }
+            if (ready.to_str() ?? "").contains("\n") { break }
+        }
+        require((ready.to_str() ?? "").contains("{\"event\":\"listening\",\"port\":$SEED}\n"), "Loopback seed did not start")?
+        let queue_runner = launch(command(bt, ["queue", queue.clone(), "run"]))?
+        {
+            errdefer queue_runner.abort()
+            let _ = run(command(bt, ["queue", queue.clone(), "resume", f.id.clone()]))?
+            let deadline = std.perf.now_ns() + 20_000_000_000
+            while std.perf.now_ns() < deadline && artery.status(queue, f.id)?.phase != "complete" {
+                std.time.sleep(std.time.millis(100))
+            }
+            let actual = "$queue/${f.id}/payload"
+            let done = artery.status(queue, f.id)?
+            require(done.phase == "complete" && done.bytes == want.len() && done.verified == 2 && std.sys.Fs.read(actual)? == want,
+                "Migrated job did not complete with matching bytes: ${done.phase} ${done.bytes}/${want.len()}")?
+            let checked = run(command(bt, ["recheck", "$queue/${f.id}/meta.torrent", actual]))?
+            output("${f.id} adopted=${start.bytes} fetched=${done.bytes - start.bytes} ${checked.trim()} sha256=${std.enc.hex_str(std.crypto.sha256(want))}")?
+            let _ = run(command(bt, ["queue", queue.clone(), "stop"]))?
+        }
+        require(queue_runner.wait()? == .Code { code: 0 }, "Queue runner did not stop cleanly")?
+        let _ = run(command(bt, ["daemon", "stop", session]))?
+    }
+    let result = seed.close()?
+    require(result.status == .Code { code: 0 } && result.stdout.contains("\"bytes\":${want.len() - start.bytes}}"),
+        "Loopback seeder did not report the missing payload bytes and stop cleanly")?
+}
+
+priv struct Programs {
+    bt: str,
+    migrate: str,
+    qbit: str,
+}
+
+priv fn migrate_copy(programs: Programs, root: str, storage: str, fixtures: Vec<Fixture>, magnet_only: bool) needs { std.sys.Host } fails { Failed, std.sys.IoError, std.Malformed, artery.Invalid } {
+    let files = copy_backup(root, storage)?
+    let queue = "$root/queue-$storage"
+    let backup = "$root/offline-$storage"
+    let _ = run(command(programs.bt, ["queue", queue.clone(), "init"]))?
+    let cmd = if storage == "SQLite" { command(programs.migrate, ["sqlite", queue.clone(), "$backup/torrents.db", "$SEED"]) }
+        else { command(programs.bt, ["queue", queue.clone(), "migrate", backup.clone(), "$SEED"]) }
+    let (first, second) = if magnet_only { verify_magnet_import(programs.bt, cmd, root, storage, queue, fixtures)? } else {
+        let first = run(cmd)?
+        require(first.trim() == "{\"added\":5,\"existing\":0,\"rejected\":0}", "$storage migration report: $first")?
+        require_job_limits(programs.bt, queue, fixtures[1], "$storage first import")?
+        change_imported_share_limits(queue, fixtures, storage)?
+        change_imported_priority(queue, fixtures)?
+        let second = run(cmd)?
+        require(second.trim() == "{\"added\":0,\"existing\":5,\"rejected\":0}", "$storage repeated migration report: $second")?
+        (move first, move second)
+    }
+    output("$storage import=${first.trim()} repeat=${second.trim()}")?
+    if !magnet_only { verify_display_name_copy(programs, root, storage, queue, fixtures[0])? }
+    require_job_limits(programs.bt, queue, fixtures[1], "$storage repeat import")?
+    require_share_limits(queue, fixtures, LOCAL_RATIO_MILLI, storage, "$storage repeat import")?
+    require(!artery.first_last_piece_priority(queue, fixtures[1].id)?,
+        "$storage repeated migration overwrote the local piece priority")?
+    output("$storage verified first and last piece priority and preserved a local change")?
+    let limit = run(command(programs.migrate, ["ini", queue.clone(), "$backup/qBittorrent.conf"]))?
+    require(limit.trim() == "65536" && artery.download_limit(queue)? == 65536, "Primary download limit differs from qBittorrent")?
+    let alternate = run(command(programs.migrate, ["ini", queue.clone(), "$backup/qBittorrent.conf", "--alternate"]))?
+    require(alternate.trim() == "131072" && artery.download_limit(queue)? == 131072, "Alternate download limit differs from qBittorrent")?
+    output("$storage download limits=${limit.trim()},${alternate.trim()} bytes/s")?
+    verify_timer_copy(programs, storage, queue, "$backup/qBittorrent.conf")?
+    verify_jobs(programs.bt, queue, fixtures)?
+    if storage == "SQLite" && !magnet_only {
+        verify_queue_order(programs.migrate, queue, "$backup/torrents.db", fixtures)?
+    }
+    verify_transfer(programs.bt, queue, fixtures[2])?
+    verify_schedule_copy(programs, storage, queue, "$backup/qBittorrent.conf")?
+    verify_backups(root, storage, files)?
+}
+
+priv fn verify() needs { std.sys.Host } fails { Failed, std.sys.IoError, std.Malformed, artery.Invalid } {
+    isolated()?
+    let args = std.os.args()
+    require(args.len() == 4 || (args.len() == 5 && args[4] == "--magnet-only"),
+        "Usage: migration_verify /absolute/bt /absolute/artery-migrate /absolute/qbittorrent-nox /absolute/private-empty-dir [--magnet-only]")?
+    let magnet_only = args.len() == 5
+    let programs = Programs { bt: args[0].clone(), migrate: args[1].clone(), qbit: args[2].clone() }
+    let root = args[3]
+    require(programs.bt.starts_with("/") && programs.migrate.starts_with("/") && programs.qbit.starts_with("/") &&
+        root.starts_with("/") && std.sys.Fs.list(root)?.is_empty(),
+        "Expected absolute paths and an empty private output directory")?
+    std.sys.Fs.make_dir_all("$root/payloads")?
+    let fixtures: Vec<Fixture> = [
+        fixture(programs.bt, "$root/payloads", "complete", .Single)?,
+        fixture(programs.bt, "$root/payloads", "selected", .Tree)?,
+        fixture(programs.bt, "$root/payloads", "missing", .Single)?,
+        fixture(programs.bt, "$root/payloads", "hybrid", .Hybrid)?,
+        fixture(programs.bt, "$root/payloads", "v2-only", .V2)?
+    ]
+    for f in fixtures { output("${f.id} ${f.torrent} ${f.image}")? }
+    for storage in ["Legacy", "SQLite"] { profile(programs.qbit, root, fixtures, storage, magnet_only)? }
+    for storage in ["Legacy", "SQLite"] { migrate_copy(programs, root, storage, fixtures, magnet_only)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            verify()?
+            0
+        } catch {
+            Failed { message } => { std.sys.Stdio.eprintln(message); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Fixture I/O failed: $path"); 1 }
+            _ => { std.sys.Stdio.eprintln("Fixture generation failed"); 1 }
+        }
+    }
+}

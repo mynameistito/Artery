@@ -1,0 +1,71 @@
+namespace performance
+
+priv fn dht_sample_count(samples: u64) -> u64 fails { Failure } {
+    if samples < 1 || samples > 50 { fail rejection("DHT lookup needs 1 to 50 samples") }
+    samples
+}
+
+priv fn dht_ready_port(path: str) -> Option<u16> needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => ?,
+    }
+    defer std.sys.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file)?
+    if !(stat.kind is .File) || stat.len != 2 { fail rejection("Invalid DHT readiness record size or type") }
+    let record = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(file, 0, 3, mut record)? != 2 { fail rejection("Invalid DHT readiness record length") }
+    let port = std.bytes.load_u16_be(record, 0)
+    if port < 1024 { fail rejection("Invalid DHT readiness port") }
+    .Some(port)
+}
+
+priv fn dht_bootstrap(path: str) -> std.sys.SocketAddr needs { std.sys.Fs, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    let deadline = std.perf.now_ns() + 5_000_000_000
+    while std.perf.now_ns() < deadline {
+        if dht_ready_port(path)? is .Some(port) { return std.sys.SocketAddr.localhost(port) }
+        tick_before(deadline)
+    }
+    fail rejection("DHT responder did not report its loopback UDP port")
+}
+
+priv fn dht_verify_peers(peers: [std.sys.SocketAddr], expected: std.sys.SocketAddr) fails { Failure } {
+    if peers.len() != 1 || peers[0] != expected { fail rejection("DHT lookup returned an unexpected peer set") }
+}
+
+priv fn dht_lookup_benchmark(interop: str, requested: u64) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let samples = dht_sample_count(requested)?
+    if !interop.starts_with("/") { fail rejection("DHT lookup needs an absolute interop executable path") }
+    verify_loopback()?
+    let temp = std.r#test.TempDir.with_prefix("artery-bench-dht")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let meta = temp.join("lookup.torrent")?
+    let ready = temp.join("responder.ready")?
+    let encoded = std.bytes.Bytes.new()
+    encoded.push_str("d4:infod6:lengthi1e4:name10:dht-sample12:piece lengthi1e6:pieces20:")
+    encoded.push_bytes(std.crypto.sha1("x"))
+    encoded.push_str("ee")
+    let data = std.bytes.Bytes.into_vec(move encoded)
+    let torrent = artery.parse(data)?
+    std.sys.Fs.write(meta, data)?
+    let peer = std.sys.SocketAddr.localhost(51413)
+    let cmd = peer_profile(command(interop, ["dht-lookup", meta.clone(), peer.text(), "$samples", ready.clone()]), temp.path())
+    let readings: Vec<u64> = []
+    let responder = {
+        let child = launch(cmd)?
+        errdefer std.sys.IoChild.abort(move child)
+        let bootstrap = dht_bootstrap(ready)?
+        let filter = artery.IpFilter.disabled()
+        for _ in 0..samples {
+            let start = std.perf.now_ns()
+            let peers = artery.find_dht_peers(torrent, bootstrap, peer, filter)?
+            let elapsed = std.perf.now_ns() - start
+            dht_verify_peers(peers, peer)?
+            readings.push(elapsed)
+        }
+        move child
+    }
+    let status = std.sys.IoChild.wait(move responder)?
+    if !(status is .Code { code: 0 }) { fail rejection("DHT responder did not finish all exchanges") }
+    for i in 0..readings.len() { output("dht_lookup,${i + 1},${readings[i]}")? }
+}

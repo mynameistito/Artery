@@ -1,0 +1,88 @@
+namespace interop
+
+priv fn utp_metadata_refused(bt: str, move args: Vec<str>, code: u8) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, artery.Invalid } {
+    let command = std.sys.command(bt)
+    command.args = move args
+    std.sys.timeout(mut command, 5000000000)
+    let result = std.sys.Process.run_status(command)?
+    if !(result.status is .Code { code: actual } && actual == code) {
+        std.sys.Stdio.eprintln(result.stderr)
+        fail artery.Invalid {}
+    }
+}
+
+priv fn utp_metadata_restrictions(bt: str, directory: str, peer: u16) needs { std.sys.Host } fails { std.sys.IoError, artery.Invalid } {
+    let filter = std.path.join(directory, "deny")
+    let output = std.path.join(directory, "refused")
+    let uri = "magnet:?xt=urn:btih:0000000000000000000000000000000000000000"
+    std.sys.write_text(filter, "127.0.0.1/32\n")?
+    utp_metadata_refused(bt, ["--ip-filter", filter.clone(), "utp-get", uri.clone(), output.clone(), "$peer"], 3)?
+    utp_metadata_refused(bt, ["--ip-filter", move filter, "utp-resolve", uri.clone(), output.clone(), "$peer"], 3)?
+    utp_metadata_refused(bt, ["utp-get", uri.clone(), output.clone(), "$peer,$peer"], 3)?
+    utp_metadata_refused(bt, ["utp-resolve", move uri, output.clone(), "--dht", "$peer"], 2)?
+    if std.sys.Fs.exists(output)? { fail artery.Invalid {} }
+}
+
+priv fn utp_metadata_seed(bt: str, meta: str, source: str, log: str) -> (std.sys.IoChild, u16) needs { std.sys.Host } fails { std.sys.IoError } {
+    let port = {
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.local_port(socket)?
+    }
+    let seed = storage_child(bt, ["utp-seed", meta.clone(), source.clone(), "$port"], log)?
+    errdefer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(log, "Listening for uTP")?
+    (move seed, port)
+}
+
+priv fn utp_metadata_command(bt: str, root: str, meta: str, source: str, magnet: str, mode: str, filter: str) needs { std.sys.Host } fails { std.sys.IoError, artery.Invalid } {
+    let log = std.path.join(root, "$mode.log")
+    let (seed, port) = utp_metadata_seed(bt, meta, source, log)?
+    defer std.sys.IoChild.abort(move seed)
+    let target = std.path.join(root, mode)
+    let _ = storage_command(bt, ["--ip-filter", filter.clone(), mode.clone(), magnet.clone(), target.clone(), "$port"])?
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    if mode == "utp-resolve" {
+        source_matches(target, meta)?
+    } else {
+        source_matches(target, source)?
+        let _ = storage_command(bt, ["recheck", meta.clone(), move target])?
+    }
+}
+
+priv fn utp_metadata_fixture(bt: str, directory: str) needs { std.sys.Host } fails { std.sys.IoError, artery.Invalid } {
+    std.sys.Fs.create_dir_mode(directory, 448)?
+    let source = std.path.join(directory, "source")
+    let filter = std.path.join(directory, "filter")
+    std.sys.write_text(filter, "192.0.2.0/24\n")?
+    let data = Vec.zeroed_u8(700013)
+    for i in 0..data.len() { data[i] = ((i + i / 16384) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    let detector = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move detector)
+    let decoy = std.sys.Net.local_port(detector)?
+    utp_metadata_restrictions(bt, directory, decoy)?
+    for kind in ["v1", "v2", "hybrid"] {
+        let root = std.path.join(directory, kind)
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let meta = std.path.join(root, "source.torrent")
+        if kind == "v1" { artery.create(source, meta)? } else { artery.create_v2(source, meta, kind == "hybrid")? }
+        let t = artery.load(meta)?
+        if t.count < 3 { fail artery.Invalid {} }
+        let magnet = if t.merkle is .Some(tree) {
+            let v2 = "magnet:?xt=urn:btmh:1220${tree.digest}"
+            if kind == "hybrid" { "${v2}&xt=urn:btih:${artery.identifier(t)}" } else { v2 }
+        } else { "magnet:?xt=urn:btih:${artery.identifier(t)}" }
+        let explicit = "${magnet}&tr=udp://127.0.0.1:$decoy/announce&x.pe=127.0.0.1:$decoy"
+        for mode in ["utp-resolve", "utp-get"] {
+            utp_metadata_command(bt, root, meta, source, explicit, mode, filter)?
+        }
+        std.sys.Stdio.write_out("Verified $kind magnet metainfo and ${data.len()} payload bytes in ${t.count} pieces over uTP.\n")?
+    }
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, detector.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poll, mut events, .Some(0))? != 0 { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("No UDP packets reached the filtered endpoint or magnet hints.\n")?
+}

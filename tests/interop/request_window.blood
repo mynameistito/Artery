@@ -1,0 +1,92 @@
+namespace interop
+
+priv fn request_window_quiet(peer: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, peer.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(200000000))? != 0 {
+        fail std.sys.io(.Other { code: std.os.EIO }, "unexpected traffic with no available request slots")
+    }
+}
+
+priv fn request_window_offer(peer: std.os.Fd, body: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be((2 + body.len()).to_u32())
+    frame.push_bytes([20, 0])
+    frame.push_str(body)
+    fixture_send_by(peer, frame, std.sys.Clock.now())?
+}
+
+priv fn request_window_request(peer: std.os.Fd, block: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let request = endgame_frame(peer)?
+    if endgame_block(request, 6)? != block { fail artery.Invalid {} }
+    move request
+}
+
+priv fn request_window_serve(peer: std.os.Fd, t: artery.Torrent, data: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(peer, true)?
+    let hello = endgame_read(peer, 68, std.sys.Clock.now())?
+    if (hello.view_of()[25] & 16) == 0 || !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(hello.view_range(0, 20))
+    reply.push_u64_be(0)
+    reply.set(25, 16)
+    reply.push_bytes(t.hash)
+    reply.push_str("-ARREQ1-000000000000")
+    fixture_send_by(peer, reply, std.sys.Clock.now())?
+    let start = std.sys.Clock.now()
+    let header = endgame_read(peer, 4, start)?
+    if std.bytes.load_u32_be(header, 0) != 20 { fail artery.Invalid {} }
+    if !endgame_read(peer, 20, start)?.view_of().eq(b"\x14\x00d1:md6:ut_pexi2eee") { fail artery.Invalid {} }
+    if !endgame_frame(peer)?.view_of().eq([2]) { fail artery.Invalid {} }
+
+    fixture_send(peer, [0, 0, 0, 2, 5, 128])?
+    request_window_offer(peer, "d4:reqqi2ee")?
+    fixture_send(peer, [0, 0, 0, 1, 1])?
+    let first = request_window_request(peer, 0)?
+    let second = request_window_request(peer, 1)?
+    request_window_quiet(peer)?
+
+    request_window_offer(peer, "d4:reqqi1ee")?
+    request_window_offer(peer, "de")?
+    endgame_piece(peer, first, data[0..16384])?
+    request_window_quiet(peer)?
+    endgame_piece(peer, second, data[16384..32768])?
+    for block in 2..9u64 {
+        let request = request_window_request(peer, block)?
+        request_window_quiet(peer)?
+        let offset = block * 16384
+        endgame_piece(peer, request, data[offset..std.num.min(offset + 16384, data.len())])?
+    }
+    if !endgame_frame(peer)?.view_of().eq([3]) { fail artery.Invalid {} }
+}
+
+priv fn fixture_request_window(bt: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let target = std.path.join(dir, "download.bin")
+    let data = Vec.zeroed_u8(131073)
+    for i in 0..data.len() { data[i] = ((i * 23 + i / 71) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    let info = std.bytes.Bytes.new()
+    info.push_str("d6:lengthi131073e4:name10:source.bin12:piece lengthi131073e6:pieces20:")
+    info.push_bytes(std.crypto.sha1(data))
+    info.push_byte(101)
+    artery.publish_metainfo(meta, artery.envelope(info))?
+    let t = artery.load(meta)?
+    let listener = dispatch_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let child = storage_child(bt, ["pex-get", meta.clone(), target.clone(), "$port"], std.path.join(dir, "download.log"))?
+    defer std.sys.IoChild.abort(move child)
+    ready_socket(listener)?
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    request_window_serve(peer, t, data)?
+    if !(child.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    source_matches(target, source)?
+    let _ = storage_command(bt, ["recheck", meta, target])?
+    std.sys.Stdio.write_out("Matched 131073 verified bytes with request windows of two then one. Synthetic peer -ARREQ1-.\n")?
+}

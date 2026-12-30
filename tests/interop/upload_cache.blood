@@ -1,0 +1,93 @@
+namespace interop
+
+priv const CACHE_PROBE_BLOCK: u32 = 4096
+
+priv fn upload_cache_peer(mut service: std.sys.IoChild, bt: str, root: str, id: str, port: u16, t: artery.Torrent, data: [u8], adaptive: bool, enabled: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "connect to completed seed"
+    errdefer { std.sys.Stdio.eprintln("upload-cache failed during $stage") }
+    let fd = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    stage = "verify handshake and inventory"
+    choking_hello(fd, t.hash, 81, false, !adaptive)?
+    stage = "wait for Unchoke"
+    std.sys.Net.send(fd, [0, 0, 0, 1, 2])?
+    if !choking_frame(fd)?.view_of().eq([1]) { fail artery.Invalid {} }
+
+    // Keep the same connection and permit across A → B → A.
+    for index in [0u32, 1u32, 0u32] {
+        stage = "request and verify piece $index"
+        let start = index.to_u64() * t.piece
+        let end = start + CACHE_PROBE_BLOCK.to_u64()
+        std.sys.Net.send(fd, partial_upload_request(6, index, 0, CACHE_PROBE_BLOCK))?
+        partial_block(choking_frame(fd)?, index, 0, data[start..end])?
+        if enabled && index == 1 {
+            // A fresh read of A would now fail its whole-piece hash check.
+            stage = "change the synthetic payload after warming both entries"
+            let path = std.path.join(std.path.join(root, id), "payload")
+            let file = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.close_quiet(move file)
+            if std.sys.Fs.write_at(file, 0, [data[0] ^ 0xff])? != 1 { fail artery.Invalid {} }
+            std.sys.Fs.sync(file, .Stable)?
+        }
+    }
+
+    stage = "revoke the warmed connection"
+    let before = artery.status(root, id)?
+    if before.phase != "complete" || before.verified != 2 || before.bytes != data.len() { fail artery.Invalid {} }
+    // B is the previous piece again. Its next request needs half a second of credit.
+    let start = std.sys.Clock.now()
+    std.sys.Net.send(fd, partial_upload_request(6, 1, 0, 16384))?
+    if choking_observe(fd, start, 50000000)? { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+    partial_upload_closed(fd, start)?
+    storage_phase(root, id, "paused", before.revision + 1)?
+    stage = "stop the paused queue and check settled bytes and charge"
+    private_stop(mut service, root)?
+    partial_upload_charge(root, id, 3 * CACHE_PROBE_BLOCK.to_u64())?
+}
+
+priv fn upload_cache_trial(bt: str, daemon: str, dir: str, source: str, t: artery.Torrent, data: [u8], adaptive: bool, enabled: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let mode = if adaptive { "adaptive-tcp" } else { "tcp" }
+    let setting = if enabled { "enabled" } else { "default" }
+    let name = "$mode-$setting"
+    errdefer { std.sys.Stdio.eprintln("upload-cache trial=$name") }
+    let root = std.path.join(dir, name)
+    artery.queue_init(root)?
+    artery.set_upload_limit(root, "32768")?
+    let port = storage_port()?
+    let id = artery.enqueue(root, t, "$port")?
+    artery.control(root, id, "pause")?
+    let _ = storage_command(bt, ["queue", root.clone(), "adopt", id.clone(), source.clone()])?
+    artery.control(root, id, "resume")?
+
+    let args: Vec<str> = ["queue", root.clone(), "1", "$port"]
+    if enabled {
+        args.push("--upload-cache-bytes")
+        args.push("4194304")
+    }
+    if adaptive { args.push("--adaptive-choking") }
+    let service = storage_child(daemon, move args, std.path.join(dir, "$name.log"))?
+    defer std.sys.IoChild.abort(move service)
+    storage_phase(root, id, "complete")?
+    upload_cache_peer(mut service, bt, root, id, port, t, data, adaptive, enabled)?
+    let sent = 3 * CACHE_PROBE_BLOCK.to_u64()
+    std.sys.Stdio.write_out("upload-cache transport=$mode setting=$setting pieces=0,1,0 verified_bytes=$sent settled_bytes=$sent paused_closed=true\n")?
+}
+
+priv fn upload_cache_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let piece = artery.TREE_V2_PIECE
+    let data = Vec.zeroed_u8(piece + 16384)
+    for i in 0..data.len() { data[i] = ((i % piece + i / piece) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    if t.piece != piece || t.count != 2 { fail artery.Invalid {} }
+    for adaptive in [false, true] {
+        for enabled in [false, true] {
+            upload_cache_trial(bt, daemon, dir, source, t, data, adaptive, enabled)?
+        }
+    }
+}

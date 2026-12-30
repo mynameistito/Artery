@@ -1,0 +1,106 @@
+namespace artery
+
+// Keep only validated public identifiers and status. A catalog is scoped to a single request.
+pub struct QueueIdentity {
+    pub row: Status
+    pub v1: str
+    pub v2: str
+    pub has_nonempty_file: bool = false
+    pub has_padding: bool = false
+    pub wanted_priorities: Option<[u8; 32]> = .None
+    pub completion_layout_mismatch: bool = false
+    pub share_limits: JobShareLimits = JobShareLimits {}
+}
+
+pub fn QueueIdentity.magnet_uri(item: QueueIdentity) -> str fails { Invalid } {
+    if item.v1.is_empty() && item.v2.is_empty() { fail Invalid {} }
+    if !item.v1.is_empty() && (item.v1.len() != 40 || !valid_id(item.v1)) { fail Invalid {} }
+    if !item.v2.is_empty() && (item.v2.len() != 64 || !valid_id(item.v2)) { fail Invalid {} }
+    identity_magnet(item.v1, item.v2)
+}
+
+pub struct PublicCatalog {
+    pub items: Vec<QueueIdentity> = []
+    priv aliases: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+pub fn PublicCatalog.resolve(catalog: PublicCatalog, key: str) -> Option<str> {
+    if !valid_id(key) { return .None }
+    let .Some(id) = catalog.aliases.get_cloned(key) else { return .None }
+    if id.is_empty() { return .None }
+    .Some(move id)
+}
+
+priv fn index_topics(mut catalog: PublicCatalog, v1: str, v2: str, id: str) {
+    // At most three entries per directory. Empty IDs reserve hidden keys.
+    if !v1.is_empty() { share_alias(mut catalog.aliases, v1, id, 30096) }
+    if !v2.is_empty() {
+        share_alias(mut catalog.aliases, v2, id, 30096)
+        share_alias(mut catalog.aliases, v2[0..40].clone(), id, 30096)
+    }
+}
+
+priv fn catalog_wanted(t: Torrent, ranks: str) -> bool {
+    if t.files.is_empty() { return t.length > 0 && (ranks.is_empty() || ranks == "1" || ranks == "2") }
+    if !ranks.is_empty() && ranks.len() != t.files.len() { return false }
+    let wanted = false
+    for i in 0..t.files.len() {
+        let file = t.files[i]
+        let rank = if ranks.is_empty() { if file.padding { 48 } else { 49 } } else { ranks.byte(i) }
+        if rank < 48 || rank > 50 || (file.padding && rank != 48) { return false }
+        if rank != 48 && file.length > 0 { wanted = true }
+    }
+    wanted
+}
+
+priv fn catalog_entry(root: str, move row: Status, mut catalog: PublicCatalog, completion: bool, requested: Vec<str>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = folder(root, row.id)?
+    let job = job_at(path)?
+    let t = load(std.path.join(path, "meta.torrent"))?
+    if job.id != row.id || identifier(t) != row.id { fail Invalid {} }
+    let v1 = if t.hashes.is_empty() { "" } else { std.enc.hex_str(t.hash) }
+    let v2 = if t.merkle is .Some(tree) { tree.digest.clone() } else { "" }
+    if job.private_tracker.is_some() || t.restricted || job.action == "remove" {
+        index_topics(mut catalog, v1, v2, "")
+        return
+    }
+    index_topics(mut catalog, v1, v2, row.id)
+    if job.revision > 0 && row.phase != "removed" {
+        let name: Option<str> = try display_name_at(path)
+        if name is .Some(value) { row.name = value }
+    }
+    let has_nonempty_file = t.files.is_empty() && t.length > 0
+    let has_padding = false
+    for file in t.files {
+        if file.padding { has_padding = true }
+        else if file.length > 0 { has_nonempty_file = true }
+    }
+    let wanted_priorities: Option<[u8; 32]> = .None
+    let completion_layout_mismatch = false
+    if completion && row.bytes == row.total && row.verified == row.pieces {
+        completion_layout_mismatch = row.pieces != t.count || row.total != payload_size(t)
+        let selected = requested.is_empty() || requested.contains(v1) ||
+            (!v2.is_empty() && (requested.contains(v2) || requested.contains(v2[0..40])))
+        if selected && !completion_layout_mismatch && row.total > 0 {
+            let ranks: Option<str> = try priorities(root, row.id)
+            if ranks is .Some(value) && catalog_wanted(t, value) { wanted_priorities = .Some(std.crypto.sha256(value)) }
+        }
+    }
+    catalog.items.push(QueueIdentity {
+        row: move row, v1: move v1, v2: move v2, has_nonempty_file, has_padding, wanted_priorities, completion_layout_mismatch
+        share_limits: job.share_limits ?? JobShareLimits {}
+    })
+}
+
+pub fn public_catalog(root: str, completion: bool = false, requested: Vec<str> = []) -> PublicCatalog needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let catalog = PublicCatalog {}
+    for row in move queue_rows(root, false)? {
+        let id = row.id.clone()
+        let added: Option<()> = try catalog_entry(root, move row, mut catalog, completion, requested)
+        if added.is_none() {
+            if id.len() == 40 { index_topics(mut catalog, id, "", "") }
+            else { index_topics(mut catalog, "", id, "") }
+        }
+    }
+    catalog
+}

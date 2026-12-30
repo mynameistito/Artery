@@ -1,0 +1,112 @@
+namespace interop
+
+test "occupied UDP yields the address-in-use diagnostic while TCP is available" {
+    provide { std.sys.Host } {
+        let address = std.sys.SocketAddr.localhost(sharing_port()?)
+        let tcp = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4 })?
+        std.sys.Net.close_quiet(move tcp)
+        let udp = std.sys.bind_udp(address)?
+        defer std.sys.Net.close_quiet(move udp)
+        assert !occupied_udp_diagnostic(address)?.is_empty()
+        let rebound = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4 })?
+        std.sys.Net.close_quiet(move rebound)
+    }
+}
+
+// Simulate a TCP ephemeral range reserved by Windows for a different UDP service.
+priv layer ReservedDatagramRange: std.sys.Net needs { std.sys.Net } {
+    fn bind(fd: std.os.Fd, address: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if address.port() != 0 { fail std.sys.io_of(std.os.EACCES, "reserved UDP range") }
+        std.sys.Net.bind(fd, address)?
+    }
+    ..
+}
+
+test "dual transport probe recovers when the TCP range excludes UDP" {
+    provide { std.sys.Host } {
+        for ipv6 in [false, true] {
+            let port = provide { ReservedDatagramRange } { sharing_port(ipv6)? }
+            assert port >= 1024
+            let addr = if ipv6 { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
+            let tcp = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move tcp)
+            let udp = std.sys.bind_udp(addr)?
+            defer std.sys.Net.close_quiet(move udp)
+            assert std.sys.Net.local_port(tcp)? == port && std.sys.Net.local_port(udp)? == port
+        }
+    }
+}
+
+// Block both cross-transport checks while allowing the real ephemeral allocations.
+priv layer ReservedSharingRanges(tcp_checks: std.sync.Atomic<u64>, udp_checks: std.sync.Atomic<u64>, sockets: std.sync.Atomic<u64>, closed: std.sync.Atomic<u64>, exhaust: bool): std.sys.Net needs { std.sys.Net } {
+    fn listen(address: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        if address.port() != 0 && tcp_checks.fetch_add(1, .Relaxed) < 32 {
+            fail std.sys.io_of(std.os.EADDRINUSE, "reserved TCP range")
+        }
+        let fd = std.sys.Net.listen(address, options)?
+        let _ = sockets.fetch_add(1, .Relaxed)
+        move fd
+    }
+
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.socket(family, kind)?
+        let _ = sockets.fetch_add(1, .Relaxed)
+        move fd
+    }
+
+    fn bind(fd: std.os.Fd, address: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if address.port() != 0 {
+            let check = udp_checks.fetch_add(1, .Relaxed)
+            if check < 32 || exhaust { fail std.sys.io_of(std.os.EACCES, "reserved UDP range") }
+        }
+        std.sys.Net.bind(fd, address)?
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.close(move fd)?
+        let _ = closed.fetch_add(1, .Relaxed)
+    }
+    ..
+}
+
+priv fn probe_reserved_sharing_ranges(tcp_checks: std.sync.Atomic<u64>, udp_checks: std.sync.Atomic<u64>, sockets: std.sync.Atomic<u64>, closed: std.sync.Atomic<u64>, ipv6: bool, exhaust: bool) -> Option<u16> needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { ReservedSharingRanges(tcp_checks, udp_checks, sockets, closed, exhaust) } {
+        try { .Some(sharing_port(ipv6)?) } catch {
+            artery.Invalid {} => .None,
+            _ => ?,
+        }
+    }
+}
+
+test "dual transport probe spreads candidates after both ephemeral ranges fail" {
+    provide { std.sys.Host } {
+        for ipv6 in [false, true] {
+            let tcp_checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+            let udp_checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+            let sockets: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+            let closed: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+            let .Some(port) = probe_reserved_sharing_ranges(tcp_checks, udp_checks, sockets, closed, ipv6, false)? else { fail artery.Invalid {} }
+            assert tcp_checks.load(.Relaxed) > 32 && udp_checks.load(.Relaxed) > 32
+            assert sockets.load(.Relaxed) == closed.load(.Relaxed)
+            assert port >= 49152
+            let addr = if ipv6 { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
+            let tcp = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move tcp)
+            let udp = std.sys.bind_udp(addr)?
+            defer std.sys.Net.close_quiet(move udp)
+            assert std.sys.Net.local_port(tcp)? == port && std.sys.Net.local_port(udp)? == port
+        }
+    }
+}
+
+test "dual transport probe bounds exhaustion and closes each socket" {
+    provide { std.sys.Host } {
+        let tcp_checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let udp_checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let sockets: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let closed: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        assert probe_reserved_sharing_ranges(tcp_checks, udp_checks, sockets, closed, false, true)? == .None
+        assert tcp_checks.load(.Relaxed) == 96
+        assert sockets.load(.Relaxed) == closed.load(.Relaxed)
+    }
+}

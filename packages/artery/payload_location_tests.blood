@@ -1,0 +1,142 @@
+namespace artery
+
+priv fn relocation_v1_fixture() -> Torrent fails { Invalid } {
+    let data = std.bytes.Bytes.new()
+    data.push_str("d4:infod5:filesl")
+    data.push_str("d6:lengthi2e4:pathl1:aeed6:lengthi0e4:pathl5:emptyeed6:lengthi4e4:pathl1:beee")
+    data.push_str("4:name4:tree12:piece lengthi4e6:pieces40:")
+    data.push_bytes(std.crypto.sha1("abcd"))
+    data.push_bytes(std.crypto.sha1("ef"))
+    data.push_str("ee")
+    parse(data)?
+}
+
+test "payload location checks contiguous v1 extents across a file boundary" {
+    let t = relocation_v1_fixture()?
+    assert t.files.len() == 3 && t.files[1].length == 0 && t.files[2].offset == 2
+    assert t.count == 2 && movable_image(t)
+    verify(t, 0, "abcd")?
+    verify(t, 1, "ef")?
+    t.files[1].padding = true
+    assert !movable_image(t)
+    t.files[1].padding = false
+    t.files[2].offset = 3
+    assert !movable_image(t)
+    t.files[2].offset = 1
+    assert !movable_image(t)
+    t.files[2].offset = 2
+    t.files[2].length = std.u64.MAX
+    assert !movable_image(t)
+    t.files[2].length = 3
+    assert !movable_image(t)
+    t.length = 0
+    assert !movable_image(t)
+}
+
+test "payload location accepts v2 alignment gaps and hybrid padding with short last files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("move-layout")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let image = std.sys.Fs.open(dir.join("image")?, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move image)
+        for hybrid in [false, true] {
+            for contiguous in [false, true] {
+                let files: Vec<FileEntry> = [
+                    FileEntry { path: ["a"], offset: 0, length: if contiguous { TREE_V2_PIECE } else { 3 }, padding: false },
+                    FileEntry { path: ["empty"], offset: 0, length: 0, padding: false },
+                    FileEntry { path: ["last"], offset: 0, length: 3, padding: false },
+                    FileEntry { path: ["tail"], offset: 0, length: 0, padding: false },
+                ]
+                let length = if hybrid { align_tree_hybrid(mut files)? } else { align_tree_v2(mut files)? }
+                std.sys.Fs.truncate(image, length)?
+                store(image, 0, "abc")?
+                store(image, TREE_V2_PIECE, "def")?
+                let data = if hybrid { encode_tree_hybrid(image, files)? } else { encode_tree_v2(image, files)? }
+                let t = parse(data)?
+                assert movable_image(t)
+                verify_move_bytes(t, image)?
+                if !contiguous && !hybrid {
+                    store(image, TREE_V2_PIECE - 1, "x")?
+                    recheck(t, image)?
+                    let checked: Option<()> = try verify_move_bytes(t, image)
+                    assert checked.is_none()
+                    store(image, TREE_V2_PIECE - 1, [0u8])?
+                    t.files[1].offset -= 1
+                    assert !movable_image(t)
+                }
+            }
+        }
+    }
+}
+
+test "payload location accepts one canonical bounded absolute file path" {
+    assert relocation_target("/private/海岸.bin")
+    assert relocation_target("/data/subfolder/archive.part")
+    for bad in ["", "file", "/leaf", "/tmp/", "/data//file", "//data/file", "/../data/file", "/data/./file",
+        "/data/../file", "/data/leaf.", "/data/link\\file", "/data/x\0y", "/data/a\nb", "/data/COM1.bin"] {
+        assert !relocation_target(bad)
+    }
+    let nested = "/d"
+    for _ in 0..62u64 { nested = std.path.join(nested, "d") }
+    assert relocation_target(std.path.join(nested, "file"))
+    assert !relocation_target(std.path.join(nested, "sub/file"))
+}
+
+test "payload location receipt commits the exact journal and job identity" {
+    let id = "0123456789abcdef0123456789abcdef01234567"
+    let location = PayloadLocation {
+        version: 1, id: id.clone(), revision: 17, target: "/private/海岸.bin", dev: 2, source: 3, destination: 4, inode: 5,
+        length: 4294967297, modified: 1234567890123456,
+    }
+    let text = std.json.encode(location)
+    let loaded = decode_location(text, id)?
+    assert loaded.target == location.target && loaded.length == 4294967297
+    assert (try decode_location(text, "0123456789abcdef0123456789abcdef01234568")).is_err()
+    assert (try decode_location("$text ", id)).is_err()
+    let receipt = std.json.encode(PayloadReceipt { journal: std.enc.hex_str(std.crypto.sha256(text)), changed: 555 })
+    assert decode_payload_receipt(receipt, text)?.changed == 555
+    location.target = "/private/other"
+    assert (try decode_payload_receipt(receipt, std.json.encode(location))).is_err()
+    location.destination = location.source
+    assert (try decode_location(std.json.encode(location), id)).is_err()
+    location.destination = 7
+    location.inode = 0
+    assert (try decode_location(std.json.encode(location), id)).is_err()
+}
+
+test "payload location never treats damaged records as a local image" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("location")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = complete_fixture(root, dir.join("src")?, dir.join("file.torrent")?, "abcdef")?
+        let path = folder(root, id)?
+        let t = load(std.path.join(path, "meta.torrent"))?
+        assert movable_image(t)
+        {
+            let legacy = open_seed_payload(path, t)?
+            defer std.sys.close_quiet(move legacy)
+            assert std.sys.Fs.stat_fd(legacy)? == queue_payload_stamp(path)?
+        }
+        for leaf in ["payload-moved", "payload-location.json"] {
+            let file = std.path.join(path, leaf)
+            std.sys.write_text(file, "{}")?
+            let stamp: Option<std.sys.Stat> = try queue_payload_stamp(path)
+            assert stamp.is_none()
+            let access: Option<()> = try {
+                let opened = open_seed_payload(path, t)?
+                std.sys.close_quiet(move opened)
+            }
+            assert access.is_none()
+            std.sys.Fs.remove(file)?
+        }
+        t.restricted = true
+        assert !movable_image(t)
+        t.restricted = false
+        t.files = [FileEntry { path: ["a"], length: 5, offset: 0, padding: false }]
+        assert !movable_image(t)
+        t.files = [FileEntry { path: ["a"], length: 6, offset: 0, padding: true }]
+        assert !movable_image(t)
+    }
+}

@@ -1,0 +1,120 @@
+namespace artery
+
+priv const UPLOAD_RECORD_LIMIT: u64 = 4096
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CompactUploadJob {
+    i: str
+    r: u64
+    c: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct UploadActivityRecord {
+    run: str
+    sampled_ms: u64
+    sent: u64
+    peers: Vec<UploadPeer> = []
+    waiting_lanes: u64 = 0
+    adaptive_progress: Vec<AdaptiveUploadProgress> = []
+    live: Vec<CompactUploadJob>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct UploadActivityRecordV2 {
+    run: str
+    sampled_ms: u64
+    sent: u64
+    peers: Vec<UploadPeer> = []
+    waiting_lanes: u64 = 0
+    adaptive_progress: Vec<AdaptiveUploadProgress> = []
+    live_v2: Vec<str>
+}
+
+// An exact 40- or 64-character ID followed by 16 hex digits for the
+// revision and four for the counts. From low to high: active (5 bits),
+// interested (5), granted (3), optimistic (1), reserved (2).
+priv fn pack_upload_job(job: AdaptiveUploadJob) -> str {
+    let counts = job.counts
+    let packed = counts.active + counts.interested * 32 + counts.granted * 1024 + (if counts.optimistic { 8192 } else { 0 })
+    let suffix: Vec<u8> = []
+    suffix.push_u64_be(job.revision)
+    suffix.push_u16_be(packed.to_u16())
+    let row = job.id.clone()
+    row.push(std.enc.hex_str(suffix))
+    row
+}
+
+priv fn unpack_upload_job(row: str) -> AdaptiveUploadJob fails { Invalid } {
+    if (row.len() != 60 && row.len() != 84) || !std.enc.is_lower_hex(row) { fail Invalid {} }
+    let id_end = row.len() - 20
+    let suffix = std.enc.hex_decode_vec(row[id_end..row.len()]) catch { std.Malformed { .. } => fail Invalid {} }
+    let reader = std.bytes.Reader.new(suffix)
+    let .Some(revision) = reader.u64_be() else { fail Invalid {} }
+    let .Some(bits) = reader.u16_be() else { fail Invalid {} }
+    let packed = bits.to_u64()
+    if packed >= 16384 { fail Invalid {} }
+    AdaptiveUploadJob {
+        id: row[0..id_end].clone(), revision,
+        counts: AdaptiveUploadCounts {
+            active: packed % 32, interested: packed / 32 % 32, granted: packed / 1024 % 8, optimistic: packed >= 8192
+        }
+    }
+}
+
+priv fn encode_upload_activity(sample: UploadActivity) -> str fails { Invalid } {
+    let text = std.json.encode(sample)
+    if text.len() <= UPLOAD_RECORD_LIMIT { return text }
+    if sample.adaptive_jobs.is_empty() || !valid_adaptive_jobs(sample.adaptive_jobs) { fail Invalid {} }
+    let live: Vec<str> = []
+    for job in sample.adaptive_jobs { live.push(pack_upload_job(job)) }
+    let text = std.json.encode(UploadActivityRecordV2 {
+        run: sample.run.clone(), sampled_ms: sample.sampled_ms, sent: sample.sent,
+        peers: sample.peers.clone(), waiting_lanes: sample.waiting_lanes,
+        adaptive_progress: sample.adaptive_progress.clone(), live_v2: move live
+    })
+    if text.len() > UPLOAD_RECORD_LIMIT { fail Invalid {} }
+    text
+}
+
+// Decode a bounded raw snapshot. Queue accessors also check run identity,
+// freshness, sender fields and the current job state.
+pub fn decode_upload_activity(text: str) -> UploadActivity fails { Invalid } {
+    if text.len() > UPLOAD_RECORD_LIMIT { fail Invalid {} }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail Invalid {} }
+    if doc.root().get("live_v2").is_some() {
+        let record = doc.decode<UploadActivityRecordV2>() catch { std.json.Bad { .. } => fail Invalid {} }
+        if record.live_v2.is_empty() || record.live_v2.len() > CHOKE_CANDIDATES { fail Invalid {} }
+        let sample = UploadActivity {
+            run: record.run.clone(), sampled_ms: record.sampled_ms, sent: record.sent,
+            peers: record.peers.clone(), waiting_lanes: record.waiting_lanes, adaptive_progress: record.adaptive_progress.clone()
+        }
+        for row in record.live_v2 { sample.adaptive_jobs.push(unpack_upload_job(row)?) }
+        if !valid_adaptive_jobs(sample.adaptive_jobs) { fail Invalid {} }
+        return move sample
+    }
+    if doc.root().get("live").is_none() {
+        return doc.decode<UploadActivity>() catch { std.json.Bad { .. } => fail Invalid {} }
+    }
+    let record = doc.decode<UploadActivityRecord>() catch { std.json.Bad { .. } => fail Invalid {} }
+    if record.live.is_empty() || record.live.len() > CHOKE_CANDIDATES { fail Invalid {} }
+    let sample = UploadActivity {
+        run: record.run.clone(), sampled_ms: record.sampled_ms, sent: record.sent,
+        peers: record.peers.clone(), waiting_lanes: record.waiting_lanes, adaptive_progress: record.adaptive_progress.clone()
+    }
+    for job in record.live {
+        let packed = job.c
+        if packed >= 4096 { fail Invalid {} }
+        sample.adaptive_jobs.push(AdaptiveUploadJob {
+            id: job.i.clone(), revision: job.r,
+            counts: AdaptiveUploadCounts {
+                active: packed % 16, interested: packed / 16 % 16, granted: packed / 256 % 8, optimistic: packed >= 2048
+            }
+        })
+    }
+    if !valid_adaptive_jobs(sample.adaptive_jobs) { fail Invalid {} }
+    move sample
+}

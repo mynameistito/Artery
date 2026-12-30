@@ -1,0 +1,616 @@
+namespace artery
+
+priv layer AdoptionFault(payload: str, point: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if point == "marker" && to.display_safe().ends_with("adopting") {
+            fail std.sys.io(.Other { code: std.os.ENOSPC }, point)
+        }
+        if point == "status" && to.display_safe().ends_with("status.json") {
+            fail std.sys.io(.Other { code: std.os.ENOSPC }, point)
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if point == "rename" && to == payload { fail std.sys.io(.Other { code: std.os.ENOSPC }, point) }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
+        if point == "journal-sync" || point == "marker-sync" || point == "status-sync" {
+            let stamp = std.sys.Fs.stat_fd(fd)?
+            // The fixture has a three-byte payload and a one-byte revision marker.
+            if mode is .Stable && ((point == "journal-sync" && stamp.len > 3) ||
+                (point == "marker-sync" && stamp.len == 1) ||
+                (point == "status-sync" && stamp.len > 3 && std.sys.Fs.lstat(payload)?.len == 3)) {
+                fail std.sys.io(.Other { code: std.os.ENOSPC }, point)
+            }
+        }
+        if point == "payload-sync" && std.sys.Fs.stat_fd(fd)? == std.sys.Fs.lstat(payload)? {
+            fail std.sys.io(.Other { code: std.os.ENOSPC }, point)
+        }
+        std.sys.Fs.sync(fd, mode)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if point == "marker-directory" || point == "payload-directory" || point == "status-directory" {
+            let size = std.sys.Fs.lstat(payload)?.len
+            let marker = std.path.join(dir.display_safe(), "adopting")
+            if (point == "marker-directory" && size == 0 && std.sys.Fs.exists(marker)?) ||
+                (point == "payload-directory" && size != 0) {
+                fail std.sys.io(.Other { code: std.os.ENOSPC }, point)
+            }
+            if point == "status-directory" && size != 0 {
+                let status_path = std.path.join(dir.display_safe(), "status.json")
+                let status_text = std.sys.Fs.read_text(status_path) catch {
+                    std.Malformed { .. } => fail std.sys.io(.Invalid, status_path),
+                    _ => ?
+                }
+                if status_text.contains("\"bytes\":3") { fail std.sys.io(.Other { code: std.os.ENOSPC }, point) }
+            }
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+priv fn assert_adoption_fault(root: str, id: str, source: str, payload: str, point: str) needs { std.sys.Fs, std.os.Libc, std.test.Asserts } fails { Invalid, std.sys.IoError } {
+    provide { AdoptionFault(payload, point) } {
+        let failed = try {
+            let _ = adopt(root, id, source)?
+            false
+        } catch { std.sys.IoError { kind: .Other { code }, .. } => code == std.os.ENOSPC, _ => ? }
+        assert failed
+    }
+    assert status(root, id)?.bytes == if point == "status-directory" { 3 } else { 0 }
+}
+
+priv fn adoption_fixture(root: str, source: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    queue_init(root)?
+    std.sys.write_text(source, "abc")?
+    let t = one_piece_torrent(b"abc")?
+    let id = identifier(t)
+    insert_job(std.path.join(root, id), t, id, "51987", ImportOptions { paused: true })?
+    id
+}
+
+priv fn refused_adoption(root: str, id: str, source: str) -> bool needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    try {
+        let _ = adopt(root, id, source)?
+        false
+    } catch { Invalid { .. } => true, _ => ? }
+}
+
+test "Windows adoption recovers after record flush failures" {
+    if !std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("adoption-record-sync")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let id = adoption_fixture(root, source)?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        let marker = std.path.join(path, "adopting")
+        let journal = std.path.join(path, "adopting-stage")
+        let stage = "$payload.pending-0"
+        assert_adoption_fault(root, id, source, payload, "journal-sync")?
+        assert !std.sys.Fs.exists(journal)? && !std.sys.Fs.exists(marker)? && !std.sys.Fs.exists(stage)?
+        assert std.sys.Fs.lstat(payload)?.len == 0
+
+        assert_adoption_fault(root, id, source, payload, "marker-sync")?
+        assert std.sys.Fs.exists(journal)? && !std.sys.Fs.exists(marker)?
+        assert std.sys.Fs.lstat(payload)?.len == 0
+        assert std.sys.Fs.read_text(stage)? == "abc"
+        let saved = dir.join("saved-stage")?
+        std.sys.Fs.rename(stage, saved)?
+        std.sys.write_text(stage, "abc")?
+        assert refused_adoption(root, id, source)?
+        assert std.sys.Fs.read_text(stage)? == "abc"
+        assert std.sys.Fs.lstat(payload)?.len == 0
+        std.sys.Fs.remove(stage)?
+        std.sys.Fs.rename(saved, stage)?
+        std.sys.Fs.remove(source)?
+
+        assert_adoption_fault(root, id, source, payload, "status-sync")?
+        assert std.sys.Fs.exists(journal)? && std.sys.Fs.exists(marker)?
+        assert !std.sys.Fs.exists(stage)?
+        assert std.sys.Fs.read_text(payload)? == "abc"
+        assert adopt(root, id, source)?.bytes == 3
+        assert std.sys.Fs.read_text(payload)? == "abc"
+        assert !std.sys.Fs.exists(journal)? && !std.sys.Fs.exists(marker)?
+    }
+}
+
+test "adoption retries a marker left before the payload rename" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("adoption-before")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let id = adoption_fixture(root, source)?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        let marker = std.path.join(path, "adopting")
+        let journal = std.path.join(path, "adopting-stage")
+        let stage = "$payload.pending-0"
+        std.sys.write_text(std.path.join(root, "payload-budget"), "3")?
+        assert_adoption_fault(root, id, source, payload, "marker")?
+        assert !std.sys.Fs.exists(marker)?
+        if std.os.linux() {
+            assert_adoption_fault(root, id, source, payload, "marker-directory")?
+            assert read_record(marker)? == "1"
+            assert std.sys.Fs.lstat(payload)?.len == 0
+        }
+        assert_adoption_fault(root, id, source, payload, "rename")?
+        assert read_record(marker)? == "1"
+        assert std.sys.Fs.lstat(payload)?.len == 0
+        assert std.sys.Fs.read_text(stage)? == "abc"
+        let resume: Option<()> = try control(root, id, "resume")
+        let recheck: Option<()> = try control(root, id, "recheck")
+        assert resume.is_none() && recheck.is_none()
+        let queued = job_at(path)?
+        queued.action = "resume"
+        queued.revision += 1
+        std.sys.Fs.write_atomic(std.path.join(path, "job.json"), std.json.encode(queued))?
+        queue_tick(root)?
+        assert std.sys.Fs.lstat(payload)?.len == 0
+        assert std.sys.Fs.read_text(stage)? == "abc"
+        assert status(root, id)?.phase == "paused" && status(root, id)?.revision == 1
+        let saved = dir.join("saved-stage")?
+        std.sys.Fs.rename(stage, saved)?
+        std.sys.write_text(stage, "foreign")?
+        assert refused_adoption(root, id, source)?
+        assert std.sys.Fs.read_text(stage)? == "foreign"
+        std.sys.Fs.remove(stage)?
+        std.sys.Fs.rename(saved, stage)?
+        std.sys.write_text(marker, "2")?
+        assert refused_adoption(root, id, source)?
+        assert read_record(marker)? == "2"
+        if std.os.linux() {
+            let outside = dir.join("outside")?
+            std.sys.write_text(outside, "1")?
+            std.sys.Fs.remove(marker)?
+            std.sys.Fs.symlink(outside, marker)?
+            assert refused_adoption(root, id, source)?
+            assert std.sys.Fs.lstat(marker)?.kind is .Symlink
+            assert std.sys.Fs.read_text(outside)? == "1"
+            std.sys.Fs.remove(marker)?
+        }
+        std.sys.write_text(marker, "1")?
+        control(root, id, "pause")?
+        assert job_at(path)?.revision == 3
+        std.sys.Fs.remove(source)?
+        assert adopt(root, id, source)?.bytes == 3
+        assert !std.sys.Fs.exists(marker)?
+        assert !std.sys.Fs.exists(stage)? && !std.sys.Fs.exists(journal)?
+    }
+}
+
+test "discard adoption frees the identified stage of a removed job" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("adoption-discard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let id = adoption_fixture(root, source)?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        let stage = "$payload.pending-0"
+        let other = "$payload.pending-1"
+        assert_adoption_fault(root, id, source, payload, "rename")?
+        {
+            let file = std.sys.Fs.open(stage, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close(move file)?
+            store(file, 0, b"xyz")?
+        }
+        assert (try { let _ = adopt(root, id, dir.join("missing")?)?; false } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true,
+            _ => ?
+        })
+        let active: Option<()> = try discard_adoption(root, id)
+        assert active.is_none()
+        assert std.sys.Fs.read_text(stage)? == "xyz"
+        std.sys.write_text(payload, "abc")?
+        std.sys.write_text(other, "foreign")?
+        assert observed_payloads(root, std.BTreeMap.new())? == 13
+        control(root, id, "remove")?
+        discard_adoption(root, id)?
+        discard_adoption(root, id)?
+        assert observed_payloads(root, std.BTreeMap.new())? == 10
+        assert std.sys.Fs.read_text(payload)? == "abc"
+        assert std.sys.Fs.read_text(other)? == "foreign"
+        assert !std.sys.Fs.exists(stage)?
+        assert !std.sys.Fs.exists(std.path.join(path, "adopting-stage"))?
+    }
+}
+
+test "adoption retries a zero-verified reservation under a one-image budget" {
+    if !std.os.windows() && !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("adoption-reserve-retry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let bad = dir.join("bad")?
+        let id = adoption_fixture(root, source)?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        let stage = "$payload.pending-0"
+        std.sys.write_text(bad, "xyz")?
+        set_storage_policy(root, "reserve", "3")?
+        std.sys.write_text(std.path.join(root, "payload-budget"), "3")?
+        let refused: Option<Status> = try adopt_with_platform(root, id, bad)
+        assert refused.is_none()
+        assert std.sys.Fs.lstat(payload)?.len == 0
+        assert std.sys.Fs.lstat(stage)?.len == 3
+        assert std.sys.Fs.read_text(stage)? != "abc"
+        assert adopt_with_platform(root, id, source)?.bytes == 3
+        assert std.sys.Fs.read_text(payload)? == "abc"
+        assert !std.sys.Fs.exists(stage)?
+        assert !std.sys.Fs.exists(std.path.join(path, "adopting-stage"))?
+    }
+}
+
+test "adoption publishes the verified prefix of an interrupted stage" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("adoption-prefix")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        queue_init(root)?
+        std.sys.write_text(source, "abcdef")?
+        let info = std.bytes.Bytes.new()
+        info.push_str("d6:lengthi6e4:name1:x12:piece lengthi3e6:pieces40:")
+        info.push_bytes(std.crypto.sha1(b"abc"))
+        info.push_bytes(std.crypto.sha1(b"def"))
+        info.push_byte(101)
+        let t = parse(envelope(info))?
+        let id = identifier(t)
+        let path = std.path.join(root, id)
+        insert_job(path, t, id, "51987", ImportOptions { paused: true })?
+        let payload = std.path.join(path, "payload")
+        assert_adoption_fault(root, id, source, payload, "rename")?
+        {
+            let file = std.sys.Fs.open("$payload.pending-0", .ReadWriteNoFollow)?
+            defer std.sys.Fs.close(move file)?
+            store(file, 3, b"xyz")?
+        }
+        std.sys.Fs.remove(source)?
+        let status = adopt(root, id, source)?
+        assert status.bytes == 3 && status.verified == 1
+        assert std.sys.Fs.read_text(payload)? == "abcxyz"
+    }
+}
+
+test "Linux adoption retries after status rename and a failed directory sync" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("adoption-final-sync")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let id = adoption_fixture(root, source)?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        let marker = std.path.join(path, "adopting")
+        assert_adoption_fault(root, id, source, payload, "status-directory")?
+        assert read_record(marker)? == "1"
+        std.sys.Fs.remove(source)?
+        assert adopt(root, id, source)?.bytes == 3
+        assert !std.sys.Fs.exists(marker)?
+    }
+}
+
+test "adoption rehashes and flushes a payload left after rename" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("adoption-after")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let source = dir.join("source")?
+        let id = adoption_fixture(root, source)?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        let marker = std.path.join(path, "adopting")
+        if std.os.linux() {
+            assert_adoption_fault(root, id, source, payload, "payload-directory")?
+            assert_adoption_fault(root, id, source, payload, "payload-directory")?
+        }
+        assert_adoption_fault(root, id, source, payload, "status")?
+        assert std.sys.Fs.read_text(payload)? == "abc"
+        assert read_record(marker)? == "1"
+        assert_adoption_fault(root, id, source, payload, "payload-sync")?
+        assert read_record(marker)? == "1"
+        control(root, id, "pause")?
+        assert job_at(path)?.revision == 2
+        let saved = dir.join("saved-payload")?
+        std.sys.Fs.rename(payload, saved)?
+        std.sys.write_text(payload, "abc")?
+        assert refused_adoption(root, id, source)?
+        assert std.sys.Fs.read_text(payload)? == "abc"
+        std.sys.Fs.remove(payload)?
+        std.sys.Fs.rename(saved, payload)?
+        {
+            let file = std.sys.Fs.open(payload, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close(move file)?
+            store(file, 0, b"xyz")?
+        }
+        std.sys.Fs.remove(source)?
+        let recovered = adopt(root, id, source)?
+        assert recovered.bytes == 0 && recovered.revision == 2
+        assert std.sys.Fs.read_text(payload)? == "xyz"
+        assert !std.sys.Fs.exists(marker)?
+    }
+}
+
+test "migration imports paused metadata, validates identity and verifies an explicit image" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("migrate")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let dir = temp.join("BT_backup")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        let image = temp.join("payload")?
+        std.sys.write_text(image, "abc")?
+        let meta = std.path.join(dir, "one.torrent")
+        create(image, meta)?
+        let t = load(meta)?
+        let id = identifier(t)
+        let data = std.bytes.Bytes.new()
+        data.push_str("d13:file_priorityli7ee9:info-hash20:")
+        data.push_bytes(t.hash)
+        data.push_str("12:qBt-category5:Music26:qBt-firstLastPiecePriorityi1e12:qBt-savePath6:../out8:qBt-tagsl4:livee19:sequential_downloadi1ee")
+        let resume = std.path.join(dir, "one.fastresume")
+        std.sys.Fs.write_atomic(resume, data)?
+        std.sys.write_text(std.path.join(dir, "broken.torrent"), "d")?
+        let abandoned = std.path.join(root, "$id.pending-0")
+        std.sys.Fs.create_dir_mode(abandoned, 448)?
+        let report = import_directory(root, dir, "51987", true, ["one.torrent", "broken.torrent"])?
+        assert std.sys.Fs.exists(abandoned)? && queue_list(root)?.len() == 1
+        let occupied = folder(root, id)?
+        let collision: Option<()> = try insert_job(occupied, t, id, "51988", ImportOptions { rates: JobRates { download: 32768 } })
+        assert collision.is_none()
+        assert !std.sys.Fs.exists("$occupied.pending-1")?
+        assert job_rates(root, id)?.download == 0
+        assert std.sys.Fs.exists(abandoned)?
+        assert report.added == 1 && report.rejected == 1
+        queue_tick(root)?
+        assert status(root, id)?.phase == "paused"
+        assert labels(root, id)?.category == "Music"
+        assert selection(root, id)? == "sequential"
+        assert first_last_piece_priority(root, id)?
+        assert labels(root, id)?.tags[0] == "live"
+        assert priorities(root, id)? == "2"
+        assert read_metadata(resume)?.view_of().eq(data.view_of())
+        toggle_public_first_last_piece_priority(root, id)?
+        assert import_directory(root, dir, "51988", true, ["one.torrent", "broken.torrent"])?.existing == 1
+        assert !first_last_piece_priority(root, id)?
+        assert configured_peers(root, id)? == "51987"
+        let bad = temp.join("bad")?
+        std.sys.write_text(bad, "xyz")?
+        assert adopt(root, id, bad)?.bytes == 0
+        let partial = std.path.join(folder(root, id)?, "payload.pending-0")
+        std.sys.write_text(partial, "partial")?
+        let recovered = adopt(root, id, image)?
+        assert std.sys.Fs.read_text(partial)? == "partial"
+        assert recovered.bytes == 3 && recovered.phase == "paused"
+        assert piece_report(root, id, .States)? == [2u8]
+        let refused: Option<Status> = try adopt(root, id, image)
+        assert refused.is_none()
+        let marker = std.path.join(folder(root, id)?, "adopting")
+        std.sys.write_text(marker, "1")?
+        let blocked: Option<()> = try control(root, id, "resume")
+        assert blocked.is_none()
+        std.sys.Fs.remove(std.path.join(folder(root, id)?, "status.json"))?
+        assert adopt(root, id, temp.join("missing")?)?.bytes == 3
+        assert piece_report(root, id, .States)? == [2u8]
+        assert !std.sys.Fs.exists(marker)?
+        let other = temp.join("other")?
+        create(bad, other)?
+        let mismatch = load(other)?
+        assert (try check_resume_identity(mismatch, data)).is_err()
+        control(root, id, "resume")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "complete"
+        assert std.sys.Fs.read_text(image)? == "abc"
+    }
+}
+
+test "migration validates optional legacy first and last piece priority before publishing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("migrate-edge")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let dir = temp.join("backup")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        let t = one_piece_torrent(b"abc")?
+        let id = identifier(t)
+        std.sys.Fs.write_atomic(std.path.join(dir, "one.torrent"), encode_metainfo(t, .None))?
+        let path = std.path.join(dir, "one.fastresume")
+        for value in ["i2e", "i-1e", "1:1", "li1ee", "i1e26:qBt-firstLastPiecePriorityi0e", "", "i0e"] {
+            let resume = std.bytes.Bytes.new()
+            resume.push_str("d9:info-hash20:")
+            resume.push_bytes(t.hash)
+            if value != "" { resume.push_str("26:qBt-firstLastPiecePriority$value") }
+            resume.push_str("e")
+            std.sys.Fs.write_atomic(path, resume)?
+            let report = import_directory(root, dir, "51987", true, ["one.torrent"])?
+            if value == "" || value == "i0e" {
+                assert report.added == 1 && report.rejected == 0
+                assert !first_last_piece_priority(root, id)?
+                if value == "" {
+                    root = temp.join("explicit-zero")?
+                    queue_init(root)?
+                }
+            } else {
+                assert report.added == 0 && report.rejected == 1
+                assert queue_list(root)?.is_empty()
+            }
+        }
+    }
+}
+
+test "migration validates and publishes static job rates in both resume paths" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("migrate-rates")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("backup")?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        let t = one_piece_torrent(b"abc")?
+        let id = identifier(t)
+        let metadata = encode_metainfo(t, .None)
+        std.sys.Fs.write_atomic(std.path.join(dir, "one.torrent"), metadata)?
+        let path = std.path.join(dir, "one.fastresume")
+        let row = QbittorrentRow { id: id.clone(), category: "", tags: "" }
+        let cases = ["i32768e", "i0e", "i-1e", "i2147483647e", "", "i32767e", "i2147483648e", "i-2e", "5:32768", "i18446744073709551616e", "i0e"]
+        for i in 0..cases.len() {
+            let value = cases[i]
+            let resume = std.bytes.Bytes.new()
+            resume.push_str("d")
+            if value != "" { resume.push_str("19:download_rate_limit$value") }
+            resume.push_str("11:file-format22:libtorrent resume file12:file-versioni1e13:file_priorityli4ee9:info-hash20:")
+            resume.push_bytes(t.hash)
+            if i == 0 { resume.push_str("17:upload_rate_limiti2147483646e") }
+            if i == cases.len() - 1 { resume.push_str("17:upload_rate_limiti1e") }
+            resume.push_str("e")
+            for sqlite in [false, true] {
+                let kind = if sqlite { "sqlite" } else { "legacy" }
+                let root = temp.join("queue-$i-$kind")?
+                queue_init(root)?
+                if sqlite {
+                    let added: Option<bool> = try import_qbittorrent_row(root, "51987", row, metadata, resume)
+                    assert (added is .Some(true)) == (i < 5)
+                    if i >= 5 { assert added.is_none() }
+                } else {
+                    std.sys.Fs.write_atomic(path, resume)?
+                    let report = import_directory(root, dir, "51987", true, ["one.torrent"])?
+                    assert report.added == (if i < 5 { 1 } else { 0 })
+                    assert report.rejected == (if i < 5 { 0 } else { 1 })
+                }
+                if i >= 5 {
+                    assert queue_list(root)?.is_empty()
+                    assert !std.sys.Fs.exists(std.path.join(root, "$id.pending-0"))?
+                    continue
+                }
+                assert status(root, id)?.phase == "paused"
+                let rates = job_rates(root, id)?
+                assert rates.download == (if i == 0 { 32768 } else { 0 })
+                assert rates.upload == (if i == 0 { 2147483646 } else { 0 })
+                assert std.sys.Fs.exists(std.path.join(std.path.join(root, id), "bandwidth.json"))? == (i == 0)
+                set_job_rates(root, id, JobRates { upload: 65536 })?
+                if sqlite {
+                    assert !import_qbittorrent_row(root, "51987", row, metadata, resume)?
+                } else {
+                    assert import_directory(root, dir, "51987", true, ["one.torrent"])?.existing == 1
+                }
+                assert job_rates(root, id)?.upload == 65536
+            }
+        }
+    }
+}
+
+test "fastresume migration stages share policy and refuses unrepresentable limits" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("fastresume-share")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("backup")?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        let t = one_piece_torrent(b"abc")?
+        let id = identifier(t)
+        std.sys.Fs.write_atomic(std.path.join(dir, "one.torrent"), encode_metainfo(t, .None))?
+        let path = std.path.join(dir, "one.fastresume")
+        let cases = ["i1250e", "4:1.25", "i-1000e", "2:-1", "i18446744073709551615e", "6:1.2501", "le", "i1250e", "i1250e", "i1250e"]
+        for i in 0..cases.len() {
+            let root = temp.join("queue-$i")?
+            queue_init(root)?
+            let resume = std.bytes.Bytes.new()
+            resume.push_str("d9:info-hash20:")
+            resume.push_bytes(t.hash)
+            let idle = if i == 8 { "i525601e" } else { "i12e" }
+            let action = if i == 7 { "6:Remove" } else { "4:Stop" }
+            let mode = if i == 9 { "8:MatchAll" } else { "8:MatchAny" }
+            resume.push_str("28:qBt-inactiveSeedingTimeLimit${idle}14:qBt-ratioLimit${cases[i]}20:qBt-seedingTimeLimiti6e20:qBt-shareLimitAction${action}19:qBt-shareLimitsMode${mode}e")
+            std.sys.Fs.write_atomic(path, resume)?
+            let report = import_directory(root, dir, "51987", true, ["one.torrent"])?
+            if i >= 2 {
+                assert report.rejected == 1 && report.added == 0
+                assert queue_list(root)?.is_empty()
+                assert !std.sys.Fs.exists(std.path.join(root, "$id.pending-0"))?
+                continue
+            }
+            assert report.added == 1 && report.rejected == 0
+            let limits = JobShareLimits { ratio_milli: 1250, seeding_time: 6, inactive_time: 12, mode: "MatchAny", action: "Stop" }
+            assert job_share_limits(root, id)? == limits
+            let job_path = folder(root, id)?
+            assert seed_time_guarded(job_path)?
+            let .Some(ledger) = saved_seed_time(job_path)? else { fail Invalid {} }
+            assert ledger.generation == 1 && ledger.seeded == 0 && ledger.idle == 0
+            assert status(root, id)?.phase == "paused"
+            let local = JobShareLimits { ratio_milli: 500 }
+            set_job_share_limits(root, id, local)?
+            assert import_directory(root, dir, "51988", true, ["one.torrent"])?.existing == 1
+            assert job_share_limits(root, id)? == local
+        }
+    }
+}
+
+test "import checks inherited category timers before durable admission" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("import-share-inheritance")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        queue_init(root)?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "Local", seeding_time: 15 })?
+        let t = one_piece_torrent(b"abc")?
+        let id = identifier(t)
+        let metadata = encode_metainfo(t, .None)
+        let resume = std.bytes.Bytes.new()
+        resume.push_str("d11:file-format22:libtorrent resume file12:file-versioni2e9:info-hash20:")
+        resume.push_bytes(t.hash)
+        resume.push_str("e")
+        let policy = JobShareLimits { ratio_milli: 1250, mode: "MatchAll" }
+        let row = QbittorrentRow { id: id.clone(), category: "Local/Child", tags: "", share_limits: .Some(policy.clone()) }
+        let rejected: Option<bool> = try import_qbittorrent_row(root, "51987", row, metadata, resume)
+        assert rejected.is_none()
+        assert !std.sys.Fs.exists(std.path.join(root, id))?
+        assert !std.sys.Fs.exists(std.path.join(root, "$id.pending-0"))?
+        policy.mode = "MatchAny"
+        row.share_limits = .Some(policy.clone())
+        assert import_qbittorrent_row(root, "51987", row, metadata, resume)?
+        let path = folder(root, id)?
+        assert share_job_at(path)?.share_limits == .Some(JobShareLimits { ratio_milli: 1250, seeding_time: 15, inactive_time: -1, mode: "MatchAny" })
+        assert job_share_limits(root, id)? == policy
+        assert seed_time_guarded(path)?
+    }
+}
+
+test "migration rebuilds missing hybrid layers from verified leaf groups" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("layers")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let source = temp.join("payload")?
+        let target = temp.join("sample.torrent")?
+        let bytes = Vec.zeroed_u8(262145)
+        std.sys.Fs.write(source, bytes)?
+        create_v2(source, target, true)?
+        let t = load(target)?
+        let uri = "https://migration.test/secret?token=fixture"
+        let backup = std.bytes.Bytes.new()
+        backup.push_str("d8:announce${uri.len()}:${uri}4:info")
+        backup.push_bytes(t.info)
+        backup.push_str("e")
+        let resume = std.bytes.Bytes.new()
+        resume.push_str("d5:treesld6:hashes544:")
+        for i in 0..17u64 {
+            resume.push_bytes(std.crypto.sha256(bytes.view_range(i * 16384, std.num.min(bytes.len(), (i + 1) * 16384))))
+        }
+        resume.push_str("eee")
+        let recovered = restore_metainfo(backup, resume)?
+        assert metainfo(recovered).view_of().eq(metainfo(t).view_of())
+        assert tracker_info(recovered).tiers == [["https://migration.test"]]
+        let corrupt = std.bytes.Bytes.new()
+        corrupt.push_str("d5:treesld6:hashes544:")
+        corrupt.push_bytes(std.bytes.Bytes.zeroed(544))
+        corrupt.push_str("eee")
+        assert (try restore_metainfo(backup, corrupt)).is_err()
+    }
+}

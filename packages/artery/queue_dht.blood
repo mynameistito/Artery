@@ -1,0 +1,69 @@
+namespace artery
+
+priv const DHT_PREFIX: str = "dht="
+priv const QUEUE_DHT_TIMEOUT: u64 = 8000000000
+
+priv fn queued_dht(value: str) -> Option<std.sys.SocketAddr> fails { Invalid } {
+    if !value.starts_with(DHT_PREFIX) { return .None }
+    let address = endpoint(value[DHT_PREFIX.len()..value.len()])?
+    if !udp_tracker_loopback(address) { fail Invalid {} }
+    .Some(address)
+}
+
+pub fn enqueue_dht(root: str, t: Torrent, bootstrap: std.sys.SocketAddr) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    if t.restricted || !udp_tracker_loopback(bootstrap) || bootstrap.port() < 1024 || !allowed_dial(queue_filter(root)?, bootstrap) { fail Invalid {} }
+    enqueue_on(root, t, "$DHT_PREFIX${bootstrap.text()}")?
+}
+
+priv struct LookupLease {
+    root: str
+    path: str
+    revision: u64
+    started: u64
+}
+
+priv fn lookup_budget(lease: LookupLease) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let stopped: Option<bool> = try interrupted(lease.root, lease.path, lease.revision)
+    let now = std.sys.Clock.now()
+    if (stopped ?? true) || now < lease.started || now - lease.started >= QUEUE_DHT_TIMEOUT { fail std.sys.io(.TimedOut, "") }
+    QUEUE_DHT_TIMEOUT - (now - lease.started)
+}
+
+priv layer QueueLookupNet(lease: LookupLease): std.sys.Net needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    fn send_to(fd: std.os.Fd, address: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let _ = lookup_budget(lease)?
+        std.sys.Net.send_to(fd, address, bytes)?
+    }
+    ..
+}
+
+priv layer QueueLookupPoll(lease: LookupLease): std.sys.Poll needs { std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let start = std.sys.Clock.now()
+        let limit = timeout ?? QUEUE_DHT_TIMEOUT
+        let elapsed: u64 = 0
+        loop {
+            let left = lookup_budget(lease)?
+            let slice = std.num.min(100000000, std.num.min(left, limit - elapsed))
+            let count = std.sys.Poll.wait(mut poller, mut events, .Some(slice))?
+            if count != 0 { return count }
+            let now = std.sys.Clock.now()
+            if now < start || now - start >= limit { return 0 }
+            elapsed = now - start
+        }
+    }
+    ..
+}
+
+priv fn queue_dht_peers(root: str, path: str, revision: u64, t: Torrent, bootstrap: std.sys.SocketAddr, filter: IpFilter) -> Vec<std.sys.SocketAddr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if t.restricted || !udp_tracker_loopback(bootstrap) || bootstrap.port() < 1024 { fail Invalid {} }
+    if !allowed_dial(filter, bootstrap) { return [] }
+    check_queue_topics(root, std.enc.hex_str(t.hash), "")?
+    let lease = LookupLease { root: root.clone(), path: path.clone(), revision, started: std.sys.Clock.now() }
+    let found: Option<Vec<std.sys.SocketAddr>> = provide { QueueLookupNet(lease), QueueLookupPoll(lease) } {
+        try dht_lookup_hash(t.hash, bootstrap, bootstrap, true, filter)
+    }
+    if interrupted(root, path, revision)? { return [] }
+    allowed_peers(filter, found ?? [])
+}

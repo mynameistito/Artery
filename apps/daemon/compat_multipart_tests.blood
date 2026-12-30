@@ -1,0 +1,130 @@
+namespace daemon
+
+priv fn multipart_test_text(name: str, value: str) -> str {
+    "--BoUnD\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n"
+}
+
+priv fn multipart_test_file(value: str) -> str {
+    "--BoUnD\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"input.torrent\"\r\n\r\n$value\r\n"
+}
+
+priv fn multipart_test_refused(media: str, raw: [u8]) -> bool {
+    let parsed: Option<MultipartAdd> = try multipart_add(media, raw)
+    parsed.is_none()
+}
+
+test "multipart keeps binary file bytes and boundary-like sequences" {
+    let body = std.bytes.Bytes.new()
+    let first = b"\x00\xff\n--BoUnD\r\n--BoUnD-extra\r\n--BoUnD--extra\r\n"
+    body.push_str("--BoUnD\r\nContent-Disposition: form-data; filename=\"a;b.torrent\"; name=\"torrents\"\r\nContent-Type: application/x-bittorrent\r\n\r\n")
+    body.push_bytes(first)
+    body.push_str("\r\n--BoUnD\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"café.torrent\"\r\nContent-Type: application/octet-stream\r\n\r\nother\r\n")
+    body.push_str(multipart_test_text("category", "a+b%20"))
+    body.push_str("--BoUnD--\r\n")
+    let parsed = multipart_add("Multipart/Form-Data; Boundary=\"BoUnD\"", body.view_of())?
+    assert parsed.files.len() == 2
+    assert std.bytes.cmp(parsed.files[0].view_of(), first) == .Equal
+    assert std.bytes.cmp(parsed.files[1].view_of(), b"other") == .Equal
+    assert form_value(parsed.fields, "category") == "a+b%20"
+}
+
+test "multipart normalizes only CRLF in literal UTF-8 URLs" {
+    let body = "--BoUnD\r\ncontent-disposition: form-data; name=\"urls\"\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\n\r\none+%20\r\ntwo\r\n--BoUnD--"
+    let media = "multipart/form-data; boundary=BoUnD"
+    let parsed = multipart_add(media, body)?
+    assert parsed.files.is_empty()
+    assert form_value(parsed.fields, "urls") == "one+%20\ntwo"
+    let literal = multipart_test_text("urls", "one+%20\ntwo\r\nthree\n")
+    assert form_value(multipart_add(media, "${literal}--BoUnD--")?.fields, "urls") == "one+%20\ntwo\nthree\n"
+    for value in ["", "one\rtwo", "one\x00two"] {
+        let part = multipart_test_text("urls", value)
+        assert multipart_test_refused(media, "${part}--BoUnD--")
+    }
+    let invalid = b"--BoUnD\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\n\xff\r\n--BoUnD--"
+    assert multipart_test_refused(media, invalid)
+}
+
+test "multipart rejects malformed delimiters and ambiguous headers" {
+    let media = "multipart/form-data; boundary=BoUnD"
+    let part = multipart_test_text("urls", "one")
+    let valid = "${part}--BoUnD--\r\n"
+    for raw in [
+        part.clone(), "preamble$valid", "${valid}epilogue", valid.replace("BoUnD", "bound"),
+        valid.replace("\r\n", "\n"), valid.replace("--BoUnD--", "--BoUnD-"),
+        valid.replace("name=\"urls\"", "name=urls"),
+        valid.replace("name=\"urls\"", "name=\"urls\"; name=\"urls\""),
+        valid.replace("name=\"urls\"", "name=\"urls\"; filename*=utf-8''file"),
+        valid.replace("name=\"urls\"", "name=\"urls\"; filename=\"file\""),
+        valid.replace("\r\n\r\n", "\r\nContent-Transfer-Encoding: binary\r\n\r\n"),
+        valid.replace("\r\n\r\n", "\r\nContent-Type: multipart/mixed; boundary=other\r\n\r\n"),
+        valid.replace("\r\n\r\n", "\r\nContent-Type: text/plain; charset=latin1\r\n\r\n"),
+        valid.replace("\r\n\r\n", "\r\n Content-Type: text/plain\r\n\r\n"),
+        valid.replace("\r\n\r\n", "\r\nContent-Type: text/plain\r\nContent-Type: text/plain\r\n\r\n"),
+    ] { assert multipart_test_refused(media, raw) }
+    for invalid in [
+        "multipart/form-data", "multipart/form-data; boundary=", "multipart/form-data; boundary=\"BoUnD",
+        "multipart/form-data; boundary=BoUnD; boundary=BoUnD", "multipart/form-data; boundary=BoUnD\r\n",
+        "multipart/form-data; boundary=\"BoUnD \"", "multipart/form-data; boundary=BøUnD",
+    ] { assert multipart_test_refused(invalid, valid) }
+}
+
+test "multipart admits exactly one source and rejects duplicate selectors" {
+    let media = "multipart/form-data; boundary=BoUnD"
+    let urls = multipart_test_text("urls", "one")
+    let file = multipart_test_file("file")
+    let end = "--BoUnD--"
+    assert multipart_add(media, "$file$end")?.files.len() == 1
+    let option = multipart_test_text("category", "value")
+    let multiline = multipart_test_text("category", "one\r\ntwo")
+    for raw in [
+        "$urls$urls$end", "$urls$file$end", "$file$file$end",
+        "$option$end", "$option$option$file$end", "$multiline$file$end",
+        "$file$end".replace("name=\"torrents\"", "name=\"other\""),
+        "$file$end".replace("filename=\"input.torrent\"", "filename=\"\""),
+        "$file$end".replace("\r\n\r\nfile", "\r\n\r\n"),
+        "$file$end".replace("\r\n\r\n", "\r\nContent-Type: text/plain\r\n\r\n"),
+    ] { assert multipart_test_refused(media, raw) }
+}
+
+test "multipart bounds the body, boundary, headers, part count, file count and total text" {
+    let media = "multipart/form-data; boundary=BoUnD"
+    let end = "--BoUnD--"
+    let empty = multipart_test_file("")
+    let capacity = 65536 - empty.len() - end.len()
+    let file = multipart_test_file(std.text.repeat("x", capacity))
+    assert multipart_add(media, "$file$end")?.files.len() == 1
+    let oversized = multipart_test_file(std.text.repeat("x", capacity + 1))
+    assert multipart_test_refused(media, "$oversized$end")
+
+    let urls = multipart_test_text("urls", "one")
+    let boundary = std.text.repeat("a", 70)
+    let long_media = "multipart/form-data; boundary=$boundary"
+    let raw = "$urls$end".replace("BoUnD", boundary)
+    assert multipart_add(long_media, raw)?.files.is_empty()
+    assert multipart_test_refused("${long_media}a", raw.replace(boundary, "${boundary}a"))
+
+    let fixed = "Content-Disposition: form-data; name=\"urls\""
+    let spaces = std.text.repeat(" ", 1024 - fixed.len())
+    let header = "--BoUnD\r\n$fixed$spaces\r\n\r\none\r\n$end"
+    assert multipart_add(media, header)?.files.is_empty()
+    assert multipart_test_refused(media, header.replace("$spaces\r\n", "$spaces \r\n"))
+
+    let options = ""
+    for i in 0..15u64 { options.push(multipart_test_text("field$i", "x")) }
+    assert multipart_add(media, "$urls$options$end")?.fields.names.len() == 16
+    let extra = multipart_test_text("extra", "")
+    assert multipart_test_refused(media, "$urls$options$extra$end")
+
+    let files = ""
+    for i in 0..8u64 { files.push(multipart_test_file("file$i")) }
+    assert multipart_add(media, "$files$end")?.files.len() == 8
+    let ninth = multipart_test_file("file8")
+    assert multipart_test_refused(media, "$files$ninth$end")
+
+    let text = std.text.repeat("a", 8192)
+    let first = multipart_test_text("urls", text)
+    let second = multipart_test_text("category", text)
+    assert multipart_add(media, "$first$second$end")?.fields.names.len() == 2
+    let longer = multipart_test_text("category", "${text}a")
+    assert multipart_test_refused(media, "$first$longer$end")
+}

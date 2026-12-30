@@ -1,0 +1,66 @@
+namespace interop
+
+priv fn check_feed_job_defaults(trial: FeedControls, root: str, kind: str) needs { std.sys.Fs, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    feed_control_expect(artery.selection(root, trial.id)? == "sequential", "$kind job lost sequential selection")?
+    feed_control_expect(artery.first_last_piece_priority(root, trial.id)?, "$kind job lost first-last priority")?
+    let rates = artery.job_rates(root, trial.id)?
+    feed_control_expect(rates.download == 1048576 && rates.upload == 2097152, "$kind job has unexpected rate caps")?
+}
+
+priv fn check_paused_feed(trial: FeedControls, root: str, kind: str, start_paused: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let report = storage_command(trial.bt, ["feeds", root.clone(), "list"])?
+    let entries = std.json.decode<Vec<artery.FeedState>>(report) catch { std.json.Bad { .. } => fail artery.Invalid {} }
+    feed_control_expect(entries.len() == 1 && !entries[0].paused && entries[0].subscription.start_paused == start_paused, "wrong $kind polling or start mode")?
+    let identity = if kind == "rss" { "id:1" } else { "id:urn:local:1" }
+    let receipt = std.enc.hex_str(std.crypto.sha256(identity))
+    feed_control_expect(entries[0].receipts == [receipt], "unexpected $kind item receipt")?
+    let row = artery.status(root, trial.id)?
+    feed_control_expect(row.phase == "paused" && row.bytes == 0 && row.verified == 0, "$kind job ran before explicit resume")?
+    feed_control_job_labels(trial, root)?
+    check_feed_job_defaults(trial, root, kind)?
+}
+
+priv fn feed_paused_trial(trial: FeedControls, dir: str, kind: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "queue")
+    let _ = storage_command(trial.bt, ["queue", root.clone(), "init"])?
+    let cursor = artery.queue_events(root, 0)?.cursor
+    let daemon = storage_child(trial.daemon, ["queue", root.clone()], std.path.join(dir, "daemon.log"))?
+    defer std.sys.IoChild.abort(move daemon)
+    wait_queue_started(root, cursor)?
+    let peer: u16 = 0
+    {
+        let trap = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move trap)
+        peer = std.sys.Net.local_port(trap)?
+        let port = storage_port()?
+        let base = "http://127.0.0.1:$port"
+        let args: Vec<str> = ["feeds", root.clone(), "add", "local", "$base/feed.$kind", "$peer", "release", "Verified", "stable", "$base/payload.torrent", "--exclude-title", "preview"]
+        if kind == "rss" { args.push("--start-paused") }
+        let _ = storage_command(trial.bt, move args)?
+        let _ = storage_command(trial.bt, ["feeds", root.clone(), "defaults", "local", "sequential", "first-last", "1048576", "2097152"])?
+        if kind == "atom" { let _ = storage_command(trial.bt, ["feeds", root.clone(), "start-mode", "local", "paused"])? }
+        let log = std.path.join(dir, "poll.log")
+        let feed = storage_child(trial.interop, ["feed", trial.meta.clone(), "$port", kind.clone()], log)?
+        defer std.sys.IoChild.abort(move feed)
+        feed_control_ready(log, "Listening for $kind polls on $port")?
+        feed_control_poll(trial, root, 1, 1)?
+        check_paused_feed(trial, root, kind, true)?
+        let _ = storage_command(trial.bt, ["feeds", root.clone(), "defaults", "local", "rarest", "normal", "3145728", "4194304"])?
+        let _ = storage_command(trial.bt, ["feeds", root.clone(), "start-mode", "local", "running"])?
+        feed_control_poll(trial, root, 1, 0)?
+        feed_control_expect(feed.wait_within(5000000000)? is .Some(.Code { code: 0 }), "$kind poll server did not finish")?
+        expect_feed_quiet(trap, 1500000000)?
+        check_paused_feed(trial, root, kind, false)?
+        feed_control_expect(daemon.wait_within(1000000)?.is_none(), "daemon exited during the quiet interval")?
+    }
+    let seed = storage_seed(trial.bt, trial.source, trial.meta, peer, std.path.join(dir, "seed.log"))?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = storage_command(trial.bt, ["queue", root.clone(), "resume", trial.id.clone()])?
+    storage_phase(root, trial.id, "complete")?
+    check_feed_job_defaults(trial, root, kind)?
+    private_stop(mut daemon, root)?
+    feed_control_expect(seed.wait_within(5000000000)? is .Some(.Code { code: 0 }), "$kind resumed seed did not finish")?
+    source_matches(std.path.join(std.path.join(root, trial.id), "payload"), trial.source)?
+    std.sys.Stdio.write_out("$kind paused admission stayed quiet across a mode change and repeat poll, then explicit resume verified 540013 bytes.\n")?
+}

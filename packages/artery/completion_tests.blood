@@ -1,0 +1,416 @@
+namespace artery
+
+priv fn completion_refused(root: str, id: str) -> bool needs { std.sys.Fs, std.os.Libc, CompletionPlatform } {
+    let result: Option<u64> = try verify_completion(root, id)
+    result.is_none()
+}
+
+test "completion verification scans a wide directory only once" {
+    provide { std.sys.Host, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !completion_supported() { return }
+        let temp = std.r#test.TempDir.with_prefix("completion-wide")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("wide")?
+        std.sys.Fs.create_dir_mode(path, 448)?
+        for index in 0..1024u64 {
+            std.sys.write_text(std.path.join(path, "file-$index"), "")?
+        }
+        let dir = export_dir(path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let names = ExportNames { directories: std.BTreeMap.new() }
+        for index in 0..1024u64 {
+            require_export_name(dir, "file-$index", mut names)?
+        }
+        assert names.entries == 1024 && names.directories.len() == 1
+        let missing: Option<()> = try require_export_name(dir, "FILE-1023", mut names)
+        assert missing.is_none() && names.entries == 1024
+    }
+}
+
+test "completion verification refuses a linked ancestor before reading the queue marker" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let temp = std.r#test.TempDir.with_prefix("completion-ancestor")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let parent = temp.join("parent")?
+        let root = std.path.join(parent, "queue")
+        std.sys.Fs.create_dir_mode(parent, 448)?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        std.sys.write_text(std.path.join(root, "artery.queue"), "bad marker")?
+        let alias = temp.join("alias")?
+        std.sys.Fs.symlink(parent, alias)?
+        defer { let _ = try std.sys.Fs.remove(alias) }
+        let id = "0000000000000000000000000000000000000000"
+        let rejected_walk = try {
+            let _ = verify_completion(std.path.join(alias, "queue"), id)?
+            false
+        } catch { Invalid {} => false, std.sys.IoError { .. } => true }
+        assert rejected_walk
+    }
+}
+
+priv fn complete_fixture(root: str, source: str, meta: str, content: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    std.sys.write_text(source, content)?
+    create(source, meta)?
+    let id = enqueue(root, load(meta)?, "51501")?
+    std.sys.write_text(std.path.join(folder(root, id)?, "payload"), content)?
+    id
+}
+
+test "a late stop leaves an already selected completion export pending" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !completion_supported() { return }
+        let dir = std.r#test.TempDir.with_prefix("late-export-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("output")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        let id = complete_fixture(root, dir.join("src")?, dir.join("meta")?, "ready")?
+        tick_with_completion(root)?
+        set_queue_completion(root, output)?
+        let path = folder(root, id)?
+        let job = job_at(path)?
+        let policy = queue_completion(root)?
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        assert completion_pending(root, status(root, id)?, job, policy)
+        let stop = std.path.join(root, "stop")
+        std.sys.write_text(stop, "")?
+        finish_completion(root, path, job, policy, schedule)
+        assert !std.sys.Fs.exists(std.path.join(path, "completion.json"))?
+        assert !std.sys.Fs.exists(std.path.join(output, id))?
+        assert completion_status(root, id)?.phase == "pending"
+        std.sys.Fs.remove(stop)?
+        tick_with_completion(root)?
+        assert verify_completion(root, id)? == job.revision
+    }
+}
+
+test "completion export is opt-in and recovers the committed publication" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("completion")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("output")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        let id = complete_fixture(root, dir.join("src")?, dir.join("meta")?, "test payload")?
+        let path = folder(root, id)?
+        let published = std.path.join(output, id)
+        tick_with_completion(root)?
+        assert status(root, id)?.phase == "complete"
+        assert completion_status(root, id)?.phase == "disabled"
+        assert !std.sys.Fs.exists(published)?
+        if !completion_supported() {
+            let refused: Option<()> = try set_queue_completion(root, output)
+            assert refused.is_none()
+            return
+        }
+        set_queue_completion(root, output)?
+        assert completion_status(root, id)?.phase == "pending"
+        assert pending_jobs(root)?.contains(id)
+        tick_with_completion(root)?
+        let record = completion_status(root, id)?
+        assert record.phase == "exported"
+        let leaf = std.path.join(published, "files/payload.bin")
+        assert std.sys.Fs.read_text(leaf)? == "test payload"
+        assert std.sys.Fs.read_text(std.path.join(path, "payload"))? == "test payload"
+        let before = std.sys.Fs.lstat(leaf)?
+        assert verify_completion(root, id)? == record.revision
+        assert std.sys.Fs.lstat(leaf)? == before
+        let receipt_path = std.path.join(published, "receipt")
+        let ticket = std.sys.Fs.read_text(receipt_path)?
+        std.sys.write_text(receipt_path, "00000000000000000000000000000000")?
+        assert completion_refused(root, id)
+        std.sys.write_text(receipt_path, ticket)?
+        // Model a daemon exit after publication and before the final status write.
+        record.phase = "publishing"
+        std.sys.Fs.write_durable(std.path.join(path, "completion.json"), std.json.encode(record), .Stable)?
+        tick_with_completion(root)?
+        tick_with_completion(root)?
+        assert completion_status(root, id)?.phase == "exported"
+        assert !pending_jobs(root)?.contains(id)
+        assert std.sys.Fs.lstat(leaf)? == before
+        assert std.sys.Fs.list(output)?.len() == 1
+        // Model a stopped export with an owned, journaled stage still present.
+        record.phase = "staging"
+        record.staging_name = ".artery-$id-0"
+        let stage = std.path.join(output, record.staging_name)
+        std.sys.Fs.rename(published, stage)?
+        std.sys.write_text(std.path.join(stage, "files/payload.bin"), "partial")?
+        std.sys.Fs.write_durable(std.path.join(path, "completion.json"), std.json.encode(record), .Stable)?
+        tick_with_completion(root)?
+        assert completion_status(root, id)?.phase == "exported"
+        assert !std.sys.Fs.exists(stage)?
+        assert std.sys.Fs.read_text(leaf)? == "test payload"
+        std.sys.write_text(leaf, "test payloae")?
+        assert completion_refused(root, id)
+        assert std.sys.Fs.read_text(leaf)? == "test payloae"
+        std.sys.write_text(leaf, "test payload")?
+        if std.os.linux() {
+            std.sys.Fs.remove(leaf)?
+            std.sys.Fs.symlink(dir.join("src")?, leaf)?
+            assert completion_refused(root, id)
+            std.sys.Fs.remove(leaf)?
+            std.sys.write_text(leaf, "test payload")?
+        }
+        if std.os.windows() {
+            let temporary = std.path.join(published, "files/other.bin")
+            let alias = std.path.join(published, "files/PAYLOAD.BIN")
+            std.sys.Fs.rename(leaf, temporary)?
+            std.sys.Fs.rename(temporary, alias)?
+            assert completion_refused(root, id)
+            std.sys.Fs.rename(alias, temporary)?
+            std.sys.Fs.rename(temporary, leaf)?
+        }
+        control(root, id, "pause")?
+        assert completion_refused(root, id)
+        set_queue_completion(root, "")?
+        assert completion_status(root, id)?.phase == "disabled"
+        assert std.sys.Fs.read_text(leaf)? == "test payload"
+    }
+}
+
+test "completion verification reads v2 alignment gaps and trailing empty leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !completion_supported() { return }
+        let dir = std.r#test.TempDir.with_prefix("completion-v2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("output")?
+        let image_path = dir.join("image")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        set_queue_completion(root, output)?
+        let files: Vec<FileEntry> = [
+            FileEntry { path: ["a"], offset: 0, length: 3, padding: false },
+            FileEntry { path: ["b"], offset: 0, length: 5, padding: false },
+            FileEntry { path: ["empty"], offset: 0, length: 0, padding: false }
+        ]
+        let length = align_tree_v2(mut files)?
+        let torrent = {
+            let image = std.sys.Fs.open(image_path, .ReadWriteCreateNew)?
+            defer std.sys.close_quiet(move image)
+            std.sys.Fs.truncate(image, length)?
+            store(image, 0, "abc")?
+            store(image, TREE_V2_PIECE, "12345")?
+            parse(encode_tree_v2(image, files)?)?
+        }
+        let id = enqueue(root, torrent, "51501")?
+        control(root, id, "pause")?
+        let _ = adopt(root, id, image_path)?
+        control(root, id, "recheck")?
+        tick_with_completion(root)?
+        assert completion_status(root, id)?.phase == "exported"
+        assert verify_completion(root, id)? == status(root, id)?.revision
+        let leaf = std.path.join(output, "$id/files/empty")
+        assert std.sys.Fs.read_text(leaf)? == ""
+        std.sys.write_text(leaf, "x")?
+        assert completion_refused(root, id)
+    }
+}
+
+test "completion verification checks v1 pieces spanning files and padding" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !completion_supported() { return }
+        let dir = std.r#test.TempDir.with_prefix("completion-v1-tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("output")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        set_queue_completion(root, output)?
+        let meta = std.bytes.Bytes.new()
+        meta.push_str("d4:infod5:filesld6:lengthi1e4:pathl1:aeed4:attr1:p6:lengthi1e4:pathl3:padeed6:lengthi3e4:pathl1:bee")
+        meta.push_str("e4:name1:x12:piece lengthi3e6:pieces40:")
+        meta.push_bytes(std.crypto.sha1("a\0b"))
+        meta.push_bytes(std.crypto.sha1("cd"))
+        meta.push_str("ee")
+        let id = enqueue(root, parse(meta)?, "51501")?
+        std.sys.write_text(std.path.join(folder(root, id)?, "payload"), "a\0bcd")?
+        tick_with_completion(root)?
+        assert completion_status(root, id)?.phase == "exported"
+        assert verify_completion(root, id)? == status(root, id)?.revision
+    }
+}
+
+test "completion export rejects changed content and preserves a pre-existing destination" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !completion_supported() { return }
+        let dir = std.r#test.TempDir.with_prefix("completion-errors")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("output")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        let id = complete_fixture(root, dir.join("src")?, dir.join("meta")?, "correct")?
+        tick_with_completion(root)?
+        set_queue_completion(root, output)?
+        let payload = std.path.join(folder(root, id)?, "payload")
+        std.sys.write_text(payload, "changed")?
+        tick_with_completion(root)?
+        assert status(root, id)?.phase == "complete"
+        assert completion_status(root, id)?.phase == "invalid"
+        assert std.sys.Fs.list(output)?.is_empty()
+        assert std.sys.Fs.read_text(payload)? == "changed"
+        std.sys.write_text(payload, "correct")?
+        let published = std.path.join(output, id)
+        std.sys.write_text(published, "operator file")?
+        control(root, id, "recheck")?
+        tick_with_completion(root)?
+        assert status(root, id)?.phase == "complete"
+        assert completion_status(root, id)?.phase == "collision"
+        assert std.sys.Fs.read_text(published)? == "operator file"
+        std.sys.Fs.remove(published)?
+        control(root, id, "recheck")?
+        tick_with_completion(root)?
+        assert completion_status(root, id)?.phase == "exported"
+    }
+}
+
+test "completion export refuses traversal and symlinks in queue and output paths" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("completion-links")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("output")?
+        let outside = dir.join("outside")?
+        let alias = dir.join("alias")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        std.sys.Fs.create_dir_mode(outside, 448)?
+        std.sys.Fs.symlink(outside, alias)?
+        defer { let _ = try std.sys.Fs.remove(alias) }
+        let link: Option<()> = try set_queue_completion(root, "$alias/.")
+        assert link.is_none()
+        let traversal: Option<()> = try set_queue_completion(root, "$output/../outside")
+        assert traversal.is_none()
+        let nested: Option<()> = try set_queue_completion(root, root)
+        assert nested.is_none()
+        let id = complete_fixture(root, dir.join("src")?, dir.join("meta")?, "bytes")?
+        tick_with_completion(root)?
+        set_queue_completion(root, output)?
+        let leaf = std.path.join(output, id)
+        std.sys.Fs.symlink(outside, leaf)?
+        tick_with_completion(root)?
+        assert completion_status(root, id)?.phase == "collision"
+        assert std.sys.Fs.list(outside)?.is_empty()
+        std.sys.Fs.remove(leaf)?
+        control(root, id, "recheck")?
+        tick_with_completion(root)?
+        assert completion_status(root, id)?.phase == "exported"
+        set_queue_completion(root, outside)?
+        let payload = std.path.join(folder(root, id)?, "payload")
+        std.sys.Fs.remove(payload)?
+        std.sys.Fs.symlink(dir.join("src")?, payload)?
+        defer { let _ = try std.sys.Fs.remove(payload) }
+        tick_with_completion(root)?
+        assert completion_status(root, id)?.phase == "io-error"
+        assert std.sys.Fs.list(outside)?.is_empty()
+    }
+}
+
+test "completion export restores a hybrid tree with padding and an empty leaf" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        if !completion_supported() { return }
+        let dir = std.r#test.TempDir.with_prefix("completion-tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("output")?
+        let image_path = dir.join("image")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        set_queue_completion(root, output)?
+        let files: Vec<FileEntry> = [
+            FileEntry { path: ["a"], offset: 0, length: 3, padding: false },
+            FileEntry { path: ["nested", "b"], offset: 0, length: 5, padding: false },
+            FileEntry { path: ["nested", "empty"], offset: 0, length: 0, padding: false }
+        ]
+        let length = align_tree_hybrid(mut files)?
+        let image = std.sys.Fs.open(image_path, .ReadWriteCreateNew)?
+        defer std.sys.close_quiet(move image)
+        std.sys.Fs.truncate(image, length)?
+        for file in files {
+            if file.padding || file.length == 0 { continue }
+            store(image, file.offset, if file.length == 3 { "abc" } else { "12345" })?
+        }
+        let id = enqueue(root, parse(encode_tree_hybrid(image, files)?)?, "51501")?
+        control(root, id, "pause")?
+        let adopted = adopt(root, id, image_path)?
+        assert adopted.phase == "paused"
+        tick_with_completion(root)?
+        assert std.sys.Fs.list(output)?.is_empty()
+        let payload = std.sys.Fs.open(std.path.join(folder(root, id)?, "payload"), .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move payload)
+        store(payload, TREE_V2_PIECE, "X")?
+        set_priorities(root, id, "10000")?
+        control(root, id, "recheck")?
+        tick_with_completion(root)?
+        assert status(root, id)?.phase == "selected"
+        assert std.sys.Fs.list(output)?.is_empty()
+        store(payload, TREE_V2_PIECE, "1")?
+        control(root, id, "recheck")?
+        tick_with_completion(root)?
+        assert status(root, id)?.phase == "complete"
+        assert completion_status(root, id)?.phase == "exported"
+        let tree = std.path.join(output, "$id/files")
+        assert std.sys.Fs.read_text(std.path.join(tree, "a"))? == "abc"
+        assert std.sys.Fs.read_text(std.path.join(tree, "nested/b"))? == "12345"
+        assert std.sys.Fs.read_text(std.path.join(tree, "nested/empty"))? == ""
+        assert std.sys.Fs.list(tree)?.len() == 2
+        assert verify_completion(root, id)? == status(root, id)?.revision
+        std.sys.write_text(std.path.join(tree, "nested/empty"), "x")?
+        assert completion_refused(root, id)
+    }
+}
+
+test "Windows completion rejects ambiguous paths and preserves an existing directory on publish" {
+    if !std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, CompletionFs, CompletionPlatform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("completion-win")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        let output = dir.join("output")?
+        let stage = dir.join("output/stage")?
+        let existing = dir.join("output/Job")?
+        queue_init(root)?
+        std.sys.Fs.create_dir_mode(output, 448)?
+        std.sys.Fs.create_dir_mode(stage, 448)?
+        std.sys.Fs.create_dir_mode(existing, 448)?
+        for invalid in [r"C:output", r"\output", r"\\server\share", r"\\?\C:\output", "$output/../output", "$output/aux.txt", "$output/trailing.", "$output/name:stream"] {
+            let refused: Option<()> = try set_queue_completion(root, invalid)
+            assert refused.is_none()
+        }
+        let inside = std.path.join(root, "inside")
+        std.sys.Fs.create_dir_mode(inside, 448)?
+        let nested: Option<()> = try set_queue_completion(root, inside)
+        assert nested.is_none()
+        let output_dir = export_dir(output)?
+        defer std.os.DirFd.close_quiet(move output_dir)
+        let prepared = output_dir.open_dir_at_nofollow("stage")?
+        defer std.os.DirFd.close_quiet(move prepared)
+        let inode = std.sys.stat_ino(export_dir_stat(prepared)?)
+        let collision = try { CompletionPlatform.publish(output_dir, "stage", "job", inode)?; 0 } catch {
+            std.os.Errno { code } => code
+        }
+        assert collision == std.os.EEXIST
+        assert std.sys.Fs.list(existing)?.is_empty()
+        assert std.sys.Fs.list(stage)?.is_empty()
+        CompletionPlatform.publish(output_dir, "stage", "fresh", inode)?
+        assert !std.sys.Fs.exists(stage)?
+        assert std.sys.Fs.list(dir.join("output/fresh")?)?.is_empty()
+        let fresh = output_dir.open_dir_at_nofollow("fresh")?
+        defer std.os.DirFd.close_quiet(move fresh)
+        let directories = std.BTreeMap.new<u64, str>()
+        let first = open_export_leaf(fresh, ["É", "first"], 0, mut directories)?
+        std.os.close_quiet(move first)
+        let alias: Option<()> = try {
+            let second = open_export_leaf(fresh, ["é", "second"], 0, mut directories)?
+            std.os.close_quiet(move second)
+        }
+        assert alias.is_none()
+        assert !std.sys.Fs.exists(dir.join("output/fresh/É/second")?)?
+    }
+}

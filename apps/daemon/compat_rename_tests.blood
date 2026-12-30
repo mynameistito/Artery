@@ -1,0 +1,80 @@
+namespace daemon
+
+test "compatibility rename updates public display text through authenticated control" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compat-rename")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let id = listing_add(root, "Zeta", 1, "", "", 0)?
+        let other = listing_add(root, "Middle", 2, "", "", 0)?
+        let removed = listing_add(root, "Removed", 3, "", "", 0)?
+        artery.control(root, removed, "remove")?
+        let path = std.path.join(root, id)
+        let payload = std.path.join(path, "payload")
+        let command = std.path.join(path, "job.json")
+        let meta = std.path.join(path, "meta.torrent")
+        std.sys.write_text(payload, "x")?
+        let before = std.sys.Fs.read_text(command)?
+        let original_meta = std.sys.Fs.read(meta)?
+        let key = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        let headers = "Host: 127.0.0.1:47809\r\n"
+        let auth = "${headers}Authorization: Bearer $key\r\n"
+        let form = "${auth}Content-Type: application/x-www-form-urlencoded\r\n"
+        let route = "/api/v2/torrents/rename"
+        let listing = "/api/v2/torrents/info?sort=name"
+        let files = "/api/v2/torrents/files?hash=$id"
+        let sync_path = "/api/v2/sync/maindata"
+        let body = "hash=$id&name=Alpha+%2F+Caf%C3%A9"
+        let name = "Alpha / Café"
+        let logs = std.path.join(root, "audit")
+        for control in [false, true] {
+            let server = admin.Server { root: root.clone(), api: true, listener: true, control }
+            let policy = Policy { port: 47809, key: key.clone(), server: move server, compat: true }
+            provide { Gateway(move policy) } {
+                if !control {
+                    assert http.call(.Post, route, form, body).status == 403
+                } else {
+                    let initial = http.call(.Get, listing, auth)
+                    assert initial.status == 200
+                    assert std.json.Cursor.new(initial.body.as_bytes()).index(0)?.field("hash")?.as_str()? == other
+                    let initial_sync = http.call(.Get, sync_path, auth)
+                    assert initial_sync.status == 200
+                    let rid = std.json.Cursor.new(initial_sync.body.as_bytes()).field("rid")?.as_u64()?
+                    let original_files = http.call(.Get, files, auth)
+                    assert original_files.status == 200
+                    assert http.call(.Post, route, headers, body).status == 401
+                    assert http.call(.Get, "$route?$body", auth).status == 404
+                    assert http.call(.Post, route, auth, body).status == 415
+                    assert http.call(.Post, "$route?name=Query", form, body).status == 400
+                    for header in ["Origin: http://127.0.0.1:47809", "Cookie: SID=example", "Sec-Fetch-Site: same-origin"] {
+                        assert http.call(.Post, route, "$form$header\r\n", body).status == 403
+                    }
+                    for invalid in ["hash=$id", "name=Alpha", "hash=$id&name=", "hash=$id&name=+Alpha", "hash=$id&name=Alpha%0A", "hash=$id&name=A%E2%80%AEB", "$body&n%61me=Second", "$body&extra=x", "hash=$id%7C$other&name=Alpha", "hash=$removed&name=Alpha"] {
+                        assert http.call(.Post, route, form, invalid).status == 400
+                    }
+                    assert !std.sys.Fs.exists(logs)?
+                    let renamed = http.call(.Post, route, form, body)
+                    assert renamed.status == 200 && renamed.body.is_empty()
+                    let info = http.call(.Get, listing, auth)
+                    assert info.status == 200
+                    let row = std.json.Cursor.new(info.body.as_bytes()).index(0)?
+                    assert row.field("name")?.as_str()? == name && row.field("hash")?.as_str()? == id
+                    let sync = http.call(.Get, "$sync_path?rid=$rid", auth)
+                    assert sync.status == 200
+                    let updated = std.json.Cursor.new(sync.body.as_bytes())
+                    assert updated.field("rid")?.as_u64()? != rid
+                    assert updated.field("torrents")?.field(id)?.field("name")?.as_str()? == name
+                    let after_files = http.call(.Get, files, auth)
+                    assert after_files.status == 200 && after_files.body.as_bytes() == original_files.body.as_bytes()
+                    let entries = std.sys.Fs.list(logs)?
+                    assert entries.len() == 1
+                    let audit = std.sys.Fs.read_text(std.path.join(logs, entries[0].name))?
+                    assert audit.contains("\"request\":\"rename\",\"id\":\"$id\"") && !audit.contains("Alpha")
+                }
+            }
+        }
+        assert std.sys.Fs.read_text(payload)? == "x" && std.sys.Fs.read_text(command)? == before
+        assert std.sys.Fs.read(meta)? == original_meta
+    }
+}

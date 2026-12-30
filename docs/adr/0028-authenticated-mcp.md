@@ -1,0 +1,7 @@
+# 0028 Connect a scoped MCP process to the queue daemon
+
+Keep the [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) on private pipes. A process can use a trusted local queue or authenticate to the existing loopback JSON-RPC listener. Connected mode receives a numeric port and a path to a private key file. It receives no queue directory. Both it and the CLI use the same first-party Blood HTTP client, fixed numeric loopback authority, single request, bounded JSON body and timeouts. Never follow redirects, retry writes or fall back to local queue access.
+
+The MCP dispatcher lists and accepts only known tools. Connected writes require an explicit list of permitted tool names. Intersect that list with the daemon's capabilities. The daemon independently checks the bearer, control flag, startup-approved torrent, job visibility and audit record on each mutation. Removing a torrent, shutting down the daemon, arbitrary RPC and external tracker changes are outside the MCP tool set. Connected clients must restart after changing the daemon policy. A policy change cannot authorize more actions without restarting the client.
+
+The launching application controls the pipe and the key file. A compromised process running with the same OS privileges can read that file or bypass the pipe. Loopback HTTP still cannot authenticate the daemon to a client. Restrict this mode to controlled single-user tests. No additional network listener, FFI grant or cryptographic primitive is required.

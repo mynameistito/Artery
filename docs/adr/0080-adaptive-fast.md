@@ -1,0 +1,9 @@
+# 0080. Negotiate Fast on adaptive public TCP seeds
+
+The adaptive listener advertises BEP 6 on its v1 wire identity, including hybrid torrents served by that identity. It uses the same handshake negotiation and availability validation as the ordinary TCP seeder in [ADR 0008](0008-fast-endgame.md). Mutually negotiated peers get Have All as the initial availability message. Base peers get the existing bitfield. The adaptive handshake advertises no metadata or v2 support.
+
+Offer an empty Allowed Fast set. BEP 6 permits withholding offers when resources are insufficient. A choked adaptive connection has no upload permit under [ADR 0052](0052-adaptive-public-tcp.md), so it rejects each valid choked request with the original request tuple. Incoming suggestions and offers confer no upload rights. Malformed frames and unsolicited Reject Request frames close the connection.
+
+Keep the synchronous one-request response path. There is no pending upload queue to remove requests from. An observed Cancel validates its tuple and produces no second response. The request has already been answered with Piece or Reject Request before the listener reads the Cancel. This follows BEP 6's one-response rule. Pinned libtorrent removes and rejects a canceled request still in its upload queue and may complete a request already handed to disk. Pinned qBittorrent delegates the peer session to libtorrent. See the [reference manifest](../UPSTREAM.md).
+
+Reject requests that cannot fit the remaining connection allowance or obtain a ratio reservation before closing the Fast session. Policy revocation, I/O failure and deadlines can terminate the connection. Reject writes use the existing write deadline and have no payload accounting. Upload permit ownership, verified reads, pacing, durable reservations and handoff remain on the existing path.

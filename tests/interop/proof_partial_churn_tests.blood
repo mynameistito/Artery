@@ -1,0 +1,108 @@
+namespace interop
+
+priv fn proof_partial_test_hello(info: [u8]) -> std.bytes.Bytes {
+    let hello = std.bytes.Bytes.new()
+    hello.push_bytes(b"\x13BitTorrent protocol")
+    hello.push_bytes([0, 0, 0, 0, 0, 16, 0, 0])
+    hello.push_bytes(std.crypto.sha256(info)[0..20])
+    hello.push_str("-ARTEST-WitnessTest0")
+    hello
+}
+
+priv fn proof_partial_test_request(tail: bool) -> std.bytes.Bytes fails { artery.Invalid } {
+    let request = std.bytes.Bytes.new()
+    request.push_bytes(partial_hex(PARTIAL_ROOT)?)
+    request.push_u32_be(0)
+    request.push_u32_be(if tail { 512 } else { 0 })
+    request.push_u32_be(if tail { 2 } else { 512 })
+    request.push_u32_be(9)
+    request
+}
+
+test "partial proof churn witness rejects the tail without serving hashes and refuses a repeated head" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("partial-proof-witness")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let target = temp.join("resolved.torrent")?
+        let (info, _) = partial_metainfo()?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        for tail in [true, false] {
+            let start = std.sys.Clock.now()
+            let client = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+            defer std.sys.Net.close_quiet(move client)
+            std.sys.Net.set_nonblocking(client, true)?
+            let fd = proof_partial_accept(listener, start)?
+            defer std.sys.Net.close_quiet(move fd)
+            fixture_send_by(client, proof_partial_test_hello(info), start)?
+            let request = proof_partial_test_request(tail)?
+            proof_partial_packet(client, 21, request, start)?
+            let result: Option<()> = try proof_partial_witness(fd, info, target, start)
+            assert result.is_some() == tail
+            if tail {
+                let _ = endgame_read(client, 68, start)?
+                let rejection = partial_frame_by(client, 49, start)?
+                assert rejection.len() == 49 && rejection.view_of()[0] == 23
+                assert rejection.view_range(1, 49).eq(request)
+            }
+            assert !std.sys.Fs.exists(target)?
+        }
+    }
+}
+
+test "partial proof churn departure sends a complete head and stops after the first tail hash" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("partial-proof-departure")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let target = temp.join("resolved.torrent")?
+        let (info, _) = partial_metainfo()?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let start = std.sys.Clock.now()
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let client = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        fixture_send_by(client, proof_partial_test_hello(info), start)?
+        proof_partial_packet(client, 20, b"\x00de", start)?
+        proof_partial_packet(client, 20, b"\x01d8:msg_typei0e5:piecei0ee", start)?
+        proof_partial_packet(client, 21, proof_partial_test_request(false)?, start)?
+        let tail_request = proof_partial_test_request(true)?
+        proof_partial_packet(client, 21, tail_request, start)?
+        {
+            let fd = proof_partial_accept(listener, start)?
+            defer std.sys.Net.close_quiet(move fd)
+            proof_partial_departing(fd, info, target, start)?
+        }
+        let _ = endgame_read(client, 68, start)?
+        let _ = partial_frame_by(client, 128, start)?
+        let _ = partial_frame_by(client, 16_384, start)?
+        let head = partial_frame_by(client, 16_465, start)?
+        assert head.len() == 16_465 && head.view_of()[0] == 22
+        assert head.view_range(1, 49).eq(proof_partial_test_request(false)?)
+        let node = partial_hex(PARTIAL_NODE)?
+        for i in 0..512u64 { assert head.view_range(49 + i * 32, 81 + i * 32).eq(node) }
+        assert head.view_range(16_433, 16_465).eq(partial_hex(PARTIAL_TAIL)?)
+        let truncated = endgame_read(client, 85, start)?
+        assert std.bytes.load_u32_be(truncated, 0) == 401 && truncated.view_of()[4] == 22
+        assert truncated.view_range(5, 53).eq(tail_request)
+        assert truncated.view_range(53, 85).eq(node)
+        let trailing: Option<std.bytes.Bytes> = try endgame_read(client, 1, start)
+        assert trailing.is_none() && std.sys.Clock.now() - start < 10_000_000_000
+        assert !std.sys.Fs.exists(target)?
+    }
+}
+
+test "partial proof churn refuses invalid ports before creating the output directory" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("partial-churn-port")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let target = temp.join("proof")?
+        for port in ["", "80", "65536", "04000", "4000,4001", "127.0.0.1:4000"] {
+            let result: Option<()> = try partial_client_proof_churn("unused", target, port)
+            assert result.is_none()
+            assert !std.sys.Fs.exists(target)?
+        }
+    }
+}

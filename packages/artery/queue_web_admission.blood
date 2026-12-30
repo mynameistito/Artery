@@ -1,0 +1,171 @@
+namespace artery
+
+@derive(std.Json)
+priv struct SavedWebMirror {
+    url: str
+    addresses: Vec<str>
+}
+
+priv struct QueuedWebSeed {
+    route: SavedWebMirror
+    seed: WebSeed
+}
+
+priv fn check_saved_mirrors(mirrors: Vec<SavedWebMirror>) fails { Invalid } {
+    if mirrors.is_empty() || mirrors.len() > 8 { fail Invalid {} }
+    let urls: Vec<str> = []
+    for mirror in mirrors {
+        if mirror.addresses.is_empty() || mirror.addresses.len() > 16 { fail Invalid {} }
+        for address in mirror.addresses {
+            if address.is_empty() || address.len() > 45 { fail Invalid {} }
+        }
+        urls.push(mirror.url.clone())
+    }
+    check_web_approvals(urls)?
+}
+
+pub fn enqueue_web_seeds(root: str, source: str, approvals: Vec<str>) -> str needs { std.sys.Fs, QueueWebResolver } fails { Invalid, std.sys.IoError } {
+    enqueue_approved_web(root, source, "", approvals)?
+}
+
+priv fn enqueue_approved_web(root: str, source: str, peers: str, approvals: Vec<str>) -> str needs { std.sys.Fs, QueueWebResolver } fails { Invalid, std.sys.IoError } {
+    check_web_approvals(approvals)?
+    let plan = load_approved_web_seeds(source, approvals)?
+    // Resolve the approved intersection before taking the queue command lock.
+    let saved = resolve_queue_web_mirrors(plan.mirrors)?
+    enqueue_prepared(root, plan.torrent, peers, ImportOptions { web_approvals: .Some(move saved) }, true, true) { () }?
+}
+
+priv fn resolve_queue_web_mirrors(mirrors: Vec<ApprovedWebSeed>) -> Vec<SavedWebMirror> needs { QueueWebResolver } fails { Invalid } {
+    let saved: Vec<SavedWebMirror> = []
+    for mirror in mirrors {
+        let addresses = QueueWebResolver.resolve(mirror.url)?
+        if addresses.is_empty() || addresses.len() > 16 { fail Invalid {} }
+        for address in addresses {
+            if address.len() > 45 { fail Invalid {} }
+            let _ = std.sys.SocketAddr.parse_ip(address, 0) catch { std.Malformed { .. } => fail Invalid {} }
+        }
+        saved.push(SavedWebMirror { url: mirror.url.clone(), addresses: move addresses })
+    }
+    check_saved_mirrors(saved)?
+    move saved
+}
+
+priv struct WebEditVersion {
+    root: std.sys.FileId
+    marker: std.sys.FileId
+    directory: std.sys.FileId
+    revision: u64
+}
+
+priv fn web_edit_digest(t: Torrent) -> Option<str> {
+    if t.merkle is .Some(tree) { return .Some(tree.digest.clone()) }
+    .None
+}
+
+priv fn same_web_directory(before: WebEditVersion, after: WebEditVersion) -> bool {
+    before.root == after.root && before.marker == after.marker && before.directory == after.directory
+}
+
+// Call under the queue command lock.
+priv fn web_edit_job(root: str, path: str, id: str, digest: Option<str>) -> (WebEditVersion, Job)
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let directory = std.sys.Fs.lstat(path)?
+    let marker = std.sys.Fs.lstat(std.path.join(root, "artery.queue"))?
+    if !(directory.kind is .Dir) || !(marker.kind is .File) || marker.nlink != 1 { fail Invalid {} }
+    let .Some(queue_id) = std.sys.Fs.lstat(root)?.file_id() else { fail Invalid {} }
+    let .Some(marker_id) = marker.file_id() else { fail Invalid {} }
+    let .Some(directory_id) = directory.file_id() else { fail Invalid {} }
+    let job = job_at(path)?
+    if job.id != id || job.revision == 0 || job.action != "pause" || job.web_approvals.is_none() || job.private_tracker.is_some() { fail Invalid {} }
+    let record = snapshot_at(path, id)?
+    if record.phase != "paused" || record.revision != job.revision { fail Invalid {} }
+    if adoption_pending(path)? || payload_move(path)?.is_some() { fail Invalid {} }
+    let current = load_queue_torrent(path, job)?
+    if web_edit_digest(current) != digest || record.pieces != current.count || record.total != payload_size(current) { fail Invalid {} }
+    let _ = queued_web_mirrors(job, current)?
+    (WebEditVersion { root: queue_id, marker: marker_id, directory: directory_id, revision: job.revision }, move job)
+}
+
+pub fn replace_queue_web_seeds(root: str, id: str, source: str, approvals: Vec<str>)
+    needs { std.sys.Fs, QueueWebResolver } fails { Invalid, std.sys.IoError } {
+    check_web_approvals(approvals)?
+    let plan = load_approved_web_seeds(source, approvals)?
+    check_root(root)?
+    if identifier(plan.torrent) != id { fail Invalid {} }
+    let digest = web_edit_digest(plan.torrent)
+    let path = folder(root, id)?
+    let before = {
+        let lock = command_lock(root)?
+        defer std.sys.close_quiet(move lock)
+        let (version, _) = web_edit_job(root, path, id, digest)?
+        version
+    }
+    let saved = resolve_queue_web_mirrors(plan.mirrors)?
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let (after, job) = web_edit_job(root, path, id, digest)?
+    if !same_web_directory(before, after) || before.revision != after.revision { fail Invalid {} }
+    let .Some(previous) = job.web_approvals else { fail Invalid {} }
+    check_web_pins(queue_filter(root)?, saved)?
+    if same_web_mirrors(previous, saved) { return }
+    if job.revision == std.u64.MAX { fail Invalid {} }
+    job.web_approvals = .Some(move saved)
+    job.revision += 1
+    publish_job_command(root, path, job)?
+}
+
+priv fn same_web_mirrors(previous: Vec<SavedWebMirror>, next: Vec<SavedWebMirror>) -> bool {
+    if previous.len() != next.len() { return false }
+    for i in 0..previous.len() {
+        if previous[i].url != next[i].url || previous[i].addresses != next[i].addresses { return false }
+    }
+    true
+}
+
+priv fn check_web_admission(root: str, path: str, peers: str, mirrors: Vec<SavedWebMirror>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let filter = queue_filter(root)?
+    check_web_pins(filter, mirrors)?
+    if queued_mixed(peers)? is .Some(targets) {
+        for peer in targets { if !allowed_dial(filter, peer) { fail Invalid {} } }
+    }
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    fail Invalid {}
+}
+
+priv fn web_mirror_allowed(filter: IpFilter, mirror: SavedWebMirror) -> bool fails { Invalid } {
+    let allowed = true
+    for address in mirror.addresses {
+        if filter_ip(filter, address)? { allowed = false }
+    }
+    allowed
+}
+
+priv fn check_web_pins(filter: IpFilter, mirrors: Vec<SavedWebMirror>) fails { Invalid } {
+    for mirror in mirrors {
+        if !web_mirror_allowed(filter, mirror)? { fail Invalid {} }
+    }
+}
+
+priv fn allowed_web_mirrors(filter: IpFilter, mirrors: Vec<QueuedWebSeed>) -> Vec<QueuedWebSeed> fails { Invalid } {
+    let allowed: Vec<QueuedWebSeed> = []
+    for mirror in mirrors {
+        if web_mirror_allowed(filter, mirror.route)? { allowed.push(mirror.clone()) }
+    }
+    move allowed
+}
+
+priv fn queued_web_mirrors(job: Job, t: Torrent) -> Vec<QueuedWebSeed> fails { Invalid } {
+    let .Some(routes) = job.web_approvals else { return [] }
+    check_job_transport(job, job.transport)?
+    if t.restricted { fail Invalid {} }
+    let mirrors: Vec<QueuedWebSeed> = []
+    for route in routes {
+        mirrors.push(QueuedWebSeed { route: route.clone(), seed: web_seed(t, route.url)? })
+    }
+    move mirrors
+}

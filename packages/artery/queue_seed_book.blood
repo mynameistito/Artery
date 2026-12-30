@@ -1,0 +1,176 @@
+namespace artery
+
+// Only these slots retain an active tracker session. The waiting queue holds IDs.
+priv const SEED_REGISTRATIONS: u64 = 4
+
+priv struct SeedRun {
+    session: QueueTrackerSession
+    hash: [u8; 20]
+    stamp: std.sys.Stat
+    stats: TrackerStats
+    size: u64
+}
+
+priv struct SeedSlot {
+    id: str
+    revision: u64 = 0
+    generation: u64 = 0
+    peer: Vec<u8> = []
+    admitted: Option<PrivateAdmission> = .None
+    retiring: bool = false
+    uploads: u64 = 0
+    delivered: u64 = 0
+    uploaded_before: u64 = 0
+    offer: Option<SeedRun> = .None
+}
+
+priv struct SeedBook {
+    enabled: bool = false
+    selection: Option<PrivateSeed> = .None
+    slots: Vec<SeedSlot> = []
+    observed: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    retry_scan: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    waiting: std.BTreeSet<str> = std.BTreeSet.new()
+    ready: std.VecDeque<str> = std.VecDeque.new()
+}
+
+priv struct SeedRequest {
+    id: str
+    active: Option<SeedRun> = .None
+}
+
+// Wakes and the recovery scan both consult the durable policy generation.
+// A refused or exhausted job stays dormant until its next change.
+priv fn changed_seed(mut book: SeedBook, job: Job, record: Status, scan: Option<u64> = .None) {
+    if !book.enabled || book.selection.is_some() ||
+        !job.peers.is_empty() || job.private_tracker.is_some() || job.tracker_approvals.is_none() ||
+        job.id != record.id || job.revision != record.revision || !complete_share(record) ||
+        (job.action != "resume" && job.action != "recheck") { return }
+    if book.observed.get_cloned(job.id) is .Some(known) {
+        if known > job.share_generation { return }
+        if known == job.share_generation {
+            let .Some(now) = scan else { return }
+            let .Some(due) = book.retry_scan.get_cloned(job.id) else { return }
+            if now < due { return }
+        }
+    }
+    request_seed(mut book, job)
+}
+
+// Retry transient failures only on a recovery scan. Release the lane while
+// the payload is unavailable or every tracker is backing off.
+priv fn retry_seed_on_scan(mut book: SeedBook, id: str, due: u64 = 0) {
+    if book.observed.get_cloned(id).is_some() && !book.waiting.contains(id) {
+        let _ = book.retry_scan.insert(id.clone(), due)
+    }
+}
+
+priv fn observe_seed_generation(mut book: SeedBook, id: str, generation: u64) -> bool {
+    let known = book.observed.get_cloned(id)
+    if known.is_none() && book.observed.len() >= 10032 { return false }
+    if known.is_none() || (known ?? 0) < generation {
+        let _ = book.observed.insert(id.clone(), generation)
+    }
+    true
+}
+
+priv fn request_seed(mut book: SeedBook, job: Job) {
+    if !book.enabled || !job.peers.is_empty() || book.waiting.len() >= 10000 { return }
+    if book.selection is .Some(approval) {
+        if !selected_job(approval, job) { return }
+    } else {
+        if job.private_tracker.is_some() { return }
+        let .Some(policy) = job.tracker_approvals else { return }
+        if policy.tiers.is_empty() { return }
+        // Zero is a real generation. An inherited job can lose its tracker
+        // before the first policy edit and still needs scan-based recovery.
+        if !observe_seed_generation(mut book, job.id, job.share_generation) { return }
+    }
+    for slot in book.slots {
+        if slot.id == job.id && slot.revision == job.revision && slot.generation >= job.share_generation &&
+            (!slot.retiring || book.retry_scan.get_cloned(job.id).is_none()) { return }
+    }
+    if book.waiting.insert(job.id.clone()) {
+        let _ = book.retry_scan.remove(job.id)
+        book.ready.push_back(job.id.clone())
+    }
+}
+
+priv fn continue_seed(mut s: Scheduler, job: str, session: QueueTrackerSession, torrent: Torrent, stamp: std.sys.Stat, stats: TrackerStats, size: u64) -> bool {
+    if s.stopping || !s.seeds.enabled || s.seeds.slots.len() >= SEED_REGISTRATIONS ||
+        session.identity.port != s.announce_port || session.report.started == 0 || stats.left != 0 { return false }
+    if s.seeds.selection is .Some(approval) {
+        if !torrent.restricted || !selected_session(approval, job, torrent.hash, session) || !session.tiers[0][0].started
+            || session.retry || session.report.completed != 1 { return false }
+    } else if torrent.restricted { return false }
+    for slot in s.seeds.slots { if slot.id == job { return false } }
+    if session.seed_generation is .Some(generation) && !observe_seed_generation(mut s.seeds, job, generation) { return false }
+    let run = SeedRun { session: session.clone(), hash: torrent.hash, stamp, stats, size }
+    run.session.peers.clear()
+    s.seeds.slots.push(SeedSlot { id: job.clone(), revision: session.report.revision, generation: session.seed_generation ?? 0, peer: session.id.clone(), offer: .Some(move run) })
+    true
+}
+
+priv fn next_seed(mut s: Scheduler) -> Option<SeedRequest> {
+    // Drain accepted handoffs even at shutdown so every registration gets a stop.
+    for slot in mut s.seeds.slots {
+        if slot.offer.is_some() {
+            let active = std.mem.take(mut slot.offer)
+            return .Some(SeedRequest { id: slot.id.clone(), active: move active })
+        }
+    }
+    if s.stopping || s.seeds.slots.len() >= SEED_REGISTRATIONS { return .None }
+    let .Some(id) = s.seeds.ready.pop_front() else { return .None }
+    for slot in s.seeds.slots {
+        if slot.id == id {
+            s.seeds.ready.push_back(id.clone())
+            return .None
+        }
+    }
+    let _ = s.seeds.waiting.remove(id)
+    s.seeds.slots.push(SeedSlot { id: id.clone() })
+    .Some(SeedRequest { id: move id })
+}
+
+priv fn release_seed(mut s: Scheduler, id: str) {
+    for i in 0..s.seeds.slots.len() {
+        if s.seeds.slots[i].id == id {
+            // Keep the identity until the last already admitted lane settles.
+            if s.seeds.slots[i].uploads != 0 {
+                s.seeds.slots[i].admitted = .None
+                s.seeds.slots[i].retiring = true
+                return
+            }
+            let _ = s.seeds.slots.remove(i) catch { std.NotFound { .. } => return }
+            return
+        }
+    }
+}
+
+priv fn registered_peer(book: SeedBook, id: str, revision: u64, generation: u64 = 0) -> Option<Vec<u8>> {
+    for slot in book.slots {
+        if !slot.retiring && slot.id == id && slot.revision == revision && slot.generation == generation && slot.peer.len() == 20 { return .Some(slot.peer.clone()) }
+    }
+    .None
+}
+
+priv fn public_peer_current(book: SeedBook, target: ShareTarget) -> bool {
+    if !target.registered { return true }
+    for slot in book.slots {
+        if slot.id == target.id {
+            return !slot.retiring && slot.revision == target.revision && target.share_generation == .Some(slot.generation) &&
+                slot.peer.len() == 20 && slot.peer == target.local
+        }
+    }
+    false
+}
+
+priv fn retire_public_peer(mut book: SeedBook, id: str, session: QueueTrackerSession) {
+    for slot in mut book.slots {
+        if slot.id == id && slot.revision == session.report.revision &&
+            session.seed_generation == .Some(slot.generation) && slot.peer == session.id {
+            slot.retiring = true
+            return
+        }
+    }
+}

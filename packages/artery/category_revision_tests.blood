@@ -1,0 +1,102 @@
+namespace artery
+
+test "category revision changes on both label write paths and wakes only on category changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("category-revision")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let source = dir.join("source")?
+        let meta = dir.join("test.torrent")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let id = enqueue(root, load(meta)?, "51500")?
+        let path = std.path.join(folder(root, id)?, "labels.json")
+        let (empty, absent) = load_label_revision(root, id)?
+        assert absent == 0 && empty.category.is_empty() && empty.tags.is_empty()
+        assert !std.sys.Fs.exists(path)?
+        std.sys.write_text(path, "{\"category\":\"Music\",\"tags\":[\"live\"]}")?
+        let (legacy, initial) = load_label_revision(root, id)?
+        assert initial == 0 && legacy.category == "Music" && legacy.tags[0] == "live"
+
+        std.sys.Fs.write_atomic(std.path.join(root, "daemon.lock"), "")?
+        edit_labels(root, id, .AddTags, "concerts")?
+        let (tagged, after_tags) = load_label_revision(root, id)?
+        assert after_tags == 0 && tagged.tags[1] == "concerts"
+        assert read_wakes(root)?.serial == 0
+
+        set_labels(root, id, LabelInput { category: "Audio", tags: "live" })?
+        let (first, one) = load_label_revision(root, id)?
+        assert one == 1 && first.category == "Audio" && first.tags[0] == "live"
+        let wake = read_wakes(root)?
+        assert wake.serial == 1 && wake.jobs[0] == id
+        edit_labels(root, id, .RemoveTags, "live")?
+        set_labels(root, id, LabelInput { category: "Audio", tags: "" })?
+        edit_labels(root, id, .Category, "Audio")?
+        let (same, unchanged) = load_label_revision(root, id)?
+        assert unchanged == one && same.tags.is_empty()
+        assert read_wakes(root)?.serial == 1
+
+        edit_labels(root, id, .Category, "Music")?
+        let (back, two) = load_label_revision(root, id)?
+        assert two == 2 && back.category == legacy.category
+        edit_labels(root, id, .Category, "")?
+        let (cleared, three) = load_label_revision(root, id)?
+        assert three == 3 && cleared.category.is_empty()
+        assert std.json.encode(labels(root, id)?) == "{\"category\":\"\",\"tags\":[]}"
+        assert read_wakes(root)?.serial == 3
+        control(root, id, "remove")?
+        queue_tick(root)?
+        assert status(root, id)?.phase == "removed"
+        let rejected = {
+            edit_labels(root, id, .Category, "Music")?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert rejected
+        let (_, removed) = load_label_revision(root, id)?
+        assert removed == three
+    }
+}
+
+test "category revision rejects malformed records and refuses overflow without publication" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("category-record")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let source = dir.join("source")?
+        let meta = dir.join("test.torrent")?
+        std.sys.write_text(source, "abc")?
+        create(source, meta)?
+        let id = enqueue(root, load(meta)?, "51500")?
+        let path = std.path.join(folder(root, id)?, "labels.json")
+        for bad in [
+            "{\"labels\":{\"category\":\"Music\",\"tags\":[]},\"revision\":0}",
+            "{\"labels\":{\"category\":\"Music\",\"tags\":[]},\"revision\":1,\"revision\":1}",
+            "{\"labels\":{\"category\":\"Music\",\"category\":\"Music\",\"tags\":[]},\"revision\":1}",
+            "{\"labels\":{\"category\":\"Music\",\"tags\":[]}, \"revision\":1}",
+            "{\"labels\":{\"category\":\"Music\",\"tags\":[]},\"revision\":18446744073709551616}",
+            "{\"category\":\"Music\",\"tags\":[],\"revision\":1}",
+        ] {
+            std.sys.write_text(path, bad)?
+            let rejected = {
+                let _ = load_label_revision(root, id)?
+                false
+            } catch { Invalid {} => true, _ => ? }
+            assert rejected
+        }
+        let maximum = "{\"labels\":{\"category\":\"Music\",\"tags\":[]},\"revision\":18446744073709551615}"
+        std.sys.write_text(path, maximum)?
+        std.sys.Fs.write_atomic(std.path.join(root, "daemon.lock"), "")?
+        let rejected = {
+            set_labels(root, id, LabelInput { category: "Audio", tags: "live" })?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert rejected
+        assert std.sys.Fs.read_text(path)? == maximum
+        edit_labels(root, id, .AddTags, "live")?
+        let (value, revision) = load_label_revision(root, id)?
+        assert revision == std.u64.MAX && value.category == "Music" && value.tags[0] == "live"
+        assert read_wakes(root)?.serial == 0
+    }
+}

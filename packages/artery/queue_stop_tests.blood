@@ -1,0 +1,82 @@
+namespace artery
+
+test "tracker shutdown confirmation requires a matching command and checked payload" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("queue-confirmed-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let meta = dir.join("source.torrent")?
+        let approved = "http://127.0.0.1:51277/announce"
+        private_fixture(meta, approved, "http://127.0.0.1:51278/ignore")?
+        let id = enqueue_private(root, meta, approved)?
+        let path = folder(root, id)?
+        let job = job_at(path)?
+        let payload = std.path.join(path, "payload")
+        std.sys.Fs.write_atomic(payload, "abc")?
+        let file = std.sys.Fs.open(payload, .ReadWriteNoFollow)?
+        defer std.sys.close_quiet(move file)
+        let stamp = std.sys.Fs.stat_fd(file)?
+        let scheduler_state = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move scheduler_state) }
+        let row = status(root, id)?
+        row.revision = job.revision
+        row.phase = "complete"
+        row.verified = row.pieces
+        row.bytes = row.total
+        assert !confirmed_at_shutdown(root, path, job, file, stamp)?
+        std.sys.write_text(std.path.join(root, "stop"), "")?
+        assert confirmed_at_shutdown(root, path, job, file, stamp)?
+        control(root, id, "pause")?
+        assert !confirmed_at_shutdown(root, path, job, file, stamp)?
+        control(root, id, "resume")?
+        assert !confirmed_at_shutdown(root, path, job, file, stamp)?
+        assert !publish_current_completion(root, path, job, row, scheduler_state)?
+        assert status(root, id)?.phase != "complete"
+        let resumed = job_at(path)?
+        assert confirmed_at_shutdown(root, path, resumed, file, stamp)?
+        row.revision = resumed.revision
+        {
+            let lock = command_lock(root)?
+            defer std.sys.close_quiet(move lock)
+            assert !publish_current_completion(root, path, resumed, row, scheduler_state)?
+            assert status(root, id)?.phase != "complete"
+        }
+        assert publish_current_completion(root, path, resumed, row, scheduler_state)?
+        assert status(root, id)?.phase == "complete"
+        std.sys.Fs.write_atomic(payload, "xyz")?
+        assert !confirmed_at_shutdown(root, path, resumed, file, stamp)?
+        let replaced = std.sys.Fs.lstat(payload)?
+        assert !confirmed_at_shutdown(root, path, resumed, file, replaced)?
+    }
+}
+
+test "Windows stop cleanup holds the transition lock until runner lease release" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("queue-stop-transition")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "queue")
+        queue_init(root)?
+        let marker = std.path.join(root, "stop")
+        {
+            let lease = acquire_queue(root)?
+            defer release_queue(move lease)
+            std.sys.write_text(marker, "")?
+            consume_windows_queue_stop(lease, marker)?
+            assert running(root)?
+            assert !std.sys.Fs.exists(marker)?
+            let blocked = try {
+                let gate = queue_stop_transition(root, 0)?
+                std.sys.close_quiet(move gate)
+                false
+            } catch { std.sys.IoError { kind: .WouldBlock, .. } => true, _ => ? }
+            assert blocked
+        }
+        let gate = queue_stop_transition(root, 0)?
+        defer std.sys.close_quiet(move gate)
+        assert !running(root)?
+        let successor = acquire_queue(root)?
+        defer release_queue(move successor)
+        assert !std.sys.Fs.exists(marker)?
+    }
+}

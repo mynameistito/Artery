@@ -1,0 +1,110 @@
+namespace interop
+
+priv const PAYLOAD_BLOCK: u64 = 16384
+
+priv fn payload_block_offset(request: [u8]) -> u64 fails { artery.Invalid } {
+    if request.len() != 13 || request[0] != 6 || std.bytes.load_u32_be(request, 1) != 0 { fail artery.Invalid {} }
+    let offset = std.bytes.load_u32_be(request, 5).to_u64()
+    if (offset != 0 && offset != PAYLOAD_BLOCK) || std.bytes.load_u32_be(request, 9).to_u64() != PAYLOAD_BLOCK {
+        fail artery.Invalid {}
+    }
+    offset
+}
+
+priv fn unverified_payload_speed(text: str) -> Option<u64> fails { artery.Invalid } {
+    try {
+        let row = std.json.Cursor.new(text)
+        if row.field("pieces_num")?.as_u64()? != 1 { fail artery.Invalid {} }
+        let .Some(speed) = row.get_field("dl_speed")? else { return .None }
+        let .Some(have) = row.get_field("pieces_have")? else { return .None }
+        let rate = speed.as_u64()?
+        if have.as_u64()? != 0 || rate > PAYLOAD_BLOCK { fail artery.Invalid {} }
+        .Some(rate)
+    } catch {
+        std.json.Bad { .. } => fail artery.Invalid {},
+        _ => ?
+    }
+}
+
+priv fn observe_payload_idle(api: u16, key: str, id: str) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let positive: u64 = 0
+    // Allow multiple one-second samples within the ten-second peer read deadline.
+    while std.sys.Clock.now() - start < 6000000000 {
+        let text = compat_exchange(api, key, "properties?hash=$id", "", 200)?
+        if unverified_payload_speed(text)? is .Some(rate) {
+            if rate > 0 { positive = rate }
+            else if positive > 0 { return positive }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let stage = if positive == 0 { "positive unverified payload rate" } else { "explicit zero idle payload rate" }
+    fail std.sys.io(.TimedOut, stage)
+}
+
+priv fn payload_handshake(fd: std.os.Fd, t: artery.Torrent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let hello = endgame_read(fd, 68, std.sys.Clock.now())?
+    if hello.view_of()[0] != 19 || !hello.view_range(1, 20).eq(b"BitTorrent protocol") ||
+        !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(hello.view_range(0, 20))
+    reply.push_u64_be(0)
+    reply.push_bytes(t.hash)
+    reply.push_str("-ARTEST-TCP-PAYLOAD0")
+    fixture_send_by(fd, reply, std.sys.Clock.now())?
+    if !endgame_frame(fd)?.view_of().eq([2]) { fail artery.Invalid {} }
+    // Bitfield with piece zero, followed by Unchoke.
+    fixture_send(fd, [0, 0, 0, 2, 5, 128, 0, 0, 0, 1, 1])?
+}
+
+priv fn management_payload(daemon: str, dir: str, key: str, key_path: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare one two-block piece"
+    errdefer { std.sys.Stdio.eprintln("Management TCP payload failed during $stage") }
+    let root = std.path.join(dir, "tcp-payload")
+    let source = std.path.join(dir, "tcp-payload.bin")
+    let meta = std.path.join(dir, "tcp-payload.torrent")
+    let data = Vec.zeroed_u8(2 * PAYLOAD_BLOCK)
+    for i in 0..data.len() { data[i] = ((i * 41 + i / 4096) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    if t.count != 1 || t.length != data.len() || t.restricted { fail artery.Invalid {} }
+    artery.queue_init(root)?
+
+    stage = "start daemon and accept its loopback peer connection"
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let id = artery.enqueue(root, t, "$port")?
+    let api = storage_port()?
+    let worker = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$api", key_path.clone(), "--compat"], "$root.log")?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(api)?
+    let positive: u64 = 0
+    {
+        let fd = mixed_accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        payload_handshake(fd, t)?
+
+        stage = "serve one requested block and hold the other"
+        let first = endgame_frame(fd)?
+        let offset = payload_block_offset(first)?
+        endgame_piece(fd, first, data.view_range(offset, offset + PAYLOAD_BLOCK))?
+        let last = endgame_frame(fd)?
+        let tail = payload_block_offset(last)?
+        if tail == offset { fail artery.Invalid {} }
+
+        stage = "observe positive then zero speed with zero verified pieces"
+        positive = observe_payload_idle(api, key, id)?
+        stage = "serve the final requested block"
+        endgame_piece(fd, last, data.view_range(tail, tail + PAYLOAD_BLOCK))?
+        if !endgame_frame(fd)?.view_of().eq([3]) { fail artery.Invalid {} }
+    }
+
+    stage = "verify the complete payload and stop the daemon"
+    storage_phase(root, id, "complete")?
+    source_matches(std.path.join(std.path.join(root, id), "payload"), source)?
+    private_stop(mut worker, root)?
+    std.sys.Stdio.write_out("WebUI TCP properties reported $positive bytes/s and then zero while pieces_have was zero. All ${data.len()} payload bytes matched and the daemon exited cleanly.\n")?
+}

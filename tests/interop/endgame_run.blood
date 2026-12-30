@@ -1,0 +1,128 @@
+namespace interop
+
+priv fn endgame_run_port(text: str) -> u16 fails { artery.Invalid } {
+    let port = std.num.parse_u64(text) ?? 0
+    if port == 0 || port > 65535 || "$port" != text { fail artery.Invalid {} }
+    port.to_u16()
+}
+
+priv fn endgame_run_ready(path: str, start: u64) -> u16 needs { std.sys.Clock, std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    while !std.sys.Fs.exists(path)? {
+        if std.sys.Clock.now() - start >= 10000000000 { fail std.sys.io(.TimedOut, path) }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    let port = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail artery.Invalid {}
+        _ => ?
+    }
+    endgame_run_port(port)?
+}
+
+priv fn endgame_run_wait(mut child: std.sys.IoChild, stage: str, timeout: u64) needs { std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    match child.wait_within(timeout)? {
+        .Some(.Code { code: 0 }) => {},
+        .None => {
+            std.sys.Stdio.eprintln("endgame-run timed out waiting for $stage")
+            fail std.sys.io(.TimedOut, stage)
+        },
+        .Some(_) => {
+            std.sys.Stdio.eprintln("endgame-run failed during $stage")
+            fail artery.Invalid {}
+        },
+    }
+}
+
+priv fn endgame_download(bt: str, interop: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "payload.bin")
+    let torrent = std.path.join(dir, "sample.torrent")
+    let copy = std.path.join(dir, "copy.bin")
+    let payload = Vec.zeroed_u8(131073)
+    for i in 0..payload.len() { payload[i] = (i % 251).to_u8() }
+    std.sys.Fs.write(source, payload)?
+    let _ = storage_command(bt, ["create", source.clone(), torrent.clone()])?
+
+    let slow_log = std.path.join(dir, "slow.log")
+    let fast_log = std.path.join(dir, "fast.log")
+    let slow = storage_child(interop, ["endgame", "slow", torrent.clone(), source.clone(), dir.clone()], slow_log)?
+    defer std.sys.IoChild.abort(move slow)
+    let fast = storage_child(interop, ["endgame", "fast", torrent.clone(), source, dir.clone()], fast_log)?
+    defer std.sys.IoChild.abort(move fast)
+    let start = std.sys.Clock.now()
+    let slow_port = endgame_run_ready(std.path.join(dir, "slow.port"), start)?
+    let fast_port = endgame_run_ready(std.path.join(dir, "fast.port"), start)?
+    if slow_port == fast_port { fail artery.Invalid {} }
+
+    let get = storage_child(bt, ["get", torrent.clone(), copy.clone(), "$slow_port,$fast_port"], std.path.join(dir, "get.log"))?
+    defer std.sys.IoChild.abort(move get)
+    endgame_run_wait(mut get, "download (get.log)", 30000000000)?
+    endgame_run_wait(mut slow, "slow observer (slow.log)", 10000000000)?
+    endgame_run_wait(mut fast, "fast observer (fast.log)", 10000000000)?
+    if !std.sys.Fs.exists(std.path.join(dir, "late"))? { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["recheck", torrent, copy.clone()])?
+    let received = std.sys.Fs.read(copy)?
+    if !received.view_of().eq(payload.view_of()) { fail artery.Invalid {} }
+}
+
+priv fn endgame_listener_occupied(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 1 }) catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EADDRINUSE => return true
+        _ => ?
+    }
+    std.sys.Net.close_quiet(move listener)
+    false
+}
+
+priv fn record_endgame_interruption(interrupted_at: std.sync.Shared<std.sync.Atomic<u64>>, now: u64) {
+    interrupted_at.with { value => value.store(now, .Release) }
+}
+
+priv layer InterruptEndgameReadiness(slow_path: str, fast_path: str, interrupted_at: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let text = std.sys.Fs.read_text(path)?
+        if path == fast_path {
+            let slow_text = std.sys.Fs.read_text(slow_path)?
+            let slow = endgame_run_port(slow_text) catch { artery.Invalid {} => fail std.sys.io(.Invalid, slow_path) }
+            let fast = endgame_run_port(text) catch { artery.Invalid {} => fail std.sys.io(.Invalid, fast_path) }
+            if slow == fast || !endgame_listener_occupied(slow)? || !endgame_listener_occupied(fast)? {
+                fail std.sys.io(.Invalid, "both endgame observers must hold distinct listeners")
+            }
+            record_endgame_interruption(interrupted_at, std.sys.Clock.now())
+            fail std.sys.io(.Denied, fast_path)
+        }
+        text
+    }
+    ..
+}
+
+priv fn endgame_verify_cleanup(bt: str, interop: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let slow_path = std.path.join(dir, "slow.port")
+    let fast_path = std.path.join(dir, "fast.port")
+    let interrupted_at = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move interrupted_at)
+    let refused = try {
+        provide { InterruptEndgameReadiness(slow_path, fast_path, interrupted_at) } {
+            endgame_download(bt, interop, dir)?
+        }
+        false
+    } catch {
+        std.sys.IoError { kind: .Denied, path } => path == fast_path,
+        _ => ?,
+    }
+    let start = interrupted_at.with({ value => value.load(.Acquire) })
+    if !refused || start == 0 { fail artery.Invalid {} }
+    let slow = endgame_run_ready(slow_path, start)?
+    let fast = endgame_run_ready(fast_path, start)?
+    let slow_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(slow), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move slow_listener)
+    let fast_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(fast), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move fast_listener)
+    if std.sys.Clock.now() - start >= 5000000000 || std.sys.Fs.exists(std.path.join(dir, "get.log"))? { fail artery.Invalid {} }
+}
+
+priv fn endgame_run(bt: str, interop: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    endgame_download(bt, interop, dir)?
+    endgame_verify_cleanup(bt, interop, std.path.join(dir, "interrupted"))?
+    std.sys.Stdio.write_out("Verified 131073 bytes after eight Cancels and a late response. Both observers exited successfully.\n")?
+    std.sys.Stdio.write_out("Both occupied ports were released after an interrupted readiness read, before downloader launch.\n")?
+}

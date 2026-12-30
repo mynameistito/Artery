@@ -1,0 +1,218 @@
+namespace performance
+
+priv const DHT_CAPTURE_LIMIT: u64 = 24 + 1024 * (16 + 1200)
+priv const DHT_CAPTURE_NODE: u16 = 49374
+priv const DHT_CAPTURE_SEED: u16 = 49375
+priv const DHT_CAPTURE_RECEIVER: u16 = 49376
+
+@derive(Copy)
+priv enum DhtCaptureKind { Grant, Announce, Receiver }
+
+priv struct DhtCaptureQuery {
+    priv kind: DhtCaptureKind
+    priv client: str
+    priv at: u64
+}
+
+priv struct DhtCaptureState {
+    // Each query consumes at least one of the 1,024 records. Keep concurrent
+    // requests separate even when libtorrent reuses its bound UDP socket.
+    priv pending: Map<str, DhtCaptureQuery> = Map.new()
+    priv tokens: Map<str, str> = Map.new()
+    priv first: Option<u64> = .None
+    priv node: str
+    priv interval: u64 = 0
+    priv answered: bool = false
+    priv dialed: bool = false
+}
+
+priv fn dht_capture_header() -> Vec<u8> {
+    b"\xd4\xc3\xb2\xa1\x02\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\xb0\x04\x00\x00\x01\x00\x00\x00"
+}
+
+priv fn dht_capture_loopback() -> Vec<u8> {
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+}
+
+priv fn dht_capture_field(data: [u8], key: str) -> Vec<u8> fails { artery.Invalid } {
+    let span = artery.string_field(data, key)?
+    let field: Vec<u8> = []
+    field.push_bytes(data[span.start..span.end])
+    field
+}
+
+priv fn dht_capture_key(data: [u8], port: u16) -> str fails { Failure, artery.Invalid } {
+    let tx = dht_capture_field(data, "t")?
+    if tx.len() < 1 || tx.len() > 16 { fail rejection("Invalid DHT capture transaction") }
+    "${port}:${std.enc.hex_str(tx)}"
+}
+
+priv fn dht_capture_request(mut state: DhtCaptureState, data: [u8], port: u16, at: u64, hash: [u8]) fails { Failure, artery.Invalid } {
+    let method = dht_capture_field(data, "q")?
+    let key = dht_capture_key(data, port)?
+    if state.pending.contains(key) { fail rejection("Ambiguous outstanding DHT capture transaction") }
+    let receiver = state.interval != 0 && port == DHT_CAPTURE_RECEIVER
+    let announce = !receiver && method.view_of().eq("announce_peer")
+    if !announce && !method.view_of().eq("get_peers") { return }
+    let args = artery.required(data, "a")?
+    let body = data[args.start..args.end]
+    if !dht_capture_field(body, "info_hash")?.view_of().eq(hash) { return }
+    let id = dht_capture_field(body, "id")?
+    if id.len() != 20 { fail rejection("Invalid DHT capture client identity") }
+    // The daemon opens a new UDP socket and chooses a new ID on every pass.
+    // Bind each publisher to its own token exchange, never to the prior pass.
+    let client = "${port}:${std.enc.hex_str(id)}"
+    let kind: DhtCaptureKind = if announce {
+        let token = dht_capture_field(body, "token")?
+        if artery.natural(body, "port")? != DHT_CAPTURE_SEED.to_u64() ||
+            (artery.field(body, "implied_port")?.is_some() && artery.natural(body, "implied_port")? != 0) ||
+            token.len() != 16 || state.tokens.remove(client) != .Some(std.enc.hex_str(token)) {
+            fail rejection("Invalid or unmatched DHT capture announcement")
+        }
+        .Announce
+    } else if receiver { .Receiver } else { .Grant }
+    state.pending.insert(move key, DhtCaptureQuery { kind, client: move client, at })
+}
+
+priv fn dht_capture_publication(mut state: DhtCaptureState, at: u64) fails { Failure } {
+    if state.first is .Some(first) {
+        if at <= first { fail rejection("DHT capture announcements acknowledged out of order") }
+        let interval = at - first
+        // The due time precedes the wire request. Use the live bracket's
+        // two-second lower tolerance and ten-second scheduling budget.
+        if interval < DHT_REFRESH_MIN_NS / 1000 || interval > DHT_REFRESH_MAX_NS / 1000 {
+            fail rejection("DHT capture publication interval outside 298 to 310 seconds")
+        }
+        if state.interval != 0 { fail rejection("Unexpected third DHT capture publication") }
+        state.interval = interval
+    } else {
+        state.first = .Some(at)
+    }
+}
+
+priv fn dht_capture_reply(mut state: DhtCaptureState, data: [u8], port: u16, success: bool) fails { Failure, artery.Invalid } {
+    let key = dht_capture_key(data, port)?
+    let .Some(query) = state.pending.remove(key) else { return }
+    if !success { return }
+    let span = artery.required(data, "r")?
+    let body = data[span.start..span.end]
+    let id = dht_capture_field(body, "id")?
+    if id.len() != 20 || state.node != std.enc.hex_str(id) { fail rejection("Unexpected DHT capture node identity") }
+    if query.kind is .Announce {
+        dht_capture_publication(mut state, query.at)?
+        return
+    }
+    let token = dht_capture_field(body, "token")?
+    if token.len() != 16 { fail rejection("Invalid DHT capture token") }
+    if query.kind is .Grant {
+        state.tokens.insert(query.client.clone(), std.enc.hex_str(token))
+        return
+    }
+    let values = artery.required(body, "values")?
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("l18:")
+    expected.push_bytes(dht_capture_loopback())
+    expected.push_u16_be(DHT_CAPTURE_SEED)
+    expected.push_str("e")
+    if !body[values.start..values.end].eq(expected) {
+        fail rejection("DHT capture reply did not contain exactly the seed endpoint")
+    }
+    state.answered = true
+}
+
+priv fn dht_capture_udp(mut state: DhtCaptureState, packet: [u8], at: u64, hash: [u8]) fails { Failure, artery.Invalid } {
+    if packet.len() < 8 || std.bytes.load_u16_be(packet, 4).to_u64() != packet.len() {
+        fail rejection("Invalid DHT capture UDP length")
+    }
+    let source = std.bytes.load_u16_be(packet, 0)
+    let destination = std.bytes.load_u16_be(packet, 2)
+    if source == 0 || destination == 0 { fail rejection("Invalid DHT capture UDP port") }
+    if source != DHT_CAPTURE_NODE && destination != DHT_CAPTURE_NODE { return }
+    let data = packet[8..packet.len()]
+    artery.validate(data)?
+    let kind = dht_capture_field(data, "y")?
+    if destination == DHT_CAPTURE_NODE && source != DHT_CAPTURE_NODE && kind.view_of().eq("q") {
+        dht_capture_request(mut state, data, source, at, hash)?
+    }
+    if source == DHT_CAPTURE_NODE && (kind.view_of().eq("r") || kind.view_of().eq("e")) {
+        dht_capture_reply(mut state, data, destination, kind.view_of().eq("r"))?
+    }
+}
+
+priv fn dht_capture_tcp(mut state: DhtCaptureState, packet: [u8]) fails { Failure } {
+    if packet.len() < 20 { fail rejection("Truncated DHT capture TCP segment") }
+    let header = (packet[12] >> 4).to_u64() * 4
+    if header < 20 || header > packet.len() { fail rejection("Invalid DHT capture TCP header length") }
+    let source = std.bytes.load_u16_be(packet, 0)
+    let destination = std.bytes.load_u16_be(packet, 2)
+    if source == 0 || destination == 0 { fail rejection("Invalid DHT capture TCP port") }
+    // The receiver may use a different local port for its outgoing TCP connection.
+    if destination == DHT_CAPTURE_SEED && source != DHT_CAPTURE_SEED && (packet[13] & 0x17) == 2 {
+        if !state.answered { fail rejection("Receiver dial preceded the matched DHT reply") }
+        state.dialed = true
+    }
+}
+
+priv fn dht_capture_frame(mut state: DhtCaptureState, frame: [u8], at: u64, hash: [u8]) fails { Failure, artery.Invalid } {
+    if frame.len() < 54 || std.bytes.load_u16_be(frame, 12) != 0x86dd || frame[14] >> 4 != 6 {
+        fail rejection("Expected Ethernet IPv6 in DHT capture")
+    }
+    let loopback = dht_capture_loopback()
+    if !frame[22..38].eq(loopback) || !frame[38..54].eq(loopback) {
+        fail rejection("Expected IPv6 loopback endpoints in DHT capture")
+    }
+    let payload = frame[54..frame.len()]
+    if std.bytes.load_u16_be(frame, 18).to_u64() != payload.len() {
+        fail rejection("Invalid DHT capture IPv6 payload length")
+    }
+    match frame[20] {
+        17 => dht_capture_udp(mut state, payload, at, hash)?,
+        6 => dht_capture_tcp(mut state, payload)?,
+        _ => fail rejection("Unsupported DHT capture IPv6 next header")
+    }
+}
+
+priv fn dht_capture_evidence(data: [u8], hash: [u8], node: str) -> u64 fails { Failure, artery.Invalid } {
+    if data.len() < 24 || data.len() > DHT_CAPTURE_LIMIT || !data[0..24].eq(dht_capture_header()) {
+        fail rejection("Expected bounded little-endian Ethernet PCAP 2.4 with snaplen 1200")
+    }
+    let state = DhtCaptureState { node: node.clone() }
+    let offset: u64 = 24
+    let last: u64 = 0
+    let count: u64 = 0
+    while offset < data.len() {
+        if count == 1024 || data.len() - offset < 16 { fail rejection("Exceeded DHT capture record bounds") }
+        let seconds = std.bytes.load_u32_le(data, offset).to_u64()
+        let micros = std.bytes.load_u32_le(data, offset + 4).to_u64()
+        let length = std.bytes.load_u32_le(data, offset + 8).to_u64()
+        let original = std.bytes.load_u32_le(data, offset + 12).to_u64()
+        offset += 16
+        if micros >= 1_000_000 || length > 1200 || length != original || length > data.len() - offset {
+            fail rejection("Invalid DHT capture record timestamp or length")
+        }
+        let at = seconds * 1_000_000 + micros
+        if at < last { fail rejection("DHT capture timestamps are out of order") }
+        dht_capture_frame(mut state, data[offset..offset + length], at, hash)?
+        offset += length
+        last = at
+        count += 1
+    }
+    if state.interval == 0 || !state.dialed { fail rejection("DHT capture lacks two successful publications and a receiver lookup and SYN") }
+    state.interval
+}
+
+priv fn dht_capture(path: str, hash: str, node: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    if hash.len() != 40 { fail rejection("DHT capture requires a 40-digit v1 info hash") }
+    if node.len() != 40 { fail rejection("DHT capture requires the node ID from this run") }
+    let digest = std.enc.hex_decode_vec(hash)?
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file)?
+    if !(stat.kind is .File) || stat.len > DHT_CAPTURE_LIMIT { fail rejection("Expected a bounded regular PCAP file") }
+    let data = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(file, 0, DHT_CAPTURE_LIMIT + 1, mut data)? != stat.len {
+        fail rejection("DHT capture file size changed during read")
+    }
+    let interval = dht_capture_evidence(data, digest, std.enc.hex_str(std.enc.hex_decode_vec(node)?))?
+    output("dht-capture,ipv6,publication_interval_us,$interval")?
+}

@@ -1,0 +1,87 @@
+namespace artery
+
+priv layer StopDuringPacing(schedule: std.sync.Mutex<Scheduler>): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(delay: std.time.Duration) {
+        schedule.with { mut s =>
+            if !s.seeds.slots.is_empty() { s.seeds.slots[0].retiring = true }
+            else if s.partial_shares.is_empty() { s.stopping = true }
+            else { s.partial_shares.clear() }
+        }
+        std.sys.Clock.sleep(delay)
+    }
+    ..
+}
+
+priv fn stop_paced_block(schedule: std.sync.Mutex<Scheduler>, budget: std.sync.Mutex<UploadBudget>, policy: SharePolicy) needs { std.sys.Clock, std.sys.Fs, UploadAccess } fails { Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    provide { StopDuringPacing(schedule) } {
+        provide { ChokePacing(start) } { pace_upload(budget, policy, 16384)? }
+    }
+}
+
+priv fn cancelled_credit(revoke: bool, retire: bool = false) needs { std.sys.Host } fails { Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("adaptive-cancel")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("queue")?
+    queue_init(root)?
+    let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+    let path = folder(root, id)?
+    let revision = job_at(path)?.revision
+    let policy = SharePolicy {
+        root: root.clone(), path: path.clone(), revision, limit: 32768, maximum: 32768
+    }
+    let state = scheduler(1)
+    let local = Vec.zeroed_u8(20)
+    if retire { state.seeds.slots.push(SeedSlot { id: id.clone(), revision, peer: local.clone() }) }
+    let row = partial_test_row(id)
+    row.revision = revision
+    row.pieces = 1
+    if revoke {
+        state.share_verified = true
+        assert claim_job(mut state, id)
+        state.partial_shares.push(PartialShare { id: id.clone(), revision, attempt: row.attempt.clone(), count: 1, bits: [128] })
+    }
+    let schedule = std.sync.Mutex.new(move state)
+    defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+    let snapshot = partial_inventory(schedule, row)
+    assert snapshot.is_some() == revoke && choke_current(schedule, snapshot)
+    let target = ShareTarget {
+        id: id.clone(), revision, path: path.clone(), torrent: one_piece_torrent(b"data")?,
+        local: move local, maximum: 32768, partial: move snapshot, registered: retire, share_generation: .Some(0)
+    }
+    let source = PublicUploadSource { root: root.clone(), image: .None }
+    let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}] })
+    defer { let _ = std.sync.Mutex.into_inner(move budget) }
+    let ticket = UploadTicket {}
+    assert reserve_upload(budget, policy, mut ticket, 16384)?
+    assert ticket.reserved >= 16384
+    provide { std.sys.Clock.Test, PublicQueueUpload(schedule, target, source, budget) } {
+        assert UploadAccess.active()
+        let start = std.sys.Clock.now()
+        let cancelled = try {
+            stop_paced_block(schedule, budget, policy)?
+            false
+        } catch { Invalid {} => true, _ => ? }
+        assert cancelled && std.sys.Clock.now() - start == 100000000
+        assert !UploadAccess.active()
+    }
+    assert schedule.with({ s => s.stopping }) == (!revoke && !retire)
+    assert choke_current(schedule, target.partial) == retire
+    assert !std.sys.Fs.exists(std.path.join(root, "stop"))?
+    assert budget.with({ pool => pool.pending.is_empty() })
+    finish_upload(budget, path, ticket)
+    let (sent, charged) = upload_counters(path)?
+    assert sent == 0 && charged == 0
+}
+
+test "adaptive pacing observes scheduler shutdown and releases unused credit" {
+    provide { std.sys.Host } { cancelled_credit(false)? }
+}
+
+test "adaptive pacing releases unused credit on partial publication revocation" {
+    provide { std.sys.Host } { cancelled_credit(true)? }
+}
+
+test "adaptive pacing releases credit on tracker retirement with a current job" {
+    provide { std.sys.Host } { cancelled_credit(false, true)? }
+}

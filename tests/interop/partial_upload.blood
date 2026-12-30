@@ -1,0 +1,358 @@
+namespace interop
+
+priv const PARTIAL_BLOCK: u32 = 4096
+priv const PARTIAL_VERIFIED_INDEX: u32 = 1
+priv const PARTIAL_REQUEST_NS: u64 = 2000000000
+
+priv fn partial_inventory(frame: [u8]) fails { artery.Invalid } {
+    // Three pieces, only index 1 verified. The bottom five bits are spare.
+    if !frame.eq([5, 0x40]) { fail artery.Invalid {} }
+}
+
+priv fn partial_upload_request(opcode: u8, index: u32, begin: u32, size: u32) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(13)
+    frame.push_byte(opcode)
+    frame.push_u32_be(index)
+    frame.push_u32_be(begin)
+    frame.push_u32_be(size)
+    frame
+}
+
+priv fn partial_block(frame: [u8], index: u32, begin: u32, expected: [u8]) fails { artery.Invalid } {
+    if frame.len() != 9 + expected.len() || frame[0] != 7
+        || std.bytes.load_u32_be(frame, 1) != index || std.bytes.load_u32_be(frame, 5) != begin
+        || !frame[9..frame.len()].eq(expected) { fail artery.Invalid {} }
+}
+
+priv fn partial_seed(listener: std.os.Fd, t: artery.Torrent, data: [u8], preloaded: bool = false) -> std.os.Fd needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(listener)?
+    let fd = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let hello = endgame_read(fd, 68, std.sys.Clock.now())?
+    let reply = choking_greeting(t.hash, 70, false)?
+    if !hello.view_range(0, 20).eq(reply.view_range(0, 20)) || !hello.view_range(28, 48).eq(t.hash) { fail artery.Invalid {} }
+    std.sys.Net.send(fd, reply)?
+    // In the preloaded trial the seed offers only the missing last piece.
+    let offered: u8 = if preloaded { 0x20 } else { 0x40 }
+    std.sys.Net.send(fd, [0, 0, 0, 2, 5, offered, 0, 0, 0, 1, 1])?
+    if !endgame_frame(fd)?.view_of().eq([2]) { fail artery.Invalid {} }
+    let blocks = if preloaded { 0 } else { t.piece / 16384 }
+    for begin in 0..blocks {
+        let offset = begin * 16384
+        let request = endgame_frame(fd)?
+        let want = partial_upload_request(6, PARTIAL_VERIFIED_INDEX, offset.to_u32(), 16384)
+        if !request.view_of().eq(want.view_range(4, 17)) { fail artery.Invalid {} }
+        if offset == 0 {
+            // Offer the last piece while piece 1 is in flight.
+            std.sys.Net.send(fd, [0, 0, 0, 5, 4, 0, 0, 0, 2])?
+        }
+        endgame_piece(fd, request, data[t.piece + offset..t.piece + offset + 16384])?
+    }
+    let pending = endgame_frame(fd)?
+    let want = partial_upload_request(6, 2, 0, 1)
+    if !pending.view_of().eq(want.view_range(4, 17)) { fail artery.Invalid {} }
+    // Leave the request outstanding until the trial pauses or stops the daemon.
+    move fd
+}
+
+priv fn partial_progress(root: str, id: str, piece: u64) needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 3000000000 {
+        let row = artery.status(root, id)?
+        if row.phase != "downloading" || row.verified > 1 { fail artery.Invalid {} }
+        if row.bytes == piece && row.verified == 1 { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.io(.TimedOut, "verified partial progress")
+}
+
+priv fn partial_upload_closed(fd: std.os.Fd, start: u64, window: u64 = 4000000000) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    if !choking_observe(fd, start, window)? { fail std.sys.io(.TimedOut, "partial upload socket closure") }
+    let bytes = std.bytes.Bytes.new()
+    let count = std.sys.Net.recv_upto(fd, mut bytes, 1) catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNRESET || code == std.os.ECONNABORTED => 0,
+        _ => ?
+    }
+    if count != 0 { fail artery.Invalid {} }
+    if std.sys.Clock.now() - start >= window { fail std.sys.io(.TimedOut, "partial upload socket closure") }
+}
+
+priv fn partial_denied(port: u16, hash: [u8], peer: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let fd = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, choking_greeting(hash, peer, true)?)?
+    partial_upload_closed(fd, std.sys.Clock.now())?
+}
+
+priv fn partial_upload_ready(fd: std.os.Fd, t: artery.Torrent, fast: bool) -> u64 needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let hello = choking_greeting(t.hash, if fast { 71 } else { 72 }, fast)?
+    std.sys.Net.send(fd, hello)?
+    let reply = endgame_read(fd, 68, std.sys.Clock.now())?
+    if !reply.view_range(0, 20).eq(hello.view_range(0, 20)) || !reply.view_range(28, 48).eq(t.hash)
+        || (fast && reply.view_of()[27] & 4 == 0) { fail artery.Invalid {} }
+    partial_inventory(choking_frame(fd)?)?
+    if fast { std.sys.Net.send(fd, [0, 0, 0, 1, 15])? }
+    // Start before the daemon can grant the permit and send Unchoke.
+    let start = std.sys.Clock.now()
+    std.sys.Net.send(fd, [0, 0, 0, 1, 2])?
+    if !choking_frame(fd)?.view_of().eq([1]) { fail artery.Invalid {} }
+    start
+}
+
+priv fn partial_upload_peer(fd: std.os.Fd, t: artery.Torrent, data: [u8], fast: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let _ = partial_upload_ready(fd, t, fast)?
+    if fast {
+        std.sys.Net.send(fd, partial_upload_request(6, 0, PARTIAL_BLOCK, PARTIAL_BLOCK))?
+        let reject = partial_upload_request(16, 0, PARTIAL_BLOCK, PARTIAL_BLOCK)
+        if !choking_frame(fd)?.view_of().eq(reject.view_range(4, 17)) { fail artery.Invalid {} }
+    }
+    partial_request_verified(fd)?
+    partial_expect_verified(fd, t, data)?
+}
+
+priv fn partial_request_verified(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, partial_upload_request(6, PARTIAL_VERIFIED_INDEX, PARTIAL_BLOCK, PARTIAL_BLOCK))?
+}
+
+priv fn partial_expect_verified(fd: std.os.Fd, t: artery.Torrent, data: [u8]) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let begin = t.piece + PARTIAL_BLOCK.to_u64()
+    partial_block(choking_frame(fd)?, PARTIAL_VERIFIED_INDEX, PARTIAL_BLOCK, data[begin..begin + PARTIAL_BLOCK.to_u64()])?
+}
+
+priv fn partial_request_deadline(start: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Clock.now() - start >= PARTIAL_REQUEST_NS { fail std.sys.io(.TimedOut, "partial upload request window") }
+}
+
+priv fn partial_upload_charge(root: str, id: str, expected: u64) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    if artery.uploaded(root, id)? != expected { fail artery.Invalid {} }
+    let charge = std.path.join(std.path.join(root, id), "upload-charge")
+    if expected != 0 || std.sys.Fs.exists(charge)? {
+        if !std.sys.Fs.read(charge)?.view_of().eq("$expected") { fail artery.Invalid {} }
+    }
+}
+
+priv fn partial_upload_trial(bt: str, daemon: str, dir: str, t: artery.Torrent, data: [u8], enabled: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let name = if enabled { "enabled" } else { "default" }
+    let root = std.path.join(dir, name)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let seed_port = std.sys.Net.local_port(listener)?
+    artery.queue_init(root)?
+    let id = artery.enqueue(root, t, "$seed_port")?
+    let port = storage_port()?
+    let args: Vec<str> = ["queue", root.clone(), "1", "$port", "--adaptive-choking"]
+    if enabled { args.push("--share-verified") }
+    let service = storage_child(daemon, move args, std.path.join(dir, "$name.log"))?
+    defer std.sys.IoChild.abort(move service)
+    let seed = partial_seed(listener, t, data)?
+    defer std.sys.Net.close_quiet(move seed)
+    partial_progress(root, id, t.piece)?
+    if enabled {
+        let fast = stalled_peer_socket(port)?
+        defer std.sys.Net.close_quiet(move fast)
+        // Bound the closure check below the adaptive sender's idle timeout.
+        let active = std.sys.Clock.now()
+        partial_upload_peer(fast, t, data, true)?
+        let base = stalled_peer_socket(port)?
+        defer std.sys.Net.close_quiet(move base)
+        partial_upload_peer(base, t, data, false)?
+        let row = artery.status(root, id)?
+        if row.phase != "downloading" || row.verified != 1 || row.bytes != t.piece { fail artery.Invalid {} }
+        let _ = storage_command(bt, ["queue", root.clone(), "pause", id.clone()])?
+        partial_upload_closed(fast, active)?
+        partial_upload_closed(base, active)?
+        storage_phase(root, id, "paused", row.revision + 1)?
+        partial_denied(port, t.hash, 73)?
+    } else {
+        partial_denied(port, t.hash, 74)?
+    }
+    std.sys.write_text(std.path.join(root, "stop"), "")?
+    if !(service.wait_within(15000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let expected = if enabled { 2 * PARTIAL_BLOCK.to_u64() } else { 0 }
+    partial_upload_charge(root, id, expected)?
+    std.sys.Stdio.write_out("Partial upload $name settled exactly $expected bytes.\n")?
+}
+
+priv fn partial_preloaded_image(data: [u8], piece: u64) -> Vec<u8> {
+    let image = std.bytes.Bytes.zeroed(piece)
+    image.push_bytes(data[piece..2 * piece])
+    image.into_vec()
+}
+
+priv fn partial_preloaded_trial(daemon: str, dir: str, t: artery.Torrent, data: [u8], fast: bool, corrupt: bool) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let protocol = if fast { "fast" } else { "legacy" }
+    let image = if corrupt { "corrupt" } else { "control" }
+    let name = "rehash-$protocol-$image"
+    let stage = "preload image"
+    errdefer { std.sys.Stdio.eprintln("Partial upload $name failed during $stage") }
+    let root = std.path.join(dir, name)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let seed_port = std.sys.Net.local_port(listener)?
+    artery.queue_init(root)?
+    let id = artery.enqueue(root, t, "$seed_port")?
+    let payload = std.path.join(std.path.join(root, id), "payload")
+    std.sys.Fs.write(payload, partial_preloaded_image(data, t.piece))?
+    stage = "start daemon and hold missing piece"
+    let port = storage_port()?
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "--adaptive-choking", "--share-verified"], std.path.join(dir, "$name.log"))?
+    defer std.sys.IoChild.abort(move service)
+    let seed = partial_seed(listener, t, data, true)?
+    defer std.sys.Net.close_quiet(move seed)
+    stage = "rehash progress"
+    partial_progress(root, id, t.piece)?
+    let before = artery.status(root, id)?
+    if before.attempt == "" || before.phase != "downloading" || before.verified != 1 || before.bytes != t.piece { fail artery.Invalid {} }
+    stage = "advertise only the rehashed piece"
+    let peer = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move peer)
+    let start = partial_upload_ready(peer, t, fast)?
+    partial_request_deadline(start)?
+    if corrupt {
+        stage = "corrupt the advertised piece in place"
+        let file = std.sys.Fs.open(payload, .ReadWrite)?
+        defer std.sys.close_quiet(move file)
+        // Change a byte outside the requested block to require whole-piece verification.
+        if std.sys.Fs.write_at(file, t.piece, [data[t.piece] ^ 0xff])? != 1 { fail artery.Invalid {} }
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    stage = "request the advertised block before idle expiry"
+    partial_request_deadline(start)?
+    partial_request_verified(peer)?
+    if corrupt {
+        stage = "close promptly after the corrupt piece request"
+        partial_upload_closed(peer, start, PARTIAL_REQUEST_NS)?
+    } else {
+        stage = "serve the exact advertised block from the unchanged image"
+        partial_expect_verified(peer, t, data)?
+        partial_request_deadline(start)?
+        stage = "deny an actual request for an unadvertised piece"
+        std.sys.Net.send(peer, partial_upload_request(6, 0, PARTIAL_BLOCK, PARTIAL_BLOCK))?
+        if fast {
+            let reject = partial_upload_request(16, 0, PARTIAL_BLOCK, PARTIAL_BLOCK)
+            if !choking_frame(peer)?.view_of().eq(reject.view_range(4, 17)) { fail artery.Invalid {} }
+            partial_request_deadline(start)?
+        } else { partial_upload_closed(peer, start, PARTIAL_REQUEST_NS)? }
+    }
+    stage = "confirm the original download still holds the tail request"
+    if choking_observe(seed, std.sys.Clock.now(), 25000000)? { fail artery.Invalid {} }
+    let after = artery.status(root, id)?
+    if after.attempt != before.attempt || after.revision != before.revision || after.phase != "downloading"
+        || after.verified != before.verified || after.bytes != before.bytes { fail artery.Invalid {} }
+    stage = "verify settled and charged bytes after clean shutdown"
+    std.sys.write_text(std.path.join(root, "stop"), "")?
+    if !(service.wait_within(15000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    let expected = if corrupt { 0 } else { PARTIAL_BLOCK.to_u64() }
+    partial_upload_charge(root, id, expected)?
+    std.sys.Stdio.write_out("Partial upload $name kept the original download active and settled exactly $expected bytes.\n")?
+}
+
+priv fn partial_finish_download(seed: std.os.Fd, t: artery.Torrent, data: [u8]) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    // The seed helper already checked the outstanding request for the one-byte tail.
+    let tail = partial_upload_request(6, 2, 0, 1)
+    std.sys.Net.send(seed, [0, 0, 0, 5, 4, 0, 0, 0, 0])?
+    endgame_piece(seed, tail.view_range(4, 17), data[2 * t.piece..data.len()])?
+    for block in 0..(t.piece / 16384) {
+        let offset = block * 16384
+        let request = endgame_frame(seed)?
+        let want = partial_upload_request(6, 0, offset.to_u32(), 16384)
+        if !request.view_of().eq(want.view_range(4, 17)) { fail artery.Invalid {} }
+        endgame_piece(seed, request, data[offset..offset + 16384])?
+    }
+}
+
+priv fn partial_share_limit_trial(bt: str, daemon: str, dir: str, t: artery.Torrent, data: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "start partial download"
+    errdefer { std.sys.Stdio.eprintln("Partial share limit failed during $stage") }
+    let root = std.path.join(dir, "share-limit")
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let seed_port = std.sys.Net.local_port(listener)?
+    artery.queue_init(root)?
+    let id = artery.enqueue(root, t, "$seed_port")?
+    let port = storage_port()?
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "--adaptive-choking", "--share-verified"], std.path.join(dir, "share-limit.log"))?
+    defer std.sys.IoChild.abort(move service)
+    let seed = partial_seed(listener, t, data)?
+    defer std.sys.Net.close_quiet(move seed)
+    partial_progress(root, id, t.piece)?
+    let before = artery.status(root, id)?
+    if before.attempt == "" { fail artery.Invalid {} }
+
+    stage = "serve a block and observe unused credit"
+    let peer = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move peer)
+    let start = partial_upload_ready(peer, t, false)?
+    partial_request_verified(peer)?
+    partial_expect_verified(peer, t, data)?
+    let job = std.path.join(root, id)
+    let charge = std.path.join(job, "upload-charge")
+    let sent = PARTIAL_BLOCK.to_u64()
+    let reserved = std.num.parse_u64(std.sys.Fs.read_text(charge) ?? "") ?? 0
+    if reserved < 2 * sent { fail artery.Invalid {} }
+
+    stage = "withdraw held credit and deny new admissions"
+    let _ = storage_command(bt, ["queue", root.clone(), "share-limit", id.clone(), "0"])?
+    partial_request_deadline(start)?
+    // The policy check may already have closed the socket before the retry.
+    let _ = try partial_request_verified(peer)
+    partial_upload_closed(peer, start, PARTIAL_REQUEST_NS)?
+    partial_denied(port, t.hash, 75)?
+    let settling = std.sys.Clock.now()
+    while !std.sys.Fs.read(charge)?.view_of().eq("$sent") {
+        if std.sys.Clock.now() - settling >= PARTIAL_REQUEST_NS { fail std.sys.io(.TimedOut, "partial upload credit settlement") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    partial_upload_charge(root, id, sent)?
+
+    stage = "complete the original download with uploads disabled"
+    if choking_observe(seed, std.sys.Clock.now(), 25000000)? { fail artery.Invalid {} }
+    let after = artery.status(root, id)?
+    if after.attempt != before.attempt || after.revision != before.revision || after.phase != "downloading"
+        || after.verified != before.verified || after.bytes != before.bytes { fail artery.Invalid {} }
+    partial_finish_download(seed, t, data)?
+    storage_phase(root, id, "complete", before.revision)?
+    let complete = artery.status(root, id)?
+    if complete.revision != before.revision || complete.bytes != t.length || complete.verified != t.count
+        || !std.sys.Fs.read(std.path.join(job, "payload"))?.view_of().eq(data) { fail artery.Invalid {} }
+    partial_denied(port, t.hash, 76)?
+    partial_upload_charge(root, id, sent)?
+
+    stage = "restore inherited sharing without resetting delivered bytes"
+    let _ = storage_command(bt, ["queue", root.clone(), "share-limit", id.clone(), "inherit"])?
+    let restored = stalled_peer_socket(port)?
+    defer std.sys.Net.close_quiet(move restored)
+    choking_hello(restored, t.hash, 77)?
+    std.sys.Net.send(restored, [0, 0, 0, 1, 2])?
+    if !choking_frame(restored)?.view_of().eq([1]) { fail artery.Invalid {} }
+    partial_request_verified(restored)?
+    partial_expect_verified(restored, t, data)?
+    if artery.status(root, id)?.revision != before.revision { fail artery.Invalid {} }
+
+    stage = "settle the original and restored uploads"
+    std.sys.write_text(std.path.join(root, "stop"), "")?
+    if !(service.wait_within(15000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    partial_upload_charge(root, id, 2 * sent)?
+    std.sys.Stdio.write_out("Partial share limit revoked held credit, completed the original download, and restored sharing.\n")?
+}
+
+priv fn partial_upload_fixture(bt: str, daemon: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let source = std.path.join(dir, "source.bin")
+    let meta = std.path.join(dir, "source.torrent")
+    let data = Vec.zeroed_u8(2 * artery.TREE_V2_PIECE + 1)
+    for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    if t.count != 3 || t.piece != artery.TREE_V2_PIECE || t.length != data.len() { fail artery.Invalid {} }
+    partial_upload_trial(bt, daemon, dir, t, data, false)?
+    partial_upload_trial(bt, daemon, dir, t, data, true)?
+    partial_preloaded_trial(daemon, dir, t, data, true, false)?
+    partial_preloaded_trial(daemon, dir, t, data, true, true)?
+    partial_preloaded_trial(daemon, dir, t, data, false, false)?
+    partial_preloaded_trial(daemon, dir, t, data, false, true)?
+    partial_share_limit_trial(bt, daemon, dir, t, data)?
+}

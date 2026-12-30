@@ -1,0 +1,111 @@
+namespace artery
+
+test "parallel uploads reserve against other workers and settle in either order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shared-ledger")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("seed")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        let policy = SharePolicy { root: root.clone(), path: root.clone(), maximum: 32770 }
+        let a = UploadTicket {}
+        let b = UploadTicket {}
+        assert reserve_upload(pool, policy, mut a, 16384)?
+        assert reserve_upload(pool, policy, mut b, 16384)?
+        a.attempted = 16384
+        a.sent = 16384
+        b.attempted = 16384
+        assert !reserve_upload(pool, policy, mut a, 3)?
+        assert reserve_upload(pool, policy, mut a, 2)?
+        assert upload_counters(root)? == (0u64, 32770u64)
+        // B's final block may have been partially sent. Keep the full charge.
+        finish_upload(pool, root, b)
+        assert upload_counters(root)? == (0u64, 32770u64)
+        // A was stopped before attempting the last two bytes.
+        finish_upload(pool, root, a)
+        assert upload_counters(root)? == (16384u64, 32768u64)
+        let next = UploadTicket {}
+        assert !reserve_upload(pool, policy, mut next, 3)?
+        assert reserve_upload(pool, policy, mut next, 2)?
+        // A restarted budget sees the durable hold even if no receipt was written.
+        let restarted = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move restarted) }
+        let fresh = UploadTicket {}
+        assert !reserve_upload(restarted, policy, mut fresh, 1)?
+        assert !pool.with({ mut state => state.failed })
+        finish_upload(pool, root, UploadTicket { reserved: 9, attempted: 10 })
+        assert pool.with({ mut state => state.failed })
+        assert (try reconcile_upload(9, 10, UploadTicket { reserved: 2 })).is_err()
+    }
+}
+
+test "parallel upload grants stay bounded near counter overflow" {
+    assert grant_upload(std.u64.MAX - 1, std.u64.MAX, 2, UPLOAD_WINDOW) == 0
+    assert grant_upload(std.u64.MAX - 1, std.u64.MAX, 1, UPLOAD_WINDOW) == 1
+    assert grant_upload(0, std.u64.MAX, 16384, UPLOAD_WINDOW) == UPLOAD_WINDOW
+    let (total, charged) = reconcile_upload(std.u64.MAX - 1, std.u64.MAX, UploadTicket { reserved: 1, attempted: 1, sent: 1 })?
+    assert total == std.u64.MAX && charged == std.u64.MAX
+}
+
+@derive(Copy)
+priv struct QuotaModel {}
+
+@derive(Eq, Hash, Copy)
+priv struct QuotaState {
+    a: u64 = 0
+    b: u64 = 0
+    sent: u64 = 0
+    charged: u64 = 0
+    lost: u64 = 0
+    invalid: bool = false
+}
+
+impl verify.Model<QuotaState, u8> for QuotaModel {
+    fn init(_m: Self, mut out: Vec<QuotaState>) { out.push(QuotaState {}) }
+    fn actions(_m: Self, _s: QuotaState, mut out: Vec<u8>) {
+        for action in 0..9u8 { out.push(action) }
+    }
+    fn step(_m: Self, s: QuotaState, action: u8) -> Option<QuotaState> {
+        let n = s
+        if action == 8 {
+            n.lost += s.a + s.b
+            n.a = 0
+            n.b = 0
+        } else if action < 2 {
+            let grant = grant_upload(s.charged, 10, 1, 2)
+            n.charged += grant
+            if action == 0 { n.a += grant } else { n.b += grant }
+        } else {
+            let held = if action % 2 == 0 { s.a } else { s.b }
+            if held == 0 { return .Some(s) }
+            let ticket = UploadTicket { reserved: held }
+            if action < 4 {
+                ticket.sent = held
+                ticket.attempted = held
+            } else if action >= 6 {
+                ticket.sent = held - 1
+                ticket.attempted = held
+                n.lost += 1
+            }
+            if (try reconcile_upload(s.sent, s.charged, ticket)) is .Ok((total, cost)) {
+                n.sent = total
+                n.charged = cost
+            } else { n.invalid = true }
+            if action % 2 == 0 { n.a = 0 } else { n.b = 0 }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: QuotaState, mut broken: Vec<verify.FailureId>) {
+        if s.invalid || s.charged > 10 || s.charged != s.sent + s.lost + s.a + s.b {
+            broken.push(verify.FailureId.invariant("quota", verify.FailureKind.Custom("double spend or lost reservation")))
+        }
+    }
+}
+
+test "parallel upload model exhausts reservations, resets and failed sends" {
+    let proof = verify.spec<QuotaModel, QuotaState, u8>(QuotaModel {}).try_explore(.{ name: "quota" })
+    if proof.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 100 && edges == states * 9
+    } else { assert false }
+}

@@ -1,0 +1,161 @@
+namespace interop
+
+priv fn loss_local_route(ip: str, action: str) needs { std.sys.Process, std.sys.Stdio } fails { artery.Invalid, std.sys.IoError } {
+    // Keep the peer's reply deliverable even though lo no longer owns the source.
+    let _ = storage_command(ip, ["route", action.clone(), "local", LOSS_PREFIX, "dev", "lo", "table", "local"])?
+}
+
+priv fn loss_drained(mut poll: std.sys.Poller) needs { std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poll, mut events, .Some(0))? != 0 { fail artery.Invalid {} }
+}
+
+priv fn loss_client(trial: BindingTrial, dir: str, kind: str, port: u16) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let mode = if kind == "utp" { "utp-get" } else { "get" }
+    storage_child(trial.bt, ["--interface", "1", LOSS_SOURCE, mode, trial.meta.clone(),
+        std.path.join(dir, "interrupted"), "$port"], std.path.join(dir, "client.log"))?
+}
+
+priv fn loss_established_tcp(trial: BindingTrial, ip: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let client = loss_client(trial, dir, "tcp", std.sys.Net.local_port(listener)?)?
+    defer std.sys.IoChild.abort(move client)
+    let stream = mixed_accept(listener)?
+    defer std.sys.Net.close_quiet(move stream)
+    let torrent = artery.load(trial.meta)?
+    let hello = endgame_read(stream, 68, std.sys.Clock.now())?
+    if !hello.view_range(1, 20).eq(b"BitTorrent protocol") || !hello.view_range(28, 48).eq(torrent.hash) { fail artery.Invalid {} }
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(hello.view_range(0, 20))
+    reply.push_u64_be(0)
+    reply.push_bytes(torrent.hash)
+    reply.push_str("-IL0001-000000000000")
+    reply.push_u32_be((1 + (torrent.count + 7) / 8).to_u32())
+    reply.push_byte(5)
+    for _ in 0..(torrent.count / 8) { reply.push_byte(255) }
+    if torrent.count % 8 != 0 { reply.push_byte(255u8 << (8 - torrent.count % 8).to_u8()) }
+    std.sys.Net.send(stream, reply)?
+    if !endgame_frame(stream)?.view_of().eq([2]) { fail artery.Invalid {} }
+    // The client is interested and still choked. No block request can be in flight.
+    let _ = storage_command(ip, ["address", "del", LOSS_PREFIX, "dev", "lo"])?
+    loss_local_route(ip, "add")?
+    defer { let _: Option<()> = try loss_local_route(ip, "del") }
+    std.sys.Net.send(stream, [0, 0, 0, 1, 1]) catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => std.sys.Stdio.write_out("Pinned peer closed before Unchoke.\n")?
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNRESET => std.sys.Stdio.write_out("Pinned peer reset before Unchoke.\n")?
+        _ => ?
+    }
+    let status = client.wait_within(5000000000)?
+    if !(status is .Some(.Code { code: 3 }) || status is .Some(.Code { code: 4 })) { fail artery.Invalid {} }
+    std.sys.Net.set_nonblocking(stream, true)?
+    let bytes = std.bytes.Bytes.new()
+    let received = std.sys.Net.recv_upto(stream, mut bytes, 1) catch {
+        // Linux can reset a connection when it closes with an unread Unchoke.
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNRESET => 0
+        _ => ?
+    }
+    if received != 0 { fail artery.Invalid {} }
+    loss_drained(mut poll)?
+}
+
+priv fn loss_utp_control(data: [u8], opcode: u8) -> bool {
+    if data.len() == 25 && data[1] == 0 { return data[20..25].eq([0, 0, 0, 1, opcode]) }
+    // The fixture's sender can include a four-byte selective ACK extension.
+    data.len() == 31 && data[1] == 1 && data[20] == 0 && data[21] == 4 &&
+        data[26..31].eq([0, 0, 0, 1, opcode])
+}
+
+priv fn loss_established_utp(trial: BindingTrial, ip: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let (seed, port) = utp_metadata_seed(trial.bt, trial.meta, trial.source, std.path.join(dir, "relay-seed.log"))?
+    defer std.sys.IoChild.abort(move seed)
+    let remote = std.sys.SocketAddr.localhost(port)
+    let relay = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move relay)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, relay.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let client = loss_client(trial, dir, "utp", std.sys.Net.local_port(relay)?)?
+    defer std.sys.IoChild.abort(move client)
+    let source = artery.endpoint("$LOSS_SOURCE:1024")?
+    let peer: Option<std.sys.SocketAddr> = .None
+    let sent: Vec<u16> = []
+    let interested = false
+    let events: Vec<std.sys.PollEvent> = []
+    let packet = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    // Forward transport setup, greetings and inventory. Gate the seed's Unchoke.
+    while true {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= 5000000000 { fail artery.Invalid {} }
+        events.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(5000000000 - elapsed))? == 0 { fail artery.Invalid {} }
+        packet.clear()
+        let from = std.sys.Net.recv_from(relay, mut packet, 1501)?.addr
+        if packet.len() < 20 { fail artery.Invalid {} }
+        let kind = packet.view_of()[0] >> 4
+        if from == remote {
+            let .Some(target) = peer else { fail artery.Invalid {} }
+            if kind == 0 && loss_utp_control(packet, 1) {
+                if !interested { fail artery.Invalid {} }
+                break
+            }
+            let _ = std.sys.Net.send_to(relay, target, packet)?
+        } else {
+            if from.with_port(1024) != source { fail artery.Invalid {} }
+            if peer.is_none() && kind == 4 { peer = .Some(from) }
+            if peer != .Some(from) { fail artery.Invalid {} }
+            if kind == 0 {
+                if loss_utp_control(packet, 2) { interested = true }
+                let seq = std.bytes.load_u16_be(packet, 16)
+                if !sent.contains(seq) { sent.push(seq) }
+            }
+            let _ = std.sys.Net.send_to(relay, remote, packet)?
+        }
+    }
+    let .Some(target) = peer else { fail artery.Invalid {} }
+    let _ = storage_command(ip, ["address", "del", LOSS_PREFIX, "dev", "lo"])?
+    loss_local_route(ip, "add")?
+    defer { let _: Option<()> = try loss_local_route(ip, "del") }
+    let _ = std.sys.Net.send_to(relay, target, packet)?
+    if !(client.wait_within(5000000000)? is .Some(.Code { code: 4 })) { fail artery.Invalid {} }
+    // Drain already queued datagrams after the client exits. Allow control packets
+    // and retransmissions of pre-loss DATA, but no new DATA or SYN.
+    for _ in 0..256u64 {
+        events.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(0))? == 0 { return }
+        packet.clear()
+        let from = std.sys.Net.recv_from(relay, mut packet, 1501)?.addr
+        if from == remote { continue }
+        if from != target || packet.len() < 20 { fail artery.Invalid {} }
+        let kind = packet.view_of()[0] >> 4
+        if kind == 4 || (kind == 0 && !sent.contains(std.bytes.load_u16_be(packet, 16))) { fail artery.Invalid {} }
+    }
+    fail artery.Invalid {}
+}
+
+priv fn established_loss(trial: BindingTrial, ip: str, kind: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let dir = std.path.join(trial.dir, "established-$kind")
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let _ = storage_command(ip, ["address", "add", LOSS_PREFIX, "dev", "lo"])?
+    let utp = kind == "utp"
+    if utp { loss_established_utp(trial, ip, dir)? }
+    else { loss_established_tcp(trial, ip, dir)? }
+    let _ = storage_command(ip, ["address", "add", LOSS_PREFIX, "dev", "lo"])?
+    let peer = route_endpoint(false, !utp)?.text()
+    let log = std.path.join(dir, "retry-seed.log")
+    let seed = storage_child(trial.bt, [if utp { "utp-seed" } else { "seed" }, trial.meta.clone(),
+        trial.source.clone(), peer.clone()], log)?
+    defer std.sys.IoChild.abort(move seed)
+    let _ = source_ready(log, if utp { "Listening for uTP" } else { "Listening on" })?
+    let output = std.path.join(dir, "retry")
+    let _ = storage_command(trial.bt, ["--interface", "1", LOSS_SOURCE, if utp { "utp-get" } else { "get" },
+        trial.meta.clone(), output.clone(), peer])?
+    if !(seed.wait_within(5000000000)? is .Some(.Code { code: 0 })) { fail artery.Invalid {} }
+    source_matches(output, trial.source)?
+    let _ = storage_command(ip, ["address", "del", LOSS_PREFIX, "dev", "lo"])?
+    std.sys.Stdio.write_out("Verified established $kind stops on address loss and fresh pinned retry matches the source.\n")?
+}

@@ -1,0 +1,108 @@
+namespace bt
+
+priv struct Tree {
+    files: Vec<artery.FileEntry> = []
+    length: u64 = 0
+    visited: u64 = 0
+}
+
+priv fn collect(dir: std.os.DirFd, path: Vec<str>, mut tree: Tree) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, artery.Invalid } {
+    if path.len() >= 32 { fail artery.Invalid {} }
+    let entries = dir.list_dir()?
+    if entries.len() > 20000 - tree.visited { fail artery.Invalid {} }
+    tree.visited += entries.len()
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        if !artery.safe_component(entry.name) { fail artery.Invalid {} }
+        let child = path.clone()
+        child.push(entry.name.clone())
+        if entry.kind is .Dir {
+            let sub = dir.open_dir_at_nofollow(entry.name)?
+            defer std.os.DirFd.close_quiet(move sub)
+            collect(sub, child, mut tree)?
+        } else if entry.kind is .File {
+            if tree.files.len() >= 10000 { fail artery.Invalid {} }
+            let fd = open_leaf(dir, child, path.len(), false)?
+            defer std.os.close_quiet(move fd)
+            let stat = std.sys.Fs.stat_fd(fd)?
+            if !(stat.kind is .File) || stat.len > 104857600000 - tree.length { fail artery.Invalid {} }
+            tree.files.push(artery.FileEntry { path: move child, offset: tree.length, length: stat.len, padding: false })
+            tree.length += stat.len
+        } else { fail artery.Invalid {} }
+    }
+}
+
+priv fn author_options(args: Vec<str>, directory: bool) -> artery.AuthorOptions needs { std.sys.Fs } fails { Usage, std.sys.IoError, artery.Invalid } {
+    let start: u64 = if directory { 4 } else { 3 }
+    if args.len() < start || args.len() > start + 19 { fail Usage {} }
+    let format: artery.TorrentFormat = match args[0] {
+        "create" | "create-tree" => .V1
+        "create-v2" | "create-tree-v2" => .V2
+        "create-hybrid" | "create-tree-hybrid" => .Hybrid
+        _ => fail Usage {}
+    }
+    let options = artery.AuthorOptions { format, name: if directory { "payload" } else { "payload.bin" } }
+    let named = false
+    let list = ""
+    let i = start
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--private" && !options.restricted {
+            options.restricted = true
+            continue
+        }
+        if i >= args.len() || args[i].is_empty() { fail Usage {} }
+        if flag == "--name" && !named {
+            named = true
+            options.name = args[i].clone()
+        } else if flag == "--tracker" && list.is_empty() {
+            if options.trackers.len() >= 8 { fail Usage {} }
+            options.trackers.push(args[i].clone())
+        } else if flag == "--trackers-file" && list.is_empty() && options.trackers.is_empty() {
+            list = args[i].clone()
+        } else { fail Usage {} }
+        i += 1
+    }
+    if !list.is_empty() { options.trackers = artery.author_trackers(list)? }
+    artery.check_author(options)?
+    move options
+}
+
+priv fn create_tree(root: str, target: str, image: str, options: artery.AuthorOptions) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, artery.Invalid } {
+    artery.check_author(options)?
+    if image == target { fail artery.Invalid {} }
+    let occupied = try { let _ = std.sys.Fs.lstat(target)?; true } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        _ => ?
+    }
+    if occupied { fail std.sys.io(.Exists, "torrent output") }
+    let end = root.len()
+    while end > 0 && std.path.is_sep_in(std.path.host_flavor(), root.byte(end - 1)) { end -= 1 }
+    if end == 0 { fail artery.Invalid {} }
+    let source_root = root[0..end].clone()
+    if source_root.ends_with(":") { fail artery.Invalid {} }
+    let dir = std.os.DirFd.open_dir_nofollow(source_root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let tree = Tree {}
+    collect(dir, [], mut tree)?
+    if tree.length == 0 { fail artery.Invalid {} }
+    let length = match options.format {
+        .V1 => tree.length
+        .V2 => artery.align_tree_v2(mut tree.files)?
+        .Hybrid => artery.align_tree_hybrid(mut tree.files)?
+    }
+    let out = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(image), .ReadWriteCreateNew, 384)?
+    defer std.sys.Fs.close(move out)?
+    std.sys.Fs.truncate(out, length)?
+    for file in tree.files {
+        let source = open_leaf(dir, file.path, 0, false)?
+        defer std.os.close_quiet(move source)
+        let stat = std.sys.Fs.stat_fd(source)?
+        if !(stat.kind is .File) || stat.len != file.length { fail artery.Invalid {} }
+        copy_region(source, 0, out, file.offset, file.length)?
+    }
+    std.sys.Fs.sync(out, .Stable)?
+    let data = artery.encode_source(tree.files, length, false, options) { at, size => artery.read_range(out, at, size)? }?
+    artery.publish_metainfo(target, data)?
+}

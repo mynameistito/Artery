@@ -1,0 +1,317 @@
+namespace desktop
+
+@derive(Copy, Eq, std.Json)
+priv enum Column { Name, State, Progress, Size, Category }
+
+priv fn column_title(c: Column) -> str {
+    match c {
+        .Name => "Name"
+        .State => "State"
+        .Progress => "Verified"
+        .Size => "Size"
+        .Category => "Category"
+    }
+}
+
+priv fn shows(p: Preferences, c: Column) -> bool {
+    match c {
+        .Name => true
+        .State => p.phase
+        .Progress => p.progress
+        .Size => p.size
+        .Category => p.category
+    }
+}
+
+priv fn row_height(p: Preferences) -> f32 { if p.compact { 32.0 } else { 42.0 } }
+
+priv struct QueueView {
+    order: DownloadOrder = DownloadOrder {}
+    timers: QueueTimerEditor = QueueTimerEditor {}
+    root: str = ""
+    details: Details = Details {}
+    limit: str = ""
+    saved_limit: Option<u64> = .None
+    limit_dirty: bool = false
+    limit_note: str = ""
+    upload_limit: Option<u64> = .None
+    upload_draft: Option<str> = .None
+    upload_limit_note: str = ""
+    pair_note: str = ""
+    pair_reentry: bool = false
+    pair_down_entered: bool = false
+    pair_up_entered: bool = false
+    schedule: ScheduleEditor = ScheduleEditor {}
+    search: str = ""
+    filter: str = ""
+    category_filter: Option<str> = .None
+    tag_filter: Option<str> = .None
+    label_picker: LabelPicker = LabelPicker {}
+    note: str = ""
+    read_error: str = ""
+    jobs: Vec<artery.Status> = []
+    seen_complete: Set<str> = Set.new()
+    completion_tracking_full: bool = false
+    labels: Vec<artery.Labels> = []
+    uploads: Vec<Option<u64>> = []
+    bandwidth: Bandwidth = Bandwidth {}
+    sending: Option<artery.UploadActivity> = .None
+    editing: str = ""
+    category: str = ""
+    tags: str = ""
+    visible: Vec<u64> = []
+    sort: Column = .Name
+    descending: bool = false
+    offset: f32 = 0.0
+    active: str = ""
+    selecting: bool = false
+    grouped_labels: Option<GroupedLabels> = .None
+    selected: Set<str> = Set.new()
+    confirm: str = ""
+    row_actions: str = ""
+    row_confirmation: bool = false
+    watching: bool = false
+    online: bool = false
+    opened: bool = false
+    show_graph: bool = true
+}
+
+priv fn find_job(q: QueueView, id: str) -> Option<u64> {
+    // Queue snapshots are ordered by identifier and never sort their records in place.
+    let low: u64 = 0
+    let high = q.jobs.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        match q.jobs[mid].id.cmp(id) {
+            .Less => low = mid + 1
+            .Greater => high = mid
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}
+
+priv fn seeding(q: QueueView, job: artery.Status) -> bool {
+    if job.phase == "complete" && q.sending is .Some(sample) {
+        for peer in sample.peers {
+            if peer.id == job.id && peer.revision == job.revision { return true }
+        }
+    }
+    false
+}
+
+priv fn display_phase(q: QueueView, job: artery.Status) -> str {
+    if seeding(q, job) { "seeding" } else { job.phase.clone() }
+}
+
+priv fn failed_phase(phase: str) -> bool {
+    phase == "error" || phase == "damaged" || phase == "storage-limit" || phase == "storage-full"
+}
+
+priv fn visible_job(q: QueueView, id: str) -> bool {
+    if find_job(q, id) is .Some(i) { return q.visible.contains(i) }
+    false
+}
+
+priv fn job_match(q: QueueView, i: u64, query: str) -> bool {
+    let job = q.jobs[i]
+    if q.filter == "seeding" {
+        if !seeding(q, job) { return false }
+    } else if q.filter == "downloading" {
+        if job.phase != "downloading" && job.phase != "discovering" { return false }
+    } else if q.filter == "error" {
+        if !failed_phase(job.phase) { return false }
+    } else if !q.filter.is_empty() && q.filter != job.phase { return false }
+    let search_matches = query.is_empty() || job.id.contains(query) || std.text.ascii_lower_str(job.name).contains(query)
+    if search_matches && q.category_filter.is_none() && q.tag_filter.is_none() { return true }
+    let labels = q.labels[i]
+    if q.category_filter is .Some(category) && labels.category != category { return false }
+    if q.tag_filter is .Some(tag) {
+        if tag.is_empty() {
+            if !labels.tags.is_empty() { return false }
+        } else if !labels.tags.contains(tag) { return false }
+    }
+    if search_matches { return true }
+    if std.text.ascii_lower_str(labels.category).contains(query) { return true }
+    for tag in labels.tags {
+        if std.text.ascii_lower_str(tag).contains(query) { return true }
+    }
+    false
+}
+
+priv fn fraction(job: artery.Status) -> f64 {
+    if job.total == 0 { 0.0 } else { job.bytes.to_f64() / job.total.to_f64() }
+}
+
+priv fn compare_rows(q: QueueView, a: u64, b: u64) -> Ordering {
+    let left = q.jobs[a]
+    let right = q.jobs[b]
+    let order = match q.sort {
+        .Name => left.name.cmp(right.name)
+        .State => display_phase(q, left).cmp(display_phase(q, right))
+        .Progress => {
+            let x = fraction(left)
+            let y = fraction(right)
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        .Size => left.total.cmp(right.total)
+        .Category => q.labels[a].category.cmp(q.labels[b].category)
+    }
+    if order is .Equal { return left.id.cmp(right.id) }
+    if q.descending {
+        return if order is .Less { .Greater } else { .Less }
+    }
+    order
+}
+
+priv fn filter_jobs(mut q: QueueView) {
+    let query = std.text.ascii_lower_str(q.search.trim())
+    let rows: Vec<u64> = []
+    let had_active = false
+    let selected = Set.new<str>()
+    for i in 0..q.jobs.len() {
+        if !job_match(q, i, query) { continue }
+        rows.push(i)
+        let id = q.jobs[i].id
+        if id == q.active { had_active = true }
+        if q.selected.contains(id) { let _ = selected.insert(id.clone()) }
+    }
+    rows.sort_by { a, b => compare_rows(q, a, b) }
+    q.visible = move rows
+    q.selected = move selected
+    if !had_active { q.active = "" }
+    if !visible_job(q, q.row_actions) { q.row_actions = "" }
+    if !visible_job(q, q.editing) { q.editing = "" }
+    if !visible_job(q, q.confirm) {
+        q.confirm = ""
+        q.row_confirmation = false
+    }
+}
+
+priv fn display_order(mut q: QueueView, c: Column) {
+    q.descending = q.sort == c && !q.descending
+    q.sort = c
+    q.offset = 0.0
+    filter_jobs(mut q)
+}
+
+priv fn filter_changed(mut q: QueueView) {
+    q.offset = 0.0
+    q.active = ""
+    q.selected.clear()
+    q.editing = ""
+    q.confirm = ""
+    q.row_confirmation = false
+    q.row_actions = ""
+    filter_jobs(mut q)
+}
+
+priv fn require_pair_reentry(mut q: QueueView) {
+    q.pair_note = ""
+    q.pair_reentry = true
+    q.pair_down_entered = false
+    q.pair_up_entered = false
+}
+
+priv fn saved_queue_rates_changed(q: QueueView, snapshot: Snapshot) -> bool {
+    q.saved_limit != snapshot.limit || q.upload_limit != snapshot.upload_limit
+}
+
+priv fn apply_snapshot(mut q: QueueView, move snapshot: Snapshot) {
+    if q.order.identity != snapshot.order.identity {
+        q.row_actions = ""
+        q.active = ""
+        q.selected.clear()
+    }
+    observe_queue_timers(mut q.timers, snapshot.timers)
+    if (!q.opened && (snapshot.limit.is_none() || snapshot.upload_limit.is_none())) ||
+        (q.opened && saved_queue_rates_changed(q, snapshot)) {
+        require_pair_reentry(mut q)
+    }
+    sample_bandwidth(mut q.bandwidth, snapshot.jobs, snapshot.uploads, snapshot.at, snapshot.sending)
+    q.order = move snapshot.order
+    q.sending = if snapshot.online { move snapshot.sending } else { .None }
+    q.jobs = move snapshot.jobs
+    q.labels = move snapshot.labels
+    q.uploads = move snapshot.uploads
+    q.online = snapshot.online
+    if snapshot.missing_details && q.details.id == snapshot.details_id {
+        q.details = Details {}
+        q.note = "This transfer is no longer available."
+    } else if q.details.id == snapshot.details_id {
+        if find_job(q, q.details.id) is .Some(i) {
+            let row = q.jobs[i]
+            if q.details.display_name != row.name || q.details.name_version != snapshot.name_version {
+                if q.details.name_draft.is_some() { q.details.name_note = "The transfer changed. Enter the display name again." }
+                q.details.name_draft = .None
+                q.details.display_name = row.name.clone()
+                q.details.name_version = snapshot.name_version
+            }
+            q.details.revision = row.revision
+        }
+        q.details.live = move snapshot.live
+        if snapshot.peer_observation is .Some((peers, editable)) {
+            q.details.peers = peers.clone()
+            q.details.peers_editable = editable
+        } else if q.details.tab == .Network { q.details.peers_editable = false }
+        if q.details.tab == .Network { q.details.adaptive = move snapshot.adaptive }
+        q.details.options = move snapshot.options
+        if q.details.tab == .Pieces { q.details.piece_sample = move snapshot.pieces }
+    }
+    if !q.online {
+        q.details.live = .None
+        q.details.adaptive = .None
+    }
+    q.opened = true
+    q.read_error = ""
+    q.upload_limit = snapshot.upload_limit
+    q.saved_limit = snapshot.limit
+    observe_schedule(mut q.schedule, snapshot.schedule)
+    q.schedule.alternate = snapshot.alternate
+    if !q.limit_dirty {
+        q.limit = if snapshot.limit is .Some(limit) { "$limit" } else { "" }
+    }
+    filter_jobs(mut q)
+}
+
+// The queue permits at most 10,032 entries. Refuse further alerts after enough churn to fill the set.
+priv const COMPLETION_TRACK_LIMIT: u64 = 10032
+
+priv fn observe_completions(mut q: QueueView, snapshot: Snapshot, refresh: bool) -> u64 {
+    if q.completion_tracking_full { return 0 }
+    let can_report = refresh && q.opened && q.online && q.read_error.is_empty()
+    let count: u64 = 0
+    for job in snapshot.jobs {
+        if job.phase != "complete" || q.seen_complete.contains(job.id) { continue }
+        if q.seen_complete.len() >= COMPLETION_TRACK_LIMIT {
+            q.completion_tracking_full = true
+            return 0
+        }
+        let _ = q.seen_complete.insert(job.id.clone())
+        if !can_report || job.pieces == 0 || job.verified != job.pieces || job.bytes != job.total { continue }
+        if find_job(q, job.id) is .Some(i) {
+            let previous = q.jobs[i]
+            if previous.revision == job.revision && previous.verified < previous.pieces && (previous.phase == "downloading" || previous.phase == "discovering" || previous.phase == "retrying") {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn upload_text(uploaded: Option<u64>, downloaded: u64) -> str {
+    let .Some(bytes) = uploaded else { return "Upload data unavailable" }
+    let prefix = "Uploaded $bytes bytes  ·  Ratio"
+    if downloaded == 0 { return "$prefix —" }
+    let whole = bytes / downloaded
+    let remainder = bytes % downloaded
+    let fraction: u64 = 0
+    for digit in 1..100 {
+        // Compare against ceil(downloaded * digit / 100) without overflowing.
+        let threshold = (downloaded / 100) * digit + ((downloaded % 100) * digit + 99) / 100
+        if remainder < threshold { break }
+        fraction = digit
+    }
+    let padding = if fraction < 10 { "0" } else { "" }
+    "$prefix $whole.$padding$fraction"
+}

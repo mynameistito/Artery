@@ -1,0 +1,169 @@
+namespace admin
+
+priv fn policy_group_fixture(dir: std.r#test.TempDir) -> (Server, str, str) needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let root = dir.join("queue")?
+    let source = dir.join("payload")?
+    let meta = dir.join("v2.torrent")?
+    artery.queue_init(root)?
+    std.sys.write_text(source, "hello")?
+    artery.create_v2(source, meta, false)?
+    let one = artery.enqueue(root, artery.load(meta)?, "54101")?
+    let two = artery.enqueue(root, artery.parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?, "54101")?
+    (Server { root: move root, listener: true, api: true, control: true }, move one, move two)
+}
+
+test "listener policy groups preserve unrelated settings and audit canonical jobs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("admin-policy-success")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (server, one, two) = policy_group_fixture(dir)?
+        let root = server.root
+        let keys: Vec<str> = [one[0..40].clone(), two.clone()]
+        artery.set_labels(root, one, artery.LabelInput { category: "Original", tags: "first" })?
+        artery.set_labels(root, two, artery.LabelInput { category: "Original", tags: "second" })?
+        group_labels_from_listener(server, keys, .AddTags, "common")?
+        group_labels_from_listener(server, keys, .RemoveTags, "COMMON")?
+        let first = artery.labels(root, one)?
+        let second = artery.labels(root, two)?
+        assert first.tags.len() == 1 && first.tags.contains("first")
+        assert second.tags.len() == 1 && second.tags.contains("second")
+        group_labels_from_listener(server, keys, .ReplaceTags, "kept")?
+        artery.set_category_share_defaults(root, artery.CategoryShareDefaults { category: "Timed", seeding_time: 5 })?
+        group_labels_from_listener(server, keys, .Category, "Timed")?
+        artery.set_job_rates(root, one, artery.JobRates { upload: 65536 })?
+        artery.set_job_rates(root, two, artery.JobRates { upload: 131072 })?
+        group_rates_from_listener(server, keys, true, 32768)?
+        assert artery.job_rates(root, one)?.upload == 65536
+        assert artery.job_rates(root, two)?.upload == 131072
+        group_rates_from_listener(server, keys, false, 0)?
+        artery.control(root, one, "pause")?
+        let limits = artery.JobShareLimits { ratio_milli: 1500 }
+        group_share_limits_from_listener(server, keys, limits)?
+        let journal = std.path.join(std.path.join(root, one), "job.json")
+        let saved = std.json.Cursor.new(std.sys.Fs.read(journal)?)
+        assert saved.field("action")?.as_str()? == "pause"
+        let logs = std.path.join(root, "audit")
+        let entries = std.sys.Fs.list(logs)?
+        assert entries.len() == 14
+        for id in [one, two] {
+            assert artery.labels(root, id)?.category == "Timed"
+            let saved = artery.labels(root, id)?
+            assert saved.tags.len() == 1 && saved.tags.contains("kept")
+            assert artery.job_rates(root, id)?.download == 32768
+            assert artery.job_rates(root, id)?.upload == 0
+            assert artery.job_share_limits(root, id)? == limits
+            assert std.sys.Fs.exists(std.path.join(std.path.join(root, id), "seed-time-v1"))?
+            for action in ["set_category", "add_tags", "remove_tags", "set_tags", "set_share_limits", "set_job_limits"] {
+                let count: u64 = 0
+                for entry in entries {
+                    let log = std.sys.Fs.read_text(std.path.join(logs, entry.name))?
+                    if log.contains("\"request\":\"$action\",\"id\":\"$id\"") { count += 1 }
+                }
+                assert count == (if action == "set_job_limits" { 2 } else { 1 })
+            }
+        }
+    }
+}
+
+test "listener policy groups reject missing grants and validate the final target before audit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("admin-policy-preflight")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (server, one, two) = policy_group_fixture(dir)?
+        let root = server.root
+        let keys: Vec<str> = [one.clone(), two.clone()]
+        for denied in [
+            Server { root: root.clone(), api: true, control: true },
+            Server { root: root.clone(), listener: true, control: true },
+            Server { root: root.clone(), listener: true, api: true },
+        ] {
+            let labels: Option<()> = try group_labels_from_listener(denied, keys, .ReplaceTags, "new")
+            let rates: Option<()> = try group_rates_from_listener(denied, keys, true, 32768)
+            let share: Option<()> = try group_share_limits_from_listener(denied, keys, artery.JobShareLimits { ratio_milli: 0 })
+            assert labels.is_none() && rates.is_none() && share.is_none()
+        }
+        let alias = one[0..40].clone()
+        let invalid_groups: Vec<Vec<str>> = [[], [one.clone(), "all"], [alias, one.clone()], [two.clone(), "0000000000000000000000000000000000000000"]]
+        for invalid in invalid_groups {
+            let result: Option<()> = try group_labels_from_listener(server, invalid, .ReplaceTags, "new")
+            assert result.is_none()
+        }
+        let second = std.path.join(root, two)
+        let oversized: Vec<str> = []
+        for _ in 0..33 { oversized.push(one.clone()) }
+        let too_many: Option<()> = try group_rates_from_listener(server, oversized, true, 32768)
+        assert too_many.is_none()
+        let bad_rate: Option<()> = try group_rates_from_listener(server, keys, true, 1)
+        assert bad_rate.is_none()
+        std.sys.write_text(std.path.join(second, "bandwidth.json"), "damaged")?
+        let rates: Option<()> = try group_rates_from_listener(server, keys, false, 32768)
+        assert rates.is_none()
+        assert artery.job_rates(root, one)?.upload == 0
+        artery.set_category_share_defaults(root, artery.CategoryShareDefaults { category: "Timed", seeding_time: 5 })?
+        std.sys.write_text(std.path.join(second, "seed-time-v1"), "damaged")?
+        let category: Option<()> = try group_labels_from_listener(server, keys, .Category, "Timed")
+        assert category.is_none()
+        assert artery.labels(root, one)?.category == ""
+        let share: Option<()> = try group_share_limits_from_listener(server, keys, artery.JobShareLimits { seeding_time: 5 })
+        assert share.is_none()
+        assert artery.job_share_limits(root, one)? == artery.JobShareLimits {}
+        assert !std.sys.Fs.exists(std.path.join(std.path.join(root, one), "seed-time-v1"))?
+        std.sys.Fs.remove(std.path.join(second, "seed-time-v1"))?
+        artery.set_job_share_limits(root, two, artery.JobShareLimits { ratio_milli: 1500, mode: "MatchAll" })?
+        let incompatible: Option<()> = try group_labels_from_listener(server, keys, .Category, "Timed")
+        assert incompatible.is_none()
+        let denied_category: Option<()> = try artery.edit_public_policy_group(root, [one.clone()], .Labels(.Category, "Timed", false)) { id =>
+            audit(server, "set_category", id)?
+        }
+        assert denied_category.is_none()
+        assert artery.labels(root, one)?.category == "" && artery.labels(root, two)?.category == ""
+        assert !std.sys.Fs.exists(std.path.join(root, "audit"))?
+    }
+}
+
+test "policy group validates interrupted and existing seed ledgers before the first audit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("admin-policy-interrupted")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (server, one, two) = policy_group_fixture(dir)?
+        let keys: Vec<str> = [one.clone(), two.clone()]
+        let first = std.path.join(server.root, one)
+        let second = std.path.join(server.root, two)
+        let audit = std.path.join(server.root, "audit")
+        let ledger = std.path.join(second, "seed-time-v1")
+        let limits = artery.JobShareLimits { seeding_time: 5, inactive_time: -1 }
+        std.sys.write_text(std.path.join(second, "seed-time-guard-v1"), "initialized\n")?
+        for bytes in ["", "damaged", r#"{"generation":2,"seeded":0,"idle":0}"#, r#"{"generation":1,"seeded":1,"idle":0}"#] {
+            if !bytes.is_empty() { std.sys.write_text(ledger, bytes)? }
+            let failed: Option<()> = try group_share_limits_from_listener(server, keys, limits)
+            assert failed.is_none() && !std.sys.Fs.exists(audit)?
+            assert !std.sys.Fs.exists(std.path.join(first, "seed-time-v1"))?
+            assert artery.job_share_limits(server.root, one)? == artery.JobShareLimits {}
+        }
+        std.sys.write_text(ledger, r#"{"generation":1,"seeded":0,"idle":0}"#)?
+        group_share_limits_from_listener(server, keys, limits)?
+        assert std.sys.Fs.list(audit)?.len() == 2
+        std.sys.Fs.remove(ledger)?
+        let repeated: Option<()> = try group_share_limits_from_listener(server, keys, limits)
+        assert repeated.is_none() && std.sys.Fs.list(audit)?.len() == 2
+    }
+}
+
+test "policy group audit failure prevents timed policy and ledger publication" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("admin-policy-audit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (server, one, two) = policy_group_fixture(dir)?
+        let root = server.root
+        let limits = artery.JobShareLimits { seeding_time: 5 }
+        let result: Option<()> = try artery.edit_public_policy_group(root, [one.clone(), two.clone()], .ShareLimits(limits)) { id =>
+            record_request(root, "set_share_limits", id, 1)?
+        }
+        assert result.is_none()
+        assert std.sys.Fs.list(std.path.join(root, "audit"))?.len() == 1
+        for id in [one, two] {
+            assert artery.job_share_limits(root, id)? == artery.JobShareLimits {}
+            assert !std.sys.Fs.exists(std.path.join(std.path.join(root, id), "seed-time-v1"))?
+        }
+    }
+}

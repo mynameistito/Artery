@@ -1,0 +1,168 @@
+namespace performance
+
+priv fn eight_sample(count: u64 = EIGHT_RECEIVERS) -> (artery.UploadActivity, Set<str>) {
+    let ids: Set<str> = Set.new()
+    let sample = artery.UploadActivity { run: "", sampled_ms: 1, sent: 65536 }
+    for index in 0..count {
+        let id = "q$index"
+        let _ = ids.insert(id.clone())
+        let granted: u64 = if index < 4 { 1 } else { 0 }
+        sample.adaptive_jobs.push(artery.AdaptiveUploadJob {
+            id: id.clone(), revision: 1,
+            counts: artery.AdaptiveUploadCounts { active: 1, interested: 1, granted, optimistic: index == 3 }
+        })
+        if granted == 1 { sample.peers.push(contention_sender(id, index + 1)) }
+    }
+    (sample, ids)
+}
+
+test "adaptive eight requires one early sample with eight interested jobs and four grants" (seed: u64, mut tape: std.Tape) {
+    let (sample, ids) = eight_sample()
+    assert eight_contended(sample, ids)?
+    sample.sent = 1 + seed % (PAYLOAD_BYTES - 1)
+    assert eight_contended(sample, ids)?
+    sample.sent = PAYLOAD_BYTES + seed % PAYLOAD_BYTES
+    assert !eight_contended(sample, ids)?
+    sample.sent = 0
+    assert !eight_contended(sample, ids)?
+    sample.sent = 65536
+    sample.adaptive_jobs[tape.pick(EIGHT_RECEIVERS)].counts.interested = 0
+    assert !eight_contended(sample, ids)?
+}
+
+test "adaptive eight rejects duplicate and unexpected jobs and requires live senders" {
+    let (sample, ids) = eight_sample()
+    sample.adaptive_jobs[3].counts.granted = 0
+    assert !eight_contended(sample, ids)?
+    sample.adaptive_jobs[3].counts.granted = 1
+    sample.peers.clear()
+    assert !eight_contended(sample, ids)?
+    sample.adaptive_jobs[0].counts.interested = 0
+    sample.adaptive_jobs[1].id = sample.adaptive_jobs[0].id.clone()
+    assert (try eight_contended(sample, ids)).is_err()
+    sample.adaptive_jobs[1].id = "other"
+    assert (try eight_contended(sample, ids)).is_err()
+}
+
+test "adaptive eight ignores grants sampled on the other side of a handoff" {
+    let (sample, ids) = eight_sample()
+    sample.peers[0].revision = 2
+    assert !eight_contended(sample, ids)?
+    for i in 0..4u64 { sample.peers[i] = contention_sender("q${i + 4}", i + 1) }
+    assert !eight_contended(sample, ids)?
+    sample.adaptive_jobs[0].counts.granted = 2
+    assert (try eight_contended(sample, ids)).is_err()
+}
+
+test "adaptive eight requires early progress from every job and a waiting receiver handoff" {
+    let (sample, ids) = eight_sample()
+    let trial = EightTrial {}
+    let late = EightTrial {}
+    let unrotated = EightTrial {}
+    for i in 0..4u64 {
+        sample.adaptive_progress.push(artery.AdaptiveUploadProgress { id: "q$i", first_at: (i + 1) * 16384 })
+    }
+    assert !observe_eight(mut trial, sample, ids)?
+    assert !observe_eight(mut late, sample, ids)?
+    assert !observe_eight(mut unrotated, sample, ids)?
+    for i in 4..8u64 {
+        sample.sent += 16384
+        sample.adaptive_progress.push(artery.AdaptiveUploadProgress { id: "q$i", first_at: sample.sent })
+    }
+    assert !observe_eight(mut unrotated, sample, ids)?
+    sample.adaptive_progress[4].handoff_at = sample.adaptive_progress[4].first_at
+    assert observe_eight(mut trial, sample, ids)?
+    assert trial.contended_at == 65536 && trial.handoff_at == 81920
+    sample.sent = 8 * PAYLOAD_BYTES
+    sample.adaptive_progress[7].first_at = PAYLOAD_BYTES
+    assert !observe_eight(mut late, sample, ids)?
+}
+
+test "adaptive eight can prove a handoff to a job seen waiting in a later sample" {
+    let (sample, ids) = eight_sample()
+    let trial = EightTrial {}
+    for i in 4..8u64 {
+        sample.adaptive_progress.push(artery.AdaptiveUploadProgress { id: "q$i", first_at: (i - 3) * 16384 })
+    }
+    assert !observe_eight(mut trial, sample, ids)?
+    sample.sent += 16384
+    sample.adaptive_jobs[0].counts.granted = 0
+    sample.adaptive_jobs[4].counts.granted = 1
+    sample.peers[0] = contention_sender("q4", 1)
+    assert !observe_eight(mut trial, sample, ids)?
+    for i in 0..4u64 {
+        sample.sent += 16384
+        sample.adaptive_progress.push(artery.AdaptiveUploadProgress {
+            id: "q$i", first_at: sample.sent, handoff_at: if i == 0 { sample.sent } else { 0 }
+        })
+    }
+    sample.peers[0] = contention_sender("q0", 1)
+    sample.adaptive_jobs[0].counts.granted = 1
+    sample.adaptive_jobs[4].counts.granted = 0
+    assert observe_eight(mut trial, sample, ids)?
+    assert trial.contended_at == 81920 && trial.handoff_at == 98304
+}
+
+test "adaptive eight rejects unused reservations and partial sends at shutdown" {
+    assert eight_settled(PAYLOAD_BYTES, "$PAYLOAD_BYTES")
+    assert !eight_settled(PAYLOAD_BYTES, "${PAYLOAD_BYTES + 1}")
+    assert !eight_settled(PAYLOAD_BYTES, "${PAYLOAD_BYTES - 1}")
+    assert !eight_settled(PAYLOAD_BYTES, "0$PAYLOAD_BYTES")
+    assert !eight_settled(2 * PAYLOAD_BYTES + 1, "${2 * PAYLOAD_BYTES + 1}")
+}
+
+test "adaptive sixteen is explicitly selected" {
+    assert adaptive_receiver_count(.None)? == EIGHT_RECEIVERS
+    assert adaptive_receiver_count(.Some("8"))? == EIGHT_RECEIVERS
+    assert adaptive_receiver_count(.Some("16"))? == SIXTEEN_RECEIVERS
+    assert (try adaptive_receiver_count(.Some("12"))).is_err()
+}
+
+priv fn sixteen_wave(mut sample: artery.UploadActivity, first: u64) {
+    for i in 0..SIXTEEN_RECEIVERS {
+        sample.adaptive_jobs[i].counts.granted = if i >= first && i < first + 4 { 1 } else { 0 }
+        sample.adaptive_jobs[i].counts.optimistic = i == first + 3
+    }
+    for slot in 0..4u64 { sample.peers[slot] = contention_sender("q${first + slot}", slot + 1) }
+    sample.sent += 65536
+}
+
+test "adaptive sixteen proves every initially waiting job through live handoffs" {
+    let (sample, ids) = eight_sample(SIXTEEN_RECEIVERS)
+    let trial = SixteenTrial {}
+    assert !observe_sixteen(mut trial, sample, ids)?
+    assert trial.waiting.len() == 12 && trial.writers.len() == 4
+    sixteen_wave(mut sample, 4)
+    assert !observe_sixteen(mut trial, sample, ids)?
+    assert trial.handoff_at == sample.sent && trial.handoffs.len() == 4
+    sixteen_wave(mut sample, 8)
+    assert !observe_sixteen(mut trial, sample, ids)?
+    sixteen_wave(mut sample, 12)
+    sample.peers[0].revision = 2
+    sample.peers[1].sent = 0
+    assert !observe_sixteen(mut trial, sample, ids)?
+    assert trial.handoffs.len() == 10
+    sample.adaptive_jobs[12].revision = 2
+    sample.peers[1].sent = 16384
+    assert !observe_sixteen(mut trial, sample, ids)?
+    assert trial.handoffs.len() == 11
+    sample.peers[0].revision = 1
+    sample.adaptive_jobs[12].revision = 1
+    assert observe_sixteen(mut trial, sample, ids)?
+}
+
+test "adaptive sixteen rejects partial contention, excess grants and late turnover" {
+    let (sample, ids) = eight_sample(SIXTEEN_RECEIVERS)
+    let missing = SixteenTrial {}
+    sample.adaptive_jobs[15].counts.interested = 0
+    assert !observe_sixteen(mut missing, sample, ids)?
+    assert missing.contended_at == 0
+    sample.adaptive_jobs[15].counts.interested = 1
+    sample.adaptive_jobs[15].counts.granted = 1
+    assert (try observe_sixteen(mut missing, sample, ids)).is_err()
+    sample.adaptive_jobs[15].counts.granted = 0
+    assert !observe_sixteen(mut missing, sample, ids)?
+    sixteen_wave(mut sample, 4)
+    sample.sent = PAYLOAD_BYTES
+    assert (try observe_sixteen(mut missing, sample, ids)).is_err()
+}

@@ -1,0 +1,179 @@
+namespace daemon
+
+test "WebUI rate preferences support an audited single-direction update" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("webui-preferences")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        artery.set_download_limit(root, "32768")?
+        let key = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let headers = "Host: 127.0.0.1:47809\r\nAuthorization: Bearer $key\r\n"
+        let form = "${headers}Content-Type: application/x-www-form-urlencoded\r\n"
+        let action = "/api/v2/app/setPreferences"
+        let body = "json=%7B%22up_limit%22%3A1048576%7D"
+        for control in [false, true] {
+            let server = admin.Server { root: root.clone(), api: true, listener: true, control }
+            let config = Policy { port: 47809, key: key.clone(), server: move server, compat: true }
+            provide { Gateway(move config) } {
+                if !control {
+                    assert http.call(.Post, action, form, body).status == 403
+                    assert artery.upload_limit(root)? == 0
+                } else {
+                    let result = http.call(.Post, action, form, body)
+                    assert result.status == 200 && result.body.is_empty()
+                    let get = "/api/v2/app/preferences"
+                    let saved = http.call(.Get, get, headers)
+                    let prefs = std.json.Cursor.new(saved.body.as_bytes())
+                    assert prefs.field("dl_limit")?.as_u64()? == 32768 && prefs.field("up_limit")?.as_u64()? == 1048576
+                    assert http.call(.Post, action, form, "json={+\"dl_limit\"+:+1099511627776+}").status == 200
+                    assert artery.download_limit(root)? == 1099511627776 && artery.upload_limit(root)? == 1048576
+                    assert http.call(.Post, action, form, "json={\"up_limit\":-1}").status == 200
+                    assert http.call(.Post, action, form, "json={\"dl_limit\":0}").status == 200
+                    let reset = http.call(.Get, get, headers)
+                    let cleared = std.json.Cursor.new(reset.body.as_bytes())
+                    assert cleared.field("dl_limit")?.as_u64()? == 0 && cleared.field("up_limit")?.as_u64()? == 0
+                    assert std.sys.Fs.list(std.path.join(root, "audit"))?.len() == 4
+                }
+            }
+        }
+    }
+}
+
+test "WebUI rate preferences publish one audited pair and preserve it on audit failure" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("webui-paired")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        artery.set_download_limit(root, "32768")?
+        let key = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let headers = "Host: 127.0.0.1:47809\r\nAuthorization: Bearer $key\r\n"
+        let form = "${headers}Content-Type: application/x-www-form-urlencoded\r\n"
+        let action = "/api/v2/app/setPreferences"
+        let pair = "json=%7B%22up_limit%22%3A65536%2C%22dl_limit%22%3A131072%7D"
+        let clear = "json={\"dl_limit\":-1,\"up_limit\":0}"
+        let server = admin.Server { root: root.clone(), api: true, listener: true, control: true }
+        let config = Policy { port: 47809, key, server: move server, compat: true }
+        provide { Gateway(move config) } {
+            let result = http.call(.Post, action, form, pair)
+            assert result.status == 200 && result.body.is_empty()
+            let audit = std.path.join(root, "audit")
+            let records = std.sys.Fs.list(audit)?
+            assert records.len() == 1
+            let line = std.sys.Fs.read_text(std.path.join(audit, records[0].name))?
+            assert line.contains("\"request\":\"set_queue_rates\",\"id\":\"queue\"")
+            assert !line.contains(root) && !line.contains("up_limit") && !line.contains("dl_limit")
+            {
+                let lock = std.sys.Fs.open(std.path.join(root, "audit.lock"), .ReadWriteCreateNoFollow)?
+                defer std.sys.close_quiet(move lock)
+                std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+                assert http.call(.Post, action, form, clear).status == 409
+            }
+            assert std.sys.Fs.list(audit)?.len() == 1
+            let get = "/api/v2/app/preferences"
+            assert std.text.from_utf8_slice(http.call(.Get, get, headers).body.as_bytes())? == "{\"dl_limit\":131072,\"up_limit\":65536,\"scheduler_enabled\":false,\"max_seeding_time_enabled\":false,\"max_seeding_time\":-1,\"max_inactive_seeding_time_enabled\":false,\"max_inactive_seeding_time\":-1}"
+            assert http.call(.Post, action, form, "json={\"up_limit\":-1}").status == 200
+            assert std.text.from_utf8_slice(http.call(.Get, get, headers).body.as_bytes())? == "{\"dl_limit\":131072,\"up_limit\":0,\"scheduler_enabled\":false,\"max_seeding_time_enabled\":false,\"max_seeding_time\":-1,\"max_inactive_seeding_time_enabled\":false,\"max_inactive_seeding_time\":-1}"
+            assert http.call(.Post, action, form, clear).status == 200
+            assert std.text.from_utf8_slice(http.call(.Get, get, headers).body.as_bytes())? == "{\"dl_limit\":0,\"up_limit\":0,\"scheduler_enabled\":false,\"max_seeding_time_enabled\":false,\"max_seeding_time\":-1,\"max_inactive_seeding_time_enabled\":false,\"max_inactive_seeding_time\":-1}"
+            assert std.sys.Fs.list(audit)?.len() == 3
+        }
+    }
+}
+
+test "WebUI rate preferences reject ambiguous or invalid input before auditing or writing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("webui-reject-prefs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        artery.set_download_limit(root, "32768")?
+        artery.set_upload_limit(root, "65536")?
+        let key = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let headers = "Host: 127.0.0.1:47809\r\nAuthorization: Bearer $key\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+        let action = "/api/v2/app/setPreferences"
+        let server = admin.Server { root: root.clone(), api: true, listener: true, control: true }
+        let config = Policy { port: 47809, key, server: move server, compat: true }
+        provide { Gateway(move config) } {
+            for bad in ["", "[]", "{}", "null", "{", "{\"up_limit\":0,}", "{\"dl_limit\":0} {}", "{\"up_limit\":0}junk",
+                        "{\"up_limit\":0,\"up_limit\":32768}", "{\"dl_limit\":0,\"\\u0064l_limit\":0}",
+                        "{\"dl_limit\":0,\"up_limit\":32767}", "{\"up_limit\":-2,\"dl_limit\":32768}",
+                        "{\"dl_limit\":0,\"up_limit\":\"65536\"}", "{\"up_limit\":0,\"dl_limit\":null}",
+                        "{\"up_limit\":0,\"dl_limit\":65536,\"\\u0075p_limit\":32768}",
+                        "{\"up_limit\":0,\"dl_limit\":0,\"path\":1}", "{\"dl_limit\":0,\"up_limit\":0} {}",
+                        "{\"up_limit\":0,\"path\":1}", "{\"save_path\":0}",
+                        "{\"dl_limit\":\"0\"}", "{\"dl_limit\":null}", "{\"dl_limit\":true}", "{\"up_limit\":{}}",
+                        "{\"up_limit\":32e3}", "{\"dl_limit\":65536.0}", "{\"up_limit\":-2}", "{\"up_limit\":32767}",
+                        "{\"up_limit\":1099511627777}", "{\"up_limit\":18446744073709551616}"] {
+                assert http.call(.Post, action, headers, "json=$bad").status == 400
+            }
+            let ok = "json={\"dl_limit\":0}"
+            assert http.call(.Post, action, headers, "$ok&j%73on={}").status == 400
+            assert http.call(.Post, action, headers, "$ok&extra=x").status == 400
+            assert http.call(.Post, "$action?json=0", headers, ok).status == 400
+        }
+        assert artery.download_limit(root)? == 32768 && artery.upload_limit(root)? == 65536
+        let audit = std.path.join(root, "audit")
+        assert !std.sys.Fs.exists(audit)? || std.sys.Fs.list(audit)?.is_empty()
+    }
+}
+
+test "WebUI timer preferences validate and audit one guarded patch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("webui-timer-prefs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        artery.queue_init(root)?
+        let key = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let headers = "Host: 127.0.0.1:47809\r\nAuthorization: Bearer $key\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+        let action = "/api/v2/app/setPreferences"
+        let get = "/api/v2/app/preferences"
+        let audit = std.path.join(root, "audit")
+        let server = admin.Server { root: root.clone(), api: true, listener: true, control: true }
+        let config = Policy { port: 47809, key, server: move server, compat: true }
+        provide { Gateway(move config) } {
+            for bad in ["{\"max_seeding_time_enabled\":true}", "{\"max_inactive_seeding_time_enabled\":1}",
+                        "{\"max_seeding_time_enabled\":true,\"max_seeding_time\":-1}",
+                        "{\"max_seeding_time_enabled\":false,\"max_seeding_time\":525601}",
+                        "{\"max_inactive_seeding_time\":\"12\"}", "{\"max_seeding_time\":-2}",
+                        "{\"max_seeding_time\":0.0}", "{\"max_seeding_time\":0,\"\\u006dax_seeding_time\":1}",
+                        "{\"max_seeding_time\":0,\"up_limit\":0}", "{\"dl_limit\":0,\"max_inactive_seeding_time\":4}",
+                        "{\"max_seeding_time\":0,\"max_ratio\":5}"] {
+                assert http.call(.Post, action, headers, "json=$bad").status == 400
+            }
+            assert artery.share_defaults(root)?.generation == 0
+            assert !std.sys.Fs.exists(audit)? || std.sys.Fs.list(audit)?.is_empty()
+
+            let pair = "json={\"max_seeding_time_enabled\":true,\"max_seeding_time\":0,\"max_inactive_seeding_time\":525600}"
+            let result = http.call(.Post, action, headers, pair)
+            assert result.status == 200 && result.body.is_empty()
+            let records = std.sys.Fs.list(audit)?
+            assert records.len() == 1
+            let line = std.sys.Fs.read_text(std.path.join(audit, records[0].name))?
+            assert line.contains("\"request\":\"set_share_defaults\",\"id\":\"queue\"")
+            assert !line.contains(root) && !line.contains("max_seeding_time") && !line.contains("max_inactive_seeding_time")
+            let saved = artery.share_defaults(root)?
+            assert saved.generation == 1 && saved.seeding_time == 0 && saved.inactive_time == 525600
+            let response = http.call(.Get, get, headers)
+            let prefs = std.json.Cursor.new(response.body.as_bytes())
+            assert prefs.field("max_seeding_time_enabled")?.as_bool()? && prefs.field("max_seeding_time")?.as_i64()? == 0
+            assert prefs.field("max_inactive_seeding_time_enabled")?.as_bool()? && prefs.field("max_inactive_seeding_time")?.as_i64()? == 525600
+
+            let disable = "json={\"max_seeding_time_enabled\":false,\"max_seeding_time\":12}"
+            {
+                let lock = std.sys.Fs.open(std.path.join(root, "audit.lock"), .ReadWriteCreateNoFollow)?
+                defer std.sys.close_quiet(move lock)
+                std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+                assert http.call(.Post, action, headers, disable).status == 409
+            }
+            assert artery.share_defaults(root)?.generation == 1 && std.sys.Fs.list(audit)?.len() == 1
+            assert http.call(.Post, action, headers, disable).status == 200
+            let partial = artery.share_defaults(root)?
+            assert partial.generation == 2 && partial.seeding_time == -1 && partial.inactive_time == 525600
+            assert http.call(.Post, action, headers, "json={\"max_inactive_seeding_time\":-1}").status == 200
+            let disabled = artery.share_defaults(root)?
+            assert disabled.generation == 3 && disabled.seeding_time == -1 && disabled.inactive_time == -1
+        }
+    }
+}

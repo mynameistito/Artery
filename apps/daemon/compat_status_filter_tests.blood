@@ -1,0 +1,349 @@
+namespace daemon
+
+test "compatibility status filters require current wanted-file proof for completed selections" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("api-status-completed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let id = artery.enqueue(root, file_fixture()?, "51410")?
+        let path = std.path.join(root, id)
+        let payload = std.path.join(path, "payload")
+        let completed = fields("filter=completed")?
+        let downloading = fields("filter=downloading")?
+        std.sys.write_text(payload, "abcdxxx\x00hi")?
+        artery.control(root, id, "recheck")?
+        artery.queue_tick(root)?
+        assert artery.status(root, id)?.phase == "incomplete"
+        assert info_rows(root, completed)? == "[]"
+        artery.set_priorities(root, id, "10011")?
+        assert info_rows(root, completed)?.contains(id)
+        assert info_rows(root, downloading)? == "[]"
+        artery.control(root, id, "recheck")?
+        artery.queue_tick(root)?
+        let selected = artery.status(root, id)?
+        assert selected.phase == "selected" && selected.bytes < selected.total
+        let catalog = artery.public_catalog(root)?
+        let exhausted = CompletionBudget { layouts: 0 }
+        assert wanted_complete(root, catalog.items[0], true, mut exhausted) is .Exhausted
+        let limited = CompletionBudget { partial_pieces: selected.pieces - 1 }
+        assert wanted_complete(root, catalog.items[0], true, mut limited) is .Exhausted
+        assert limited.layouts == 32
+        artery.set_labels(root, id, artery.LabelInput { category: "wanted", tags: "test" })?
+        assert info_rows(root, fields("filter=completed&category=absent")?)? == "[]"
+        let page = info_rows(root, fields("filter=inactive&category=wanted&sort=name&limit=1")?)?
+        assert std.json.Cursor.new(page).index(0)?.field("state")?.as_str()? == "stoppedUP"
+        let result = info_rows(root, completed)?
+        let item = std.json.Cursor.new(result).index(0)?
+        assert item.field("hash")?.as_str()? == id
+        assert item.field("state")?.as_str()? == "stoppedUP"
+        assert item.field("completed")?.as_u64()? == selected.bytes
+        assert info_rows(root, downloading)? == "[]"
+        assert info_rows(root, fields("filter=seeding")?)? == "[]"
+        artery.change_priorities(root, id, [1u64], 1)?
+        assert info_rows(root, completed)? == "[]"
+        assert info_rows(root, downloading)?.contains(id)
+        artery.change_priorities(root, id, [1u64], 0)?
+        artery.control(root, id, "pause")?
+        artery.queue_tick(root)?
+        assert artery.status(root, id)?.phase == "paused"
+        assert info_rows(root, completed)?.contains(id)
+        std.sys.Fs.write_atomic(std.path.join(path, "priorities"), "00010")?
+        assert info_rows(root, completed)? == "[]"
+        std.sys.Fs.write_atomic(std.path.join(path, "priorities"), "10011")?
+        std.sys.write_text(payload, "a")?
+        assert info_rows(root, completed)? == "[]"
+
+        artery.set_priorities(root, id, "")?
+        std.sys.write_text(payload, "abcdefg\x00hi")?
+        artery.control(root, id, "recheck")?
+        artery.queue_tick(root)?
+        let row = artery.status(root, id)?
+        assert info_rows(root, completed)?.contains(id)
+        artery.control(root, id, "recheck")?
+        assert artery.status(root, id)?.revision == row.revision
+        assert info_rows(root, completed)? == "[]"
+        let stopped = info_rows(root, fields("filter=stopped&sort=state")?)?
+        assert std.json.Cursor.new(stopped).index(0)?.field("state")?.as_str()? == "unknown"
+        assert info_rows(root, fields("filter=running")?)? == "[]"
+        let sync = main_data(root, fields("")?)?
+        assert std.json.Cursor.new(sync).field("torrents")?.field(id)?.field("state")?.as_str()? == "unknown"
+        artery.queue_tick(root)?
+        assert info_rows(root, completed)?.contains(id)
+        let row = artery.status(root, id)?
+        let honest = std.json.encode(row)
+        row.total += 1
+        row.bytes += 1
+        assert artery.complete_view_current(root, row)
+        std.sys.Fs.write_atomic(std.path.join(path, "status.json"), std.json.encode(row))?
+        assert info_rows(root, completed)? == "[]"
+        let config = Policy {
+            port: 47809, key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            server: admin.Server { root: root.clone(), api: true, listener: true }, compat: true
+        }
+        let auth = "Host: 127.0.0.1:47809\r\nX-API-Key: ${config.key}\r\n"
+        provide { Gateway(move config) } {
+            let listing = http.call(.Get, "/api/v2/torrents/info?filter=stopped&sort=state", auth)
+            let sync = http.call(.Get, "/api/v2/sync/maindata", auth)
+            assert listing.status == 200 && sync.status == 200
+            let listed = std.json.Cursor.new(listing.body.as_bytes()).index(0)?
+            let synced = std.json.Cursor.new(sync.body.as_bytes()).field("torrents")?.field(id)?
+            assert listed.field("state")?.as_str()? == "unknown"
+            assert synced.field("state")?.as_str()? == "unknown"
+            for key in ["progress", "amount_left", "completed"] {
+                assert listed.get_field(key)?.is_none()
+                assert synced.get_field(key)?.is_none()
+            }
+        }
+        std.sys.Fs.write_atomic(std.path.join(path, "status.json"), honest)?
+        let row = artery.status(root, id)?
+        row.phase = "error"
+        assert artery.complete_view_current(root, row)
+        std.sys.Fs.write_atomic(std.path.join(path, "status.json"), std.json.encode(row))?
+        assert info_rows(root, completed)? == "[]"
+        assert info_rows(root, fields("filter=errored")?)?.contains(id)
+    }
+}
+
+test "compatibility status filters page past 32 full jobs with default or explicit priorities" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("api-status-catalog")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let ids: Vec<str> = []
+        let digest = std.crypto.sha1("x")
+        for i in 0..33 {
+            let name = "job-$i"
+            let meta = std.bytes.Bytes.new()
+            meta.push_str("d4:infod6:lengthi1e4:name${name.len()}:${name}12:piece lengthi1e6:pieces20:")
+            meta.push_bytes(digest)
+            meta.push_str("ee")
+            let id = artery.enqueue(root, artery.parse(meta)?, "51410")?
+            std.sys.write_text(std.path.join(std.path.join(root, id), "payload"), "x")?
+            artery.control(root, id, "recheck")?
+            artery.queue_tick(root)?
+            assert artery.status(root, id)?.phase == "complete"
+            ids.push(move id)
+        }
+        let first = info_rows(root, fields("filter=completed&sort=name&limit=32")?)?
+        let page = info_rows(root, fields("filter=completed&sort=name&offset=32&limit=1")?)?
+        let last = std.json.Cursor.new(page).index(0)?
+        assert last.field("name")?.as_str()? == "job-9"
+        assert last.field("state")?.as_str()? == "stoppedUP"
+        assert !first.contains(last.field("hash")?.as_str()?)
+        let sync = main_data(root, fields("")?)?
+        let synced = std.json.Cursor.new(sync).field("torrents")?
+        for id in ids { assert synced.field(id)?.field("state")?.as_str()? == "stoppedUP" }
+        for i in 0..ids.len() { artery.set_priorities(root, ids[i], if i % 2 == 0 { "1" } else { "2" })? }
+        let narrow_catalog = artery.public_catalog(root, true, [ids[9].clone()])?
+        for item in narrow_catalog.items {
+            assert item.wanted_priorities.is_some() == (item.row.id == ids[9])
+        }
+        let later = info_rows(root, fields("filter=completed&sort=name&offset=32&limit=1")?)?
+        assert later.contains(ids[9])
+        let narrowed = info_rows(root, fields("filter=completed&hashes=${ids[9]}")?)?
+        assert narrowed.contains(ids[9])
+        let accessible = info_rows(root, fields("sort=name&offset=32&limit=1")?)?
+        assert accessible.contains(ids[9])
+        let all = info_rows(root, fields("sort=name")?)?
+        assert std.json.Cursor.new(all).index(32)?.field("state")?.as_str()? == "stoppedUP"
+        let malformed = std.path.join(std.path.join(root, ids[9]), "priorities")
+        std.sys.Fs.write_atomic(malformed, "12")?
+        assert info_rows(root, fields("filter=completed&hashes=${ids[9]}")?)? == "[]"
+        artery.set_priorities(root, ids[9], "2")?
+        let catalog = artery.public_catalog(root)?
+        let uploading = catalog.items[32].row
+        let run = "aaaaaaaaaaaaaaaaaaaaaaaa"
+        std.sys.Fs.write_atomic(std.path.join(root, "run-id"), run)?
+        let lock = std.sys.Fs.open(std.path.join(root, "daemon.lock"), .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        let ready = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move ready)
+        std.sys.Fs.lock(ready, .ExclusiveNonBlocking)?
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            let peer = artery.UploadPeer {
+                id: uploading.id.clone(), slot: 1, revision: uploading.revision, ip: .None,
+                sent: 12, bytes_per_second: 12, connected_ms: 0, fast: false, v2: false
+            }
+            let sample = artery.UploadActivity {
+                run: run.clone(), sampled_ms: std.sys.Clock.now() / 1000000, sent: 12, peers: [move peer]
+            }
+            std.sys.Fs.write_atomic(std.path.join(root, "uploads.json"), std.json.encode(sample))?
+            let active_sync = main_data(root, fields("")?)?
+            let synced_upload = std.json.Cursor.new(active_sync).field("torrents")?.field(uploading.id)?
+            assert synced_upload.field("state")?.as_str()? == "uploading"
+            assert synced_upload.field("upspeed")?.as_u64()? == 12
+            let malformed = listing_add(root, "Unrelated", 1, "", "", 0)?
+            let unrelated = artery.status(root, malformed)?
+            unrelated.phase = "downloading"
+            let unrelated_path = std.path.join(root, malformed)
+            std.sys.Fs.write_atomic(std.path.join(unrelated_path, "status.json"), std.json.encode(unrelated))?
+            std.sys.Fs.write_atomic(std.path.join(unrelated_path, "labels.json"), "{")?
+            let seeding = info_rows(root, fields("filter=seeding&sort=state")?)?
+            assert std.json.Cursor.new(seeding).index(0)?.field("state")?.as_str()? == "uploading"
+            let config = Policy {
+                port: 47809, key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                server: admin.Server { root: root.clone(), api: true, listener: true }, compat: true
+            }
+            let auth = "Host: 127.0.0.1:47809\r\nX-API-Key: ${config.key}\r\n"
+            provide { Gateway(move config) } {
+                let response = http.call(.Get, "/api/v2/torrents/info?filter=completed&sort=name", auth)
+                assert response.status == 200
+                let body = std.text.from_utf8_slice(response.body.as_bytes())?
+                assert body.contains(uploading.id) && !body.contains(malformed)
+            }
+        }
+    }
+}
+
+test "compatibility status filters resolve completion projection for hybrid hash aliases" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("api-status-alias")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let source = dir.join("payload")?
+        let metadata = dir.join("hybrid.torrent")?
+        std.sys.write_text(source, "data")?
+        artery.create_v2(source, metadata, true)?
+        let torrent = artery.load(metadata)?
+        let .Some(tree) = torrent.merkle else { fail artery.Invalid {} }
+        let full = tree.digest.clone()
+        let id = artery.enqueue(root, torrent, "51482")?
+        std.sys.write_text(std.path.join(std.path.join(root, id), "payload"), "data")?
+        artery.control(root, id, "recheck")?
+        artery.queue_tick(root)?
+        for alias in [id.clone(), full.clone(), full[0..40].clone()] {
+            let result = info_rows(root, fields("filter=completed&hashes=$alias")?)?
+            assert std.json.Cursor.new(result).index(0)?.field("infohash_v1")?.as_str()? == id
+        }
+    }
+}
+
+test "compatibility status filters verify real files when only padding is missing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("api-status-padding")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let meta = std.bytes.Bytes.new()
+        meta.push_str("d4:infod5:filesld6:lengthi1e4:pathl1:aee")
+        meta.push_str("d4:attr1:p6:lengthi1e4:pathl3:padeee4:name4:demo12:piece lengthi1e6:pieces40:")
+        meta.push_bytes(std.crypto.sha1("x"))
+        meta.push_bytes(std.crypto.sha1("\x00"))
+        meta.push_str("ee")
+        let id = artery.enqueue(root, artery.parse(meta)?, "51410")?
+        let payload = std.path.join(std.path.join(root, id), "payload")
+        std.sys.write_text(payload, "xy")?
+        artery.control(root, id, "recheck")?
+        artery.queue_tick(root)?
+        let row = artery.status(root, id)?
+        assert row.verified == 1 && row.bytes < row.total
+        let completed = fields("filter=completed")?
+        assert info_rows(root, completed)?.contains(id)
+        assert info_rows(root, fields("filter=downloading")?)? == "[]"
+        std.sys.write_text(payload, "yy")?
+        assert info_rows(root, completed)? == "[]"
+    }
+}
+
+test "compatibility status filters distinguish measured activity from stalled and stopped states" {
+    let row = artery.Status { id: "id", name: "payload", revision: 1, phase: "downloading", bytes: 0, total: 4, verified: 0, pieces: 1 }
+    let rate = SendingRate {}
+    let state = compat_state(row, rate)
+    assert matches_status(.Active, state, rate, .Some(10))
+    assert !matches_status(.Inactive, state, rate, .Some(10))
+    assert matches_status(.Inactive, state, rate, .Some(0))
+    assert !matches_status(.Active, state, rate, .None)
+    assert matches(row, "running", rate)?
+    row.phase = "retrying"
+    assert matches(row, "stalled", rate)? && matches(row, "stalled_downloading", rate)?
+    row.phase = "paused"
+    assert matches(row, "downloading", rate)? && matches(row, "paused", rate)?
+    assert !matches(row, "running", rate)?
+    row.phase = "complete"
+    row.bytes = 4
+    let stalled = SendingRate { count: 1 }
+    assert matches(row, "stalled", stalled)? && matches(row, "stalled_uploading", stalled)?
+    assert matches(row, "seeding", stalled)? && matches(row, "inactive", stalled)?
+    assert matches(row, "active", SendingRate { count: 1, speed: 10 })?
+    assert matches(row, "stopped", rate, false)? && !matches(row, "completed", rate, false)?
+}
+
+test "compatibility validates status filters on empty and hidden listings before paging" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-status")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let config = Policy {
+            port: 47809, key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            server: admin.Server { root: root.clone(), api: true, listener: true }, compat: true
+        }
+        let auth = "Host: 127.0.0.1:47809\r\nX-API-Key: ${config.key}\r\n"
+        let url = "/api/v2/torrents/info"
+        provide { Gateway(move config) } {
+            for query in ["filter=moving", "filter=ACTIVE", "filter=bad&private=true", "filter=bad&offset=100"] {
+                assert http.call(.Get, "$url?$query", auth).status == 400
+            }
+            assert info_rows(root, fields("filter=active")?)? == "[]"
+            let stopped = listing_add(root, "Stopped", 4, "", "", 0)?
+            let running = listing_add(root, "Running", 4, "", "", 0)?
+            artery.control(root, stopped, "pause")?
+            let paused = artery.status(root, stopped)?
+            paused.phase = "paused"
+            paused.revision += 1
+            std.sys.Fs.write_atomic(std.path.join(std.path.join(root, stopped), "status.json"), std.json.encode(paused))?
+            let source = dir.join("secret")?
+            let metainfo = dir.join("private.torrent")?
+            let tracker = "http://127.0.0.1:51403/announce"
+            std.sys.write_text(source, "secret")?
+            artery.create_file(source, metainfo, artery.AuthorOptions { trackers: [tracker.clone()], restricted: true })?
+            let hidden = artery.enqueue_private(root, metainfo, tracker)?
+            let waiting = info_rows(root, fields("filter=running&sort=name&limit=1")?)?
+            assert waiting.contains(running) && !waiting.contains(stopped) && !waiting.contains(hidden)
+            let inactive = info_rows(root, fields("filter=inactive&sort=name&offset=-1&limit=1")?)?
+            assert inactive.contains(stopped) && !inactive.contains(running) && !inactive.contains(hidden)
+            assert info_rows(root, fields("filter=inactive&private=true")?)? == "[]"
+            assert http.call(.Get, "$url?filter=bad&category=absent", auth).status == 400
+        }
+    }
+}
+
+test "compatibility status filters use the same current download sample for membership and rendering" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-status-rate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let hot = listing_add(root, "Hot", 10, "", "", 0)?
+        let idle = listing_add(root, "Idle", 10, "", "", 0)?
+        let lock = std.sys.Fs.open(std.path.join(root, "daemon.lock"), .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        let ready = std.sys.Fs.open(std.path.join(root, "activity.lock"), .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move ready)
+        std.sys.Fs.lock(ready, .ExclusiveNonBlocking)?
+        let run = "aaaaaaaaaaaaaaaaaaaaaaaa"
+        std.sys.Fs.write_atomic(std.path.join(root, "run-id"), run)?
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            let _ = download_fixture(root, hot, run, 10)?
+            let _ = download_fixture(root, idle, run, 0)?
+            let active = fields("filter=active&sort=dlspeed&limit=1")?
+            let result = info_rows(root, active)?
+            assert !result.contains(idle)
+            let first = std.json.Cursor.new(result).index(0)?
+            assert first.field("hash")?.as_str()? == hot
+            assert first.field("dlspeed")?.as_u64()? == 10
+            let inactive = info_rows(root, fields("filter=inactive")?)?
+            assert inactive.contains(idle) && !inactive.contains(hot)
+            std.sys.Clock.Test.advance(std.time.millis(3501))
+            assert info_rows(root, active)? == "[]"
+            assert info_rows(root, fields("filter=inactive")?)?.contains(hot)
+        }
+    }
+}

@@ -1,0 +1,81 @@
+namespace artery
+
+@derive(Copy)
+priv enum PeerWaitOutcome { Stop, PauseReady, ScheduleBlocked, Ready, Deadline }
+
+priv layer PeerWaitFixture(outcome: PeerWaitOutcome, root: str, id: str, start: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } {
+    fn wait(mut _poller: std.sys.Poller, mut _events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let slice = timeout ?? 0
+        assert slice > 0 && slice <= 100000000
+        std.sys.Clock.Test.advance(std.time.nanos(slice))
+        if outcome is .Stop { std.sys.write_text(std.path.join(root, "stop"), "")? }
+        if (outcome is .ScheduleBlocked) && std.sys.Clock.now() - start == 100000000 {
+            std.sys.write_text(std.path.join(root, "speed-schedule"), "broken")?
+        }
+        if outcome is .PauseReady {
+            control(root, id, "pause") catch {
+                Invalid {} => fail std.sys.io(.Invalid, "pause before greeting")
+                _ => ?
+            }
+        }
+        if outcome is .Ready | .PauseReady { 1 } else { 0 }
+    }
+    ..
+}
+
+priv fn queue_peer_wait_case(outcome: PeerWaitOutcome) needs { std.sys.Host } fails { Invalid, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("quiet-peer")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("jobs")?
+    let source = dir.join("file")?
+    let meta = dir.join("meta")?
+    std.sys.write_text(source, "synthetic")?
+    create_v2(source, meta, true)?
+    queue_init(root)?
+    let id = enqueue(root, load(meta)?, "52400")?
+    let path = folder(root, id)?
+    let progress = std.sync.Mutex.new(Progress { pieces: [] })
+    defer { let _ = std.sync.Mutex.into_inner(move progress) }
+    let attempt = QueuePeerAttempt { root: root.clone(), path: path.clone(), revision: job_at(path)?.revision }
+    simulate_peer_wait(outcome, attempt, id, progress)?
+}
+
+priv fn simulate_peer_wait(outcome: PeerWaitOutcome, attempt: QueuePeerAttempt, id: str, progress: view std.sync.Mutex<Progress>) needs { std.sys.Host } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let events: Vec<std.sys.PollEvent> = []
+    provide { std.sys.Clock.Test } {
+        let start = std.sys.Clock.now()
+        provide { PeerWaitFixture(outcome, attempt.root, id, start), TrackedPeerPoll(attempt.root, progress), QueuePeerPoll(attempt, false) } {
+            let limit: u64 = if outcome is .ScheduleBlocked { 741000000 } else { 241000000 }
+            let count = std.sys.Poll.wait(mut poller, mut events, .Some(limit)) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 2u64
+                _ => ?
+            }
+            let expected: u64 = match outcome { .Ready => 1, .Deadline => 0, _ => 2 }
+            assert count == expected
+        }
+        let elapsed = std.sys.Clock.now() - start
+        if outcome is .Deadline { assert elapsed == 241000000 }
+        else if outcome is .ScheduleBlocked { assert elapsed == RATE_REFRESH }
+        else { assert elapsed == 100000000 }
+    }
+}
+
+test "tracked TCP greeting detects saved schedule damage without a payload worker" {
+    provide { std.sys.Host } { queue_peer_wait_case(.ScheduleBlocked)? }
+}
+
+test "queued TCP interrupts silent greetings and rechecks a simultaneous pause and readable event" {
+    provide { std.sys.Host } {
+        queue_peer_wait_case(.Stop)?
+        queue_peer_wait_case(.PauseReady)?
+    }
+}
+
+test "queued TCP preserves ready notifications and the original remaining deadline" {
+    provide { std.sys.Host } {
+        queue_peer_wait_case(.Ready)?
+        queue_peer_wait_case(.Deadline)?
+    }
+}

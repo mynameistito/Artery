@@ -1,0 +1,155 @@
+namespace desktop
+
+// Build this standalone probe alongside the production picker_windows.blood.
+
+@target(os: "windows")
+priv extern service PickerCheck {
+    fn thread_id() -> u32 = "GetCurrentThreadId";
+    fn thread_desktop(thread: u32) -> u64 = "GetThreadDesktop";
+    fn create_desktop(@ptr name: [u16], device: u64, mode: u64, flags: u32, access: u32, security: u64) -> u64 = "CreateDesktopW";
+    fn set_thread_desktop(desktop: u64) -> i32 = "SetThreadDesktop";
+    fn close_desktop(desktop: u64) -> i32 = "CloseDesktop";
+    fn create_window(ex_style: u32, @ptr class: [u16], name: u64, style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, instance: u64, data: u64) -> u64 = "CreateWindowExW";
+    fn activate(window: u64) -> u64 = "SetActiveWindow";
+    fn destroy(window: u64) -> i32 = "DestroyWindow";
+    fn last_error() -> u32 = "GetLastError";
+}
+
+priv const STRUCT_SIZE_ERROR: u32 = 1
+priv const TORRENT_NAME: str = "été 📦.torrent"
+
+priv fn units_equal(memory: std.ffi.MutPtr<u16>, expected: [u16]) -> bool needs { std.Unsafe } {
+    for i in 0..expected.len() {
+        if memory.read_at(i) != expected[i] { return false }
+    }
+    true
+}
+
+priv fn cwd_is(expected: [u16]) -> bool needs { WindowsPicker, std.Unsafe } {
+    let capacity: u32 = 32768
+    let .Some(memory) = WindowsPicker.allocate(0x0040, std.ffi.CSize.from_u64(capacity.to_u64() * 2)) else { return false }
+    defer { let _ = WindowsPicker.free(memory) }
+    let length = WindowsPicker.working_directory(capacity, memory)
+    length != 0 && length < capacity && length.to_u64() + 1 == expected.len() && units_equal(memory, expected)
+}
+
+priv fn change_directory(path: [u16]) -> bool needs { WindowsPicker, std.Unsafe } {
+    let .Some(memory) = WindowsPicker.allocate(0x0040, std.ffi.CSize.from_u64(path.len() * 2)) else { return false }
+    defer { let _ = WindowsPicker.free(memory) }
+    for i in 0..path.len() { memory.write_at(i, path[i]) }
+    WindowsPicker.restore_directory(std.ffi.Ptr.as_const(memory)) != 0 && cwd_is(path)
+}
+
+@derive(Copy)
+priv enum DialogReply { RejectSize, Cancel, Select }
+
+priv layer WindowsFileDialog.Controlled(reply: DialogReply, owner: u64, moved: Vec<u16>, file: Vec<u16>): WindowsFileDialog needs { WindowsPicker, std.Unsafe } {
+    fn open(mut request: OpenFileName) -> WindowsDialogOutcome {
+        if request.owner != owner || request.size != 152 || request.flags != 0x02181808 || request.file_capacity != 32768 {
+            return .Failed
+        }
+        if reply is .RejectSize {
+            request.size = 1
+            return open_windows_file(mut request)
+        }
+        let output = std.ffi.MutPtr<u16>.from_raw(request.file)
+        let filter = std.ffi.MutPtr<u16>.from_raw(request.filter)
+        let expected = std.sys.utf8_to_utf16_nul("Torrent files (*.torrent)\0*.torrent\0")
+        if output.is_null() || filter.is_null() || output.read_at(0) != 0 || !units_equal(filter, expected) { return .Failed }
+        if file.len() > request.file_capacity.to_u64() || !change_directory(moved) { return .Failed }
+        if reply is .Cancel { return .Cancelled }
+        for i in 0..file.len() { output.write_at(i, file[i]) }
+        .Selected
+    }
+}
+
+priv fn check_result(reply: DialogReply, owner: u64, root: str, changed: str, path: str) -> bool needs { WindowsPicker, std.Unsafe, std.sys.Stdio } {
+    let moved = std.sys.utf8_to_utf16_nul(changed)
+    let file = std.sys.utf8_to_utf16_nul(path)
+    let result = provide { WindowsFileDialog.Controlled(reply, owner, moved, file) } { select_windows_torrent_with_dialog() }
+    if !cwd_is(std.sys.utf8_to_utf16_nul(root)) { return false }
+    match reply {
+        .RejectSize => {
+            let error = WindowsPicker.dialog_error()
+            std.sys.Stdio.eprintln("GetOpenFileNameW: CommDlgExtendedError=$error")
+            result is .Failed && error == STRUCT_SIZE_ERROR
+        }
+        .Cancel => result is .Cancelled,
+        .Select => result is .Selected(value) && value == path
+    }
+}
+
+priv fn check_with_owner(root: str, changed: str, path: str) -> u8 needs { PickerCheck, WindowsPicker, std.Unsafe, std.sys.Stdio } {
+    let class = std.sys.utf8_to_utf16_nul("STATIC")
+    // WS_POPUP without WS_VISIBLE. The class belongs to USER32.
+    let owner = PickerCheck.create_window(0, class, 0, 0x80000000, 0, 0, 1, 1, 0, 0, 0, 0)
+    if owner == 0 {
+        std.sys.Stdio.eprintln("CreateWindowExW: ${PickerCheck.last_error()}")
+        return 5
+    }
+    let code = check_active_owner(owner, root, changed, path)
+    if PickerCheck.destroy(owner) == 0 { return 6 }
+    code
+}
+
+priv fn check_active_owner(owner: u64, root: str, changed: str, path: str) -> u8 needs { PickerCheck, WindowsPicker, std.Unsafe, std.sys.Stdio } {
+    let _ = PickerCheck.activate(owner)
+    let .Some(active) = WindowsPicker.active_window() else { return 7 }
+    if active.raw() != owner { return 7 }
+    if !check_result(.RejectSize, owner, root, changed, path) { return 8 }
+    if !check_result(.Cancel, owner, root, changed, path) { return 9 }
+    std.sys.Stdio.eprintln("Controlled cancel restored the process directory.")
+    if !check_result(.Select, owner, root, changed, path) { return 10 }
+    std.sys.Stdio.eprintln("Controlled selection returned the exact Unicode path and restored the process directory.")
+    0
+}
+
+priv fn run_on_private_desktop(name: str, root: str, changed: str) -> u8 needs { PickerCheck, WindowsPicker, std.Unsafe, std.sys.Stdio } {
+    let path = "$changed\\$TORRENT_NAME"
+    let thread = PickerCheck.thread_id()
+    let original = PickerCheck.thread_desktop(thread)
+    if original == 0 { return 2 }
+    let label = std.sys.utf8_to_utf16_nul(name)
+    // READOBJECTS | CREATEWINDOW | WRITEOBJECTS, with no switch or hook rights.
+    let desktop = PickerCheck.create_desktop(label, 0, 0, 0, 0x0083, 0)
+    if desktop == 0 {
+        std.sys.Stdio.eprintln("CreateDesktopW: ${PickerCheck.last_error()}")
+        return 3
+    }
+    let attached = desktop != original && PickerCheck.set_thread_desktop(desktop) != 0 && PickerCheck.thread_desktop(thread) == desktop
+    let code = if attached { check_with_owner(root, changed, path) } else { 4 }
+    if PickerCheck.set_thread_desktop(original) == 0 || PickerCheck.thread_desktop(thread) != original { return 11 }
+    if PickerCheck.close_desktop(desktop) == 0 { return 12 }
+    std.sys.Stdio.eprintln("Probe thread restored its original desktop and closed the private desktop.")
+    code
+}
+
+priv fn check_fixture(root: str, name: str) -> u8 needs { PickerCheck, WindowsPicker, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let changed = "$root\\files"
+    let path = "$changed\\$TORRENT_NAME"
+    std.sys.Fs.create_dir_mode(changed, 448)?
+    let fixture = std.bytes.Bytes.new()
+    fixture.push_str("d4:infod6:lengthi3e4:name3:abc12:piece lengthi16384e6:pieces20:")
+    // BEP 3 SHA-1 piece digest for the three bytes abc.
+    fixture.push_bytes([0xa9u8, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d])
+    fixture.push_str("ee")
+    {
+        let file = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.close_quiet(move file)
+        std.sys.Fs.write_all(file, fixture)?
+    }
+    run_on_private_desktop(name, root, changed)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if !(std.os.target() is .Windows) || args.len() != 2 { return 1 }
+    let root = args[0]
+    let name = args[1]
+    if root.len() < 4 || !std.text.is_ascii_alpha(root.byte(0)) || root.byte(1) != 58 || root.byte(2) != 92 { return 1 }
+    if !name.starts_with("ArteryPicker-") || name.len() != 45 { return 1 }
+    provide { PickerCheck, WindowsPicker, std.Unsafe } {
+        if !cwd_is(std.sys.utf8_to_utf16_nul(root)) { return 1 }
+        check_fixture(root, name) catch { std.sys.IoError { .. } => 13 }
+    }
+}

@@ -1,0 +1,317 @@
+namespace performance
+
+priv const STALL_BASE: u64 = 1024
+priv const STALL_WINDOW: u64 = 32
+priv const STALL_FRAME: u64 = STALL_WINDOW * STALL_BASE
+
+@derive(Copy)
+priv struct StallPacket {
+    kind: u8
+    id: u16
+    seq: u16
+    ack: u16
+    body: u64
+    padded: bool
+}
+
+priv fn stall_packet(data: [u8]) -> StallPacket fails { Failure } {
+    if data.len() < 20 || data.len() > 1500 || data[0] & 15 != 1 || data[0] >> 4 > 4 {
+        fail rejection("Invalid uTP relay header")
+    }
+    let kind = data[0] >> 4
+    let body: u64 = 20
+    let extension = data[1]
+    let padded = false
+    while extension != 0 {
+        if data.len() - body < 2 { fail rejection("Truncated uTP extension header") }
+        let size = data[body + 1].to_u64()
+        if size > data.len() - body - 2 { fail rejection("Truncated uTP extension body") }
+        if extension == 255 { padded = true }
+        extension = data[body]
+        body += 2 + size
+    }
+    if (kind == 0 && body == data.len()) || (kind >= 2 && body != data.len()) {
+        fail rejection("Unexpected uTP payload length")
+    }
+    StallPacket { kind, id: std.bytes.load_u16_be(data, 2), seq: std.bytes.load_u16_be(data, 16),
+        ack: std.bytes.load_u16_be(data, 18), body, padded }
+}
+
+@overflow(wrap)
+priv fn stall_distance(seq: u16, base: u16) -> u16 { seq - base }
+
+@overflow(wrap)
+priv fn stall_matches(syn: StallPacket, packet: StallPacket, seed: bool) -> bool {
+    if packet.kind == 4 { return !seed && syn.id == packet.id && syn.seq == packet.seq }
+    packet.id == (if seed { syn.id } else { syn.id + 1 })
+}
+
+priv fn stall_request(payload: [u8]) -> Option<(u32, u32)> {
+    if payload.len() != 17 || std.bytes.load_u32_be(payload, 0) != 13 || payload[4] != 6 { return .None }
+    .Some((std.bytes.load_u32_be(payload, 5), std.bytes.load_u32_be(payload, 9)))
+}
+
+priv struct StallLoss {
+    after: Option<u16> = .None
+    victim: Option<u16> = .None
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    retried: bool = false
+}
+
+priv fn stall_drop(mut loss: StallLoss, seq: u16, payload: [u8]) -> bool fails { Failure } {
+    let .Some(after) = loss.after else { return false }
+    let distance = stall_distance(seq, after)
+    if loss.victim is .Some(victim) {
+        if seq == victim {
+            if !payload.eq(loss.bytes.view_of()) { fail rejection("Victim sequence retransmitted different stream bytes") }
+            loss.retried = true
+        }
+        return true
+    }
+    if distance != 1 { return true }
+    loss.victim = .Some(seq)
+    loss.bytes.push_bytes(payload)
+    true
+}
+
+priv struct StallRelay {
+    initial: Option<StallPacket> = .None
+    replacement: Option<StallPacket> = .None
+    client: Option<std.sys.SocketAddr> = .None
+    next_client: Option<std.sys.SocketAddr> = .None
+    wide: Option<u16> = .None
+    loss: StallLoss = StallLoss {}
+    retired: bool = false
+    resumed: bool = false
+}
+
+priv struct StallClientPart {
+    header: StallPacket
+    bytes: std.bytes.Bytes
+}
+
+priv struct StallClientStream {
+    next: Option<u16> = .None
+    pending: Map<u16, StallClientPart> = Map.new()
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    hello: bool = false
+    requested: bool = false
+}
+
+@overflow(wrap)
+priv fn stall_next(seq: u16) -> u16 { seq + 1 }
+
+priv fn stall_syn(mut trial: StallRelay, packet: StallPacket, from: std.sys.SocketAddr) fails { Failure } {
+    let .Some(initial) = trial.initial else {
+        trial.initial = .Some(packet)
+        trial.client = .Some(from)
+        return
+    }
+    if stall_matches(initial, packet, false) && trial.client == .Some(from) { return }
+    if trial.replacement is .Some(next) {
+        if stall_matches(next, packet, false) && trial.next_client == .Some(from) { return }
+        fail rejection("Unexpected third uTP session")
+    }
+    let distance = stall_distance(packet.id, initial.id)
+    if distance <= 1 || distance == 65535 || !trial.loss.retried {
+        fail rejection("Replacement SYN lacks disjoint IDs or matching victim retry")
+    }
+    trial.replacement = .Some(packet)
+    trial.next_client = .Some(from)
+}
+
+priv fn stall_client_data(mut trial: StallRelay, packet: StallPacket, payload: [u8], replacement: bool) fails { Failure } {
+    let .Some(request) = stall_request(payload) else { return }
+    if replacement && !trial.resumed {
+        if request != (1u32, 0u32) { fail rejection("Replacement did not begin at piece one, offset zero") }
+        trial.resumed = true
+    } else if !replacement && request == (1u32, 0u32) && trial.loss.after.is_none() {
+        if trial.wide is .Some(wide) {
+            if stall_distance(packet.ack, wide) < 32768 {
+                trial.loss.after = .Some(packet.ack)
+                return
+            }
+        }
+        fail rejection("Peer did not deliver acknowledged wide DATA before piece one")
+    }
+}
+
+priv fn stall_client_frames(mut stream: StallClientStream, mut trial: StallRelay, packet: StallPacket, replacement: bool) fails { Failure } {
+    let cursor: u64 = 0
+    if !stream.hello {
+        if stream.bytes.len() < 68 { return }
+        if stream.bytes.view_of()[0] != 19 || !stream.bytes.view_range(1, 20).eq(b"BitTorrent protocol") {
+            fail rejection("Invalid downloader BitTorrent greeting")
+        }
+        stream.hello = true
+        cursor = 68
+    }
+    while stream.bytes.len() - cursor >= 4 {
+        let length = std.bytes.load_u32_be(stream.bytes, cursor).to_u64()
+        if length > STALL_FRAME - 4 { fail rejection("Downloader observation frame exceeds its cap") }
+        let end = cursor + 4 + length
+        if end > stream.bytes.len() { break }
+        if length != 0 && stream.bytes.view_of()[cursor + 4] == 6 {
+            if length != 13 { fail rejection("Malformed downloader Request") }
+            let frame = stream.bytes.view_range(cursor, end)
+            if !replacement && !stream.requested && stall_request(frame) != .Some((0u32, 0u32)) {
+                fail rejection("Original connection did not begin at piece zero, offset zero")
+            }
+            stream.requested = true
+            stall_client_data(mut trial, packet, frame, replacement)?
+            if trial.resumed || (!replacement && trial.loss.after.is_some()) {
+                stream.bytes.clear()
+                return
+            }
+        }
+        cursor = end
+    }
+    if cursor != 0 {
+        let tail = std.bytes.Bytes.new()
+        tail.push_bytes(stream.bytes.view_range(cursor, stream.bytes.len()))
+        stream.bytes = move tail
+    }
+}
+
+priv fn stall_client_stream(mut stream: StallClientStream, mut trial: StallRelay, syn: StallPacket, packet: StallPacket, payload: [u8], replacement: bool)
+    fails { Failure } {
+    if replacement && (packet.padded || payload.len() > STALL_BASE) {
+        fail rejection("Replacement Artery DATA exceeds its base path ceiling")
+    }
+    if (replacement && trial.resumed) || (!replacement && trial.loss.after.is_some()) { return }
+    let next = stream.next ?? stall_next(syn.seq)
+    let distance = stall_distance(packet.seq, next).to_u64()
+    if distance >= 32768 { return }
+    if distance >= STALL_WINDOW { fail rejection("Downloader DATA exceeds observation window") }
+    if stream.pending.get_view(packet.seq) is .Some(prior) {
+        if !payload.eq(prior.bytes.view_of()) { fail rejection("Downloader retransmission changed queued bytes") }
+        return
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(payload)
+    stream.pending.insert(packet.seq, StallClientPart { header: packet, bytes: move bytes })
+    let cursor = next
+    while stream.pending.remove(cursor) is .Some(part) {
+        if part.bytes.len() > STALL_FRAME - stream.bytes.len() {
+            fail rejection("Downloader observation buffer exceeds its cap")
+        }
+        stream.bytes.push_bytes(part.bytes.view_of())
+        stall_client_frames(mut stream, mut trial, part.header, replacement)?
+        cursor = stall_next(cursor)
+        if trial.resumed || (!replacement && trial.loss.after.is_some()) { break }
+    }
+    stream.next = .Some(cursor)
+}
+
+priv fn stall_datagram(relay: std.os.Fd, seed: std.sys.SocketAddr, mut trial: StallRelay,
+    mut old_stream: StallClientStream, mut new_stream: StallClientStream, from: std.sys.SocketAddr, data: [u8])
+    needs { std.sys.Net } fails { Failure, std.sys.IoError } {
+    if from != seed.with_port(from.port()) { return }
+    let from_seed = from == seed
+    let packet = stall_packet(data)?
+    if packet.kind == 4 {
+        if from_seed { fail rejection("Unexpected SYN from seed") }
+        stall_syn(mut trial, packet, from)?
+    }
+    let .Some(initial) = trial.initial else { return }
+    let replacement = if trial.replacement is .Some(next) { stall_matches(next, packet, from_seed) } else { false }
+    if !replacement && !stall_matches(initial, packet, from_seed) { return }
+    let .Some(peer) = (if replacement { trial.next_client } else { trial.client }) else { return }
+    if !from_seed && from != peer { return }
+    if from_seed && !replacement && trial.replacement.is_some() { return }
+    if packet.kind == 0 {
+        let payload = data[packet.body..data.len()]
+        if from_seed && !replacement {
+            if stall_drop(mut trial.loss, packet.seq, payload)? { return }
+            // ADR 0158 uses the wire length including the base header and SACK allowance.
+            if data.len() > 26 + STALL_BASE && trial.wide.is_none() { trial.wide = .Some(packet.seq) }
+        } else if !from_seed {
+            if replacement && trial.replacement is .Some(next) {
+                stall_client_stream(mut new_stream, mut trial, next, packet, payload, true)?
+            } else {
+                stall_client_stream(mut old_stream, mut trial, initial, packet, payload, false)?
+            }
+        }
+    }
+    if std.sys.Net.send_to(relay, if from_seed { peer } else { seed }, data)? != data.len() {
+        fail rejection("Short uTP relay write")
+    }
+    if packet.kind == 3 && !replacement {
+        if !from_seed { trial.retired = true }
+        else if !trial.retired { fail rejection("Seed reset the original uTP connection before Artery retired it") }
+    }
+}
+
+priv fn stall_relay(relay: std.os.Fd, seed: std.sys.SocketAddr, mut child: std.sys.IoChild, deadline: u64)
+    needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let trial = StallRelay {}
+    let old_stream = StallClientStream {}
+    let new_stream = StallClientStream {}
+    errdefer {
+        std.sys.Stdio.eprintln("uTP stall: wide DATA=${trial.wide.is_some()}, piece one=${trial.loss.after.is_some()}, victim=${trial.loss.victim.is_some()}, retry=${trial.loss.retried}, replacement=${trial.replacement.is_some()}, resumed=${trial.resumed}")
+        if trial.loss.victim is .Some(seq) {
+            std.sys.Stdio.eprintln("uTP stall: dropped sequence $seq, payload bytes=${trial.loss.bytes.len()}")
+        }
+    }
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, relay.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let data = std.bytes.Bytes.new()
+    for turn in 0..100000u64 {
+        let wait = time_remaining(deadline, 20_000_000)?
+        events.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(wait))? > 0 {
+            data.clear()
+            let from = std.sys.Net.recv_from(relay, mut data, 1501)?.addr
+            stall_datagram(relay, seed, mut trial, mut old_stream, mut new_stream, from, data)?
+            if turn % 64 != 0 { continue }
+        }
+        if child.wait_within(1_000_000)? is .Some(exit) {
+            if !(exit is .Code { code: 0 }) || !trial.resumed { fail rejection("Downloader exited without observed recovery") }
+            let .Some(initial) = trial.initial else { fail rejection("Missing initial SYN") }
+            let .Some(next) = trial.replacement else { fail rejection("Missing replacement SYN") }
+            let .Some(victim) = trial.loss.victim else { fail rejection("Missing victim sequence") }
+            output("utp-stall,initial-id=${initial.id},victim-seq=$victim,retry-bytes=${trial.loss.bytes.len()},replacement-id=${next.id},first-request=1:0")?
+            return
+        }
+    }
+    fail rejection("uTP relay packet budget exhausted")
+}
+
+priv fn utp_stall_interop(bt: str, qbit: str) needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    if !bt.starts_with("/") || !qbit.starts_with("/") { fail rejection("Use absolute executable paths for bt and qBittorrent-nox") }
+    let deadline = std.perf.now_ns() + 80_000_000_000
+    verify_loopback(deadline)?
+    let temp = std.r#test.TempDir.with_prefix("artery-qbit-utp-stall")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path()
+    let f = create_fixture(dir)?
+    let cmd = qbit_command(qbit, dir, PEER_PORT, WEB_PORT, "127.0.0.1", UTP_ONLY)?
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = time_remaining(deadline, 80_000_000_000)?
+    let seeder = launch(cmd)?
+    defer seeder.abort()
+    let _ = utp_metadata_seed_ready(f, dir, artery.load(f.torrent)?, .None, deadline)?
+    let seed = std.sys.SocketAddr.localhost(PEER_PORT.to_u16())
+    receiver_wait_udp(PEER_PORT, "qBittorrent", .None, deadline)?
+    let relay = std.sys.bind_udp(seed.with_port(0))?
+    defer std.sys.Net.close_quiet(move relay)
+    let port = std.sys.Net.local_port(relay)?
+    let target = "$dir/received.bin"
+    let client_dir = "$dir/downloader"
+    std.sys.Fs.make_dir_all(client_dir)?
+    let get = peer_profile(command(bt, ["utp-get", f.torrent.clone(), target.clone(), "127.0.0.1:$port"]), client_dir)
+    get.stderr = .Inherit
+    get.timeout_ns = time_remaining(deadline, 30_000_000_000)?
+    let downloader = launch(get)?
+    defer downloader.abort()
+    stall_relay(relay, seed, mut downloader, deadline)?
+    check_copy(f, target)?
+    let _ = run(peer_profile(command(bt, ["recheck", f.torrent.clone(), target.clone()]), client_dir), deadline)?
+    let _ = run(qapi("app/shutdown", ["-X", "POST"]), deadline)?
+    if !(seeder.wait_within(time_remaining(deadline, 5_000_000_000)?)? is .Some(.Code { code: 0 })) {
+        fail rejection("qBittorrent did not shut down cleanly")
+    }
+    output("utp-stall,verified-bytes=$PAYLOAD_BYTES,recheck=passed")?
+}

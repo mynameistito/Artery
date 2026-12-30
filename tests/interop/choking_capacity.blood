@@ -1,0 +1,316 @@
+namespace interop
+
+priv const CHOKING_CAPACITY_PEERS: u64 = 16
+priv const CHOKING_CAPACITY_FAST_PEERS: u64 = CHOKING_CAPACITY_PEERS / 2
+priv const CHOKING_OPTIMISTIC_PEER: u64 = 0
+priv const CHOKING_ADMISSION_NS: u64 = 2000000000
+priv const CHOKING_OPTIMISTIC_NS: u64 = 4000000000
+priv const CHOKING_REGULAR_NS: u64 = 6000000000
+// The last productive candidate can first be granted at 24s. Allow time for its
+// request, verified block and the final 300ms quiet interval.
+priv const CHOKING_EXCHANGE_NS: u64 = 30000000000
+
+priv fn choking_capacity_admission(elapsed: u64, grant: Option<u64>, counts: artery.AdaptiveUploadCounts) -> bool {
+    elapsed < CHOKING_ADMISSION_NS && grant.is_some() &&
+        counts.interested == 1 && counts.granted == 1 && counts.optimistic
+}
+
+priv fn choking_capacity_sample(elapsed: u64, grant: Option<u64>, counts: artery.AdaptiveUploadCounts) -> bool {
+    let .Some(observed) = grant else { return false }
+    elapsed - observed < CHOKING_OPTIMISTIC_NS && counts.active == CHOKING_CAPACITY_PEERS &&
+        counts.interested == CHOKING_CAPACITY_PEERS && counts.granted == 4 && counts.optimistic
+}
+
+@derive(Copy)
+priv struct ChokeCapacityPeer {
+    fast: bool
+    ready: bool = false
+    initial_grant: bool = false
+    pending: bool = false
+    choked: bool = false
+    recovered: bool = false
+    probing: bool = false
+    offset: u64 = 0
+    bytes: u64 = 0
+    rejects: u64 = 0
+    request_at: u64 = 0
+}
+
+priv fn choking_capacity_need(frame: [u8]) -> u64 fails { artery.Invalid } {
+    if frame.len() < 4 { return 4 - frame.len() }
+    let size = std.bytes.load_u32_be(frame, 0).to_u64()
+    if size == 0 || size > 4105 || frame.len() > size + 4 { fail artery.Invalid {} }
+    size + 4 - frame.len()
+}
+
+priv fn choking_capacity_excess(grants: u64, elapsed: u64, since: Option<u64>) -> Option<u64> fails { artery.Invalid } {
+    let start = since ?? elapsed
+    if elapsed - start >= 300000000 { fail artery.Invalid {} }
+    if grants <= 4 { return .None }
+    // Until the first four-second turn can expire, there is no handoff to reconcile.
+    if elapsed < CHOKING_OPTIMISTIC_NS { fail artery.Invalid {} }
+    .Some(start)
+}
+
+priv fn choking_capacity_reject(frame: [u8], offset: u64) -> bool {
+    frame.len() == 13 && frame[0] == 16 &&
+        std.bytes.load_u32_be(frame, 1) == 0 &&
+        std.bytes.load_u32_be(frame, 5).to_u64() == offset &&
+        std.bytes.load_u32_be(frame, 9) == 4096
+}
+
+priv fn choking_capacity_frame(mut peer: ChokeCapacityPeer, frame: [u8], data: [u8]) fails { artery.Invalid } {
+    if frame.eq([1]) && !peer.ready && (!peer.pending || peer.probing) {
+        peer.ready = true
+        peer.request_at = 0
+    } else if frame.eq([0]) && peer.ready {
+        peer.ready = false
+        if !peer.fast { peer.pending = false }
+        peer.choked = peer.bytes != 0
+    } else if peer.pending && peer.fast && !peer.ready && choking_capacity_reject(frame, peer.offset) {
+        peer.pending = false
+        peer.rejects += 1
+    } else if peer.ready && peer.pending && !peer.probing && frame.len() == 4105 && frame[0] == 7 &&
+        std.bytes.load_u32_be(frame, 1) == 0 && std.bytes.load_u32_be(frame, 5).to_u64() == peer.offset &&
+        frame[9..4105].eq(data[peer.offset..peer.offset + 4096]) {
+        peer.pending = false
+        peer.recovered = peer.recovered || peer.choked
+        peer.bytes += 4096
+        peer.offset = peer.bytes % 8192
+    } else {
+        fail artery.Invalid {}
+    }
+}
+
+// All peers stay interested until a rotation. Only the optimistic lane
+// can rotate before the first six-second regular turn ends.
+priv fn choking_early_rotation(peers: Vec<ChokeCapacityPeer>, elapsed: u64, grant: Option<u64>, full_sample: bool) -> bool {
+    let .Some(observed) = grant else { return false }
+    // The claim lies between Interested and the observed Unchoke.
+    if !full_sample || elapsed < CHOKING_OPTIMISTIC_NS || elapsed - observed >= CHOKING_REGULAR_NS { return false }
+    let regular: u64 = 0
+    let replacements: u64 = 0
+    for i in 0..peers.len() {
+        let peer = peers[i]
+        if i == CHOKING_OPTIMISTIC_PEER {
+            if !peer.initial_grant || !peer.choked || peer.ready || peer.bytes == 0 { return false }
+        } else if peer.initial_grant {
+            if peer.choked || !peer.ready || peer.bytes == 0 { return false }
+            regular += 1
+        } else if peer.choked || peer.ready {
+            if peer.choked || peer.bytes == 0 { return false }
+            replacements += 1
+        }
+    }
+    regular == 3 && replacements == 1
+}
+
+priv fn choking_capacity_exchange(mut poller: std.sys.Poller, sockets: Vec<std.os.Fd>, mut peers: Vec<ChokeCapacityPeer>, root: str, id: str, data: [u8], pid: u32) -> u64 needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let events: Vec<std.sys.PollEvent> = []
+    let frames: Vec<std.bytes.Bytes> = []
+    for _ in 0..sockets.len() { frames.push(std.bytes.Bytes.new()) }
+    // The scheduler fills the optimistic permit first. Keep every other peer uninterested
+    // until the sole wire grant is corroborated by the adaptive sample.
+    let interested_at = std.sys.Clock.now()
+    std.sys.Net.send(sockets.view_linear()[CHOKING_OPTIMISTIC_PEER], [0, 0, 0, 1, 2])?
+    let first_grant: Option<u64> = .None
+    let initial_grants: u64 = 0
+    let admitted = false
+    let peak: u64 = 0
+    let wire_peak: u64 = 0
+    let excess: Option<u64> = .None
+    let quiet_since: Option<u64> = .None
+    let probe_started = false
+    let probe_verified = false
+    let full_sample = false
+    let early_rotation = false
+    let draining = false
+    while std.sys.Clock.now() - start < CHOKING_EXCHANGE_NS {
+        if artery.adaptive_uploads(root, id)? is .Some(counts) {
+            if counts.granted > 4 || counts.active > CHOKING_CAPACITY_PEERS { fail artery.Invalid {} }
+            let elapsed = std.sys.Clock.now() - interested_at
+            if !full_sample && admitted && peers[CHOKING_OPTIMISTIC_PEER].ready && !peers[CHOKING_OPTIMISTIC_PEER].choked &&
+                choking_capacity_sample(elapsed, first_grant, counts) {
+                full_sample = true
+                std.sys.Stdio.write_out("adaptive-capacity filled pid=$pid candidates=${CHOKING_CAPACITY_PEERS} granted=4\n")?
+            }
+            if !admitted && peers[CHOKING_OPTIMISTIC_PEER].ready && choking_capacity_admission(elapsed, first_grant, counts) {
+                for i in 0..sockets.len() {
+                    if i == CHOKING_OPTIMISTIC_PEER { continue }
+                    std.sys.Net.send(sockets.view_linear()[i], [0, 0, 0, 1, 2])?
+                }
+                admitted = true
+            }
+            peak = std.num.max(peak, counts.granted)
+        }
+        let served: u64 = 0
+        let pending: u64 = 0
+        let recovered: u64 = 0
+        let grants: u64 = 0
+        for peer in peers {
+            if peer.bytes != 0 { served += 1 }
+            if peer.pending { pending += 1 }
+            if peer.recovered { recovered += 1 }
+            if peer.ready { grants += 1 }
+        }
+        let now = std.sys.Clock.now()
+        if now - start >= CHOKING_EXCHANGE_NS { break }
+        let elapsed = now - interested_at
+        if !admitted && elapsed >= CHOKING_ADMISSION_NS {
+            if first_grant.is_none() {
+                std.sys.Stdio.eprintln("Capacity admission timed out waiting for peer 0 Unchoke")
+            } else {
+                std.sys.Stdio.eprintln("Capacity admission timed out waiting for the sole optimistic sample")
+            }
+            fail artery.Invalid {}
+        }
+        // Different sockets can expose the two sides of a handoff out of order.
+        excess = choking_capacity_excess(grants, elapsed, excess)?
+        if excess.is_none() { wire_peak = std.num.max(wire_peak, grants) }
+        if first_grant is .Some(observed) {
+            if !full_sample && elapsed - observed >= CHOKING_OPTIMISTIC_NS {
+                std.sys.Stdio.eprintln("Capacity checkpoint timed out waiting for a fresh ${CHOKING_CAPACITY_PEERS} active, ${CHOKING_CAPACITY_PEERS} interested, 4 granted sample")
+                fail artery.Invalid {}
+            }
+            if !early_rotation && elapsed - observed >= CHOKING_REGULAR_NS {
+                std.sys.Stdio.eprintln("Capacity handoff timed out waiting for peer 0 to yield and a fifth peer to verify a block with all three regular grants held")
+                fail artery.Invalid {}
+            }
+        }
+        draining = draining || (full_sample && wire_peak == 4 && served == sockets.len() && recovered != 0 && probe_verified && early_rotation)
+        let quiet = draining && pending == 0 && excess.is_none()
+        let count = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(50000000, CHOKING_EXCHANGE_NS - (now - start))))?
+        if count != 0 {
+            quiet_since = .None
+            for event in events {
+                if std.sys.Clock.now() - start >= CHOKING_EXCHANGE_NS { fail artery.Invalid {} }
+                let i = event.token.raw
+                let need = choking_capacity_need(frames[i].view_of())?
+                let received = std.sys.Net.recv_upto(sockets.view_linear()[i], mut frames[i], need) catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => continue,
+                    _ => ?
+                }
+                if received == 0 { fail artery.Invalid {} }
+                if choking_capacity_need(frames[i].view_of())? != 0 { continue }
+                let frame = frames[i].view_range(4, frames[i].len())
+                let had_grant = peers[i].ready
+                choking_capacity_frame(mut peers[i], frame, data) catch {
+                    artery.Invalid {} => {
+                        std.sys.Stdio.eprintln("Capacity peer $i received unexpected opcode ${frame[0]}")
+                        fail artery.Invalid {}
+                    }
+                }
+                if had_grant != peers[i].ready {
+                    let elapsed = std.sys.Clock.now() - interested_at
+                    if first_grant.is_none() && i == CHOKING_OPTIMISTIC_PEER && !had_grant && elapsed < CHOKING_ADMISSION_NS {
+                        first_grant = .Some(elapsed)
+                    }
+                    if !early_rotation && had_grant {
+                        if i != CHOKING_OPTIMISTIC_PEER || elapsed < CHOKING_OPTIMISTIC_NS {
+                            std.sys.Stdio.eprintln("Unexpected choke on capacity peer $i before verified optimistic handoff")
+                            fail artery.Invalid {}
+                        }
+                        if !full_sample {
+                            std.sys.Stdio.eprintln("Peer 0 yielded before the fresh full-capacity checkpoint")
+                            fail artery.Invalid {}
+                        }
+                    }
+                    if first_grant is .Some(observed) {
+                        // The replacement may be readable before the original owner's choke.
+                        if !had_grant && initial_grants < 4 && elapsed - observed < CHOKING_OPTIMISTIC_NS &&
+                            !peers[CHOKING_OPTIMISTIC_PEER].choked && !peers[i].initial_grant {
+                            peers[i].initial_grant = true
+                            initial_grants += 1
+                        }
+                    }
+                    if had_grant { grants -= 1 } else { grants += 1 }
+                    excess = choking_capacity_excess(grants, elapsed, excess)?
+                }
+                early_rotation = early_rotation || choking_early_rotation(peers, std.sys.Clock.now() - interested_at, first_grant, full_sample)
+                frames[i].clear()
+                if peers[i].probing && !peers[i].pending {
+                    probe_verified = true
+                    peers[i].probing = false
+                    peers[i].offset = peers[i].bytes % 8192
+                    std.sys.Net.send(sockets.view_linear()[i], [0, 0, 0, 1, 2])?
+                }
+            }
+        } else if quiet {
+            let idle = quiet_since ?? now
+            quiet_since = .Some(idle)
+            let partial = for frame in frames {
+                if frame.len() != 0 { break true }
+            } else { false }
+            if !partial && std.sys.Clock.now() - idle >= 300000000 { return wire_peak }
+        }
+        if draining { continue }
+        let request_now = std.sys.Clock.now()
+        for i in 0..peers.len() {
+            let peer = peers[i]
+            if full_sample && !probe_started && peer.fast && peer.choked && !peer.ready && !peer.pending {
+                // Withdraw interest before the probe to prevent a cross-socket regrant from serving it.
+                std.sys.Net.send(sockets.view_linear()[i], [0, 0, 0, 1, 3])?
+                // Neither regular payload nor a late startup reject matches this tuple.
+                choking_request(sockets.view_linear()[i], 8192)?
+                peers[i].offset = 8192
+                peers[i].probing = true
+                peers[i].pending = true
+                probe_started = true
+                continue
+            }
+            if !peer.ready || peer.pending || request_now < peer.request_at { continue }
+            choking_request(sockets.view_linear()[i], peer.offset)?
+            peers[i].pending = true
+            // Keep each turn productive without exhausting its connection quota.
+            peers[i].request_at = request_now + 750000000
+        }
+    }
+    std.sys.Stdio.eprintln("Contention among ${CHOKING_CAPACITY_PEERS} peers timed out. Peak $peak permits, wire peak $wire_peak, full sample=$full_sample, probe verified=$probe_verified, draining=$draining")
+    for i in 0..peers.len() {
+        let peer = peers[i]
+        std.sys.Stdio.eprintln("Peer $i bytes=${peer.bytes} ready=${peer.ready} pending=${peer.pending} recovered=${peer.recovered} rejects=${peer.rejects}")
+    }
+    fail artery.Invalid {}
+}
+
+priv fn choking_capacity(daemon: str, root: str, dir: str, hash: [u8], id: str, data: [u8]) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let port = storage_port()?
+    let service = storage_child(daemon, ["queue", root.clone(), "1", "$port", "--adaptive-choking"], std.path.join(dir, "capacity.log"))?
+    defer std.sys.IoChild.abort(move service)
+    storage_phase(root, id, "complete")?
+    let sockets = Vec.new_linear<std.os.Fd>()
+    defer (move sockets).drain_with(|move fd| std.sys.Net.close_quiet(move fd))
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let peers: Vec<ChokeCapacityPeer> = []
+    let startup_rejects: u64 = 0
+    for i in 0..CHOKING_CAPACITY_PEERS {
+        let fd = stalled_peer_socket(port)?
+        sockets.push_linear(move fd)
+        std.sys.Net.set_nonblocking(sockets.view_linear()[i], true)?
+        let fast = i % 2 == 0
+        choking_hello(sockets.view_linear()[i], hash, i, fast)?
+        // Use an offset reserved for choked probes so a late reply cannot count as payload.
+        choking_request(sockets.view_linear()[i], 12288)?
+        if fast {
+            if !choking_capacity_reject(choking_frame(sockets.view_linear()[i])?.view_of(), 12288) { fail artery.Invalid {} }
+            startup_rejects += 1
+        }
+        peers.push(ChokeCapacityPeer { fast })
+        std.sys.Poll.register_fd(mut poller, sockets.view_linear()[i].borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))?
+    }
+    let peak = choking_capacity_exchange(mut poller, sockets, mut peers, root, id, data, service.pid())?
+    private_stop(mut service, root)?
+    let bytes: u64 = 0
+    let rejects: u64 = 0
+    let recovered: u64 = 0
+    for peer in peers {
+        bytes += peer.bytes
+        rejects += peer.rejects
+        if peer.recovered { recovered += 1 }
+    }
+    let settled = artery.uploaded(root, id)?
+    if settled != bytes || startup_rejects != CHOKING_CAPACITY_FAST_PEERS { fail artery.Invalid {} }
+    std.sys.Stdio.write_out("A fresh sample showed ${CHOKING_CAPACITY_PEERS} active, ${CHOKING_CAPACITY_PEERS} interested and four granted. The initial optimistic peer yielded and a fifth peer verified a block while all three regular peers held their grants. All ${CHOKING_CAPACITY_PEERS} peers verified and settled $bytes bytes. Peak $peak reconciled wire grants, recovered peers $recovered, Fast rejections during contention $rejects, startup rejections $startup_rejects.\n")?
+}

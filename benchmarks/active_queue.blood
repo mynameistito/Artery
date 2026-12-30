@@ -1,0 +1,245 @@
+namespace performance
+
+priv const ACTIVE_SLOTS: u64 = 4
+priv const ACTIVE_BYTES: u64 = 262144
+priv const ACTIVE_RATE: u64 = 524288
+priv const ACTIVE_TRANSFER_NS: u64 = 180_000_000_000
+
+priv fn active_queue_count(value: str) -> u64 fails { Failure } {
+    match value {
+        "1" => 1u64,
+        "10" => 10u64,
+        "100" => 100u64,
+        _ => fail rejection("Choose 1, 10 or 100 active jobs"),
+    }
+}
+
+priv fn active_queue_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+priv fn active_queue_fixture(dir: str, index: u64) -> Fixture needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let name = "active-$index"
+    let source = "$dir/$name.bin"
+    let torrent = "$dir/$name.torrent"
+    let data = Vec.zeroed_u8(ACTIVE_BYTES)
+    let state = index + 1
+    for byte in mut data {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        byte = (state & 255).to_u8()
+    }
+    std.sys.Fs.write(source, data)?
+    artery.create_file(source, torrent, artery.AuthorOptions { name: "$name.bin", format: .V1 })?
+    Fixture { source, torrent, digest: artery.identifier(artery.load(torrent)?) }
+}
+
+priv struct ActiveRoots {
+    fixtures: str,
+    seed: str,
+    receiver: str,
+}
+
+priv fn active_queue_prepare(roots: ActiveRoots, endpoint: str, count: u64, deadline: u64) -> Vec<Fixture> needs { std.sys.Fs, std.os.Libc } fails { Failure, artery.Invalid, std.sys.IoError } {
+    artery.queue_init(roots.seed)?
+    artery.queue_init(roots.receiver)?
+    artery.set_download_limit(roots.receiver, "$ACTIVE_RATE")?
+    let fixtures: Vec<Fixture> = []
+    for i in 0..count {
+        let _ = time_remaining(deadline, DEADLINE_NS)?
+        let f = active_queue_fixture(roots.fixtures, i)?
+        let torrent = artery.load(f.torrent)?
+        let id = artery.enqueue(roots.seed, torrent, endpoint)?
+        artery.control(roots.seed, id, "pause")?
+        let adopted = artery.adopt(roots.seed, id, f.source)?
+        if adopted.bytes != ACTIVE_BYTES || adopted.verified != adopted.pieces { fail rejection("Seed adoption was incomplete") }
+        artery.control(roots.seed, id, "recheck")?
+        let _ = artery.enqueue(roots.receiver, torrent, endpoint)?
+        fixtures.push(move f)
+    }
+    fixtures
+}
+
+@derive(Copy)
+priv struct ActivePhases {
+    complete: u64 = 0,
+    queued: u64 = 0,
+}
+
+priv fn active_queue_phases(records: Vec<artery.Status>) -> ActivePhases {
+    let sample = ActivePhases {}
+    for record in records {
+        if record.phase == "complete" { sample.complete += 1 }
+        else if record.phase == "queued" { sample.queued += 1 }
+    }
+    sample
+}
+
+priv fn active_queue_connections(table: str, remote: str) -> u64 {
+    let count = 0u64
+    for row in table.lines() {
+        let cells = fields(row)
+        if cells.len() >= 4 && cells[1].starts_with("0100007F:") && cells[2] == remote && cells[3] == "01" { count += 1 }
+    }
+    count
+}
+
+priv fn active_queue_overlap(before: Vec<artery.Status>, after: Vec<artery.Status>) -> (u64, bool) {
+    let downloading: Set<str> = Set.new()
+    let backlog = false
+    for left in before {
+        for right in after {
+            if left.id != right.id || left.phase != right.phase || left.revision != right.revision ||
+                left.attempt != right.attempt { continue }
+            if left.phase == "downloading" && left.attempt != "" { let _ = downloading.insert(left.id.clone()) }
+            if left.phase == "queued" { backlog = true }
+        }
+    }
+    (downloading.len(), backlog)
+}
+
+@derive(Copy)
+priv struct ActiveSample {
+    elapsed: u64 = 0,
+    downloading: u64 = 0,
+    tcp: u64 = 0,
+    tcp_with_backlog: u64 = 0,
+}
+
+priv fn active_queue_sample(mut result: ActiveSample, before: Vec<artery.Status>, after: Vec<artery.Status>, tcp: u64) {
+    let (downloading, backlog) = active_queue_overlap(before, after)
+    result.downloading = std.num.max(result.downloading, downloading)
+    if tcp == downloading {
+        result.tcp = std.num.max(result.tcp, tcp)
+        if backlog { result.tcp_with_backlog = std.num.max(result.tcp_with_backlog, tcp) }
+    }
+}
+
+priv fn active_queue_observe(root: str, remote: str, count: u64, start: u64) -> ActiveSample needs { std.sys.Fs, std.sys.Clock } fails { artery.Invalid, std.sys.IoError, std.Malformed } {
+    let result = ActiveSample {}
+    let deadline = start + ACTIVE_TRANSFER_NS
+    while std.perf.now_ns() < deadline {
+        let before = artery.queue_list(root)?
+        let tcp = active_queue_connections(std.sys.Fs.read_text("/proc/net/tcp")?, remote)
+        let after = artery.queue_list(root)?
+        active_queue_sample(mut result, before, after, tcp)
+        if active_queue_phases(after).complete == count { break }
+        tick_before(deadline, 10_000_000)
+    }
+    result.elapsed = std.perf.now_ns() - start
+    result
+}
+
+priv fn active_queue_copy(source: str, destination: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(destination)?.len == ACTIVE_BYTES &&
+        std.sys.Fs.read(source)? == std.sys.Fs.read(destination)?
+}
+
+priv fn active_queue_verify(root: str, fixtures: Vec<Fixture>) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let verified = 0u64
+    for f in fixtures {
+        let ok = try {
+            let record = artery.status(root, f.digest)?
+            record.phase == "complete" && record.bytes == ACTIVE_BYTES && record.verified == record.pieces &&
+                active_queue_copy(f.source, "$root/${f.digest}/payload")?
+        } catch {
+            artery.Invalid {} => false,
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("${kind.message()} ($path)")
+                false
+            }
+        }
+        if ok { verified += 1 }
+        else { std.sys.Stdio.eprintln("Active job ${f.digest} did not complete with exact bytes") }
+    }
+    verified
+}
+
+priv fn active_queue_child(daemon: str, args: Vec<str>, dir: str) -> std.sys.IoChild needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd = quiet(command(daemon, args), dir)
+    cmd.env = .Some(["HOME=$dir", "XDG_CONFIG_HOME=$dir/config", "XDG_DATA_HOME=$dir/data",
+        "XDG_CACHE_HOME=$dir/cache", "XDG_RUNTIME_DIR=$dir", "TMPDIR=$dir", "LC_ALL=C", "TZ=UTC"])
+    cmd.timeout_ns = 300_000_000_000
+    cmd.stderr = .Inherit
+    launch(cmd)?
+}
+
+priv fn active_queue_stop(root: str, mut child: std.sys.IoChild) -> bool needs { std.sys.Host } {
+    try {
+        std.sys.write_text("$root/stop", "")?
+        child.wait_within(10_000_000_000)? is .Some(.Code { code: 0 }) &&
+            !std.sys.Fs.exists("$root/stop")?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("${kind.message()} ($path)")
+            false
+        }
+    }
+}
+
+priv fn active_queue_resources(pid: u32) -> (u64, u64) needs { std.sys.Fs } fails { Failure } {
+    try {
+        (cpu_ticks(std.sys.Fs.read_text("/proc/$pid/stat")?)?, rss_kib(std.sys.Fs.read_text("/proc/$pid/status")?)?)
+    } catch {
+        std.sys.IoError { kind, path } => fail rejection("Receiver metrics: ${kind.message()} ($path)"),
+        std.Malformed { .. } => fail rejection("Receiver proc counters contain malformed text"),
+        _ => ?
+    }
+}
+
+priv fn active_queue_require(count: u64, observed: ActiveSample, verified: u64, client_stopped: bool, seed_stopped: bool) fails { Failure } {
+    if verified != count || !client_stopped || !seed_stopped || observed.elapsed >= ACTIVE_TRANSFER_NS {
+        fail rejection("Active queue did not finish and stop cleanly within its deadlines")
+    }
+    if (count == 1 && observed.tcp != 1) ||
+        (count > ACTIVE_SLOTS && observed.tcp_with_backlog != ACTIVE_SLOTS) {
+        fail rejection("Active queue overlap was not observed (stable downloading=${observed.downloading}, matched TCP=${observed.tcp}, matched TCP with backlog=${observed.tcp_with_backlog})")
+    }
+}
+
+priv fn active_queue_run(daemon: str, size: str) needs { std.sys.Host, std.os.Libc } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let count = active_queue_count(size)?
+    if !daemon.starts_with("/") { fail rejection("Supply an absolute arteryd path") }
+    verify_loopback(std.perf.now_ns() + DEADLINE_NS)?
+    let temp = std.r#test.TempDir.with_prefix("artery-bench-active")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let base = temp.path()
+    let seed_home = "$base/seed"
+    let receiver_home = "$base/receiver"
+    std.sys.Fs.create_dir_mode(seed_home, 448)?
+    std.sys.Fs.create_dir_mode(receiver_home, 448)?
+    let seed = "$seed_home/jobs"
+    let receiver = "$receiver_home/jobs"
+    let port = active_queue_port()?
+    let endpoint = "127.0.0.1:$port"
+    let hex = std.bytes.Bytes.new()
+    hex.push_hex(port.to_u64(), 4, .Upper)
+    let remote = "0100007F:${hex.to_str()?}"
+    let roots = ActiveRoots { fixtures: base, seed: seed.clone(), receiver: receiver.clone() }
+    let fixtures = active_queue_prepare(roots, endpoint, count, std.perf.now_ns() + 120_000_000_000)?
+    let seeder = active_queue_child(daemon, ["queue", seed.clone(), "$ACTIVE_SLOTS", endpoint], seed_home)?
+    defer seeder.abort()
+    let ready = std.perf.now_ns() + 60_000_000_000
+    wait_listening(port.to_u64(), "active queue seed", "0100007F", ready)?
+    while active_queue_phases(artery.queue_list(seed)?).complete != count {
+        let _ = time_remaining(ready, DEADLINE_NS)?
+        tick_before(ready, 25_000_000)
+    }
+
+    let start = std.perf.now_ns()
+    let client = active_queue_child(daemon, ["queue", receiver.clone(), "$ACTIVE_SLOTS"], receiver_home)?
+    defer client.abort()
+    let observed = active_queue_observe(receiver, remote, count, start)?
+    let resources = try { active_queue_resources(client.pid())? }
+    let client_stopped = active_queue_stop(receiver, mut client)
+    let seed_stopped = active_queue_stop(seed, mut seeder)
+    let verified = active_queue_verify(receiver, fixtures)
+    active_queue_require(count, observed, verified, client_stopped, seed_stopped)?
+    let (cpu, rss) = resources?
+    let bytes = verified * ACTIVE_BYTES
+    let failures = count - verified
+    output("active_queue,$count,$ACTIVE_SLOTS,${observed.elapsed},$bytes,$failures,${observed.downloading},${observed.tcp},${observed.tcp_with_backlog},$cpu,$rss,$client_stopped,$seed_stopped")?
+}

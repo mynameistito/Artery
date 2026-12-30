@@ -1,0 +1,342 @@
+namespace artery
+
+priv struct QueueTrackerSession {
+    root: str
+    path: str
+    id: Vec<u8>
+    identity: TrackerIdentity
+    tiers: Vec<Vec<TrackerChoice>>
+    uploaded_before: u64
+    seed_generation: Option<u64> = .None
+    seed_stamp: Option<std.sys.Stat> = .None
+    confirmed_left: u64 = 0
+    complete_confirmed: bool = false
+    due: u64 = 0
+    retry: bool = false
+    peers: Vec<std.sys.SocketAddr> = []
+    next_sweep: Vec<std.sys.SocketAddr> = []
+    next_peer: u64 = 0
+    dialing: bool = false
+    report: QueueAnnounceStatus
+}
+
+priv fn queue_tracker_choices(policy: TrackerApprovals) -> Vec<Vec<TrackerChoice>> needs { std.sys.Random } fails { Invalid } {
+    let nonce = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail Invalid {} }
+    let rng = std.rand.seeded(std.bytes.load_u64_be(nonce, 0))
+    let tiers: Vec<Vec<TrackerChoice>> = []
+    for source in policy.tiers {
+        let tier: Vec<TrackerChoice> = []
+        for url in source { tier.push(TrackerChoice { url: url.clone() }) }
+        let entries = tier.slice_mut(0, tier.len())
+        rng.shuffle(mut entries)
+        tiers.push(move tier)
+    }
+    tiers
+}
+
+priv fn queue_tracker_stats(session: QueueTrackerSession, t: Torrent, progress: std.sync.Mutex<Progress>) -> TrackerStats needs { std.sys.Fs } {
+    let stats = tracker_snapshot(progress, payload_size(t))
+    if t.restricted { return stats }
+    let uploaded: Option<u64> = try counter(std.path.join(session.path, "uploaded"))
+    let total = uploaded ?? 0
+    if total >= session.uploaded_before { stats.uploaded = total - session.uploaded_before }
+    stats
+}
+
+priv fn queue_tracker_refresh(mut session: QueueTrackerSession, t: Torrent, progress: std.sync.Mutex<Progress>, filter: IpFilter, schedule: std.sync.Mutex<Scheduler>) needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let snapshot = queue_tracker_stats(session, t, progress)
+    let .Some(stats) = queue_refresh_stats(mut session, snapshot) else { return }
+    stats.queue_pool = !t.restricted
+    refresh_announcement(mut session, t.hash, t.restricted, stats, filter, schedule, .Some(progress))?
+}
+
+priv fn queue_tracker_candidates(mut session: QueueTrackerSession, candidates: [std.sys.SocketAddr], restricted: bool, stats: TrackerStats, filter: IpFilter) -> u64 {
+    let peers: Vec<std.sys.SocketAddr> = []
+    let pooled = stats.queue_pool && !restricted
+    let limit: u64 = if pooled { 32 } else { 8 }
+    let ongoing = session.dialing || session.next_peer < session.peers.len()
+    if pooled && !ongoing && session.next_sweep.is_empty() && stats.left != 0 {
+        session.peers.clear()
+        session.next_peer = 0
+    }
+    for peer in candidates {
+        if stats.left == 0 { break }
+        if peers.len() == limit && (!pooled || !ongoing || session.next_sweep.len() == limit) { break }
+        if peer.port() == session.identity.port && udp_tracker_loopback(peer) { continue }
+        if pooled && !udp_tracker_allowed(peer) { continue }
+        if !allowed_dial(filter, peer) { continue }
+        if peers.len() < limit && !peers.contains(peer) { peers.push(peer) }
+        if !pooled || session.peers.contains(peer) || session.next_sweep.contains(peer) { continue }
+        if session.peers.len() < limit { session.peers.push(peer) }
+        else if ongoing && session.next_sweep.len() < limit { session.next_sweep.push(peer) }
+    }
+    let count = peers.len()
+    if !pooled {
+        session.peers = move peers
+        session.next_peer = 0
+        return count
+    }
+    count
+}
+
+priv fn queue_tracker_take(mut session: QueueTrackerSession, restricted: bool) -> Vec<std.sys.SocketAddr> {
+    if restricted { return std.mem.take(mut session.peers) }
+    if session.next_peer == session.peers.len() && !session.next_sweep.is_empty() {
+        session.peers = std.mem.take(mut session.next_sweep)
+        session.next_peer = 0
+    }
+    let end = std.num.min(session.next_peer + 8, session.peers.len())
+    let peers = session.peers.slice(session.next_peer, end)
+    session.next_peer = end
+    peers
+}
+
+priv fn queue_refresh_stats(mut session: QueueTrackerSession, stats: TrackerStats) -> Option<TrackerStats> {
+    if stats.left == 0 { return .None }
+    session.confirmed_left = stats.left
+    .Some(stats)
+}
+
+priv fn refresh_announcement(mut session: QueueTrackerSession, hash: [u8], restricted: bool, stats: TrackerStats, filter: IpFilter, schedule: std.sync.Mutex<Scheduler>, download: Option<view std.sync.Mutex<Progress>> = .None, uploads: Option<view std.sync.Mutex<UploadBudget>> = .None, seed_id: str = "", maximum: u64 = 0) needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let id = session.id
+    let identity = session.identity
+    let path = session.path
+    let root = session.root
+    let revision = session.report.revision
+    let attempt = QueuePeerAttempt { root: root.clone(), path: path.clone(), revision, seed_generation: session.seed_generation }
+    session.due = tracker_due(15)
+    for tier in 0..session.tiers.len() {
+        for index in 0..session.tiers[tier].len() {
+            let watch = TrackerWatch {}
+            if tracker_interrupted(mut watch, schedule, attempt, download) {
+                check_tracker_watch(watch)?
+                return
+            }
+            if std.sys.Clock.now() < session.tiers[tier][index].next_regular { continue }
+            let event: TrackerEvent = if session.tiers[tier][index].started { .Regular } else { .Started }
+            let request = stats
+            if attempt.seed_generation.is_some() {
+                // A stalled tracker can leave the command, time or byte
+                // authority obsolete before the next tracker is tried.
+                let .Some(pool) = uploads else { fail Invalid {} }
+                let sent = pool.with { mut budget =>
+                    let (delivered, charged) = upload_counters(path)?
+                    let balance = public_balance(seed_id, budget, delivered, charged)?
+                    if !tracker_seed_time(mut budget, seed_id, session)? { fail Invalid {} }
+                    seed_request_bytes(balance, maximum, session.uploaded_before, stats.uploaded)?
+                }
+                let .Some(sent) = sent else {
+                    session.due = 0
+                    return
+                }
+                request.uploaded = sent
+            }
+            request.deadline_ns = tracker_cutoff(std.sys.Clock.now(), QUEUE_ANNOUNCE_NS)
+            let result = watched_announce(mut watch, schedule, attempt, session.tiers[tier][index].url, hash, id, identity, event, request, download)
+            let .Some(reply) = result else {
+                check_tracker_watch(watch)?
+                if tracker_schedule_blocked(root, download) { return }
+                session.report.failures += 1
+                if restricted {
+                    session.peers.clear()
+                    session.retry = true
+                    save_announce_status(schedule, path, session.report)
+                    return
+                }
+                session.tiers[tier][index].next_regular = tracker_due(15)
+                continue
+            }
+            session.tiers[tier][index].started = true
+            session.report.interval = reply.interval
+            session.tiers[tier][index].next_regular = tracker_due(reply.interval)
+            session.due = session.tiers[tier][index].next_regular
+            let rank = index
+            while rank > 0 {
+                session.tiers[tier].swap(rank - 1, rank)
+                rank -= 1
+            }
+            if event == .Started { session.report.started += 1 }
+            else { session.report.regular += 1 }
+            // Keep the acknowledged registration for cleanup, but never dial
+            // or grant an upload based on an obsolete reply.
+            if tracker_interrupted(mut watch, schedule, attempt, download) {
+                save_announce_status(schedule, path, session.report)
+                check_tracker_watch(watch)?
+                return
+            }
+            let count = queue_tracker_candidates(mut session, reply.peers, restricted, stats, filter)
+            session.report.returned_peers += reply.peers.len()
+            session.report.allowed_peers += count
+            save_announce_status(schedule, path, session.report)
+            return
+        }
+    }
+    save_announce_status(schedule, path, session.report)
+}
+
+priv fn queue_tracker_terminal(mut session: QueueTrackerSession, t: Torrent, progress: std.sync.Mutex<Progress>, event: TrackerEvent, schedule: std.sync.Mutex<Scheduler>) needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let stats = queue_terminal_stats(session, queue_tracker_stats(session, t, progress))
+    let until = if event == .Stopped { tracker_cleanup_until(schedule, session.root) }
+        else { tracker_cutoff(std.sys.Clock.now(), TRACKER_TERMINAL_NS) }
+    send_terminal(mut session, t.hash, stats, event, schedule, until)
+}
+
+priv fn queue_terminal_stats(session: QueueTrackerSession, move stats: TrackerStats) -> TrackerStats {
+    if stats.left == 0 && !session.complete_confirmed { stats.left = session.confirmed_left }
+    stats
+}
+
+priv fn send_terminal(mut session: QueueTrackerSession, hash: [u8], stats: TrackerStats, event: TrackerEvent, schedule: std.sync.Mutex<Scheduler>, until: u64) needs { TrackerHttp, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let attempt = QueuePeerAttempt { root: session.root.clone(), path: session.path.clone(), revision: session.report.revision }
+    let outstanding: u64 = 0
+    for tier in session.tiers {
+        for entry in tier { if entry.started { outstanding += 1 } }
+    }
+    for tier in mut session.tiers {
+        for entry in mut tier {
+            if !entry.started { continue }
+            let watch = TrackerWatch {}
+            if event == .Completed && tracker_interrupted(mut watch, schedule, attempt) { return }
+            let slice = tracker_round_slice(std.sys.Clock.now(), until, outstanding)
+            outstanding -= 1
+            let .Some(deadline) = slice else { session.report.failures += 1; continue }
+            let request = stats
+            request.deadline_ns = deadline
+            let announced: Option<TrackerReply> = if event == .Stopped {
+                try tracker_request(entry.url, hash, session.id, session.identity, event, request)
+            } else {
+                watched_announce(mut watch, schedule, attempt, entry.url, hash, session.id, session.identity, event, request)
+            }
+            let .Some(reply) = announced else { session.report.failures += 1; continue }
+            if event == .Completed {
+                session.report.completed += 1
+                session.report.interval = reply.interval
+                entry.next_regular = tracker_due(reply.interval)
+                session.due = entry.next_regular
+            } else { session.report.stopped += 1 }
+        }
+    }
+}
+
+priv fn tracked_peer_workers(attempt: QueuePeerAttempt, peers: Vec<std.sys.SocketAddr>, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, received: std.sync.Atomic<u64>) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    provide { TrackedPeerPoll(attempt.root, progress), QueuePeerPoll(attempt, false), QueuePeerDial(attempt) } {
+        swarm_workers(peers, 0, t, file, progress, .None, received)
+    }
+}
+
+priv fn queue_tracker_batch(mut session: QueueTrackerSession, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, filter: IpFilter, mut record: Status, received: std.sync.Atomic<u64>, schedule: std.sync.Mutex<Scheduler>) needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid } {
+    let peers = queue_tracker_take(mut session, t.restricted)
+    session.dialing = true
+    let done = std.sync.Atomic.new(false)
+    let cursor: Option<SampleCursor> = if t.restricted { .None } else { try sample_cursor(session.root, peers, progress) }
+    let attempt = QueuePeerAttempt { root: session.root.clone(), path: session.path.clone(), revision: record.revision }
+    scope {
+        let task = fork {
+            let clean = tracked_peer_workers(attempt, peers, t, file, progress, received)
+            done.store(true, .Release)
+            clean
+        }
+        let monitored: Option<()> = try {
+            while !done.load(.Acquire) {
+                if interrupted(session.root, session.path, record.revision)? || !tracker_wait() { break }
+                if std.mem.take(mut cursor) is .Some(current) {
+                    let sampled: Option<()> = try sample_download(session.path, record, progress, mut current)
+                    if sampled.is_some() { cursor = .Some(move current) }
+                }
+                let (pieces, bytes, ready, blocked) = progress.with { mut p =>
+                    (p.verified, p.bytes, selected_ready(p) || p.stopping, download_policy_blocked(p.bandwidth))
+                }
+                if pieces != record.verified {
+                    record.verified = pieces
+                    record.bytes = bytes
+                    publish(session.path, record)?
+                }
+                if blocked { break }
+                if !ready && !session.retry && std.sys.Clock.now() >= session.due { queue_tracker_refresh(mut session, t, progress, filter, schedule)? }
+            }
+        }
+        if !done.load(.Acquire) { progress.with { mut p => p.stopping = true } }
+        session.report.clean_sessions += std.tasks.Task.join_ok(move task)
+        if monitored.is_none() { fail Invalid {} }
+    }
+    session.dialing = false
+    progress.with { mut p => p.rarity = Rarity {} }
+    save_announce_status(schedule, session.path, session.report)
+}
+
+priv fn queue_tracker_run(root: str, path: str, schedule: std.sync.Mutex<Scheduler>, policy: TrackerApprovals, share_port: u16, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, filter: IpFilter, mut record: Status, received: std.sync.Atomic<u64>) -> Option<std.sys.Stat> needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    let id = peer_id()?
+    let nonce = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => fail Invalid {} }
+    let key = std.bytes.load_u32_be(nonce, 0)
+    if share_port != 0 {
+        return run_announced(root, path, schedule, policy, TrackerIdentity { port: share_port, key, bounded: true }, move id, t, file, progress, filter, mut record, received)?
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    run_announced(root, path, schedule, policy, TrackerIdentity { port, key, bounded: true }, move id, t, file, progress, filter, mut record, received)?
+}
+
+priv fn run_announced(root: str, path: str, schedule: std.sync.Mutex<Scheduler>, policy: TrackerApprovals, identity: TrackerIdentity, move id: Vec<u8>, t: Torrent, file: std.os.Fd, progress: std.sync.Mutex<Progress>, filter: IpFilter, mut record: Status, received: std.sync.Atomic<u64>) -> Option<std.sys.Stat> needs { TrackerHttp, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Invalid, std.sys.IoError } {
+    progress.with { mut p => p.identity = id.clone() }
+    let uploaded: Option<u64> = try counter(std.path.join(path, "uploaded"))
+    let session = QueueTrackerSession {
+        root: root.clone(), path: path.clone(), id: move id, identity, tiers: queue_tracker_choices(policy)?,
+        uploaded_before: uploaded ?? 0,
+        confirmed_left: tracker_snapshot(progress, payload_size(t)).left,
+        report: QueueAnnounceStatus { revision: record.revision, port: identity.port },
+    }
+    let transferred = false
+    defer {
+        if !transferred {
+            queue_tracker_terminal(mut session, t, progress, .Stopped, schedule)
+            session.report.phase = "closed"
+            save_announce_status(schedule, path, session.report)
+        }
+    }
+    while !schedule.with({ mut s => s.stopping }) && !interrupted(root, path, record.revision)? {
+        let (ready, complete, stopping, full) = progress.with { mut p => (selected_ready(p), p.verified == t.count, p.stopping || download_policy_blocked(p.bandwidth), p.disk_full) }
+        if stopping || full { return .None }
+        if ready {
+            if complete {
+                let stamp = std.sys.Fs.stat_fd(file)?
+                recheck(t, file)?
+                if !sync_completion_image(file, stamp)? {
+                    progress.with { mut p => p.disk_full = true }
+                    return .None
+                }
+                session.complete_confirmed = true
+                if !interrupted(root, path, record.revision)? {
+                    queue_tracker_terminal(mut session, t, progress, .Completed, schedule)
+                    if interrupted(root, path, record.revision)? { return .Some(stamp) }
+                    // A policy edit must never cancel the download's completed event.
+                    if !t.restricted {
+                        let saved = prepare_scheduled_share(root, path, schedule, std.sys.Clock.now())
+                        let .Some(current) = saved else { return .Some(stamp) }
+                        if current.id != record.id || current.revision != record.revision { return .Some(stamp) }
+                        session.seed_generation = .Some(current.share_generation)
+                        session.seed_stamp = .Some(stamp)
+                    }
+                    session.next_sweep.clear()
+                    let stats = queue_tracker_stats(session, t, progress)
+                    let size = payload_size(t)
+                    transferred = schedule.with { mut s => continue_seed(mut s, record.id, session, t, stamp, stats, size) }
+                }
+                return .Some(stamp)
+            }
+            return .None
+        }
+        if download_schedule_blocked(root, progress) { return .None }
+        if session.retry { return .None }
+        if session.next_peer < session.peers.len() || !session.next_sweep.is_empty() {
+            queue_tracker_batch(mut session, t, file, progress, filter, mut record, received, schedule)?
+        } else if std.sys.Clock.now() >= session.due {
+            queue_tracker_refresh(mut session, t, progress, filter, schedule)?
+            if session.report.started == 0 || session.retry { return .None }
+        } else {
+            if session.due == std.u64.MAX { record.phase = "tracker-interval"; return .None }
+            if !tracker_wait() { return .None }
+        }
+    }
+    .None
+}

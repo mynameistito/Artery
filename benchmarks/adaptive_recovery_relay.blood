@@ -1,0 +1,359 @@
+namespace performance
+
+priv const RECOVERY_HOST: str = "192.0.2.20"
+priv const RECOVERY_PORT: u64 = 49375
+priv const RECOVERY_BLOCK: u64 = 4096
+
+@derive(Copy)
+priv struct RecoveryContender {
+    ready: bool = false
+    pending: bool = false
+    next_at: u64 = 0
+    bytes: u64 = 0
+    issued: u64 = 0
+    block: RecoveryBlock = RecoveryBlock { index: 0, begin: 0, length: 0 }
+}
+
+@derive(Copy)
+priv struct RecoveryResult {
+    block: RecoveryBlock
+    receiver_bytes: u64
+    contender_bytes: u64
+    cancels: u64
+    probe_cancel: bool
+}
+
+priv fn recovery_connect(deadline: u64) -> std.os.Fd needs { std.sys.Net } fails { Failure, std.sys.IoError, std.Malformed } {
+    let address = std.sys.SocketAddr.parse_ip(RECOVERY_HOST, ARTERY_PORT.to_u16())?
+    let wait = time_remaining(deadline, 1000000000)?
+    std.sys.Net.connect(address, .Some(std.os.Timespec { sec: (wait / 1000000000).to_i64(), nsec: (wait % 1000000000).to_i64() }))?
+}
+
+priv fn recovery_poll_socket(mut poller: std.sys.Poller, fd: std.os.Fd, token: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+}
+
+priv fn recovery_write_ready(fd: std.os.Fd, deadline: u64) -> () needs { std.sys.Poll } fails { Failure, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Writable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(time_remaining(deadline, 1000000000)?))? == 0 ||
+        !events[0].writable {
+        fail rejection("Recovery relay destination stopped accepting bytes")
+    }
+}
+
+priv fn recovery_forward(fd: std.os.Fd, frame: std.bytes.Bytes, deadline: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { Failure, std.sys.IoError } {
+    let end = std.num.min(deadline, std.perf.now_ns() + 1000000000)
+    let offset: u64 = 0
+    while offset < frame.len() {
+        let _ = time_remaining(end, 1)?
+        let sent = std.sys.Net.send_from(fd, frame, offset) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                recovery_write_ready(fd, end)?
+                continue
+            },
+            _ => ?
+        }
+        if sent == 0 { fail rejection("Recovery relay destination closed during a frame") }
+        offset += sent
+    }
+}
+
+priv fn recovery_accept(listener: std.os.Fd, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { Failure, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    recovery_poll_socket(mut poller, listener, 0)?
+    let events: Vec<std.sys.PollEvent> = []
+    while std.sys.Poll.wait(mut poller, mut events, .Some(time_remaining(deadline, DEADLINE_NS)?))? != 0 {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            _ => ?
+        }
+        return move fd
+    }
+    fail rejection("No TCP receiver connected to the recovery relay")
+}
+
+priv fn recovery_contender_hello(fd: std.os.Fd, hash: [u8], index: u64) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(19)
+    hello.push_str("BitTorrent protocol")
+    hello.push_u64_be(4)
+    hello.push_bytes(hash)
+    hello.push_str("-ARTEST-recovery000$index")
+    std.sys.Net.send(fd, hello)?
+    std.sys.Net.send(fd, [0, 0, 0, 1, 15])?
+    std.sys.Net.send(fd, [0, 0, 0, 1, 2])?
+}
+
+priv fn recovery_contender_frame(mut peer: RecoveryContender, frame: [u8], piece: u64, data: [u8]) -> () fails { Failure } {
+    let expected = peer.block
+    if frame.eq([1]) { peer.ready = true }
+    else if frame.eq([0]) { peer.ready = false }
+    else if frame.is_empty() || frame.eq([14]) { return }
+    else if frame[0] == 7 && frame.len() == 9 + RECOVERY_BLOCK && peer.pending &&
+        recovery_tuple(frame, RECOVERY_BLOCK) == expected {
+        let at = recovery_range(expected, piece, data.len())?
+        if !frame[9..frame.len()].eq(data[at..at + RECOVERY_BLOCK]) { fail rejection("Corrupt recovery contender Piece") }
+        peer.pending = false
+        peer.bytes += RECOVERY_BLOCK
+    } else if frame[0] == 16 && frame.len() == 13 && peer.pending &&
+        recovery_tuple(frame, std.bytes.load_u32_be(frame, 9).to_u64()) == expected {
+        peer.pending = false
+    } else {
+        fail rejection("Unexpected recovery contender frame")
+    }
+}
+
+@derive(Copy)
+priv struct RecoverySample {
+    optimistic: bool = false
+    full: bool = false
+    replaced: bool = false
+    restored: bool = false
+    peak: u64 = 0
+    pacing: ContentionPacing = ContentionPacing {}
+}
+
+priv fn recovery_sample_phase(phase: RecoveryPhase, sampled_ms: u64, regrant_ms: u64) -> RecoveryPhase {
+    if phase == .Regranted && sampled_ms <= regrant_ms { return .Waiting }
+    phase
+}
+
+priv fn recovery_sample(mut observed: RecoverySample, root: str, run_id: str, receiver: Fixture, rival: Fixture, start_ms: u64, phase: RecoveryPhase, sole: bool, regrant_ms: u64) -> () needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists("$root/uploads.json")? { return }
+    let sample = contention_sample(std.sys.Fs.read_text("$root/uploads.json")?)?
+    if sample.run != run_id { return }
+    let elapsed = sample.sampled_ms - std.num.min(sample.sampled_ms, start_ms)
+    if !contention_rate_ok(mut observed.pacing, sample.sent, elapsed) {
+        fail rejection("Recovery exceeded the aggregate upload ceiling")
+    }
+    recovery_grants(mut observed, sample.adaptive_jobs, receiver.digest, rival.digest, recovery_sample_phase(phase, sample.sampled_ms, regrant_ms), sole)?
+}
+
+priv fn recovery_grants(mut observed: RecoverySample, jobs: Vec<artery.AdaptiveUploadJob>, receiver: str, rival: str, phase: RecoveryPhase, sole: bool) -> () fails { Failure } {
+    let grants: u64 = 0
+    let receiver_optimistic = false
+    let receiver_grants: u64 = 0
+    let receiver_interested = false
+    let rival_grants: u64 = 0
+    let rivals_interested = false
+    let seen_receiver = false
+    let seen_rival = false
+    for job in jobs {
+        if job.counts.granted > 4 { fail rejection("Invalid per-job recovery permit count") }
+        grants += job.counts.granted
+        if job.id == receiver {
+            if seen_receiver { fail rejection("Duplicate receiver grant row") }
+            seen_receiver = true
+            receiver_grants = job.counts.granted
+            receiver_interested = job.counts.active == 1 && job.counts.interested == 1
+            receiver_optimistic = job.counts.active == 1 && job.counts.interested == 1 &&
+                job.counts.granted == 1 && job.counts.optimistic
+        } else if job.id == rival {
+            if seen_rival { fail rejection("Duplicate contender grant row") }
+            seen_rival = true
+            rival_grants = job.counts.granted
+            rivals_interested = job.counts.active == 4 && job.counts.interested == 4
+        } else {
+            fail rejection("Unknown job in the recovery grant snapshot")
+        }
+    }
+    if grants > 4 { fail rejection("Recovery exceeded four adaptive permits") }
+    observed.optimistic = observed.optimistic || (sole && receiver_optimistic && grants == 1)
+    let shared = receiver_interested && receiver_grants == 1 && rivals_interested && rival_grants == 3
+    observed.full = observed.full || (phase == .Held && receiver_optimistic && shared)
+    observed.replaced = observed.replaced || ((phase is .Choked | .Rejected) && receiver_interested && receiver_grants == 0 && rivals_interested && rival_grants == 4)
+    observed.restored = observed.restored || (phase == .Regranted && shared)
+    observed.peak = std.num.max(observed.peak, grants)
+}
+
+priv fn recovery_grant_frame(phase: RecoveryPhase, sample: RecoverySample, frame: [u8]) -> () fails { Failure } {
+    if frame.eq([1]) && phase == .Rejected && !sample.replaced {
+        fail rejection("Receiver regranted before all four contenders occupied the permits")
+    }
+    if frame.eq([0]) && (phase == .Regranted || (phase == .Recovered && !sample.restored)) {
+        fail rejection("The restored grant ended before the shared snapshot and verified retry")
+    }
+}
+
+priv fn recovery_relay(listener: std.os.Fd, root: str, f: Fixture, rival: Fixture, target: str, deadline: u64) -> RecoveryResult needs { std.sys.Host } fails { Failure, artery.Invalid, std.sys.IoError, std.Malformed } {
+    let torrent = artery.load(f.torrent)?
+    let rival_torrent = artery.load(rival.torrent)?
+    let data = std.sys.Fs.read(f.source)?
+    if data.len() != PAYLOAD_BYTES || torrent.piece < RECOVERY_BLOCK || rival_torrent.piece < RECOVERY_BLOCK ||
+        rival_torrent.piece % RECOVERY_BLOCK != 0 {
+        fail rejection("Invalid recovery fixture geometry")
+    }
+    let sockets = Vec.new_linear<std.os.Fd>()
+    defer (move sockets).drain_with(|move fd| std.sys.Net.close_quiet(move fd))
+    let receiver = recovery_accept(listener, deadline)?
+    sockets.push_linear(move receiver)
+    let upstream = recovery_connect(deadline)?
+    sockets.push_linear(move upstream)
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let frames: Vec<std.bytes.Bytes> = []
+    let greetings: Vec<bool> = []
+    for _ in 0..6 {
+        frames.push(std.bytes.Bytes.new())
+        greetings.push(true)
+    }
+    for i in 0..2 { recovery_poll_socket(mut poller, sockets.view_linear()[i], i)? }
+    let wire = RecoveryWire {}
+    let contenders: Vec<RecoveryContender> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let withdrawn = false
+    let detached = false
+    let connected = std.perf.now_ns()
+    let first_grant: u64 = 0
+    let regrant_ms: u64 = 0
+    let retry = std.bytes.Bytes.new()
+    let completed_frames: u64 = 0
+    let initial = ""
+    let next_sample: u64 = 0
+    let next_copy: u64 = 0
+    let start_ms = std.sys.Clock.now() / 1000000
+    let sample = RecoverySample {}
+    let run_id = std.sys.Fs.read_text("$root/run-id")?.trim()
+    while std.perf.now_ns() < deadline {
+        let now = std.perf.now_ns()
+        if now >= next_sample {
+            next_sample = now + 50000000
+            recovery_sample(mut sample, root, run_id, f, rival, start_ms, wire.phase, contenders.is_empty() && first_grant != 0, regrant_ms)?
+        }
+        if sample.restored && !retry.is_empty() {
+            if !recovery_receiver_frame(mut wire, retry.view_of(), torrent.piece, data.len())? {
+                fail rejection("Recovery retry could not be forwarded after the shared grant sample")
+            }
+            recovery_forward(sockets.view_linear()[1], retry, deadline)?
+            retry.clear()
+        }
+        if contenders.is_empty() && sample.optimistic && wire.phase == .Held {
+            for i in 0..4 {
+                let peer = recovery_connect(deadline)?
+                sockets.push_linear(move peer)
+                recovery_poll_socket(mut poller, sockets.view_linear()[i + 2], i + 2)?
+                recovery_contender_hello(sockets.view_linear()[i + 2], rival_torrent.hash, i)?
+                contenders.push(RecoveryContender {})
+            }
+            output("adaptive-recovery,first-optimistic-grant")?
+        }
+        if first_grant != 0 && contenders.is_empty() && now - first_grant >= 2000000000 {
+            fail rejection("No held Request and sole optimistic grant before the contender admission deadline")
+        }
+        let productive = contenders.len() == 4 && (for peer in contenders {
+            if peer.bytes == 0 { break false }
+        } else { true })
+        if !withdrawn && productive && sample.restored && wire.phase == .Recovered {
+            for i in 0..4 { std.sys.Net.send(sockets.view_linear()[i + 2], [0, 0, 0, 1, 3])? }
+            withdrawn = true
+        }
+        let drained = withdrawn && (for peer in contenders {
+            if peer.pending { break false }
+        } else { true })
+        if drained && !detached {
+            for i in 0..4 { std.sys.Poll.deregister_fd(mut poller, sockets.view_linear()[i + 2].borrow())? }
+            detached = true
+        }
+        if drained && wire.phase == .Recovered && wire.pending.len() == 0 && wire.bytes >= data.len() && now >= next_copy {
+            next_copy = now + 250000000
+            if std.sys.Fs.exists(target)? && std.sys.Fs.lstat(target)?.len == data.len() &&
+                data.view_of().eq(std.sys.Fs.read(target)?) {
+                let .Some(block) = wire.probe else { fail rejection("Missing recovery proof tuple") }
+                let sent: u64 = 0
+                for peer in contenders { sent += peer.bytes }
+                return RecoveryResult { block, receiver_bytes: wire.bytes, contender_bytes: sent, cancels: wire.cancels, probe_cancel: wire.probe_cancel }
+            }
+        }
+        for i in 0..contenders.len() {
+            let peer = contenders[i]
+            if !withdrawn && peer.ready && !peer.pending && now >= peer.next_at {
+                let offset = (peer.issued * 4 + i) * RECOVERY_BLOCK
+                let block = RecoveryBlock { index: offset / rival_torrent.piece, begin: offset % rival_torrent.piece, length: RECOVERY_BLOCK }
+                let _ = recovery_range(block, rival_torrent.piece, data.len())?
+                let request = std.bytes.Bytes.new()
+                request.push_u32_be(13)
+                request.push_byte(6)
+                request.push_u32_be(block.index.to_u32())
+                request.push_u32_be(block.begin.to_u32())
+                request.push_u32_be(RECOVERY_BLOCK.to_u32())
+                std.sys.Net.send(sockets.view_linear()[i + 2], request)?
+                contenders[i].block = block
+                contenders[i].issued += 1
+                contenders[i].pending = true
+                contenders[i].next_at = now + 500000000
+            }
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(time_remaining(deadline, 20000000)?))?
+        for event in events {
+            let _ = time_remaining(deadline, 1)?
+            let i = event.token.raw
+            let need = recovery_frame_need(frames[i].view_of(), greetings[i])?
+            let count = std.sys.Net.recv_upto(sockets.view_linear()[i], mut frames[i], need) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => continue,
+                _ => ?
+            }
+            if count == 0 {
+                // A receiver can close its seed connection while publishing the final file.
+                if i < 2 && drained && wire.phase == .Recovered && wire.pending.len() == 0 &&
+                    wire.bytes >= data.len() && frames[0].is_empty() && frames[1].is_empty() {
+                    for side in 0..2 { std.sys.Poll.deregister_fd(mut poller, sockets.view_linear()[side].borrow())? }
+                    break
+                }
+                fail rejection("Recovery stream $i disconnected after $completed_frames frames, ${wire.bytes} payload, ${wire.pending.len()} outstanding, first frames $initial")
+            }
+            if recovery_frame_need(frames[i].view_of(), greetings[i])? != 0 { continue }
+            completed_frames += 1
+            if completed_frames > 32768 { fail rejection("Recovery exhausted its frame budget") }
+            let raw = frames[i].view_of()
+            if completed_frames <= 20 {
+                let kind = if greetings[i] { 256u64 } else if raw.len() == 4 { 257u64 } else { raw[4].to_u64() }
+                initial.push(" $i/$kind/${raw.len()}")
+            }
+            if greetings[i] {
+                recovery_greeting(raw, if i < 2 { torrent.hash } else { rival_torrent.hash })?
+                if i < 2 { recovery_forward(sockets.view_linear()[1 - i], frames[i], deadline)? }
+                greetings[i] = false
+            } else if i == 0 {
+                if recovery_hold_retry(mut retry, wire, raw, sample.restored)? {
+                    frames[i].clear()
+                    continue
+                }
+                if first_grant == 0 && raw.len() == 5 && raw[4] == 2 {
+                    let waited = (std.perf.now_ns() - connected) / 1000000
+                    output("adaptive-recovery,first-interest-ms,$waited")?
+                }
+                if recovery_receiver_frame(mut wire, raw, torrent.piece, data.len())? {
+                    recovery_forward(sockets.view_linear()[1], frames[i], deadline)?
+                }
+            } else if i == 1 {
+                let prior = wire.phase
+                recovery_grant_frame(prior, sample, raw[4..raw.len()])?
+                recovery_daemon_frame(mut wire, raw[4..raw.len()], torrent.piece, data)?
+                if prior == .Waiting && wire.phase == .Granted { first_grant = std.perf.now_ns() }
+                if prior == .Held && wire.phase == .Choked {
+                    if !sample.full { fail rejection("Receiver yielded before the five-interested, four-permit checkpoint") }
+                    recovery_forward(sockets.view_linear()[1], wire.held, deadline)?
+                    wire.held.clear()
+                    let .Some(block) = wire.probe else { fail rejection("Missing Choke probe tuple") }
+                    output("adaptive-recovery,choke,released-held-request,${block.index},${block.begin},${block.length}")?
+                }
+                if prior == .Choked && wire.phase == .Rejected { output("adaptive-recovery,matching-reject")? }
+                if prior == .Rejected && wire.phase == .Regranted {
+                    regrant_ms = std.sys.Clock.now() / 1000000
+                    output("adaptive-recovery,later-unchoke,after-four-contender-grants")?
+                }
+                if prior == .Regranted && wire.phase == .Recovered { output("adaptive-recovery,verified-piece-after-regrant")? }
+                recovery_forward(sockets.view_linear()[0], frames[i], deadline)?
+            } else {
+                recovery_contender_frame(mut contenders[i - 2], raw[4..raw.len()], rival_torrent.piece, data)?
+            }
+            frames[i].clear()
+        }
+    }
+    fail rejection("Adaptive recovery timed out after ${wire.bytes} receiver bytes, ${wire.pending.len()} outstanding Requests and peak ${sample.peak} permits")
+}

@@ -1,0 +1,374 @@
+namespace migrate
+
+priv const FIXTURE_SCHEMA: str = """
+CREATE TABLE `meta` (`id` INTEGER PRIMARY KEY,`name` TEXT NOT NULL UNIQUE,`value` BLOB);
+CREATE TABLE `torrents` (`id` INTEGER PRIMARY KEY,`torrent_id` BLOB NOT NULL UNIQUE,`queue_position` INTEGER NOT NULL DEFAULT -1,`name` TEXT,`category` TEXT,`tags` TEXT,`comment` TEXT,`target_save_path` TEXT,`download_path` TEXT,`content_layout` TEXT NOT NULL,`ratio_limit` INTEGER NOT NULL,`seeding_time_limit` INTEGER NOT NULL,`inactive_seeding_time_limit` INTEGER NOT NULL,`share_limits_mode` TEXT NOT NULL DEFAULT `Default`,`share_limit_action` TEXT NOT NULL DEFAULT `Default`,`has_outer_pieces_priority` INTEGER NOT NULL,`has_seed_status` INTEGER NOT NULL,`operating_mode` TEXT NOT NULL,`stopped` INTEGER NOT NULL,`stop_condition` TEXT NOT NULL DEFAULT `None`,`ssl_certificate` TEXT,`ssl_private_key` TEXT,`ssl_dh_params` TEXT,`libtorrent_resume_data` BLOB NOT NULL,`metadata` BLOB);
+CREATE INDEX `torrents_queue_position_INDEX` ON `torrents` (`queue_position`);
+INSERT INTO meta (name, value) VALUES ('version', 10);
+"""
+
+priv fn fixture_metainfo(name: str, restricted: bool) -> Vec<u8> {
+    let metadata = std.bytes.Bytes.new()
+    metadata.push_str("d4:infod5:filesld6:lengthi3e4:pathl1:aeed6:lengthi3e4:pathl1:beee4:name${name.len()}:$name")
+    metadata.push_str("12:piece lengthi3e6:pieces40:")
+    metadata.push_bytes(std.crypto.sha1(b"abc"))
+    metadata.push_bytes(std.crypto.sha1(b"def"))
+    if restricted { metadata.push_str("7:privatei1e") }
+    metadata.push_str("ee")
+    std.bytes.Bytes.into_vec(move metadata)
+}
+
+priv fn fixture_schema_v8() -> str {
+    FIXTURE_SCHEMA.replace("`comment` TEXT,", "")
+        .replace("`share_limits_mode` TEXT NOT NULL DEFAULT `Default`,", "")
+        .replace("'version', 10", "'version', 8")
+}
+
+priv fn fixture_resume(hash: [u8; 20], ranks: str, rates: Option<artery.JobRates> = .None) -> Vec<u8> {
+    let resume = std.bytes.Bytes.new()
+    resume.push_str("d")
+    if rates is .Some(pair) { resume.push_str("19:download_rate_limiti${pair.download}e") }
+    resume.push_str("11:file-format22:libtorrent resume file12:file-versioni2e13:file_priorityl${ranks}e9:info-hash20:")
+    resume.push_bytes(hash)
+    resume.push_str("10:info-hash232:")
+    resume.push_bytes(std.bytes.Bytes.zeroed(32))
+    resume.push_str("5:peers6:foobar6:pieces2:")
+    resume.push_byte(1)
+    resume.push_byte(1)
+    resume.push_str("13:renamed_filesd1:08:../othere9:save_path9:../unsafe19:sequential_downloadi1e")
+    if rates is .Some(pair) { resume.push_str("17:upload_rate_limiti${pair.upload}e") }
+    resume.push_str("e")
+    std.bytes.Bytes.into_vec(move resume)
+}
+
+priv fn fixture_insert(mut db: bsqlite.Database, id: str, category: str, tags: str, move metadata: Vec<u8>, move resume: Vec<u8>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        .Text(std.bytes.of_str(id)), .Text(std.bytes.of_str(category)), .Text(std.bytes.of_str(tags)), .Blob(move metadata), .Blob(move resume)
+    ]
+    let _ = db.exec_params("""
+        INSERT INTO torrents (torrent_id, category, tags, target_save_path, content_layout, ratio_limit,
+        seeding_time_limit, inactive_seeding_time_limit, has_outer_pieces_priority, has_seed_status,
+        operating_mode, stopped, metadata, libtorrent_resume_data)
+        VALUES (?1, ?2, ?3, '../source-path', 'Original', -2000, -2, -2, 1, 1, 'AutoManaged', 0, ?4, ?5)
+        """, params.view_of())?
+}
+
+test "SQLite migration publishes paused, empty jobs and preserves source bytes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("sqlite-migration")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("torrents.db")?
+        let queue = temp.join("queue")?
+        artery.queue_init(queue)?
+        let valid = fixture_metainfo("valid", false)
+        let torrent = artery.parse(valid.view_of())?
+        let id = artery.identifier(torrent)
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(FIXTURE_SCHEMA)?
+            fixture_insert(mut db, id, "Music", "local,live", move valid, fixture_resume(torrent.hash, "i7ei0e"))?
+            let private_meta = fixture_metainfo("private", true)
+            let private_torrent = artery.parse(private_meta.view_of())?
+            fixture_insert(mut db, artery.identifier(private_torrent), "", "", move private_meta, fixture_resume(private_torrent.hash, ""))?
+            let mismatch = fixture_metainfo("mismatch", false)
+            let unmatched = artery.parse(mismatch.view_of())?
+            fixture_insert(mut db, artery.identifier(unmatched), "", "", move mismatch, fixture_resume(torrent.hash, ""))?
+            let wrong_id = fixture_metainfo("incorrect database id", false)
+            let named = artery.parse(wrong_id.view_of())?
+            fixture_insert(mut db, "0000000000000000000000000000000000000000", "", "", move wrong_id, fixture_resume(named.hash, ""))?
+            let ranks = fixture_metainfo("invalid ranks", false)
+            let ranked = artery.parse(ranks.view_of())?
+            fixture_insert(mut db, artery.identifier(ranked), "", "", move ranks, fixture_resume(ranked.hash, "i7ei8e"))?
+            let label = fixture_metainfo("invalid labels", false)
+            let labeled = artery.parse(label.view_of())?
+            fixture_insert(mut db, artery.identifier(labeled), "", "a,A", move label, fixture_resume(labeled.hash, ""))?
+            let missing = fixture_metainfo("metadata missing", false)
+            let magnet = artery.parse(missing.view_of())?
+            fixture_insert(mut db, artery.identifier(magnet), "", "", move missing, fixture_resume(magnet.hash, ""))?
+            let _ = db.exec("UPDATE torrents SET metadata=NULL WHERE id=7")?
+            for value in ["0", "2", "-1", "'true'", "1.5", "X'31'"] {
+                let meta = fixture_metainfo(value, false)
+                let parsed = artery.parse(meta.view_of())?
+                fixture_insert(mut db, artery.identifier(parsed), "", "", move meta, fixture_resume(parsed.hash, ""))?
+                let _ = db.exec("UPDATE torrents SET has_outer_pieces_priority=$value WHERE id=(SELECT MAX(id) FROM torrents)")?
+            }
+        }
+        let before = std.sys.Fs.read(file)?
+        let key = std.crypto.SipKey.from_bytes([0; 16])
+        let report = import_sqlite(queue, file, "51987", key)?
+        assert report.added == 2 && report.existing == 0 && report.rejected == 11
+        let state = artery.status(queue, id)?
+        assert state.phase == "paused" && state.bytes == 0 && state.verified == 0
+        assert artery.priorities(queue, id)? == "20" && artery.selection(queue, id)? == "sequential"
+        assert artery.first_last_piece_priority(queue, id)?
+        let zero = artery.parse(fixture_metainfo("0", false))?
+        assert !artery.first_last_piece_priority(queue, artery.identifier(zero))?
+        assert artery.configured_peers(queue, id)? == "51987"
+        assert artery.labels(queue, id)?.category == "Music"
+        assert artery.labels(queue, id)?.tags == ["local", "live"]
+        assert std.sys.Fs.stat(std.path.join(queue, "$id/payload"))?.len == 0
+        assert std.sys.Fs.read(file)? == before
+        assert std.sys.Fs.list(temp.path())?.len() == 2
+        artery.toggle_public_first_last_piece_priority(queue, id)?
+        let again = import_sqlite(queue, file, "51988", key)?
+        assert again.added == 0 && again.existing == 2 && again.rejected == 11
+        assert !artery.first_last_piece_priority(queue, id)?
+        assert artery.configured_peers(queue, id)? == "51987"
+        assert artery.queue_list(queue)?.len() == 2
+    }
+}
+
+test "SQLite migration refuses sidecars, damaged images and unsupported versions before publishing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("sqlite-refusal")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("torrents.db")?
+        let queue = temp.join("queue")?
+        artery.queue_init(queue)?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(FIXTURE_SCHEMA)?
+            let meta = fixture_metainfo("valid", false)
+            let torrent = artery.parse(meta.view_of())?
+            fixture_insert(mut db, artery.identifier(torrent), "", "", move meta, fixture_resume(torrent.hash, ""))?
+        }
+        let key = std.crypto.SipKey.from_bytes([0; 16])
+        let before = std.sys.Fs.read(file)?
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = "$file$suffix"
+            std.sys.write_text(sidecar, "sentinel")?
+            let refused: Option<artery.ImportReport> = try import_sqlite(queue, file, "51987", key)
+            assert refused.is_none()
+            assert std.sys.Fs.read_text(sidecar)? == "sentinel"
+            assert std.sys.Fs.read(file)? == before
+            std.sys.Fs.remove(sidecar)?
+        }
+        let broken = temp.join("damaged.db")?
+        std.sys.Fs.write(broken, before.slice(0, before.len() - 1))?
+        let damaged: Option<artery.ImportReport> = try import_sqlite(queue, broken, "51987", key)
+        assert damaged.is_none()
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE meta SET value=9 WHERE name='version'")?
+        }
+        let old: Option<artery.ImportReport> = try import_sqlite(queue, file, "51987", key)
+        assert old.is_none()
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE meta SET value=10; DROP TABLE torrents; CREATE VIEW torrents AS SELECT 1")?
+        }
+        let view_source: Option<artery.ImportReport> = try import_sqlite(queue, file, "51987", key)
+        assert view_source.is_none()
+        assert artery.queue_list(queue)?.is_empty()
+    }
+}
+
+test "SQLite migration reads qBittorrent 5.1.4 schema v8 and requires its exact shape" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("sqlite-v8")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("torrents.db")?
+        let queue = temp.join("queue")?
+        artery.queue_init(queue)?
+        let metadata = fixture_metainfo("qBittorrent 5.1.4", false)
+        let torrent = artery.parse(metadata)?
+        let id = artery.identifier(torrent)
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(fixture_schema_v8())?
+            fixture_insert(mut db, id, "Local/Fixture", "one,two", move metadata, fixture_resume(torrent.hash, "i7ei0e"))?
+        }
+        let key = std.crypto.SipKey.from_bytes([0; 16])
+        let before = std.sys.Fs.read(file)?
+        let report = import_sqlite(queue, file, "51987", key)?
+        assert report.added == 1 && report.rejected == 0
+        assert artery.labels(queue, id)?.category == "Local/Fixture"
+        assert artery.labels(queue, id)?.tags == ["one", "two"]
+        assert artery.status(queue, id)?.phase == "paused"
+        assert artery.priorities(queue, id)? == "20"
+        assert artery.first_last_piece_priority(queue, id)?
+        assert std.sys.Fs.read(file)? == before
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("ALTER TABLE torrents ADD COLUMN comment TEXT")?
+        }
+        let other = temp.join("other-queue")?
+        artery.queue_init(other)?
+        let invalid: Option<artery.ImportReport> = try import_sqlite(other, file, "51987", key)
+        assert invalid.is_none()
+        assert artery.queue_list(other)?.is_empty()
+    }
+}
+
+test "SQLite migration preserves static job caps in v8 and v10 backups" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("sqlite-job-caps")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.SipKey.from_bytes([0; 16])
+        let pairs = [
+            artery.JobRates { download: 65536, upload: 131072 },
+            artery.JobRates { download: 0, upload: 32768 },
+            artery.JobRates { download: 32767, upload: 131072 },
+            artery.JobRates { download: 65536, upload: 32767 }
+        ]
+        for version in [8u64, 10u64] {
+            let file = temp.join("torrents-$version.db")?
+            let queue = temp.join("queue-$version")?
+            artery.queue_init(queue)?
+            let ids: Vec<str> = []
+            {
+                let db = bsqlite.Database.open_rw(file)?
+                defer bsqlite.Database.close(move db)
+                let schema = if version == 8 { fixture_schema_v8() } else { FIXTURE_SCHEMA.clone() }
+                let _ = db.exec(schema)?
+                for i in 0..pairs.len() {
+                    let metadata = fixture_metainfo("rate-$i", false)
+                    let torrent = artery.parse(metadata)?
+                    let id = artery.identifier(torrent)
+                    fixture_insert(mut db, id, "", "", move metadata, fixture_resume(torrent.hash, "", .Some(pairs[i])))?
+                    ids.push(move id)
+                }
+            }
+            let report = import_sqlite(queue, file, "51987", key)?
+            assert report.added == 2 && report.existing == 0 && report.rejected == 2
+            for i in 0..2u64 {
+                assert artery.status(queue, ids[i])?.phase == "paused"
+                let rates = artery.job_rates(queue, ids[i])?
+                assert rates.download == pairs[i].download && rates.upload == pairs[i].upload
+            }
+            artery.set_job_rates(queue, ids[0], artery.JobRates { download: 262144, upload: 32768 })?
+            let again = import_sqlite(queue, file, "51988", key)?
+            assert again.added == 0 && again.existing == 2 && again.rejected == 2
+            let revised = artery.job_rates(queue, ids[0])?
+            assert revised.download == 262144 && revised.upload == 32768
+            assert artery.status(queue, ids[0])?.phase == "paused"
+            assert artery.queue_list(queue)?.len() == 2
+            for i in 2..pairs.len() {
+                assert !std.sys.Fs.exists(std.path.join(queue, ids[i]))?
+            }
+        }
+    }
+}
+
+test "SQLite migration preserves representable share limits and rejects hostile cells" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("sqlite-share")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let key = std.crypto.SipKey.from_bytes([0; 16])
+        for version in [8u64, 10u64] {
+            let file = temp.join("torrents-$version.db")?
+            let queue = temp.join("queue-$version")?
+            artery.queue_init(queue)?
+            let settings: Vec<str> = [
+                "ratio_limit=-2000, seeding_time_limit=10, inactive_seeding_time_limit=0, share_limit_action='Stop'",
+                "ratio_limit=1250, seeding_time_limit=-1, inactive_seeding_time_limit=-1",
+                "ratio_limit=-1000",
+                "ratio_limit=1.25",
+                "ratio_limit=9223372036854775807",
+                "seeding_time_limit=525601",
+                "inactive_seeding_time_limit=X'31'",
+                "share_limit_action='RemoveWithContent'",
+            ]
+            if version == 10 {
+                settings.push("share_limits_mode='MatchAll', ratio_limit=1000, seeding_time_limit=10")
+                settings.push("share_limits_mode='Bogus'")
+            }
+            let ids: Vec<str> = []
+            {
+                let db = bsqlite.Database.open_rw(file)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec(if version == 8 { fixture_schema_v8() } else { FIXTURE_SCHEMA.clone() })?
+                for i in 0..settings.len() {
+                    let metadata = fixture_metainfo("share-$i", false)
+                    let torrent = artery.parse(metadata)?
+                    let id = artery.identifier(torrent)
+                    fixture_insert(mut db, id, "", "", move metadata, fixture_resume(torrent.hash, ""))?
+                    let _ = db.exec("UPDATE torrents SET ${settings[i]} WHERE id=(SELECT MAX(id) FROM torrents)")?
+                    ids.push(move id)
+                }
+                if version == 10 { let _ = db.exec("UPDATE torrents SET share_limits_mode='MatchAll' WHERE id=1")? }
+            }
+            let before = std.sys.Fs.read(file)?
+            let report = import_sqlite(queue, file, "51987", key)?
+            assert report.added == 2 && report.existing == 0 && report.rejected == settings.len() - 2
+            let mode = if version == 8 { "MatchAny" } else { "MatchAll" }
+            let timers = artery.JobShareLimits { seeding_time: 10, inactive_time: 0, action: "Stop", mode }
+            assert artery.job_share_limits(queue, ids[0])? == timers
+            assert artery.status(queue, ids[0])?.phase == "paused"
+            let ratio = artery.job_share_limits(queue, ids[1])?
+            assert ratio.ratio_milli == 1250 && ratio.seeding_time == -1 && ratio.inactive_time == -1
+            let local = artery.JobShareLimits { ratio_milli: 2000 }
+            artery.set_job_share_limits(queue, ids[0], local)?
+            let again = import_sqlite(queue, file, "51988", key)?
+            assert again.added == 0 && again.existing == 2 && again.rejected == report.rejected
+            assert artery.job_share_limits(queue, ids[0])? == local
+            assert std.sys.Fs.read(file)? == before
+            assert artery.queue_list(queue)?.len() == 2
+            for i in 2..ids.len() {
+                assert !std.sys.Fs.exists(std.path.join(queue, ids[i]))?
+                assert !std.sys.Fs.exists(std.path.join(queue, "${ids[i]}.pending-0"))?
+            }
+            {
+                let db = bsqlite.Database.open_rw(file)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("UPDATE torrents SET share_limit_action='Remove', ratio_limit=X'31' WHERE id=1")?
+            }
+            let edited = import_sqlite(queue, file, "51989", key)?
+            assert edited.existing == 2 && edited.added == 0 && edited.rejected == report.rejected
+            assert artery.job_share_limits(queue, ids[0])? == local
+            {
+                let db = bsqlite.Database.open_rw(file)?
+                defer bsqlite.Database.close(move db)
+                let params: Vec<bsqlite.OwnedVal> = [.Blob(fixture_resume([0; 20], ""))]
+                let _ = db.exec_params("UPDATE torrents SET libtorrent_resume_data=?1 WHERE id=1", params.view_of())?
+            }
+            let wrong_hash = import_sqlite(queue, file, "51989", key)?
+            assert wrong_hash.existing == 1 && wrong_hash.added == 0 && wrong_hash.rejected == report.rejected + 1
+            assert artery.job_share_limits(queue, ids[0])? == local
+        }
+    }
+}
+
+test "SQLite migration checks the qBittorrent hybrid id and both full hashes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("sqlite-hybrid")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let queue = temp.join("queue")?
+        artery.queue_init(queue)?
+        let payload = temp.join("sample")?
+        let torrent_path = temp.join("sample.torrent")?
+        std.sys.write_text(payload, "abc")?
+        artery.create_v2(payload, torrent_path, true)?
+        let torrent = artery.load(torrent_path)?
+        let v2_hash = std.crypto.sha256(torrent.info)
+        let metadata = std.bytes.Bytes.new()
+        metadata.push_str("d4:info")
+        metadata.push_bytes(torrent.info)
+        metadata.push_str("e")
+        let resume = std.bytes.Bytes.new()
+        resume.push_str("d11:file-format22:libtorrent resume file12:file-versioni2e9:info-hash20:")
+        resume.push_bytes(torrent.hash)
+        resume.push_str("10:info-hash232:")
+        resume.push_bytes(v2_hash)
+        resume.push_str("e")
+        let metadata_bytes = std.bytes.Bytes.into_vec(move metadata)
+        let resume_bytes = std.bytes.Bytes.into_vec(move resume)
+        let file = temp.join("torrents.db")?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(FIXTURE_SCHEMA)?
+            fixture_insert(mut db, artery.identifier(torrent), "", "", metadata_bytes.slice(0, metadata_bytes.len()), resume_bytes.slice(0, resume_bytes.len()))?
+            fixture_insert(mut db, std.enc.hex_str(v2_hash[0..20]), "", "", move metadata_bytes, move resume_bytes)?
+        }
+        let report = import_sqlite(queue, file, "51987", std.crypto.SipKey.from_bytes([0; 16]))?
+        assert report.added == 1 && report.rejected == 1
+        assert artery.status(queue, artery.identifier(torrent))?.phase == "paused"
+    }
+}

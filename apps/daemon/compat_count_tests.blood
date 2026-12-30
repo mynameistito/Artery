@@ -1,0 +1,66 @@
+namespace daemon
+
+test "compatibility torrent count matches the authenticated public listing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("api-count")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let policy = Policy {
+            port: 47809, key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            server: admin.Server { root: root.clone(), api: true, listener: true }, compat: true
+        }
+        let host = "Host: 127.0.0.1:47809\r\n"
+        let auth = "${host}X-API-Key: ${policy.key}\r\n"
+        let bearer = "${host}Authorization: Bearer ${policy.key}\r\n"
+        let url = "/api/v2/torrents/count"
+        provide { Gateway(move policy) } {
+            let empty = http.call(.Get, url, auth)
+            assert empty.status == 200
+            assert empty.content_type.starts_with("text/plain")
+            assert std.text.from_utf8_slice(empty.body.as_bytes())? == "0"
+            let active = listing_add(root, "Active", 2, "", "", 0)?
+            let paused = listing_add(root, "Paused", 3, "", "", 0)?
+            let removed = listing_add(root, "Removed", 4, "", "", 0)?
+            artery.control(root, paused, "pause")?
+            let stopped = artery.status(root, paused)?
+            stopped.phase = "paused"
+            stopped.revision += 1
+            std.sys.Fs.write_atomic(std.path.join(std.path.join(root, paused), "status.json"), std.json.encode(stopped))?
+            let running = artery.status(root, active)?
+            running.phase = "downloading"
+            std.sys.Fs.write_atomic(std.path.join(std.path.join(root, active), "status.json"), std.json.encode(running))?
+            let source = dir.join("secret")?
+            let metainfo = dir.join("private.torrent")?
+            let tracker = "http://127.0.0.1:51403/announce"
+            std.sys.write_text(source, "secret")?
+            artery.create_file(source, metainfo, artery.AuthorOptions { format: .V2, trackers: [tracker.clone()], restricted: true })?
+            let hidden = artery.enqueue_private(root, metainfo, tracker)?
+            let before = http.call(.Get, url, bearer)
+            assert before.status == 200
+            assert std.text.from_utf8_slice(before.body.as_bytes())? == "3"
+            artery.control(root, removed, "remove")?
+            assert artery.status(root, removed)?.phase != "removed"
+            let after = http.call(.Get, url, auth)
+            assert after.status == 200
+            assert std.text.from_utf8_slice(after.body.as_bytes())? == "2"
+            let listed = http.call(.Get, "/api/v2/torrents/info", auth)
+            assert listed.status == 200
+            let rows = std.json.Cursor.new(listed.body.as_bytes())
+            let first = rows.index(0)?.field("hash")?.as_str()?
+            let second = rows.index(1)?.field("hash")?.as_str()?
+            assert (first == active && second == paused) || (first == paused && second == active)
+            assert rows.index(if first == paused { 0 } else { 1 })?.field("state")?.as_str()? == "stoppedDL"
+            let listed_text = std.text.from_utf8_slice(listed.body.as_bytes())?
+            assert !listed_text.contains(hidden[0..40]) && !listed_text.contains(removed)
+            assert http.call(.Get, url, host).status == 401
+            assert http.call(.Get, "$url?filter=all", host).status == 401
+            assert http.call(.Get, url, "${host}X-API-Key: wrong\r\n").status == 401
+            for query in ["filter=all", "limit=0", "x=1&x=2", "x=%GG", "x"] {
+                assert http.call(.Get, "$url?$query", auth).status == 400
+            }
+            assert http.call(.Get, url, auth, "x=1").status == 400
+            assert http.call(.Post, url, auth).status == 403
+        }
+    }
+}

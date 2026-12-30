@@ -1,0 +1,103 @@
+namespace bt
+
+test "search pagination requires both bounded decimal flags and an explicit selection" {
+    let options = parse_search_options(["search", "config", "--providers=local,other", "release", "--page-size=32", "--pages=4"])?
+    assert options.pages == .Some(4) && options.page_size == .Some(32)
+    for flag in ["--pages=1", "--pages=5", "--pages=+2", "--pages=2&offset=9", "--pages=18446744073709551616"] {
+        assert (try parse_search_options(["search", "config", "local", "release", flag.clone(), "--page-size=2"])).is_err()
+    }
+    for flag in ["--page-size=0", "--page-size=33", "--page-size=", "--page-size=１"] {
+        assert (try parse_search_options(["search", "config", "local", "release", "--pages=2", flag.clone()])).is_err()
+    }
+    assert (try parse_search_options(["search", "config", "local", "release", "--pages=2"])).is_err()
+    assert (try parse_search_options(["search", "config", "local", "release", "--page-size=2"])).is_err()
+    assert (try parse_search_options(["search", "config", "local", "release", "--pages=2", "--pages=2", "--page-size=2"])).is_err()
+    assert (try parse_search_options(["search", "config", "--list", "--pages=2", "--page-size=2"])).is_err()
+}
+
+test "search accepts legacy syntax and inclusive unsigned numeric limits" {
+    assert !parse_search_options(["search", "config", "local", "release"])?.json
+    let options = parse_search_options(["search", "config", "--providers=local,other", "release",
+        "--min-seeders=0", "--min-bytes=042", "--json", "--max-bytes=42", "--sort=title", "--limit=512",
+        "--include-title=RELEASE", "--exclude-title=preview"])?
+    let result = artery.SearchResult { title: "Release", magnet: "", size_bytes: .Some(42), seeders: .Some(0) }
+    assert options.json && search_matches(result, options)
+    assert options.sort is .Some(.Title)
+    assert options.limit == .Some(512)
+    let maximum = parse_search_options(["search", "config", "local", "release", "--max-bytes=18446744073709551615"])?
+    assert maximum.max_bytes == .Some(std.u64.MAX)
+    let missing = artery.SearchResult { title: "Unknown", magnet: "" }
+    assert search_matches(missing, SearchOptions {})
+    assert !search_matches(missing, SearchOptions { min_seeders: .Some(0) })
+    assert !search_matches(missing, SearchOptions { min_bytes: .Some(0) })
+    assert !search_matches(missing, maximum)
+    assert !search_matches(result, SearchOptions { min_seeders: .Some(1) })
+    assert !search_matches(result, SearchOptions { min_bytes: .Some(43) })
+    assert !search_matches(result, SearchOptions { max_bytes: .Some(41) })
+}
+
+test "search title filters match ASCII case and literal UTF-8 substrings" {
+    let options = parse_search_options(["search", "config", "local", "release",
+        "--exclude-title=PrEvIeW", "--include-title= É[HD].*"])?
+    assert search_matches(artery.SearchResult { title: "Release É[hd].*", magnet: "" }, options)
+    assert !search_matches(artery.SearchResult { title: "Release é[hd].*", magnet: "" }, options)
+    assert !search_matches(artery.SearchResult { title: "Release ÉHDb", magnet: "" }, options)
+    assert !search_matches(artery.SearchResult { title: "Release É[hd].* PREVIEW", magnet: "" }, options)
+    let exclude_only = parse_search_options(["search", "config", "local", "release", "--exclude-title=release"])?
+    assert !search_matches(artery.SearchResult { title: "Release", magnet: "" }, exclude_only)
+    assert search_matches(artery.SearchResult { title: "Archive", magnet: "" }, exclude_only)
+}
+
+test "search rejects invalid, duplicate and unknown title flags before reading configuration" {
+    let maximum = ""
+    for _ in 0..64 { maximum.push("é") }
+    assert parse_search_options(["search", "missing-config", "local", "release", "--include-title=$maximum"])?.include_title.is_some()
+    for flag in ["--include-title=", "--exclude-title=", "--include-title", "--exclude-title",
+        "--include-titles=release", "--include-title=a\nb", "--exclude-title=a\u{007f}",
+        "--exclude-title=a\u{009f}", "--include-title=${maximum}x"] {
+        let rejected: Result<SearchOptions, Usage> = try parse_search_options(["search", "missing-config", "local", "release", flag.clone()])
+        assert rejected.is_err()
+    }
+    for flag in ["--include-title=release", "--exclude-title=release"] {
+        assert (try parse_search_options(["search", "missing-config", "local", "release", flag.clone(), flag.clone()])).is_err()
+        assert (try parse_search_options(["search", "missing-config", "--list", flag.clone()])).is_err()
+    }
+    let malformed: Vec<u8> = [0xc0, 0xaf]
+    assert (try search_title_filter(malformed, .None)).is_err()
+}
+
+test "search title filters use the first title after single and multiple provider deduplication" {
+    let duplicate = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let unique = "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let first = "<item><title>First release preview</title><link>$duplicate</link></item>"
+    let later = "<item><title>Later release</title><link>$duplicate</link></item><item><title>Other release</title><link>$unique</link></item>"
+    let options = parse_search_options(["search", "config", "--providers=local,other", "release",
+        "--include-title=release", "--exclude-title=preview"])?
+    let single = artery.parse_search_results("<rss version=\"2.0\"><channel>$first$later</channel></rss>")?
+    let selected = single.filter { hit => search_matches(hit, options) }
+    assert selected.len() == 1 && selected[0].magnet == unique
+    let local = artery.parse_search_batch("local", "<rss version=\"2.0\"><channel>$first</channel></rss>")?
+    let other = artery.parse_search_batch("other", "<rss version=\"2.0\"><channel>$later</channel></rss>")?
+    let merged = artery.merge_search_batches([move local, move other])?
+    let combined = merged.filter { hit => search_matches(hit.result, options) }
+    assert combined.len() == 1 && combined[0].result.magnet == unique
+    assert combined[0].providers == ["other"]
+}
+
+test "search refuses malformed numeric limits and conflicting flags" {
+    for flag in ["--min-seeders=", "--min-seeders", "--min-seeders=-1", "--min-seeders=+1",
+        "--min-bytes= 1", "--min-bytes=1 ", "--max-bytes=1.5", "--max-bytes=1_0",
+        "--max-bytes=１", "--max-bytes=18446744073709551616", "--unknown=1", "--sort=", "--sort=Seeders",
+        "--limit=", "--limit=0", "--limit=513", "--limit=-1", "--limit=18446744073709551616"] {
+        let rejected: Result<SearchOptions, Usage> = try parse_search_options(["search", "config", "local", "release", flag.clone()])
+        assert rejected.is_err()
+    }
+    for flag in ["--json", "--min-seeders=0", "--min-bytes=0", "--max-bytes=0", "--sort=size", "--limit=1"] {
+        let duplicate: Result<SearchOptions, Usage> = try parse_search_options(["search", "config", "local", "release", flag.clone(), flag.clone()])
+        assert duplicate.is_err()
+    }
+    let reversed: Result<SearchOptions, Usage> = try parse_search_options(["search", "config", "local", "release", "--max-bytes=0", "--min-bytes=1"])
+    assert reversed.is_err()
+    let listing: Result<SearchOptions, Usage> = try parse_search_options(["search", "config", "--list", "--min-seeders=1"])
+    assert listing.is_err()
+}

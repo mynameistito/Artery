@@ -1,0 +1,108 @@
+namespace interop
+
+priv fn approved_multipart_file(mut body: std.bytes.Bytes, filename: str, content: [u8]) {
+    body.push_str("--artery-fixture\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"$filename\"\r\n")
+    body.push_str("Content-Type: application/x-bittorrent\r\n\r\n")
+    body.push_bytes(content)
+    body.push_str("\r\n")
+}
+
+priv fn approved_multipart_field(mut body: std.bytes.Bytes, name: str, value: str) {
+    body.push_str("--artery-fixture\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
+}
+
+priv fn approved_multipart_exchange(port: u16, key: str, body: std.bytes.Bytes, status: u64) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let request = std.bytes.Bytes.new()
+    request.push_str("POST /api/v2/torrents/add HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-API-Key: $key\r\n")
+    request.push_str("Connection: close\r\nContent-Type: multipart/form-data; boundary=artery-fixture\r\n")
+    request.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    request.push_bytes(body)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, request)?
+    let reply = compat_reply(fd, key, status)?
+    if reply.contains("upload-first.torrent") || reply.contains("upload-second.torrent") { fail artery.Invalid {} }
+    reply
+}
+
+priv fn approved_multipart_fixture(daemon: str, dir: str, key_path: str, key: str,
+    first_meta: str, first_id: str, first_peer: str, first_digest: str,
+    second_meta: str, second_id: str, second_peer: str, second_digest: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare private startup approvals"
+    errdefer { std.sys.Stdio.eprintln("Approved multipart fixture failed during $stage") }
+    let root = std.path.join(dir, "approved-multipart")
+    let operator_copy = std.path.join(dir, "multipart-approval.torrent")
+    let first = std.sys.Fs.read(first_meta)?
+    let second = std.sys.Fs.read(second_meta)?
+    std.sys.Fs.write(operator_copy, second)?
+    artery.queue_init(root)?
+    let api = storage_port()?
+    let worker = storage_child(daemon, ["queue", root.clone(), "1", "--api", "$api", key_path.clone(),
+        "--compat", "--control", first_meta.clone(), first_peer.clone(), operator_copy.clone(), second_peer.clone()],
+        "$root.log")?
+    defer std.sys.IoChild.abort(move worker)
+    private_wait_listener(api)?
+
+    stage = "replace the second approval file while preserving its info dictionary"
+    let replacement = std.bytes.Bytes.new()
+    replacement.push_str("d7:comment11:replacement")
+    replacement.push_bytes(second[1..])
+    std.sys.Fs.write_atomic(operator_copy, replacement.view_of())?
+    if !replacement.view_of().eq(std.sys.Fs.read(operator_copy)?) { fail artery.Invalid {} }
+
+    stage = "reject changed bytes, unknown bytes, a duplicate, missing final framing and mixed sources"
+    for case in ["changed", "unknown", "duplicate", "malformed", "mixed", "priorities"] {
+        let body = std.bytes.Bytes.new()
+        approved_multipart_file(mut body, "upload-first.torrent", first)
+        if case == "changed" {
+            approved_multipart_file(mut body, "upload-second.torrent", replacement)
+        } else if case == "unknown" {
+            approved_multipart_file(mut body, "upload-second.torrent", "unknown torrent bytes")
+        } else if case == "duplicate" {
+            approved_multipart_file(mut body, "upload-second.torrent", first)
+        } else {
+            approved_multipart_file(mut body, "upload-second.torrent", second)
+        }
+        if case == "priorities" { approved_multipart_field(mut body, "filePriorities", "7") }
+        if case == "mixed" { approved_multipart_field(mut body, "urls", "magnet:?xt=urn:btih:$first_id") }
+        approved_multipart_field(mut body, "stopped", "true")
+        if case != "malformed" { body.push_str("--artery-fixture--\r\n") }
+        let _ = approved_multipart_exchange(api, key, body, 400)?
+        if !artery.queue_list(root)?.is_empty() || std.sys.Fs.exists(std.path.join(root, "audit"))?
+            || std.sys.Fs.exists(std.path.join(root, first_id))? || std.sys.Fs.exists(std.path.join(root, second_id))?
+            || compat_exchange(api, key, "info", "", 200)? != "[]" { fail artery.Invalid {} }
+    }
+
+    stage = "submit exact startup bytes and shared stopped settings"
+    let body = std.bytes.Bytes.new()
+    approved_multipart_file(mut body, "upload-second.torrent", second)
+    approved_multipart_field(mut body, "category", "Media/TV")
+    approved_multipart_file(mut body, "upload-first.torrent", first)
+    approved_multipart_field(mut body, "tags", "one, two")
+    approved_multipart_field(mut body, "stopped", "true")
+    approved_multipart_field(mut body, "sequentialDownload", "true")
+    approved_multipart_field(mut body, "firstLastPiecePrio", "true")
+    approved_multipart_field(mut body, "dlLimit", "65536")
+    approved_multipart_field(mut body, "upLimit", "131072")
+    approved_multipart_field(mut body, "rename", "Approved display")
+    approved_multipart_field(mut body, "ratioLimit", "1.25")
+    approved_multipart_field(mut body, "seedingTimeLimit", "17")
+    approved_multipart_field(mut body, "inactiveSeedingTimeLimit", "9")
+    approved_multipart_field(mut body, "shareLimitAction", "Stop")
+    approved_multipart_field(mut body, "shareLimitsMode", "MatchAny")
+    body.push_str("--artery-fixture--\r\n")
+    if approved_multipart_exchange(api, key, body, 200)? != "Ok." { fail artery.Invalid {} }
+
+    stage = "verify only the original metainfo and routes were saved and filenames stayed private"
+    approved_download_list_saved(api, key, root, first_id, first_peer, first_digest, second_id, second_peer, second_digest)?
+    for (id, original) in [(first_id.clone(), first), (second_id.clone(), second)] {
+        let job = std.path.join(root, id)
+        if std.sys.Fs.read(std.path.join(job, "meta.torrent"))? != original { fail artery.Invalid {} }
+        let record = private_read_text(std.path.join(job, "job.json"))?
+        if record.contains("upload-first.torrent") || record.contains("upload-second.torrent") { fail artery.Invalid {} }
+    }
+    private_stop(mut worker, root)?
+    std.sys.Stdio.write_out("WebUI multipart admitted both stopped startup approvals and rejected invalid groups before audit.\n")?
+}

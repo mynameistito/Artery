@@ -1,0 +1,102 @@
+namespace trackerclient
+
+test "web seed accepts one exact range or a complete unencoded response" {
+    let headers = http.ClientHeaders.new()
+    assert web_span(headers, 200, 0, 2, 3)
+    assert !web_span(headers, 206, 0, 2, 3)
+    assert !web_span(headers, 200, 1, 2, 3)
+    assert !web_span(headers, 200, 0, 0, 0)
+    headers.append("cONTENT-range", "bytes 0-2/3")?
+    assert web_span(headers, 206, 0, 2, 3)
+    assert !web_span(headers, 200, 0, 2, 3)
+    assert !web_span(headers, 206, 0, 2, 4)
+    assert !web_span(headers, 206, 0, 3, 3)
+    assert !web_span(headers, 416, 0, 2, 3)
+    headers.append("Content-Encoding", "Identity")?
+    assert web_span(headers, 206, 0, 2, 3)
+    headers.append("Content-Encoding", "identity")?
+    assert !web_span(headers, 206, 0, 2, 3)
+}
+
+test "web seed refuses repeated ranges including non-text fields and content coding" {
+    for extra in ["bytes 0-2/3", "bytes 1-3/4", ""] {
+        let headers = http.ClientHeaders.new()
+        headers.append("Content-Range", "bytes 0-2/3")?
+        headers.append("Content-Range", extra)?
+        assert !web_span(headers, 206, 0, 2, 3)
+    }
+    let headers = http.ClientHeaders.new()
+    headers.append("Content-Range", "bytes 0-2/3")?
+    headers.append_bytes("content-range", [255u8])?
+    assert !web_span(headers, 206, 0, 2, 3)
+    let encoded = http.ClientHeaders.new()
+    encoded.append("content-encoding", "gzip")?
+    assert !web_span(encoded, 200, 0, 2, 3)
+}
+
+test "web seed rejects unverified ranges and local URL confusion" {
+    assert local_web_seed("http://127.0.0.1:51499/data")
+    assert !local_web_seed("http://127.0.0.1:51499@other/data")
+    assert !local_web_seed("http://127.0.0.1:51499/data?path=other")
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/partial", 200, "abc")
+        assert (try read_http("https://example.test/partial", 3, 3, 6)).is_err()
+        http.ClientStubCtrl.on_get("/missing", 206, "abc")
+        assert (try read_http("https://example.test/missing", 0, 3, 6)).is_err()
+    }
+}
+
+test "queued web seeds accept only exact URLs and canonical directory expansions" {
+    let base = "http://127.0.0.1:51499/"
+    web_target(base, "${base}sample/a%20b")?
+    web_target("https://example.test/data", "https://example.test/data")?
+    assert (try web_target(base, base)).is_err()
+    assert (try web_target("${base}data", "${base}data/extra")).is_err()
+    assert (try web_target("https://example.test/", "http://example.test/data")).is_err()
+    assert (try web_target(base, "http://127.0.0.1:51500/data")).is_err()
+    for suffix in ["/data", "../data", "%2E%2E/data", "a%2Fb", "a%5Cb", "%61", "a?x", "a#x", "a@x", "a b"] {
+        assert (try web_target(base, "$base$suffix")).is_err()
+    }
+    assert !local_web_seed("http://127.0.0.1:051499/")
+    assert !local_web_seed("http://127.0.0.1:51499/other/")
+    assert !local_web_seed("http://localhost:51499/")
+}
+
+priv layer TestWebDns: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host == "public.example" { return ["8.8.8.8", "2606:4700:4700::1111"] }
+        if host == "mixed.example" { return ["8.8.8.8", "127.0.0.1"] }
+        if host == "bad.example" { return ["8.8.8.8", "unexpected"] }
+        fail std.sys.DnsError.InvalidHost { host: host.clone() }
+    }
+}
+
+test "queue web admission validates the entire resolved address list" {
+    provide { TestWebDns, WebResolver } {
+        assert artery.QueueWebResolver.resolve("https://public.example/data")? == ["8.8.8.8", "2606:4700:4700::1111"]
+        assert artery.QueueWebResolver.resolve("http://127.0.0.1:51499/")? == ["127.0.0.1"]
+        assert artery.QueueWebResolver.resolve("https://[2606:4700:4700::1111]/data")? == ["2606:4700:4700::1111"]
+        for base in ["https://mixed.example/data", "https://bad.example/data", "http://127.0.0.1:51499/other",
+            "https://public.example:65536/data", "https://public.example:bad/data", "https://public.example:0/data",
+            "https://user@public.example/data", "https://public.example/data?key=x", "https://public.example/data#part"] {
+            assert (try artery.QueueWebResolver.resolve(base)).is_err()
+        }
+    }
+}
+
+test "queue web requests reject corrupt saved mappings and constrain pinned lookup" {
+    let base = "http://127.0.0.1:51499/"
+    web_addresses(base, "127.0.0.1", ["127.0.0.1"])?
+    assert (try web_addresses(base, "127.0.0.1", ["127.0.0.2"])).is_err()
+    assert (try web_addresses(base, "127.0.0.1", ["127.0.0.1", "8.8.8.8"])).is_err()
+    assert (try web_addresses("https://8.8.8.8/data", "8.8.8.8", ["8.8.4.4"])).is_err()
+    assert (try web_addresses("https://public.example/data", "public.example", ["8.8.8.8", "192.168.0.1"])).is_err()
+    assert (try web_addresses("https://public.example/data", "public.example", [])).is_err()
+    let oversized: Vec<str> = []
+    for _ in 0..17 { oversized.push("8.8.8.8") }
+    assert (try web_addresses("https://public.example/data", "public.example", oversized)).is_err()
+    provide { PinnedWebLookup("public.example", ["8.8.8.8"]) } {
+        assert http.HostLookup.resolve("public.example")? == ["8.8.8.8"]
+        assert (try http.HostLookup.resolve("other.example")).is_err()
+    }
+}

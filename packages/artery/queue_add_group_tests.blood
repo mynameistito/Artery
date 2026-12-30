@@ -1,0 +1,110 @@
+namespace artery
+
+priv fn group_grants() -> Vec<AddApproval> fails { Invalid } {
+    let meta = "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee"
+    [AddApproval { torrent: parse(meta)?, peers: "51411" },
+        AddApproval { torrent: parse(meta.replace("name1:x", "name1:y"))?, peers: "[::1]:51412" }]
+}
+
+priv fn publish_group(root: str, grants: Vec<AddApproval>, options: QueueAddOptions, fail_on: str = "")
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    enqueue_approved_group(root, grants, [0, 1], options, false) { id =>
+        std.sys.write_text(std.path.join(root, "$id.audit"), "add")?
+        if id == fail_on { fail Invalid {} }
+    }?
+}
+
+test "group add validates filters share policy and previously removed targets before audit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("refused-adds")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        let grants = group_grants()?
+        let first = identifier(grants[0].torrent)
+        let second = identifier(grants[1].torrent)
+        let options = QueueAddOptions { stopped: true }
+        std.sys.write_text(queue_filter_path(root), "::1/128\n")?
+        let filtered: Option<()> = try publish_group(root, grants, options)
+        assert filtered.is_none()
+        std.sys.Fs.remove(queue_filter_path(root))?
+        set_category_share_defaults(root, CategoryShareDefaults { category: "Media", seeding_time: 10 })?
+        let category = QueueAddOptions { labels: LabelInput { category: "Media", tags: "" } }
+        let unauthorized: Option<()> = try publish_group(root, grants, category)
+        assert unauthorized.is_none()
+        assert queue_list(root)?.is_empty()
+
+        let _ = enqueue(root, grants[1].torrent, grants[1].peers)?
+        control(root, second, "remove")?
+        queue_tick(root)?
+        assert status(root, second)?.phase == "removed"
+        let reused: Option<()> = try publish_group(root, grants, options)
+        assert reused.is_none()
+        let single: Option<()> = try enqueue_approved_group(root, grants, [1], QueueAddOptions {}, false) { id =>
+            std.sys.write_text(std.path.join(root, "$id.audit"), "add")?
+        }
+        assert single.is_none()
+        assert status(root, second)?.phase == "removed"
+        assert !std.sys.Fs.exists(std.path.join(root, first))?
+        for id in [first.clone(), second.clone()] {
+            assert !std.sys.Fs.exists(std.path.join(root, "$id.audit"))?
+        }
+    }
+}
+
+test "group add cleans the first stage without audit when the next has no free staging name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("staged-adds")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        let grants = group_grants()?
+        let first = identifier(grants[0].torrent)
+        let second = identifier(grants[1].torrent)
+        for n in 0..32u64 { std.sys.write_text(std.path.join(root, "$second.pending-$n"), "reserved")? }
+        let refused: Option<()> = try publish_group(root, grants, QueueAddOptions {})
+        assert refused.is_none()
+        assert queue_list(root)?.is_empty()
+        assert !std.sys.Fs.exists(std.path.join(root, "$first.pending-0"))?
+        assert !std.sys.Fs.exists(std.path.join(root, "wake.json"))?
+        for id in [first.clone(), second.clone()] { assert !std.sys.Fs.exists(std.path.join(root, "$id.audit"))? }
+        for n in 0..32u64 { assert std.sys.Fs.read_text(std.path.join(root, "$second.pending-$n"))? == "reserved" }
+    }
+}
+
+test "group add unwinds all private stages after a failed second audit and can retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("audited-adds")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        let grants = group_grants()?
+        let second = identifier(grants[1].torrent)
+        let options = QueueAddOptions { rates: JobRates { download: 131072 }, picker: QueuePickerOptions { sequential: true } }
+        let refused: Option<()> = try publish_group(root, grants, options, second)
+        assert refused.is_none()
+        assert queue_list(root)?.is_empty()
+        for grant in grants {
+            let id = identifier(grant.torrent)
+            assert std.sys.Fs.exists(std.path.join(root, "$id.audit"))?
+            assert !std.sys.Fs.exists(std.path.join(root, "$id.pending-0"))?
+        }
+        assert !std.sys.Fs.exists(std.path.join(root, "wake.json"))?
+        let first = identifier(grants[0].torrent)
+        let order = std.path.join(root, "audit-first")
+        enqueue_approved_group(root, grants, [1, 0], options, false) { id =>
+            let prior = std.sys.Fs.exists(order)?
+            if (id == first) != prior { fail Invalid {} }
+            if !prior { std.sys.write_text(order, id)? }
+        }?
+        assert std.sys.Fs.read_text(order)? == second
+        assert queue_list(root)?.len() == 2
+        for grant in grants {
+            let id = identifier(grant.torrent)
+            assert status(root, id)?.phase == "queued"
+            assert job_at(folder(root, id)?)?.peers == grant.peers
+            assert selection(root, id)? == "sequential"
+            assert job_rates(root, id)?.download == 131072
+        }
+    }
+}

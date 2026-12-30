@@ -1,0 +1,302 @@
+namespace artery
+
+@derive(Copy)
+priv struct RateAuditRefused {}
+
+test "paired queue rates validate and audit once under the command lock" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("queue-rate-audit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        set_download_limit(root, "65536")?
+        set_upload_limit(root, "32768")?
+        let calls: u64 = 0
+        let invalid: Option<()> = try set_queue_rates(root, JobRates { upload: 1 }) { calls += 1 }
+        assert invalid.is_none() && calls == 0
+        let rates = JobRates { download: 131072, upload: 262144 }
+        {
+            let lock = command_lock(root)?
+            defer std.sys.close_quiet(move lock)
+            let blocked = try {
+                set_queue_rates(root, rates) { calls += 1 }?
+                false
+            } catch { std.sys.IoError { kind: .WouldBlock, .. } => true, _ => ? }
+            assert blocked && calls == 0
+        }
+        let refused = try {
+            set_queue_rates(root, rates) {
+                calls += 1
+                fail RateAuditRefused {}
+            }?
+            false
+        } catch { RateAuditRefused {} => true, _ => ? }
+        assert refused && calls == 1
+        assert !std.sys.Fs.exists(queue_rates_path(root))?
+        assert download_limit(root)? == 65536 && upload_limit(root)? == 32768
+        set_queue_rates(root, rates) { calls += 1 }?
+        assert calls == 2
+        let (download, upload) = queue_rate_snapshot(root)
+        assert download == .Some(131072) && upload == .Some(262144)
+        set_download_limit(root, "32768")?
+        set_upload_limit(root, "65536")?
+        assert download_limit(root)? == 32768 && upload_limit(root)? == 65536
+        assert std.sys.Fs.read_text(std.path.join(root, "download-limit"))? == "65536"
+        assert std.sys.Fs.read_text(std.path.join(root, "upload-limit"))? == "32768"
+    }
+}
+
+test "paired queue rates refuse malformed records until a complete replacement" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("queue-rate-damage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        set_download_limit(root, "65536")?
+        std.sys.write_text(std.path.join(root, "upload-limit"), "invalid")?
+        let (legacy_download, legacy_upload) = queue_rate_snapshot(root)
+        assert legacy_download == .Some(65536) && legacy_upload.is_none()
+        let (available, broken) = queue_rate_preferences(root)?
+        assert available == 65536 && broken.is_none()
+        let incomplete: Option<JobRates> = try checked_queue_rates(root)
+        assert incomplete.is_none()
+        let path = queue_rates_path(root)
+        std.sys.Fs.create_dir_mode(path, 448)?
+        let obstacle: Option<()> = try set_queue_rates(root, JobRates {}) {}
+        assert obstacle.is_none()
+        let (blocked_download, blocked_upload) = queue_rate_snapshot(root)
+        assert blocked_download.is_none() && blocked_upload.is_none()
+        let blocked_web: Option<(u64, Option<u64>)> = try queue_rate_preferences(root)
+        let blocked_cli: Option<JobRates> = try checked_queue_rates(root)
+        assert blocked_web.is_none() && blocked_cli.is_none()
+        std.sys.Fs.remove(path)?
+        let target = dir.join("outside")?
+        let valid = std.json.encode(JobRates {})
+        std.sys.write_text(target, valid)?
+        let linked: Option<()> = try std.sys.Fs.symlink(target, path)
+        if linked.is_some() {
+            let (linked_download, linked_upload) = queue_rate_snapshot(root)
+            assert linked_download.is_none() && linked_upload.is_none()
+            let rejected: Option<()> = try set_queue_rates(root, JobRates { upload: 32768 }) {}
+            assert rejected.is_none() && std.sys.Fs.read_text(target)? == valid
+            std.sys.Fs.remove(target)?
+            let (dangling_download, dangling_upload) = queue_rate_snapshot(root)
+            assert dangling_download.is_none() && dangling_upload.is_none()
+            std.sys.Fs.remove(path)?
+        }
+        for damaged in [
+            "{\"download\":0}",
+            "{\"download\":0,\"upload\":1}",
+            "{\"download\":0,\"upload\":0,\"upload\":0}",
+            "00000000000000000000000000000000000000000000000000000000000000000"
+        ] {
+            std.sys.write_text(path, damaged)?
+            let (download, upload) = queue_rate_snapshot(root)
+            assert download.is_none() && upload.is_none()
+            let rejected: Option<()> = try set_download_limit(root, "0")
+            assert rejected.is_none() && std.sys.Fs.read_text(path)? == damaged
+            set_queue_rates(root, JobRates { download: 32768 }) {}?
+            assert download_limit(root)? == 32768 && upload_limit(root)? == 0
+        }
+    }
+}
+
+test "bandwidth queue upload ceiling validates on disk and preserves the download rate" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("upload-ceiling")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        queue_init(root)?
+        set_download_limit(root, "65536")?
+        assert upload_limit(root)? == 0
+        set_upload_limit(root, "32768")?
+        for value in ["", "-1", "32767", "1099511627777", "18446744073709551616"] {
+            let rejected: Option<()> = try set_upload_limit(root, value)
+            assert rejected.is_none() && upload_limit(root)? == 32768
+        }
+        set_upload_limit(root, "1099511627776")?
+        assert upload_limit(root)? == 1099511627776
+        std.sys.write_text(std.path.join(root, "upload-limit"), "oops")?
+        let malformed = try { let _ = upload_limit(root)?; false } catch { Invalid {} => true, _ => ? }
+        assert malformed
+        set_upload_limit(root, "0")?
+        assert upload_limit(root)? == 0 && download_limit(root)? == 65536
+    }
+}
+
+test "bandwidth queue upload ceiling constrains active lanes and reloads after invalid settings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("upload-lanes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"live")?, "51420")?
+        let path = folder(root, id)?
+        let policy = SharePolicy { root: root.clone(), path: path.clone(), revision: job_at(path)?.revision }
+        let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}] })
+        defer { let _ = std.sync.Mutex.into_inner(move budget) }
+        provide { std.sys.Clock.Test, OrdinaryUpload } {
+            let start = std.sys.Clock.now()
+            pace_upload(budget, policy, 16384)?
+            set_upload_limit(root, "32768")?
+            std.sys.Clock.sleep(std.time.millis(499))
+            pace_upload(budget, policy, 16384)?
+            assert std.sys.Clock.now() - start == 499000000
+            std.sys.Clock.sleep(std.time.millis(1))
+            pace_upload(budget, policy, 16384)?
+            assert std.sys.Clock.now() - start == 1000000000
+            policy.lane = 1
+            policy.limit = 65536
+            pace_upload(budget, policy, 16384)?
+            assert std.sys.Clock.now() - start == 1500000000
+            set_queue_rates(root, JobRates { upload: 32768 }) {}?
+            std.sys.write_text(queue_rates_path(root), "{\"download\":0,\"upload\":32767}")?
+            std.sys.Clock.sleep(std.time.millis(500))
+            let refused = try { pace_upload(budget, policy, 16384)?; false } catch { Invalid {} => true, _ => ? }
+            assert refused
+            assert budget.with({ mut pool => pool.pending.is_empty() })
+            set_queue_rates(root, JobRates {}) {}?
+            policy.lane = 0
+            std.sys.Clock.sleep(std.time.millis(499))
+            let cached = try { pace_upload(budget, policy, 16384)?; false } catch { Invalid {} => true, _ => ? }
+            assert cached
+            std.sys.Clock.sleep(std.time.millis(1))
+            pace_upload(budget, policy, 16384)?
+            assert std.sys.Clock.now() - start == 2750000000
+            policy.limit = 0
+            for _ in 0..4u64 { pace_upload(budget, policy, 16384)? }
+            assert std.sys.Clock.now() - start == 2750000000
+            set_upload_limit(root, "32768")?
+            std.sys.Clock.sleep(std.time.millis(500))
+            pace_upload(budget, policy, 16384)?
+            assert std.sys.Clock.now() - start == 3750000000
+            set_upload_limit(root, "0")?
+            std.sys.Clock.sleep(std.time.millis(500))
+            for _ in 0..4u64 { pace_upload(budget, policy, 16384)? }
+            assert std.sys.Clock.now() - start == 4250000000
+            set_upload_limit(root, "32768")?
+            std.sys.Clock.sleep(std.time.millis(500))
+            pace_upload(budget, policy, 16384)?
+            assert std.sys.Clock.now() - start == 5250000000
+        }
+    }
+}
+
+test "bandwidth pacing changes rate while a block is waiting and bounds idle credit" {
+    let bucket = Pacer {}
+    assert pace_delay(mut bucket, 0, 32768, 16384) == 500000000
+    assert pace_delay(mut bucket, 250000000, 32768, 16384) == 250000000
+    assert pace_delay(mut bucket, 250000000, 131072, 16384) == 125000000
+    assert pace_delay(mut bucket, 375000000, 131072, 16384) == 0
+    pay_block(mut bucket, 16384)
+    assert pace_delay(mut bucket, 375000001, 0, 16384) == 0
+    assert pace_delay(mut bucket, 375000002, 131072, 16384) == 125000000
+    assert pace_delay(mut bucket, std.u64.MAX, 131072, 16384) == 0
+    pay_block(mut bucket, 16384)
+    pay_block(mut bucket, 16384)
+    assert pace_delay(mut bucket, std.u64.MAX, 131072, 16384) == 125000000
+}
+
+test "bandwidth upload workers debit shared queue and job buckets together" {
+    let queue = Pacer {}
+    let slow = UploadRate { limit: 32768 }
+    let fast = UploadRate { limit: 65536 }
+    assert upload_delay(mut queue, mut slow, 0, 65536, 16384) == 500000000
+    assert upload_delay(mut queue, mut fast, 0, 65536, 16384) == 250000000
+    assert upload_delay(mut queue, mut fast, 250000000, 65536, 16384) == 0
+    assert upload_delay(mut queue, mut fast, 250000000, 65536, 16384) == 250000000
+    assert upload_delay(mut queue, mut slow, 500000000, 65536, 16384) == 0
+    assert upload_delay(mut queue, mut slow, 500000000, 65536, 16384) == 500000000
+    assert upload_delay(mut queue, mut fast, 500000000, 65536, 16384) == 250000000
+    assert upload_delay(mut queue, mut fast, 750000000, 65536, 16384) == 0
+    assert upload_delay(mut queue, mut slow, 1000000000, 65536, 16384) == 0
+}
+
+test "bandwidth upload waiters receive shared credit in arrival order" {
+    let pool = UploadBudget {
+        jobs: [UploadRate { limit: 65536 }],
+        pending: [PacedBlock { lane: 0, size: 16384 }, PacedBlock { lane: 1, size: 16384 },
+            PacedBlock { lane: 2, size: 16384 }, PacedBlock { lane: 3, size: 16384 }]
+    }
+    assert queued_upload_delay(mut pool, 0, 65536, 3)? > 0
+    for i in 0..4u64 {
+        let now = (i + 1) * 250000000
+        if i < 3 { assert queued_upload_delay(mut pool, now, 65536, 3)? > 0 }
+        assert queued_upload_delay(mut pool, now, 65536, i)? == 0
+        assert pool.pending.len() == 3 - i
+    }
+}
+
+test "bandwidth upload waiters can use free queue credit while another job is limited" {
+    let pool = UploadBudget {
+        jobs: [UploadRate { limit: 32768 }, UploadRate {}],
+        pending: [PacedBlock { lane: 0, size: 16384 }, PacedBlock { lane: 1, job: 1, size: 16384 }]
+    }
+    assert queued_upload_delay(mut pool, 0, 65536, 1)? == 250000000
+    assert queued_upload_delay(mut pool, 250000000, 65536, 1)? == 0
+    assert pool.pending.len() == 1 && pool.pending[0].lane == 0
+}
+
+test "bandwidth download owner uses current rate and a canceled head leaves credit" {
+    let policy = DownloadRate { pending: [PacedBlock { lane: 1, size: 16384 }, PacedBlock { lane: 2, size: 16384 }] }
+    assert queued_download_delay(mut policy, 0, 0, 2)? > 0
+    assert queued_download_delay(mut policy, 1, 32768, 1)? == 500000000
+    assert queued_download_delay(mut policy, 250000001, 32768, 2)? == 250000000
+    assert queued_download_delay(mut policy, 500000001, 32768, 2)? > 0
+    remove_paced_block(mut policy.pending, 1)
+    assert queued_download_delay(mut policy, 500000001, 32768, 2)? == 0
+    assert policy.pending.is_empty() && policy.bucket.credit == 0
+}
+
+test "bandwidth idle download and upload queues do not build a burst" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, OrdinaryUpload } {
+        let root = "/queue"
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+        let path = folder(root, id)?
+        let policy = SharePolicy { root: root.clone(), path: path.clone(), revision: job_at(path)?.revision, limit: 32768 }
+        let budget = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate { limit: 32768 }] })
+        defer { let _ = std.sync.Mutex.into_inner(move budget) }
+        let progress = std.sync.Mutex.new(Progress { pieces: [], limit: 32768 })
+        defer { let _ = std.sync.Mutex.into_inner(move progress) }
+        pace_download(progress, 0, 16384)?
+        pace_upload(budget, policy, 16384)?
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let start = std.sys.Clock.now()
+        pace_download(progress, 0, 16384)?
+        assert std.sys.Clock.now() - start == RATE_REFRESH
+        pace_upload(budget, policy, 16384)?
+        assert std.sys.Clock.now() - start == 2 * RATE_REFRESH
+    }
+}
+
+test "bandwidth upload owner uses current rate and a canceled head leaves both credits" {
+    let pool = UploadBudget {
+        jobs: [UploadRate {}],
+        pending: [PacedBlock { lane: 1, size: 16384 }, PacedBlock { lane: 2, size: 16384 }]
+    }
+    assert queued_upload_delay(mut pool, 0, 0, 2)? > 0
+    pool.jobs[0].limit = 32768
+    assert queued_upload_delay(mut pool, 1, 32768, 1)? == 500000000
+    assert queued_upload_delay(mut pool, 500000001, 32768, 2)? > 0
+    remove_paced_block(mut pool.pending, 1)
+    assert queued_upload_delay(mut pool, 500000001, 32768, 2)? == 0
+    assert pool.pending.is_empty() && pool.queue.credit == 0 && pool.jobs[0].bucket.credit == 0
+}
+
+test "bandwidth large upload head accumulates credit ahead of small waiters" {
+    let pool = UploadBudget {
+        jobs: [UploadRate { limit: 32768 }, UploadRate {}],
+        pending: [PacedBlock { lane: 1, size: 32768 }, PacedBlock { lane: 2, size: 1 },
+            PacedBlock { lane: 3, job: 1, size: 8192 }]
+    }
+    assert queued_upload_delay(mut pool, 0, 32768, 2)? > 0
+    assert queued_upload_delay(mut pool, 250000000, 32768, 3)? == 0
+    assert queued_upload_delay(mut pool, 500000000, 32768, 2)? > 0
+    pool.pending.push(PacedBlock { lane: 3, job: 1, size: 8192 })
+    assert queued_upload_delay(mut pool, 750000000, 32768, 3)? == 0
+    pool.pending.push(PacedBlock { lane: 3, job: 1, size: 1 })
+    assert queued_upload_delay(mut pool, 1000000000, 32768, 3)? > 0
+    assert queued_upload_delay(mut pool, 1250000000, 32768, 2)? > 0
+    assert queued_upload_delay(mut pool, 1500000000, 32768, 1)? == 0
+}

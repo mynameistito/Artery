@@ -1,0 +1,86 @@
+namespace artery
+
+@derive(Copy)
+pub struct ApprovalSource {
+    priv size: u64
+    priv digest: [u8; 32]
+}
+
+pub struct AddApproval {
+    pub torrent: Torrent
+    pub peers: str
+    pub source: Option<ApprovalSource> = .None
+}
+
+pub fn load_add_approval(path: str, peers: str) -> AddApproval needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let raw = read_metadata(path)?
+    let t = parse(raw)?
+    if t.restricted { fail Invalid {} }
+    let source: Option<ApprovalSource> = if raw.len() <= 65536 {
+        .Some(ApprovalSource { size: raw.len(), digest: std.crypto.sha256(raw) })
+    } else {
+        .None
+    }
+    AddApproval { torrent: move t, peers: peers.clone(), source: move source }
+}
+
+pub fn approved_file_index(approvals: Vec<AddApproval>, raw: [u8]) -> u64 fails { Invalid } {
+    let digest = std.crypto.sha256(raw)
+    let found = approvals.len()
+    for i in 0..approvals.len() {
+        let .Some(source) = approvals[i].source else { continue }
+        if source.size != raw.len() || !source.digest[..].eq(digest[..]) { continue }
+        if found != approvals.len() || approvals[i].torrent.restricted { fail Invalid {} }
+        found = i
+    }
+    if found == approvals.len() { fail Invalid {} }
+    found
+}
+
+priv fn require_unused_job(path: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        _ => ?
+    }
+    fail Invalid {}
+}
+
+pub fn enqueue_approved_group(root: str, approvals: Vec<AddApproval>, indices: Vec<u64>, options: QueueAddOptions,
+    can_set_share_limits: bool, audit: (str) -> () fails E) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, E } {
+    if approvals.len() > 8 || indices.is_empty() || indices.len() > approvals.len() { fail Invalid {} }
+    if !options.file_priorities.is_empty() { fail Invalid {} }
+    let admission = add_options(options)?
+    check_root(root)?
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    check_add_category(root, admission, can_set_share_limits)?
+    let filter = queue_filter(root)?
+    let ids: Vec<str> = []
+    for index in indices {
+        if index >= approvals.len() { fail Invalid {} }
+        let grant = approvals[index]
+        let id = identifier(grant.torrent)
+        if grant.torrent.restricted || ids.contains(id) { fail Invalid {} }
+        let peers = direct_queue_targets(grant.peers)?
+        if allowed_peers(filter, peers).len() != peers.len() { fail Invalid {} }
+        require_unused_job(std.path.join(root, id))?
+        ids.push(move id)
+    }
+
+    let staged: Vec<str> = []
+    let published = 0u64
+    errdefer {
+        for i in published..staged.len() { discard_staged_job(staged[i]) }
+    }
+    for i in 0..ids.len() {
+        let grant = approvals[indices[i]]
+        staged.push(stage_job(std.path.join(root, ids[i]), grant.torrent, ids[i], grant.peers, admission)?)
+    }
+    for id in ids { audit(id)? }
+    // Never roll back a complete job that a worker may have already opened.
+    for i in 0..ids.len() {
+        std.sys.Fs.rename(staged[i], std.path.join(root, ids[i]))?
+        published += 1
+        if !admission.paused { wake_job(root, ids[i]) }
+    }
+}

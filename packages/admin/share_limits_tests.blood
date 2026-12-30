@@ -1,0 +1,83 @@
+namespace admin
+
+test "native and MCP share limits require a complete public job policy" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("admin-share-limits")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("jobs")?
+        artery.queue_init(root)?
+        let torrent = artery.parse("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:01234567890123456789ee")?
+        let id = artery.enqueue(root, torrent, "51401")?
+        let api = Server { root: root.clone(), api: true, listener: true }
+        let mcp = Server { root: root.clone(), initialized: true, ready: true }
+        let read = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"v1.job_share_limits\",\"params\":{\"id\":\"$id\"}}"
+        let set = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"v1.set_job_share_limits\",\"params\":"
+        let policy = "{\"ratio_milli\":1500,\"seeding_time\":60,\"inactive_time\":5,\"action\":\"Stop\",\"mode\":\"MatchAny\"}"
+        let args = policy.replace("{", "{\"id\":\"$id\",")
+        let tool = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"set_job_share_limits\",\"arguments\":$args}}"
+        let defaults = std.json.encode(artery.JobShareLimits {})
+        assert network_request(api, read).contains("\"result\":$defaults")
+        assert catalogue(mcp).contains("\"name\":\"job_share_limits\"")
+        assert !catalogue(mcp).contains("\"name\":\"set_job_share_limits\"")
+        assert network_request(api, "$set$args}").contains("-32602")
+        assert handle(mut mcp, tool).contains("-32602")
+        api.control = true
+        mcp.control = true
+        assert !catalogue(mcp).contains("\"name\":\"set_job_share_limits\"")
+        assert handle(mut mcp, tool).contains("-32602")
+        let limited = Server { root: root.clone(), control: true, initialized: true, ready: true }
+        restrict_tools(mut limited, "pause")?
+        assert handle(mut limited, tool).contains("-32602")
+        restrict_tools(mut mcp, "set_job_share_limits")?
+        assert catalogue(mcp).contains("\"required\":[\"id\",\"ratio_milli\",\"seeding_time\",\"inactive_time\",\"action\",\"mode\"]")
+
+        assert catalogue(mcp).contains("\"not\":{\"properties\":{\"mode\":{\"const\":\"MatchAll\"}")
+        assert network_request(api, read.replace("{\"id\":", "{\"other\":0,\"id\":")).contains("-32602")
+        for invalid in [
+            args.replace(",\"inactive_time\":5", ""),
+            args.replace("\"ratio_milli\":1500", "\"ratio_milli\":-1"),
+            args.replace("1500", "1000001"),
+            args.replace("1500", "1500.5"),
+            args.replace("\"seeding_time\":60", "\"seeding_time\":525601"),
+            args.replace("\"inactive_time\":5", "\"inactive_time\":-3"),
+            args.replace("\"Stop\"", "\"secret\""),
+            args.replace("\"MatchAny\"", "null"),
+            args.replace("\"ratio_milli\":1500", "\"ratio_milli\":1500,\"ratio_\\u006dilli\":0"),
+            args.replace("{", "{\"other\":0,"),
+        ] {
+            let reply = network_request(api, "$set$invalid}")
+            assert reply.contains("-32602") && !reply.contains("secret")
+        }
+        let audit_path = std.path.join(root, "audit")
+        assert !std.sys.Fs.exists(audit_path)?
+        {
+            let locked = std.sys.Fs.open(std.path.join(root, "audit.lock"), .ReadWriteCreateNoFollow)?
+            defer std.sys.close_quiet(move locked)
+            std.sys.Fs.lock(locked, .ExclusiveNonBlocking)?
+            for forbidden in [args.clone(), args.replace("\"seeding_time\":60", "\"seeding_time\":-1"), args.replace("\"inactive_time\":5", "\"inactive_time\":-2")] {
+                let invalid = forbidden.replace("MatchAny", "MatchAll")
+                assert network_request(api, "$set$invalid}").contains("-32602")
+                assert handle(mut mcp, tool.replace(args, invalid)).contains("-32602")
+            }
+            assert network_request(api, "$set$args}").contains("-32001")
+            assert network_request(api, read).contains("\"result\":$defaults")
+        }
+        assert network_request(api, "$set$args}").contains("\"result\":$policy")
+        assert network_request(api, read).contains("\"result\":$policy")
+        let updated = policy.replace("1500", "2000").replace(":60,", ":90,").replace(":5,", ":7,")
+        let replacement = updated.replace("{", "{\"id\":\"$id\",")
+        assert handle(mut mcp, tool.replace(args, replacement)).contains(std.json.encode(updated))
+        assert network_request(api, read).contains("\"result\":$updated")
+        let audits = std.sys.Fs.list(audit_path)?
+        assert audits.len() == 2
+        for entry in audits {
+            let log = std.sys.Fs.read_text(std.path.join(audit_path, entry.name))?
+            assert log.contains("\"request\":\"set_job_share_limits\",\"id\":\"$id\"")
+            assert !log.contains("ratio_milli")
+        }
+        artery.control(root, id, "remove")?
+        assert network_request(api, read).contains("-32602")
+        assert network_request(api, "$set$args}").contains("-32602")
+        assert std.sys.Fs.list(audit_path)?.len() == 2
+    }
+}

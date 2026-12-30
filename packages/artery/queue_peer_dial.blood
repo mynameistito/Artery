@@ -1,0 +1,107 @@
+namespace artery
+
+// Long handshake and write waits must respond to attempt interruption.
+priv struct QueuePeerAttempt {
+    root: str
+    path: str
+    revision: u64
+    seed_generation: Option<u64> = .None
+}
+
+priv fn download_schedule_blocked(root: str, progress: std.sync.Mutex<Progress>) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let (now, checked, blocked, pair_failed) = progress.with { mut p =>
+        (std.sys.Clock.now(), p.bandwidth.cached_schedule.checked, download_policy_blocked(p.bandwidth), !(p.bandwidth.pair_validity is .Valid))
+    }
+    if pair_failed { return true }
+    if root.is_empty() || rate_recent(checked, now) { return blocked }
+    let refreshed = read_schedule(root, now)
+    progress.with { mut p =>
+        // A payload worker or another waiter may have refreshed during the read.
+        if p.bandwidth.cached_schedule.checked == checked { p.bandwidth.cached_schedule = move refreshed }
+        download_policy_blocked(p.bandwidth)
+    }
+}
+
+// Install below QueuePeerPoll so each handshake slice observes the download.
+priv layer TrackedPeerPoll(root: str, progress: std.sync.Mutex<Progress>): std.sys.Poll needs { std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if download_schedule_blocked(root, progress) { fail std.sys.io(.TimedOut, "blocked queue speed schedule") }
+        let count = std.sys.Poll.wait(mut poller, mut events, timeout)?
+        if download_schedule_blocked(root, progress) { fail std.sys.io(.TimedOut, "blocked queue speed schedule") }
+        count
+    }
+    ..
+}
+
+priv fn check_peer_attempt(attempt: QueuePeerAttempt) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stopped: Option<bool> = try interrupted(attempt.root, attempt.path, attempt.revision)
+    if stopped ?? true { fail std.sys.io(.TimedOut, "stopped queue transfer") }
+}
+
+// A pause can invalidate a reserved endpoint after the preceding poll.
+priv layer QueuePeerDial(attempt: QueuePeerAttempt): std.sys.Net needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        check_peer_attempt(attempt)?
+        let ms = std.os.timeout_ms(timeout)
+        let budget = if ms < 0 { 5000u64 } else { std.num.min(ms.to_u64(), 5000) }
+        let started = std.sys.Clock.now()
+        let fd = match move std.sys.Net.connect_start(addr)? {
+            .Connected { fd } => move fd
+            .InProgress { fd } => {
+                errdefer std.sys.Net.close_quiet(move fd)
+                wait_peer_connection(attempt, fd, started, budget * 1000000)?
+                move fd
+            }
+        }
+        errdefer std.sys.Net.close_quiet(move fd)
+        check_peer_attempt(attempt)?
+        move fd
+    }
+    ..
+}
+
+priv layer QueuePeerPoll(attempt: QueuePeerAttempt, check_short: bool): std.sys.Poll needs { std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let limit = timeout ?? PEX_IDLE
+        // The ordinary payload loop already checks shared progress between short polls.
+        if limit <= 100000000 {
+            if check_short { check_peer_attempt(attempt)? }
+            return std.sys.Poll.wait(mut poller, mut events, timeout)?
+        }
+        let start = std.sys.Clock.now()
+        let elapsed: u64 = 0
+        loop {
+            check_peer_attempt(attempt)?
+            let slice = std.num.min(100000000, limit - elapsed)
+            let count = std.sys.Poll.wait(mut poller, mut events, .Some(slice))?
+            if count != 0 {
+                check_peer_attempt(attempt)?
+                return count
+            }
+            let now = std.sys.Clock.now()
+            if now < start || now - start >= limit { return 0 }
+            elapsed = now - start
+        }
+    }
+    ..
+}
+
+priv fn wait_peer_connection(attempt: QueuePeerAttempt, fd: std.os.Fd, started: u64, budget: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        check_peer_attempt(attempt)?
+        let now = std.sys.Clock.now()
+        if now < started || now - started >= budget { fail std.sys.io(.TimedOut, "queued peer connection") }
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(100000000, budget - (now - started))))?
+        if ready != 0 {
+            check_peer_attempt(attempt)?
+            let finished = std.sys.Clock.now()
+            if finished < started || finished - started >= budget { fail std.sys.io(.TimedOut, "queued peer connection") }
+            std.sys.Net.connect_finish(fd)?
+            return
+        }
+    }
+}

@@ -1,0 +1,132 @@
+namespace interop
+
+priv fn dual_swarm_duplicate(bt: str, meta: str, root: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let port = storage_port()?
+    let peer = "127.0.0.1:$port"
+    let output = std.path.join(root, "duplicate.bin")
+    let command = std.sys.command(bt)
+    command.args = ["dual-get", meta.clone(), output.clone(), "$peer,$peer", peer]
+    std.sys.timeout(mut command, 10000000000)
+    let result = std.sys.Process.run_status(command)?
+    if !(result.status is .Code { code: 3 }) || std.sys.Fs.exists(output)? { fail artery.Invalid {} }
+}
+
+priv fn dual_swarm_trial(bt: str, daemon: str, root: str, meta: str, source: str, t: artery.Torrent, data: [u8], resume: bool)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let mode = if resume { "dual-resume" } else { "dual-get" }
+    let stage = "preparing the image"
+    errdefer { std.sys.Stdio.eprintln("$mode fixture failed while $stage") }
+    let output = std.path.join(root, "$mode.bin")
+    if resume {
+        // The first piece verifies locally. Both peers still own a missing piece.
+        let damaged = Vec.zeroed_u8(2 * t.piece)
+        for i in 0..t.piece { damaged[i] = data[i] }
+        std.sys.Fs.write(output, damaged)?
+    }
+
+    stage = "starting complementary partial daemons"
+    let tcp_root = std.path.join(root, "$mode-tcp")
+    let utp_root = std.path.join(root, "$mode-utp")
+    let (tcp, tcp_source, tcp_port) = swarm_partial_daemon(daemon, tcp_root, std.path.join(root, "$mode-tcp.log"), t, data, true, 0, true)?
+    defer std.sys.IoChild.abort(move tcp)
+    defer std.sys.Net.close_quiet(move tcp_source)
+    let (utp, utp_source, utp_port) = swarm_partial_daemon(daemon, utp_root, std.path.join(root, "$mode-utp.log"), t, data, false)?
+    defer std.sys.IoChild.abort(move utp)
+    defer std.sys.Net.close_quiet(move utp_source)
+
+    stage = "downloading and comparing the image"
+    let report = storage_command(bt, [mode.clone(), meta.clone(), output.clone(), "127.0.0.1:$tcp_port", "127.0.0.1:$utp_port"])?
+    let reused: u64 = if resume { 1 } else { 0 }
+    if !report.contains("$reused pieces reused") { fail artery.Invalid {} }
+    source_matches(source, output)?
+
+    stage = "checking the two upload ledgers"
+    private_stop(mut tcp, tcp_root)?
+    private_stop(mut utp, utp_root)?
+    let id = artery.identifier(t)
+    let utp_bytes = if resume { 1 } else { t.piece + 1 }
+    partial_upload_charge(tcp_root, id, t.piece)?
+    partial_upload_charge(utp_root, id, utp_bytes)?
+    std.sys.Stdio.write_out("$mode matched ${t.length} bytes. TCP sent ${t.piece} bytes and uTP sent $utp_bytes bytes.\n")?
+}
+
+priv fn dual_swarm_fixture(bt: str, daemon: str, root: str)
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root, 448)?
+    let source = std.path.join(root, "original.bin")
+    let meta = std.path.join(root, "original.torrent")
+    let piece = artery.TREE_V2_PIECE
+    let data = Vec.zeroed_u8(2 * piece + 1)
+    for i in 0..data.len() { data[i] = (1 + (i % piece + i / piece) % 251).to_u8() }
+    std.sys.Fs.write(source, data)?
+    artery.create(source, meta)?
+    let t = artery.load(meta)?
+    if t.count != 3 || t.piece != piece || t.length != data.len() { fail artery.Invalid {} }
+    dual_swarm_duplicate(bt, meta, root)?
+    dual_swarm_trial(bt, daemon, root, meta, source, t, data, false)?
+    dual_swarm_trial(bt, daemon, root, meta, source, t, data, true)?
+    queued_dual_trial(bt, daemon, root, meta, source, t, data)?
+}
+
+priv fn queued_dual_trial(bt: str, daemon: str, root: str, meta: str, source: str, t: artery.Torrent, data: [u8])
+    needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "starting a partial TCP seed"
+    errdefer { std.sys.Stdio.eprintln("Queued dual transfer failed while $stage") }
+    let middle = std.path.join(root, "queued-middle")
+    let edges = std.path.join(root, "queued-edges")
+    let (tcp, tcp_source, tcp_port) = swarm_partial_daemon(daemon, middle, std.path.join(root, "queue-tcp.log"), t, data, true, 0, true)?
+    defer std.sys.IoChild.abort(move tcp)
+    defer std.sys.Net.close_quiet(move tcp_source)
+    let utp_port = partial_utp_port()?
+    let dest = std.path.join(root, "queued-target")
+    artery.queue_init(dest)?
+    let id = artery.identifier(t)
+    let addr = "127.0.0.1:$tcp_port"
+    let udp = "127.0.0.1:$utp_port"
+    let output = std.path.join(std.path.join(dest, id), "payload")
+    {
+        stage = "waiting for an outstanding uTP handshake"
+        let silent = std.sys.bind_udp(std.sys.SocketAddr.localhost(utp_port))?
+        defer std.sys.Net.close_quiet(move silent)
+        let report = storage_command(bt, ["--queue", dest.clone(), "add-dual", meta.clone(), addr.clone(), udp.clone(), "--json"])?
+        if report.trim() != "{\"id\":\"$id\",\"accepted\":true}" { fail artery.Invalid {} }
+        let first = storage_child(daemon, ["queue", dest.clone()], std.path.join(root, "queued-first.log"))?
+        defer std.sys.IoChild.abort(move first)
+        ready_socket(silent)?
+        let packet = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(silent, mut packet, 1501)?
+        if packet.len() < 20 || packet.view_of()[0] != 0x41 { fail artery.Invalid {} }
+        stage = "pausing after one verified TCP piece"
+        for _ in 0..1000u64 {
+            let row = artery.status(dest, id)?
+            if row.phase == "downloading" && row.verified == 1 && row.bytes == t.piece { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        if artery.status(dest, id)?.verified != 1 { fail artery.Invalid {} }
+        let _ = storage_command(bt, ["queue", dest.clone(), "pause", id.clone()])?
+        storage_phase(dest, id, "paused", 2)?
+        private_stop(mut first, dest)?
+    }
+    if artery.queue_transport(dest, id)? != "dual" || artery.configured_peers(dest, id)? != "dual=$addr|$udp" { fail artery.Invalid {} }
+    let partial = std.sys.Fs.read(output)?
+    if partial.len() < 2 * t.piece || !partial.view_range(t.piece, 2 * t.piece).eq(data[t.piece..2 * t.piece]) { fail artery.Invalid {} }
+    private_stop(mut tcp, middle)?
+    partial_upload_charge(middle, id, t.piece)?
+
+    stage = "resuming the verified TCP piece without its sender"
+    let (utp, utp_source, listening) = swarm_partial_daemon(daemon, edges, std.path.join(root, "queue-utp.log"), t, data, false, utp_port)?
+    defer std.sys.IoChild.abort(move utp)
+    defer std.sys.Net.close_quiet(move utp_source)
+    if listening != utp_port { fail artery.Invalid {} }
+    let _ = storage_command(bt, ["queue", dest.clone(), "resume", id.clone()])?
+    let active = storage_child(daemon, ["queue", dest.clone()], std.path.join(root, "queued-resume.log"))?
+    defer std.sys.IoChild.abort(move active)
+    storage_phase(dest, id, "complete")?
+    private_stop(mut active, dest)?
+    stage = "checking resumed bytes and upload charges"
+    source_matches(source, output)?
+    private_stop(mut utp, edges)?
+    partial_upload_charge(edges, id, t.piece + 1)?
+    std.sys.Stdio.write_out("Queued dual restart matched ${t.length} bytes after a live pause, with ${t.piece} bytes over TCP and ${t.piece + 1} over uTP.\n")?
+}

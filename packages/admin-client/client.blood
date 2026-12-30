@@ -1,0 +1,69 @@
+namespace adminclient
+
+@derive(Copy)
+pub struct Rejected {}
+
+pub struct Reply {
+    pub text: str
+    pub result: Option<str>
+}
+
+priv fn rpc_body(op: str, args: str) -> str fails { Rejected } {
+    if op.is_empty() || op.len() > 64 || args.len() > 65536 { fail Rejected {} }
+    let params = std.json.decode_value_bytes(args, 32) catch { std.json.Bad { .. } => fail Rejected {} }
+    if !(params is .Object { .. }) { fail Rejected {} }
+    let method = std.json.encode("v1.$op")
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":$method,\"params\":$args}"
+    if body.len() > 65536 { fail Rejected {} }
+    body
+}
+
+priv fn decode_reply(text: str) -> Option<str> fails { std.json.Bad, Rejected } {
+    let docs = std.json.Cursor.new(text)
+    let .Some(doc) = docs.next_doc()? else { fail Rejected {} }
+    let fields = doc
+    let seen: Vec<str> = []
+    let result: Option<str> = .None
+    while fields.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        if seen.contains(name) { fail Rejected {} }
+        match name {
+            "jsonrpc" => if field.value.as_str()? != "2.0" { fail Rejected {} }
+            "id" => if field.value.as_u64()? != 1 { fail Rejected {} }
+            "result" => {
+                let raw = field.value.raw()?
+                result = .Some(std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail Rejected {} })
+            }
+            "error" => {
+                let _ = field.value.field("code")?.as_i64()?
+                let _ = field.value.field("message")?.as_str()?
+            }
+            _ => fail Rejected {}
+        }
+        seen.push(move name)
+    }
+    if docs.next_doc()?.is_some() { fail Rejected {} }
+    if !seen.contains("jsonrpc") || !seen.contains("id") || seen.contains("error") == result.is_some() { fail Rejected {} }
+    result
+}
+
+priv fn send_call(port: u64, key: str, body: str) -> Reply needs { http.Client } fails { Rejected } {
+    if port < 1024 || port > 65535 || key.len() != 64 || !std.enc.is_lower_hex(key) { fail Rejected {} }
+    let base = http.ClientRequest.post("http://127.0.0.1:$port/api/v1/rpc")
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 10000, idle_ms: 5000, total_ms: 15000 })
+        .with_max_response_bytes(16777216)
+    let req = base.with_bearer(key) catch { _ => fail Rejected {} }
+    let reply = http.Client.execute(req) catch { _ => fail Rejected {} }
+    if reply.status != 200 || reply.body.len() > 16777216 { fail Rejected {} }
+    let text = reply.body.to_str() catch { std.Malformed { .. } => fail Rejected {} }
+    let result = decode_reply(text) catch { _ => fail Rejected {} }
+    Reply { text: move text, result: move result }
+}
+
+pub fn request(port: u64, key: str, op: str, args: str) -> Reply needs { std.sys.Host } fails { Rejected } {
+    let body = rpc_body(op, args)?
+    provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        send_call(port, key, body)?
+    }
+}

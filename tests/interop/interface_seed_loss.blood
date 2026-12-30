@@ -1,0 +1,201 @@
+namespace interop
+
+priv const SEED_LOSS_PREFIX: str = "::1/128"
+priv const SEED_LOSS_PEER: str = "2001:db8::2"
+
+priv fn seed_loss_api(port: u16, key: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    if !loss_default_preferences(compat_exchange(port, key, "preferences", "", 200, "app")?) { fail artery.Invalid {} }
+}
+
+priv fn seed_loss_quiet(fd: std.os.Fd) needs { std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(1000000000))? != 0 { fail artery.Invalid {} }
+}
+
+priv fn seed_loss_copy(trial: BindingTrial, dir: str, phase: str, peer: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let copy = std.path.join(dir, phase)
+    let _ = storage_command(trial.bt, ["utp-get", trial.meta.clone(), copy.clone(), peer.clone()])?
+    source_matches(copy, trial.source)?
+}
+
+priv fn seed_loss_port_free(target: std.sys.SocketAddr) -> bool needs { std.sys.Net } fails { artery.Invalid, std.sys.IoError } {
+    // This bind-only check runs in the loopback-only namespace. It detects a
+    // retained socket even if the kernel cannot send replies from its old IP.
+    let address = std.sys.SocketAddr.parse_ip("::", target.port()) catch { std.Malformed { .. } => fail artery.Invalid {} }
+    let fd = std.sys.bind_udp(address) catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EADDRINUSE => return false
+        _ => ?
+    }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+priv fn seed_loss_state(frame: [u8], expected: u16) -> u16 fails { artery.Invalid } {
+    if frame.len() != 20 || frame[0] != 0x21 || frame[1] != 0 ||
+        std.bytes.load_u16_be(frame, 2) != 0x3512 || std.bytes.load_u16_be(frame, 18) != expected { fail artery.Invalid {} }
+    std.bytes.load_u16_be(frame, 16)
+}
+
+priv fn seed_loss_read(fd: std.os.Fd, target: std.sys.SocketAddr, expected: u16) -> u16 needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    ready_socket(fd)?
+    let reply = std.bytes.Bytes.new()
+    if std.sys.Net.recv_from(fd, mut reply, 1501)?.addr != target { fail artery.Invalid {} }
+    seed_loss_state(reply, expected)?
+}
+
+priv fn seed_loss_data(seq: u16, initial: u16, byte: u8) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.new()
+    frame.push_bytes(b"\x01\x00\x35\x13")
+    frame.push_u32_be(0)
+    frame.push_u32_be(0)
+    frame.push_u32_be(65536)
+    frame.push_u16_be(seq)
+    frame.push_u16_be(if initial == 0 { 65535 } else { initial - 1 })
+    frame.push_byte(byte)
+    frame
+}
+
+priv fn seed_loss_begin(fd: std.os.Fd, target: std.sys.SocketAddr) -> u16 needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let _ = std.sys.Net.send_to(fd, target, fixture_syn())?
+    let seq = seed_loss_read(fd, target, 1)?
+    // Send only the length byte of the BitTorrent handshake. The second
+    // acknowledgment proves this connection is already accepting stream data.
+    let _ = std.sys.Net.send_to(fd, target, seed_loss_data(2, seq, 19))?
+    if seed_loss_read(fd, target, 2)? != seq { fail artery.Invalid {} }
+    seq
+}
+
+priv fn seed_loss_wait(target: std.sys.SocketAddr, free: bool) needs { std.sys.Net, std.sys.Clock } fails { artery.Invalid, std.sys.IoError } {
+    for _ in 0..80u64 {
+        if seed_loss_port_free(target)? == free { return }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    fail std.sys.io(.TimedOut, if free { "UDP port release" } else { "UDP rebind" })
+}
+
+priv fn seed_loss_outage(ip: str, target: std.sys.SocketAddr, api: u16, key: str, wrong: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare alternate IPv6 source"
+    errdefer { std.sys.Stdio.eprintln("IPv6 outage failed during $stage") }
+    let source = artery.endpoint("[$SEED_LOSS_PEER]:1024")?.with_port(0)
+    let probe = std.sys.bind_udp(source)?
+    defer std.sys.Net.close_quiet(move probe)
+    let witness = std.sys.bind_udp(std.sys.SocketAddr.localhost_v6(0))?
+    defer std.sys.Net.close_quiet(move witness)
+    let witness_target = target.with_port(std.sys.Net.local_port(witness)?)
+    let syn = fixture_syn()
+    let add: Vec<str> = ["-6", "address", "add", SEED_LOSS_PREFIX, "dev", "lo", "nodad"]
+    stage = "establish a live uTP stream"
+    let active = std.sys.bind_udp(std.sys.SocketAddr.localhost_v6(0))?
+    defer std.sys.Net.close_quiet(move active)
+    let initial = seed_loss_begin(active, target)?
+    stage = "remove IPv6 address"
+    let _ = storage_command(ip, ["-6", "address", "del", SEED_LOSS_PREFIX, "dev", "lo"])?
+    errdefer { let _: Option<str> = try storage_command(ip, add.clone()) }
+    {
+        // Retain packet delivery to existing sockets without restoring ownership.
+        stage = "route local IPv6 traffic"
+        let _ = storage_command(ip, ["-6", "route", "add", "local", SEED_LOSS_PREFIX, "dev", "lo", "table", "local"])?
+        errdefer { let _: Option<str> = try storage_command(ip, ["-6", "route", "del", "local", SEED_LOSS_PREFIX, "dev", "lo", "table", "local"]) }
+        stage = "verify delivery to the witness"
+        let _ = std.sys.Net.send_to(probe, witness_target, syn)?
+        ready_socket(witness)?
+        let packet = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(witness, mut packet, 1501)?.addr
+        if from != source.with_port(std.sys.Net.local_port(probe)?) || !packet.view_of().eq(syn) { fail artery.Invalid {} }
+
+        stage = "probe the revoked listener"
+        let _ = std.sys.Net.send_to(probe, target, syn)?
+        stage = "authenticate during the outage"
+        seed_loss_api(api, key)?
+        if compat_exchange(api, wrong, "preferences", "", 401, "app")?.contains(key) { fail artery.Invalid {} }
+        stage = "verify silence from the revoked listener"
+        seed_loss_quiet(probe)?
+        stage = "check that the revoked socket released its port"
+        if !seed_loss_port_free(target)? { fail artery.Invalid {} }
+        stage = "remove temporary route"
+        let _ = storage_command(ip, ["-6", "route", "del", "local", SEED_LOSS_PREFIX, "dev", "lo", "table", "local"])?
+    }
+    stage = "restore IPv6 address"
+    let _ = storage_command(ip, add.clone())?
+    stage = "wait for the fresh pinned listener"
+    seed_loss_wait(target, false)?
+    stage = "prove the old stream cannot resume"
+    let _ = std.sys.Net.send_to(active, target, seed_loss_data(3, initial, 66))?
+    seed_loss_quiet(active)?
+    stage = "start a fresh connection on the same tuple"
+    let _ = seed_loss_begin(active, target)?
+    let _ = std.sys.Net.send_to(active, target, fixture_reset(0x3513))?
+}
+
+priv fn seed_loss_shutdown(ip: str, target: std.sys.SocketAddr, root: str, id: str, mut child: std.sys.IoChild) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "remove the idle listener address"
+    errdefer { std.sys.Stdio.eprintln("Offline shutdown failed during $stage") }
+    let _ = storage_command(ip, ["-6", "address", "del", SEED_LOSS_PREFIX, "dev", "lo"])?
+    let add: Vec<str> = ["-6", "address", "add", SEED_LOSS_PREFIX, "dev", "lo", "nodad"]
+    errdefer { let _: Option<str> = try storage_command(ip, add.clone()) }
+    stage = "wait for idle UDP port release"
+    seed_loss_wait(target, true)?
+    stage = "process queue commands while UDP is offline"
+    artery.control(root, id, "pause")?
+    storage_phase(root, id, "paused")?
+    artery.control(root, id, "resume")?
+    storage_phase(root, id, "complete")?
+    stage = "stop while the address is absent"
+    private_stop(mut child, root)?
+    if !seed_loss_port_free(target)? { fail artery.Invalid {} }
+    stage = "restore the namespace address"
+    let _ = storage_command(ip, add.clone())?
+}
+
+priv fn loss_seed_sharing(trial: BindingTrial, ip: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    let stage = "prepare a verified queue image"
+    errdefer { std.sys.Stdio.eprintln("IPv6 seed recovery failed during $stage") }
+    let dir = std.path.join(trial.dir, "seed-loss")
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let root = std.path.join(dir, "jobs")
+    artery.queue_init(root)?
+    let id = artery.enqueue(root, artery.load(trial.meta)?, "51420")?
+    artery.control(root, id, "pause")?
+    let _ = storage_command(trial.bt, ["queue", root.clone(), "adopt", id.clone(), trial.source.clone()])?
+    artery.control(root, id, "resume")?
+    let key_path = std.path.join(dir, "fixture.artery-key")
+    let wrong_path = std.path.join(dir, "wrong.artery-key")
+    let _ = storage_command(trial.bt, ["keygen", key_path.clone()])?
+    let _ = storage_command(trial.bt, ["keygen", wrong_path.clone()])?
+    let key = private_read_text(key_path)?
+    let wrong = private_read_text(wrong_path)?
+    if key == wrong { fail artery.Invalid {} }
+
+    stage = "start sharing and management"
+    let api = storage_port()?
+    let target = std.sys.SocketAddr.localhost_v6(sharing_port(true)?)
+    let peer = target.text()
+    let alias = "$SEED_LOSS_PEER/128"
+    let _ = storage_command(ip, ["-6", "address", "add", alias.clone(), "dev", "lo", "nodad"])?
+    errdefer { let _: Option<str> = try storage_command(ip, ["-6", "address", "del", alias.clone(), "dev", "lo"]) }
+    let daemon = storage_child(trial.daemon, ["--interface", "1", "::1", "queue", root.clone(), "1", peer.clone(),
+        "--utp-seeds", "--api", "$api", key_path.clone(), "--compat"], std.path.join(dir, "daemon.log"))?
+    defer std.sys.IoChild.abort(move daemon)
+    private_wait_listener(api)?
+    storage_phase(root, id, "complete")?
+    stage = "verify initial transfer and listener"
+    seed_loss_api(api, key)?
+    seed_loss_copy(trial, dir, "before", peer)?
+    if seed_loss_port_free(target)? { fail artery.Invalid {} }
+    stage = "remove and restore address"
+    seed_loss_outage(ip, target, api, key, wrong)?
+    stage = "verify fresh uTP connection"
+    seed_loss_copy(trial, dir, "after", peer)?
+    stage = "verify TCP sharing"
+    let tcp = std.path.join(dir, "tcp")
+    let _ = storage_command(trial.bt, ["get", trial.meta.clone(), tcp.clone(), peer.clone()])?
+    source_matches(tcp, trial.source)?
+    stage = "verify management and shutdown"
+    seed_loss_api(api, key)?
+    seed_loss_shutdown(ip, target, root, id, mut daemon)?
+    let _ = storage_command(ip, ["-6", "address", "del", alias.clone(), "dev", "lo"])?
+    std.sys.Stdio.write_out("Verified pinned IPv6 uTP revocation, fresh stream and matching bytes after restoration, authenticated management and offline shutdown.\n")?
+}

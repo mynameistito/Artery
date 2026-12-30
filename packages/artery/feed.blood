@@ -1,0 +1,641 @@
+namespace artery
+
+pub const FEED_BYTES: u64 = 262144
+pub const FEED_META_BYTES: u64 = 8388608
+pub const FEED_IMAGE_BYTES: u64 = 1073741824
+priv const FEED_STORE_BYTES: u64 = 131072
+// Two metadata keys, one u64 counter and up to eight u64 row revisions.
+priv const FEED_REVISION_BYTES: u64 = 256
+// The defaults key and at most eight rows of two booleans and two bounded rates.
+priv const FEED_DEFAULTS_BYTES: u64 = 896
+priv const FEED_LIMIT: u64 = 8
+priv const FEED_URL_BYTES: u64 = 2048
+
+pub struct FeedTitleFilters {
+    pub include: str
+    pub exclude: str = ""
+}
+
+@derive(std.Json, Copy)
+pub struct FeedSizeBounds {
+    pub min_bytes: Option<u64> = .None
+    pub max_bytes: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct FeedSubscription {
+    pub name: str
+    pub source: str
+    pub peers: str
+    pub title_contains: str
+    pub labels: Labels
+    pub enclosures: Vec<str>
+    pub title_excludes: str = ""
+    pub size_bounds: FeedSizeBounds = FeedSizeBounds {}
+    pub start_paused: bool = false
+    pub episodes: str = ""
+}
+
+@derive(std.Json)
+pub struct FeedState {
+    pub subscription: FeedSubscription
+    pub receipts: Vec<str>
+    pub paused: bool = false
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct FeedJobDefaults {
+    pub sequential: bool
+    pub first_last: bool
+    pub download: u64
+    pub upload: u64
+}
+
+priv fn ordinary_feed_defaults() -> FeedJobDefaults {
+    FeedJobDefaults { sequential: false, first_last: false, download: 0, upload: 0 }
+}
+
+@derive(std.Json)
+pub struct FeedListing {
+    pub subscription: FeedSubscription
+    pub receipts: Vec<str>
+    pub paused: bool
+    pub defaults: FeedJobDefaults
+}
+
+@derive(std.Json)
+priv struct FeedStore {
+    version: u64 = 1
+    entries: Vec<FeedState> = []
+    revision: u64 = 0
+    revisions: Vec<u64> = []
+    defaults: Vec<FeedJobDefaults> = []
+}
+
+@derive(std.Json)
+priv struct RevisedFeedApprovalSnapshot {
+    version: u64
+    entries: Vec<FeedState>
+    revision: u64
+    revisions: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct FeedApprovalSnapshot {
+    version: u64
+    entries: Vec<FeedState>
+}
+
+priv fn encode_feed_approvals(snapshot: FeedStore, version: u64) -> str {
+    std.json.encode(FeedApprovalSnapshot { version, entries: snapshot.entries.clone() })
+}
+
+priv fn advance_feed_revision(mut state: FeedStore, index: u64) fails { Invalid } {
+    if state.revision == std.u64.MAX { fail Invalid {} }
+    state.revision += 1
+    state.revisions[index] = state.revision
+}
+
+pub fn feed_loopback(url: str, enclosure: bool) -> bool {
+    if !url.starts_with("http://127.0.0.1:") || url.len() > 40 { return false }
+    let suffix = url[17..url.len()].clone()
+    let parts = suffix.split("/")
+    if parts.len() != 2 { return false }
+    let path = parts[1]
+    if enclosure {
+        if path != "payload.torrent" { return false }
+    } else if path != "feed.rss" && path != "feed.atom" { return false }
+    let port = std.num.parse_u64(parts[0]) ?? 0
+    port >= 1024 && port <= 65535 && url == "http://127.0.0.1:$port/$path"
+}
+
+pub fn feed_url_allowed(url: str, enclosure: bool) -> bool {
+    url.len() <= FEED_URL_BYTES && (feed_loopback(url, enclosure) || feed_https_url(url))
+}
+
+priv fn feed_https_url(url: str) -> bool {
+    if !url.starts_with("https://") || url.contains("@") || url.contains("#") || url.contains("\\") { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b >= 127 { return false }
+    }
+    let slash = url.find_from("/", 8) ?? url.len()
+    let authority = url[8..slash].clone()
+    let parts = authority.split(":")
+    if parts.len() > 2 || parts.is_empty() { return false }
+    let host = parts[0]
+    if host.len() > 253 || !host.contains(".") { return false }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for b in std.bytes.of_str(label) {
+            if !feed_ascii_letter(b) && !feed_ascii_digit(b) && b != '-' { return false }
+        }
+    }
+    if parts.len() == 2 {
+        let port = std.num.parse_u64(parts[1]) ?? 0
+        if port == 0 || port > 65535 || parts[1] != "$port" { return false }
+    }
+    true
+}
+
+priv fn validate_subscription(sub: FeedSubscription) fails { Invalid } {
+    if sub.name.is_empty() || sub.name.len() > 32 || sub.peers.len() > 512 {
+        fail Invalid {}
+    }
+    for b in std.bytes.of_str(sub.name) {
+        if !(b >= 'a' && b <= 'z') && !feed_ascii_digit(b) && b != '-' { fail Invalid {} }
+    }
+    validate_title_filter(sub.title_contains)?
+    validate_title_filter(sub.title_excludes)?
+    validate_feed_size(sub.size_bounds)?
+    let _ = feed_episode_ranges(sub.episodes)?
+    if !feed_url_allowed(sub.source, false) || sub.enclosures.is_empty() || sub.enclosures.len() > 4 {
+        fail Invalid {}
+    }
+    let known: Vec<str> = []
+    for url in sub.enclosures {
+        if url.starts_with("magnet:?") {
+            if feed_magnet(url)? != url { fail Invalid {} }
+        } else if !feed_url_allowed(url, true) || url == sub.source { fail Invalid {} }
+        if known.contains(url) { fail Invalid {} }
+        known.push(url.clone())
+    }
+    validate_labels(sub.labels)?
+    let _ = endpoints(sub.peers)?
+}
+
+priv fn validate_feed_size(bounds: FeedSizeBounds) fails { Invalid } {
+    if (bounds.min_bytes ?? 0) > (bounds.max_bytes ?? std.u64.MAX) { fail Invalid {} }
+}
+
+priv fn validate_title_filter(filter: str) fails { Invalid } {
+    if filter.len() > 128 { fail Invalid {} }
+    for c in filter.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { fail Invalid {} }
+    }
+}
+
+priv fn lock_feeds(root: str, mode: std.sys.OpenHow = .ReadWriteCreateNoFollow) -> std.os.Fd needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let fd = std.sys.Fs.open(std.path.join(root, "feeds.lock"), mode)?
+    errdefer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.nlink != 1 { fail Invalid {} }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    move fd
+}
+
+pub fn list_feeds(root: str) -> Vec<FeedState> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    read_feeds(root)?.entries
+}
+
+pub fn list_feeds_with_defaults(root: str) -> Vec<FeedListing> needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let store = read_feeds(root)?
+    let rows: Vec<FeedListing> = []
+    for i in 0..store.entries.len() {
+        let entry = store.entries[i]
+        rows.push(FeedListing {
+            subscription: entry.subscription.clone(), receipts: entry.receipts.clone(),
+            paused: entry.paused, defaults: store.defaults[i]
+        })
+    }
+    move rows
+}
+
+priv fn feed_store_limit(version: u64) -> u64 {
+    if version == 6 { return FEED_STORE_BYTES + FEED_REVISION_BYTES + FEED_DEFAULTS_BYTES }
+    if version == 5 { return FEED_STORE_BYTES + FEED_REVISION_BYTES }
+    FEED_STORE_BYTES
+}
+
+priv fn check_feed_defaults(defaults: FeedJobDefaults) fails { Invalid } {
+    check_rates(JobRates { download: defaults.download, upload: defaults.upload })?
+}
+
+priv fn read_feeds(root: str) -> FeedStore needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_root(root)?
+    let path = std.path.join(root, "feeds.json")
+    if !std.sys.Fs.exists(path)? { return FeedStore {} }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > feed_store_limit(6) { fail Invalid {} }
+    let bytes = read_range(fd, 0, stat.len)?
+    let json = bytes.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+    let store = std.json.decode<FeedStore>(json) catch { std.json.Bad { .. } => fail Invalid {} }
+    if store.version < 1 || store.version > 6 || store.entries.len() > FEED_LIMIT || stat.len > feed_store_limit(store.version) { fail Invalid {} }
+    if (store.version >= 5) != (store.revision > 0) { fail Invalid {} }
+    if store.version < 6 {
+        if !store.defaults.is_empty() { fail Invalid {} }
+        for _ in store.entries { store.defaults.push(ordinary_feed_defaults()) }
+    } else {
+        if store.defaults.len() != store.entries.len() { fail Invalid {} }
+        require_feed_defaults(json)?
+        for defaults in store.defaults { check_feed_defaults(defaults)? }
+    }
+    if store.version < 5 {
+        if !store.revisions.is_empty() { fail Invalid {} }
+        for _ in store.entries { store.revisions.push(0) }
+    } else if store.revisions.len() != store.entries.len() || encode_feed_approvals(store, 5).len() > FEED_STORE_BYTES { fail Invalid {} }
+    if store.version >= 3 { require_feed_fields(json, store.version >= 5)? }
+    let names: Vec<str> = []
+    let revisions: Vec<u64> = []
+    let has_episodes = false
+    let has_magnets = false
+    for revision in store.revisions {
+        if revision > store.revision { fail Invalid {} }
+        if revision > 0 {
+            if revisions.contains(revision) { fail Invalid {} }
+            revisions.push(revision)
+        }
+    }
+    for entry in store.entries {
+        if store.version == 1 && entry.subscription.start_paused { fail Invalid {} }
+        if !entry.subscription.episodes.is_empty() { has_episodes = true }
+        validate_subscription(entry.subscription)?
+        if feed_has_magnets(entry.subscription) { has_magnets = true }
+        if names.contains(entry.subscription.name) || entry.receipts.len() != entry.subscription.enclosures.len() { fail Invalid {} }
+        names.push(entry.subscription.name.clone())
+        for key in entry.receipts {
+            if !key.is_empty() && !valid_feed_key(key) { fail Invalid {} }
+        }
+    }
+    if store.version < 5 && (has_magnets != (store.version == 4) || (store.version < 4 && has_episodes != (store.version == 3))) { fail Invalid {} }
+    move store
+}
+
+priv fn require_feed_defaults(json: str) fails { Invalid } {
+    try {
+        let rows = std.json.Cursor.new(json).field("defaults")?
+        while rows.next_elem()? is .Some(row) {
+            let _ = row.field("sequential")?.as_bool()?
+            let _ = row.field("first_last")?.as_bool()?
+            let _ = row.field("download")?.as_u64()?
+            let _ = row.field("upload")?.as_u64()?
+        }
+    } catch {
+        std.json.Bad { .. } => fail Invalid {}
+    }
+}
+
+priv fn require_feed_fields(json: str, revised: bool) fails { Invalid } {
+    try {
+        let entries = std.json.Cursor.new(json).field("entries")?
+        while entries.next_elem()? is .Some(entry) {
+            let sub = entry.field("subscription")?
+            let _ = sub.field("episodes")?
+            if revised {
+                let _ = entry.field("paused")?.as_bool()?
+                let _ = sub.field("start_paused")?.as_bool()?
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail Invalid {}
+    }
+}
+
+priv fn encode_feeds(snapshot: FeedStore) -> str fails { Invalid } {
+    let version = 1u64
+    for entry in snapshot.entries {
+        if feed_has_magnets(entry.subscription) {
+            version = 4
+            break
+        }
+        if !entry.subscription.episodes.is_empty() {
+            version = 3
+        }
+        if version < 2 && entry.subscription.start_paused { version = 2 }
+    }
+    if snapshot.revision > 0 { version = 5 }
+    for defaults in snapshot.defaults {
+        if defaults != ordinary_feed_defaults() {
+            version = 6
+            break
+        }
+    }
+    let approvals = encode_feed_approvals(snapshot, version)
+    if approvals.len() > FEED_STORE_BYTES { fail Invalid {} }
+    if version < 5 { return move approvals }
+    let text = if version == 6 {
+        let store = snapshot.clone()
+        store.version = version
+        std.json.encode(store)
+    } else {
+        std.json.encode(RevisedFeedApprovalSnapshot {
+            version, entries: snapshot.entries.clone(), revision: snapshot.revision, revisions: snapshot.revisions.clone()
+        })
+    }
+    if text.len() > feed_store_limit(version) { fail Invalid {} }
+    move text
+}
+
+priv fn save_feed_text(root: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(std.path.join(root, "feeds.json"), text)?
+}
+
+priv fn write_feeds(root: str, snapshot: FeedStore) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    save_feed_text(root, encode_feeds(snapshot)?)?
+}
+
+priv fn normalize_feed_approval(mut sub: FeedSubscription) fails { Invalid } {
+    for i in 0..sub.enclosures.len() {
+        if sub.enclosures[i].starts_with("magnet:?") {
+            sub.enclosures[i] = feed_magnet(sub.enclosures[i])?
+        }
+    }
+    validate_subscription(sub)?
+}
+
+pub fn add_feed(root: str, approval: FeedSubscription) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if approval.enclosures.len() > 4 { fail Invalid {} }
+    let sub = approval.clone()
+    normalize_feed_approval(mut sub)?
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    if state.entries.len() >= FEED_LIMIT { fail Invalid {} }
+    for entry in state.entries {
+        if entry.subscription.name == sub.name { fail Invalid {} }
+    }
+    let receipts: Vec<str> = []
+    for _ in sub.enclosures { receipts.push("") }
+    let index = state.entries.len()
+    state.entries.push(FeedState { subscription: move sub, receipts: move receipts })
+    state.revisions.push(0)
+    state.defaults.push(ordinary_feed_defaults())
+    advance_feed_revision(mut state, index)?
+    write_feeds(root, state)?
+}
+
+pub fn replace_feed_enclosures(root: str, name: str, enclosures: Vec<str>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if enclosures.is_empty() || enclosures.len() > 4 { fail Invalid {} }
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        let entry = state.entries[i]
+        if entry.subscription.name != name { continue }
+        let sub = entry.subscription.clone()
+        sub.enclosures = enclosures.clone()
+        normalize_feed_approval(mut sub)?
+        let previous = entry.subscription.enclosures
+        if sub.enclosures == previous { return }
+        let receipts: Vec<str> = []
+        for enclosure in sub.enclosures {
+            let receipt = ""
+            for j in 0..previous.len() {
+                if previous[j] == enclosure {
+                    receipt = entry.receipts[j].clone()
+                    break
+                }
+            }
+            receipts.push(move receipt)
+        }
+        state.entries[i].subscription = move sub
+        state.entries[i].receipts = move receipts
+        advance_feed_revision(mut state, i)?
+        return write_feeds(root, state)?
+    }
+    fail Invalid {}
+}
+
+pub fn remove_feed(root: str, name: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    let entries: Vec<FeedState> = []
+    let revisions: Vec<u64> = []
+    let defaults: Vec<FeedJobDefaults> = []
+    for i in 0..state.entries.len() {
+        if state.entries[i].subscription.name != name {
+            entries.push(state.entries[i].clone())
+            revisions.push(state.revisions[i])
+            defaults.push(state.defaults[i])
+        }
+    }
+    if entries.len() == state.entries.len() { fail Invalid {} }
+    state.entries = move entries
+    state.revisions = move revisions
+    state.defaults = move defaults
+    write_feeds(root, state)?
+}
+
+pub fn set_feed_defaults(root: str, name: str, defaults: FeedJobDefaults) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    check_feed_defaults(defaults)?
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        if state.entries[i].subscription.name != name { continue }
+        if state.defaults[i] == defaults { return }
+        state.defaults[i] = defaults
+        advance_feed_revision(mut state, i)?
+        return write_feeds(root, state)?
+    }
+    fail Invalid {}
+}
+
+pub fn set_feed_paused(root: str, name: str, paused: bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        if state.entries[i].subscription.name != name { continue }
+        if state.entries[i].paused == paused { return }
+        state.entries[i].paused = paused
+        advance_feed_revision(mut state, i)?
+        return write_feeds(root, state)?
+    }
+    fail Invalid {}
+}
+
+pub fn set_feed_start_mode(root: str, name: str, paused: bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        if state.entries[i].subscription.name != name { continue }
+        if state.entries[i].subscription.start_paused == paused { return }
+        state.entries[i].subscription.start_paused = paused
+        advance_feed_revision(mut state, i)?
+        return write_feeds(root, state)?
+    }
+    fail Invalid {}
+}
+
+pub fn set_feed_filters(root: str, name: str, filters: FeedTitleFilters) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    validate_title_filter(filters.include)?
+    validate_title_filter(filters.exclude)?
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        if state.entries[i].subscription.name != name { continue }
+        let sub = state.entries[i].subscription
+        if sub.title_contains == filters.include && sub.title_excludes == filters.exclude { return }
+        state.entries[i].subscription.title_contains = filters.include.clone()
+        state.entries[i].subscription.title_excludes = filters.exclude.clone()
+        advance_feed_revision(mut state, i)?
+        return write_feeds(root, state)?
+    }
+    fail Invalid {}
+}
+
+pub fn set_feed_labels(root: str, name: str, labels: Labels) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    validate_labels(labels)?
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        if state.entries[i].subscription.name != name { continue }
+        let current = state.entries[i].subscription.labels
+        if current.category == labels.category && current.tags == labels.tags { return }
+        state.entries[i].subscription.labels = labels.clone()
+        advance_feed_revision(mut state, i)?
+        return write_feeds(root, state)?
+    }
+    fail Invalid {}
+}
+
+pub fn set_feed_size(root: str, name: str, bounds: FeedSizeBounds) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    validate_feed_size(bounds)?
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        if state.entries[i].subscription.name != name { continue }
+        let current = state.entries[i].subscription.size_bounds
+        if current.min_bytes == bounds.min_bytes && current.max_bytes == bounds.max_bytes { return }
+        state.entries[i].subscription.size_bounds = bounds
+        advance_feed_revision(mut state, i)?
+        return write_feeds(root, state)?
+    }
+    fail Invalid {}
+}
+
+pub fn set_feed_episodes(root: str, name: str, rule: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let _ = feed_episode_ranges(rule)?
+    let lock = lock_feeds(root)?
+    defer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    for i in 0..state.entries.len() {
+        if state.entries[i].subscription.name != name { continue }
+        if state.entries[i].subscription.episodes == rule { return }
+        state.entries[i].subscription.episodes = rule.clone()
+        advance_feed_revision(mut state, i)?
+        return write_feeds(root, state)?
+    }
+    fail Invalid {}
+}
+
+pub struct FeedPoll {
+    priv root: str
+    priv lock: std.os.Fd
+    priv state: FeedStore
+}
+
+pub fn begin_feed_poll(root: str, create_lock: bool = true) -> FeedPoll needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let mode: std.sys.OpenHow = if create_lock { .ReadWriteCreateNoFollow } else { .ReadWriteNoFollow }
+    let lock = lock_feeds(root, mode)?
+    errdefer std.sys.close_quiet(move lock)
+    let state = read_feeds(root)?
+    FeedPoll { root: root.clone(), lock: move lock, state: move state }
+}
+
+pub fn FeedPoll.close(move poll: FeedPoll) needs { std.sys.Fs } {
+    let FeedPoll { lock, .. } = move poll
+    std.sys.close_quiet(move lock)
+}
+
+pub fn FeedPoll.count(poll: FeedPoll) -> u64 { poll.state.entries.len() }
+
+pub fn FeedPoll.entry(poll: FeedPoll, index: u64) -> FeedState fails { Invalid } {
+    if index >= poll.state.entries.len() { fail Invalid {} }
+    poll.state.entries[index].clone()
+}
+
+pub fn FeedPoll.defaults(poll: FeedPoll, index: u64) -> FeedJobDefaults fails { Invalid } {
+    if index >= poll.state.entries.len() { fail Invalid {} }
+    poll.state.defaults[index]
+}
+
+pub struct FeedMatch {
+    pub enclosure: u64
+    pub key: str
+}
+
+priv fn valid_feed_key(key: str) -> bool { key.len() == 64 && std.enc.is_lower_hex(key) }
+
+pub fn FeedPoll.record(mut poll: FeedPoll, feed: u64, result: FeedMatch) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let index = result.enclosure
+    if feed >= poll.state.entries.len() || poll.state.entries[feed].paused || index >= poll.state.entries[feed].receipts.len() || !valid_feed_key(result.key) { fail Invalid {} }
+    poll.state.entries[feed].receipts[index] = result.key.clone()
+    write_feeds(poll.root, poll.state)?
+}
+
+pub fn feed_matches(entry: FeedState, items: Vec<FeedItem>) -> Vec<FeedMatch> {
+    if entry.paused { return [] }
+    let ranges = feed_episode_ranges(entry.subscription.episodes) catch { Invalid {} => return [] }
+    let matches: Vec<FeedMatch> = []
+    let needle = std.text.ascii_lower_str(entry.subscription.title_contains)
+    let excluded = std.text.ascii_lower_str(entry.subscription.title_excludes)
+    for i in 0..entry.subscription.enclosures.len() {
+        for item in items {
+            if feed_enclosure_matches(entry.subscription.enclosures[i], item.enclosures) {
+                let title = std.text.ascii_lower_str(item.title)
+                if !needle.is_empty() && !title.contains(needle) { continue }
+                if !excluded.is_empty() && title.contains(excluded) { continue }
+                if !feed_episode_matches(title, ranges) { continue }
+                let identity = if item.id.is_empty() { "title:${item.title}" } else { "id:${item.id}" }
+                let key = std.enc.hex_str(std.crypto.sha256(identity))
+                if (entry.receipts.get_cloned(i) ?? "") != key {
+                    matches.push(FeedMatch { enclosure: i, key: move key })
+                }
+                break
+            }
+        }
+    }
+    matches
+}
+
+pub fn feed_size_matches(t: Torrent, bounds: FeedSizeBounds) -> bool {
+    if bounds.min_bytes.is_none() && bounds.max_bytes.is_none() { return true }
+    let total = if t.files.is_empty() { t.length } else { 0 }
+    for file in t.files {
+        if file.padding { continue }
+        if file.length > t.length - total { return false }
+        total += file.length
+    }
+    total >= (bounds.min_bytes ?? 0) && total <= (bounds.max_bytes ?? std.u64.MAX)
+}
+
+pub fn enqueue_feed(root: str, t: Torrent, sub: FeedSubscription, defaults: FeedJobDefaults = ordinary_feed_defaults()) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    if t.restricted || t.length > FEED_IMAGE_BYTES || !feed_size_matches(t, sub.size_bounds) { fail Invalid {} }
+    let _ = endpoints(sub.peers)?
+    validate_labels(sub.labels)?
+    check_feed_defaults(defaults)?
+    check_root(root)?
+    let lock = command_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let id = identifier(t)
+    let target = std.path.join(root, id)
+    if std.sys.Fs.exists(target)? {
+        if job_at(folder(root, id)?)?.id != id { fail Invalid {} }
+        return false
+    }
+    if std.sys.Fs.list(root)?.len() >= 10000 { fail Invalid {} }
+    let stage = unused_stage("$target.feed")?
+    insert_job(stage, t, id, sub.peers, ImportOptions {
+        paused: true, labels: sub.labels.clone(), sequential: defaults.sequential, first_last: defaults.first_last,
+        rates: JobRates { download: defaults.download, upload: defaults.upload }
+    })?
+    errdefer discard_staged_job(stage)
+    if !sub.start_paused {
+        let job = Job { id: id.clone(), peers: sub.peers.clone(), action: "resume", revision: 1 }
+        publish(stage, new_status(t, id)?)?
+        std.sys.Fs.write_atomic(std.path.join(stage, "job.json"), std.json.encode(job))?
+    }
+    std.sys.Fs.rename(stage, target)?
+    if !sub.start_paused { wake_job(root, id) }
+    true
+}

@@ -1,0 +1,7 @@
+# 30. Explicit tracker-backed seeding
+
+Keep the queue's opt-in public listener separate from this command. A tracked seeder reads one approved URL from a local list, checks for an exact match in the effective embedded [BEP 12 tiers](https://www.bittorrent.org/beps/bep_0012.html) and requires an explicit choice of public or private mode. Require a complete recheck before binding. Reuse the existing tracker client and socket services.
+
+A [BEP 27 private torrent](https://www.bittorrent.org/beps/bep_0027.html) has one active tracker and never initiates peer connections here. Require successful registration before accepting any requests. Send a base peer handshake with no extension protocol, DHT or hybrid upgrade. Do not send peer lists, magnets or metadata. An incoming peer who knows the identifier can request the payload. Only use a trusted network and limit incoming connections using the existing filter. The tracker does not authenticate incoming peers.
+
+Use [BEP 3 events](https://www.bittorrent.org/beps/bep_0003.html) and the same peer ID, key and listening port throughout each run. Start with zero bytes left. Refresh on the returned interval, including while uploading, and report completed block sends. Send a stopped event on cooperative shutdown. A pre-existing seed sends no completed event. Stop serving on registration errors. Keep the feature explicit until an operator can safely control the same lifecycle for each job in a persistent daemon.

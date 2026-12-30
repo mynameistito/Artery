@@ -1,0 +1,186 @@
+namespace desktop
+
+priv const SEARCH_ROWS: u64 = 4
+
+@target(os: "windows")
+pub shareable extern service SearchVolume {
+    fn drive_type(@ptr path: [u16]) -> u32 = "GetDriveTypeW";
+}
+
+priv fn fixed_search_drive(root: str) -> bool needs { SearchVolume } {
+    if std.os.target() is .Windows {
+        let wide = std.sys.utf8_to_utf16_nul(root)
+        return SearchVolume.drive_type(wide.view_of()) == 3
+    }
+    false
+}
+
+priv struct SearchResults {
+    path: str = ""
+    rows: Vec<artery.SearchResult> = []
+    matches: Vec<u64> = []
+    query: str = ""
+    sort: artery.SearchSort = .Seeders
+    first: u64 = 0
+    selected: Option<u64> = .None
+    note: str = ""
+}
+
+priv fn search_results_key() -> ui.Id { ui.key("app").child("search-results") }
+
+priv fn search_file_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096 || path.contains("://") || path.contains("\x00") { return false }
+    if std.os.target() is .Windows {
+        let normalized = path.replace("\\", "/")
+        if normalized.len() < 4 || !std.text.is_ascii_alpha(normalized.byte(0)) ||
+            normalized.byte(1) != 58 || normalized.byte(2) != 47 { return false }
+        let parts = normalized.split("/")
+        for i in 1..parts.len() {
+            if !artery.safe_component(parts[i]) { return false }
+        }
+    } else if path.starts_with("//") { return false }
+    true
+}
+
+priv fn check_local_input_path(path: str) needs { SearchVolume } fails { artery.Invalid } {
+    if !search_file_path(path) { fail artery.Invalid {} }
+    if std.os.target() is .Windows {
+        let prefix = path[0..3].clone()
+        if !fixed_search_drive(prefix.replace("/", "\\")) { fail artery.Invalid {} }
+    }
+}
+
+priv fn load_search_results(path: str) -> Vec<artery.SearchResult> needs { std.sys.Fs, SearchVolume } fails { artery.Invalid, std.sys.IoError } {
+    check_local_input_path(path)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.len > artery.SEARCH_BYTES { fail artery.Invalid {} }
+    artery.parse_search_results(artery.read_range(fd, 0, stat.len)?)?
+}
+
+priv fn process_search_results(r: Request, epoch: std.sync.Atomic<u64>) -> Completion needs { std.sys.Fs, SearchVolume } {
+    if epoch.load(.Acquire) != r.epoch {
+        return Completion { epoch: r.epoch, kind: r.kind, outcome: .Cancelled }
+    }
+    let rows = load_search_results(r.path) catch {
+        artery.Invalid {} => return Completion { epoch: r.epoch, kind: r.kind, outcome: .Error("Choose a local Torznab RSS file up to 256 KiB.") }
+        std.sys.IoError { .. } => return Completion { epoch: r.epoch, kind: r.kind, outcome: .Error("Could not read the saved search results.") }
+    }
+    Completion { epoch: r.epoch, kind: r.kind, outcome: .SearchResults(move rows) }
+}
+
+priv fn narrow_search_results(mut results: SearchResults) {
+    let query = std.text.ascii_lower_str(results.query.trim())
+    let matches: Vec<u64> = []
+    for i in 0..results.rows.len() {
+        if query.is_empty() || std.text.ascii_lower_str(results.rows[i].title).contains(query) { matches.push(i) }
+    }
+    let sort = results.sort
+    let rows = results.rows
+    matches.sort_by { a, b =>
+        let order = artery.compare_search_results(sort, rows[a], rows[b])
+        if order == .Equal { a.cmp(b) } else { order }
+    }
+    results.matches = move matches
+    results.first = 0
+    results.selected = .None
+}
+
+priv fn search_results_end(results: SearchResults) -> u64 {
+    std.num.min(results.first + SEARCH_ROWS, results.matches.len())
+}
+
+priv fn page_search_results(mut results: SearchResults, next: bool, mut cmds: ui.Cmds<Msg>) {
+    if next {
+        let end = search_results_end(results)
+        if end == results.matches.len() { return }
+        results.first = end
+    } else {
+        if results.first == 0 { return }
+        results.first -= SEARCH_ROWS
+    }
+    results.selected = .None
+    cmds.focus(search_results_key().child("rows").child("result-${results.matches[results.first]}"))
+}
+
+priv fn review_search_result(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.screen != .SearchResults || busy(s) || !s.queue.opened { return }
+    let .Some(index) = s.search_results.selected else { return }
+    let magnet = s.search_results.rows[index].magnet.clone()
+    // The shared parser emits canonical topics. Recheck the intake boundary.
+    if !exact_search_magnet(magnet) { return }
+    s.intake = IntakeForm { kind: .Magnet, magnet: move magnet }
+    navigate(mut s, .AddTransfer, mut cmds)
+}
+
+priv fn exact_search_magnet(magnet: str) -> bool {
+    if !magnet.starts_with("magnet:?") || magnet.len() > 141 { return false }
+    let query = magnet[8..magnet.len()].clone()
+    for param in query.split("&") {
+        let prefix: u64 = if param.starts_with("xt=urn:btih:") && param.len() == 52 { 12 }
+        else if param.starts_with("xt=urn:btmh:1220") && param.len() == 80 { 16 }
+        else { return false }
+        for byte in std.bytes.of_str(param[prefix..param.len()]) {
+            if !(byte >= '0' && byte <= '9') && !(byte >= 'a' && byte <= 'f') { return false }
+        }
+    }
+    let id: Option<str> = try artery.magnet(magnet)
+    id.is_some()
+}
+
+priv fn search_number_label(value: Option<u64>) -> str {
+    if value is .Some(n) { "$n" } else { "unknown" }
+}
+
+priv fn draw_search_results(s: State, mut v: ui.View<Msg>, ink: Ink) {
+    let results = s.search_results
+    let end = search_results_end(results)
+    v.scroll("search-results", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        v.text("heading", "Search results", ink.title)
+        v.row("import", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.field("path", "Local Torznab XML file", results.path, ink.field) { move value => .SearchResultsPath(move value) }
+            if busy(s) { v.describe(ui.DISABLED, "") }
+            primary(mut v, "load", "Load results", !busy(s) && !results.path.trim().is_empty(), ink, .LoadSearchResults)
+        }
+        if !results.note.is_empty() { v.text("status", results.note, ink.label) }
+        v.field("filter", "Filter by title", results.query, ink.field) { move value => .FilterSearchResults(move value) }
+        v.row("sort", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("label", "Sort by", ink.label)
+            search_sort_button(mut v, "seeders", "Seeders", .Seeders, results.sort, ink)
+            search_sort_button(mut v, "size", "Size", .Size, results.sort, ink)
+            search_sort_button(mut v, "title", "Title", .Title, results.sort, ink)
+        }
+        v.col("rows", ui.Box { gap: 4.0 }) { mut v =>
+            for i in results.first..end {
+                let index = results.matches[i]
+                let row = results.rows[index]
+                let title = label_summary(row.title, 72)
+                let label = "$title  ·  Seeders ${search_number_label(row.seeders)}  ·  Bytes ${search_number_label(row.size_bytes)}"
+                let selected = results.selected == .Some(index)
+                v.button_box("result-$index", label, .Fill, .Fixed(34.0), if selected { ink.accent } else { ink.button }, .SelectSearchResult(index))
+                v.describe(ui.SELECTABLE | (if selected { ui.SELECTED } else { 0 }), row.title)
+            }
+        }
+        if !results.rows.is_empty() && end == 0 { v.text("empty", "No matching results.", ink.label) }
+        if end > 0 {
+            v.row("paging", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                primary(mut v, "previous", "Previous", results.first > 0, ink, .PageSearchResults(false))
+                primary(mut v, "next", "Next", end < results.matches.len(), ink, .PageSearchResults(true))
+                v.text("range", "${results.first + 1}–$end of ${results.matches.len()}", ink.label)
+            }
+            v.text("review-help", if s.queue.opened { "Review only releases you know are public." } else { "Open a queue to review a public release." }, ink.label)
+            primary(mut v, "review", "Review magnet", s.queue.opened && !busy(s) && results.selected.is_some(), ink, .ReviewSearchResult)
+        }
+    }
+}
+
+priv fn search_sort_button(mut v: ui.View<Msg>, key: str, label: str, sort: artery.SearchSort, current: artery.SearchSort, ink: Ink) {
+    let selected = match sort {
+        .Seeders => current is .Seeders
+        .Size => current is .Size
+        .Title => current is .Title
+    }
+    v.button_styled(key, label, if selected { ink.accent } else { ink.button }, .SortSearchResults(sort))
+    v.describe(ui.SELECTABLE | (if selected { ui.SELECTED } else { 0 }), "")
+}

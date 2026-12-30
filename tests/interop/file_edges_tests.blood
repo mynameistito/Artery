@@ -1,0 +1,68 @@
+namespace interop
+
+priv layer EdgeWrites(sends: std.sync.Atomic<u64>, stall: bool): std.sys.Net needs { std.sys.Net } {
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        assert tx.view_of().eq([0, 0, 0, 10, 7, 0, 0, 0, 3, 0, 0, 0, 0, 42])
+        let step = sends.fetch_add(1, .Relaxed)
+        if step == 0 {
+            assert from == 0
+            return 9
+        }
+        assert from == 9 && step <= 2
+        if step == 1 { fail std.sys.io(.WouldBlock, "paused reader") }
+        if stall { return 0 }
+        tx.len() - from
+    }
+    ..
+}
+
+priv layer EdgeWake(expire: bool): std.sys.Poll needs { std.sys.Poll, std.sys.Clock.TestControl } {
+    fn wait(mut _poller: std.sys.Poller, mut _events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        assert timeout == .Some(1000000000)
+        if expire { std.sys.Clock.Test.advance(std.time.millis(1000)) }
+        1
+    }
+    ..
+}
+
+priv fn edge_write_trial(stall: bool, expire: bool, sends: std.sync.Atomic<u64>) needs { std.sys.Host } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = partial_upload_request(6, 3, 0, 1)
+    let frame = endgame_piece_frame(request.view_range(4, 17), [42])
+    provide { std.sys.Clock.Test, EdgeWrites(sends, stall), EdgeWake(expire) } {
+        let start = std.sys.Clock.now()
+        std.sys.Clock.Test.advance(std.time.millis(9000))
+        let sent = try { fixture_send_by(fd, frame, start)?; true } catch {
+            artery.Invalid {} => false
+            _ => ?
+        }
+        assert sent == (!stall && !expire)
+        assert sends.load(.Relaxed) == (if expire { 2 } else { 3 })
+    }
+}
+
+test "file-edge fixture resumes a partial piece at the unsent byte and keeps its deadline" {
+    provide { std.sys.Host } {
+        edge_write_trial(false, false, std.sync.Atomic.new(0u64))?
+        edge_write_trial(true, false, std.sync.Atomic.new(0u64))?
+        edge_write_trial(false, true, std.sync.Atomic.new(0u64))?
+    }
+}
+
+test "file-edge fixture accepts a short final block and rejects invalid requests" {
+    let piece = artery.TREE_V2_PIECE
+    let length = 3 * piece + 1
+    let final_block = partial_upload_request(6, 3, 0, 1)
+    let (index, offset, size) = edge_request(final_block.view_range(4, 17), piece, length)?
+    assert index == 3 && offset == 3 * piece && size == 1
+    for frame in [
+        partial_upload_request(8, 3, 0, 1),
+        partial_upload_request(6, 4, 0, 1),
+        partial_upload_request(6, 3, 16384, 1),
+        partial_upload_request(6, 3, 0, 2)
+    ] {
+        let rejected: Option<(u64, u64, u64)> = try edge_request(frame.view_range(4, 17), piece, length)
+        assert rejected.is_none()
+    }
+}

@@ -1,0 +1,231 @@
+namespace artery
+
+test "PEX rotates referral sources beyond the initial lanes" {
+    let approved: Vec<std.sys.SocketAddr> = []
+    for i in 0..5u64 { approved.push(std.sys.SocketAddr.localhost((52000 + i).to_u16())) }
+    let first = approved[0]
+    let second = approved[1]
+    let a = std.sys.SocketAddr.localhost(52010)
+    let b = std.sys.SocketAddr.localhost_v6(52011)
+    let c = std.sys.SocketAddr.localhost(52012)
+    let d = std.sys.SocketAddr.localhost_v6(52013)
+    let pool = PexPool { approved: approved.clone() }
+    pex_apply(mut pool, first, PexDelta { added: [a, b] })
+    pex_apply(mut pool, second, PexDelta { added: [c, d] })
+    for address in approved { assert pex_take(mut pool) == .Some(address) }
+    assert pex_take(mut pool) == .Some(a)
+    assert pex_take(mut pool) == .Some(c)
+    assert pex_take(mut pool) == .Some(b)
+    assert pex_take(mut pool) == .Some(d)
+    assert pex_take(mut pool).is_none()
+    assert pool.attempted.len() == 9
+}
+
+test "PEX bounds pending referrals and resets its dial budget on retry" {
+    let source = std.sys.SocketAddr.localhost(52200)
+    let referrals: Vec<std.sys.SocketAddr> = []
+    for i in 0..35u64 { referrals.push(std.sys.SocketAddr.localhost((52201 + i).to_u16())) }
+    let first = PexPool { approved: [source] }
+    for i in 0..referrals.len() {
+        pex_apply(mut first, std.sys.SocketAddr.localhost((52300 + i).to_u16()), PexDelta { added: [referrals[i]] })
+    }
+    assert first.hints.len() == 32
+    assert pex_take(mut first) == .Some(source)
+    for i in 0..31u64 { assert pex_take(mut first) == .Some(referrals[i]) }
+    assert first.attempted.len() == 32 && first.hints.len() == 1
+    assert !pex_reserve_replacement(mut first, 0) && pex_take(mut first).is_none()
+    let retry = PexPool { approved: [source] }
+    pex_apply(mut retry, source, PexDelta { added: [referrals[31]] })
+    assert pex_take(mut retry) == .Some(source)
+    assert pex_take(mut retry) == .Some(referrals[31])
+}
+
+test "PEX reserves one replacement before retiring and consumes it on a failed dial" {
+    let a = std.sys.SocketAddr.localhost(52400)
+    let b = std.sys.SocketAddr.localhost(52401)
+    let replacement = std.sys.SocketAddr.localhost(52402)
+    let pool = PexPool { approved: [a, b] }
+    assert pex_start(mut pool, 0) == .Some(a)
+    assert pex_start(mut pool, 1) == .Some(b)
+    pex_apply(mut pool, a, PexDelta { added: [replacement] })
+    pex_apply(mut pool, a, PexDelta { dropped: [replacement] })
+    assert !pex_reserve_replacement(mut pool, 0)
+    pex_apply(mut pool, a, PexDelta { added: [replacement] })
+    assert pex_reserve_replacement(mut pool, 0)
+    assert !pex_reserve_replacement(mut pool, 1) && pool.running == 2
+    pool.running -= 1
+    assert pex_start(mut pool, 0) == .Some(replacement)
+    pool.running -= 1
+    pex_apply(mut pool, b, PexDelta { added: [replacement] })
+    assert pex_start(mut pool, 0).is_none() && pool.running == 1
+}
+
+test "PEX rotation skips duplicate endpoints and preserves source-specific drops" {
+    let first = std.sys.SocketAddr.localhost(52100)
+    let second = std.sys.SocketAddr.localhost(52101)
+    let a = std.sys.SocketAddr.localhost(52110)
+    let b = std.sys.SocketAddr.localhost_v6(52111)
+    let c = std.sys.SocketAddr.localhost_v6(52112)
+    let pool = PexPool { approved: [first, second], attempted: [first, second] }
+    pex_apply(mut pool, first, PexDelta { added: [a, b] })
+    pex_apply(mut pool, second, PexDelta { added: [a, c] })
+    assert pex_take(mut pool) == .Some(a)
+    assert pool.hints.len() == 2
+    pex_apply(mut pool, second, PexDelta { dropped: [a, b] })
+    assert pex_take(mut pool) == .Some(c)
+    assert pex_take(mut pool) == .Some(b)
+    assert pex_take(mut pool).is_none()
+}
+
+test "PEX retires exhausted inventory but keeps a peer that can cover a released claim" {
+    let state = Progress { pieces: [2, 0, 0] }
+    init_rarity(mut state, 2)
+    let partial = Availability { known: true, ready: true, bits: [128] }
+    let replacement = Availability { known: true, ready: true, bits: [64] }
+    record_inventory(mut state, 0, partial, true)
+    assert exhausted_inventory(state, partial, 0)
+    record_inventory(mut state, 0, partial, false)
+    record_inventory(mut state, 0, replacement, true)
+    assert !exhausted_inventory(state, replacement, 0)
+    assert reserve_piece(mut state, replacement, 1, 1).is_some()
+    state.rarity.flights[0] = FlightPiece { index: 1, serial: 1, lanes: 2 }
+    assert !exhausted_inventory(state, replacement, 0)
+    state.rarity.flights[0] = FlightPiece {}
+    complete_rarest(mut state, 1, 1)
+    assert exhausted_inventory(state, replacement, 0)
+}
+
+test "PEX rotation needs continuous negotiated choke without work or a Fast grant" {
+    let address = std.sys.SocketAddr.localhost(52500)
+    let link = PexLink { enabled: true, address: .Some(address), remote: 3 }
+    let peer = Availability { known: true, bits: [128] }
+    let since = pex_choke_wait(.None, link, peer, false, [], 17)
+    assert since == .Some(17)
+    assert !pex_due(since, 16 + PEX_INTERVAL)
+    assert pex_choke_wait(since, link, peer, false, [BlockRequest {}], 17 + PEX_INTERVAL) == since
+    assert pex_due(since, 17 + PEX_INTERVAL)
+    assert pex_choke_wait(since, link, peer, false, [], 3) == .Some(3)
+    assert pex_choke_wait(since, link, peer, true, [], 99).is_none()
+    assert pex_choke_wait(since, link, peer, false, [BlockRequest { size: 7 }], 99).is_none()
+    let cancelled: Vec<BlockRequest> = [BlockRequest { size: 7, cancelled: true }]
+    assert pex_choke_wait(since, link, peer, false, cancelled, 17 + PEX_INTERVAL) == since
+    peer.fast = true
+    assert pex_choke_wait(since, link, peer, false, cancelled, 17 + PEX_INTERVAL).is_none()
+    peer.fast = false
+    peer.ready = true
+    assert pex_choke_wait(since, link, peer, false, [], 99).is_none()
+    peer.ready = false
+    peer.allowed.push(0)
+    assert pex_choke_wait(since, link, peer, false, [], 99).is_none()
+    peer.allowed = []
+    assert pex_choke_wait(since, link, Availability {}, false, [], 99).is_none()
+    link.remote = 0
+    assert pex_choke_wait(since, link, peer, false, [], 99).is_none()
+    link.remote = 3
+    link.address = .None
+    assert pex_choke_wait(since, link, peer, false, [], 99).is_none()
+}
+
+test "PEX keeps a choked sole source and waits for every inventory and claim" {
+    let state = Progress { pieces: [0, 0] }
+    init_rarity(mut state, 8)
+    let first = Availability { known: true, bits: [128] }
+    let both = Availability { known: true, bits: [192] }
+    for lane in 0..7u64 { record_inventory(mut state, lane, first, true) }
+    assert !pex_spare_inventory(state, 0)
+    record_inventory(mut state, 7, Availability {}, true)
+    assert !pex_spare_inventory(state, 0)
+    record_inventory(mut state, 7, both, true)
+    assert pex_spare_inventory(state, 0)
+    assert !pex_spare_inventory(state, 7)
+    assert reserve_piece(mut state, both, 1, 1).is_some()
+    assert !pex_spare_inventory(state, 0)
+    assert !pex_spare_inventory(state, 7)
+    release_rarest(mut state, 1)
+    record_inventory(mut state, 2, both, true)
+    assert pex_spare_inventory(state, 7)
+    state.stopping = true
+    assert !pex_spare_inventory(state, 7)
+    state.stopping = false
+    state.storage_error = .Some(std.sys.io(.BrokenPipe, "test"))
+    assert !pex_spare_inventory(state, 7)
+    state.storage_error = .None
+    state.rarity.remaining = 0
+    assert !pex_spare_inventory(state, 7)
+}
+
+priv fn rotate_choked_at(mut pool: PexPool, lane: u64, now: u64, progress: std.sync.Mutex<Progress>, peer: Availability) -> bool {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(now))
+        pex_rotate_choked(mut pool, lane, progress, peer)
+    }
+}
+
+test "PEX rotates one connected lane per minute and charges only a reserved endpoint" {
+    let pool = PexPool {}
+    for lane in 0..8u64 {
+        let address = std.sys.SocketAddr.localhost((52600 + lane).to_u16())
+        pool.approved.push(address)
+        assert pex_start(mut pool, lane) == .Some(address)
+        if lane != 7 { pex_live(mut pool, address, true) }
+    }
+    let peer = Availability { known: true, bits: [128] }
+    let progress = std.sync.Mutex.new(Progress { pieces: [0] })
+    defer { let _ = std.sync.Mutex.into_inner(move progress) }
+    progress.with { mut image =>
+        init_rarity(mut image, 8)
+        let empty = Availability { known: true, bits: [0] }
+        for lane in 1..7u64 { record_inventory(mut image, lane, empty, true) }
+        record_inventory(mut image, 0, peer, true)
+        record_inventory(mut image, 7, peer, true)
+    }
+    let source = pool.approved[0]
+    let last = pool.approved[7]
+    let a = std.sys.SocketAddr.localhost(52608)
+    let b = std.sys.SocketAddr.localhost_v6(52609)
+    pex_apply(mut pool, source, PexDelta { added: [a, b] })
+    assert !rotate_choked_at(mut pool, 1, 97, progress, peer)
+    pex_live(mut pool, last, true)
+    pool.stopping = true
+    assert !rotate_choked_at(mut pool, 2, 98, progress, peer)
+    pool.stopping = false
+    assert pool.last_rotation.is_none() && pool.attempted.len() == 8
+    progress.with { mut image =>
+        assert pex_spare_inventory(image, 7)
+        // The other source has disconnected but is still listed in pool.live.
+        record_inventory(mut image, 0, peer, false)
+    }
+    assert !rotate_choked_at(mut pool, 7, 99, progress, peer)
+    assert pool.hints.len() == 2 && pool.last_rotation.is_none()
+    progress.with { mut image =>
+        record_inventory(mut image, 0, peer, true)
+        image.stopping = true
+    }
+    assert !rotate_choked_at(mut pool, 7, 99, progress, peer)
+    progress.with { mut image => image.stopping = false }
+    assert rotate_choked_at(mut pool, 7, 99, progress, peer)
+    assert pool.last_rotation == .Some(99)
+    assert pool.replacements[7] == .Some(a) && pool.attempted.len() == 9
+    assert !rotate_choked_at(mut pool, 5, 99 + PEX_INTERVAL, progress, peer)
+    pex_live(mut pool, last, false)
+    pool.running -= 1
+    assert pex_start(mut pool, 7) == .Some(a)
+    pex_live(mut pool, a, true)
+    progress.with { mut image =>
+        assert image.rarity.active == 127
+        record_inventory(mut image, 5, peer, true)
+        record_inventory(mut image, 7, peer, true)
+    }
+    assert !rotate_choked_at(mut pool, 5, 98, progress, peer)
+    assert !rotate_choked_at(mut pool, 5, 98 + PEX_INTERVAL, progress, peer)
+    assert rotate_choked_at(mut pool, 5, 99 + PEX_INTERVAL, progress, peer)
+    assert pool.replacements[5] == .Some(b) && pool.attempted.len() == 10
+    pool.replacements[5] = .None
+    progress.with { mut image => record_inventory(mut image, 5, peer, true) }
+    let next = 99 + PEX_INTERVAL * 2
+    assert !rotate_choked_at(mut pool, 7, next, progress, peer)
+    pex_apply(mut pool, source, PexDelta { added: [std.sys.SocketAddr.localhost(52610)] })
+    for n in 10..32u64 { pool.attempted.push(std.sys.SocketAddr.localhost((52700 + n).to_u16())) }
+    assert !rotate_choked_at(mut pool, 7, next, progress, peer)
+    assert pool.last_rotation == .Some(99 + PEX_INTERVAL) && pool.hints.len() == 1
+}

@@ -1,0 +1,300 @@
+namespace artery
+
+test "share limit admission fences held tickets and preserves delivered charges" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-limit-tickets")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let t = one_piece_torrent(b"data")?
+        let id = enqueue(root, t, "51420")?
+        let path = folder(root, id)?
+        let row = status_at(path, id)?
+        row.phase = "complete"
+        row.revision = job_at(path)?.revision
+        row.bytes = row.total
+        row.verified = row.pieces
+        publish(path, row)?
+        let state = scheduler(1)
+        index_share(mut state.shares, t, id)
+        let schedule = std.sync.Mutex.new(move state)
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let hello = greeting(t.hash, peer_id()?, false, true)?
+        let settings = Sharing { ratio_milli: 2000 }
+        set_job_share_limits(root, id, JobShareLimits { ratio_milli: 1000 })?
+        let target = share_target(root, hello, settings, schedule)?
+        assert target.maximum == 4 && target.share_generation.is_some()
+        let policy = SharePolicy {
+            root: root.clone(), path: path.clone(), revision: target.revision,
+            share_generation: target.share_generation, timed: target.timed, maximum: target.maximum
+        }
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        let first = UploadTicket {}
+        let second = UploadTicket {}
+        let waiting = UploadTicket {}
+        assert reserve_upload(pool, policy, mut first, 2)?
+        assert reserve_upload(pool, policy, mut second, 2)?
+        assert !reserve_upload(pool, policy, mut waiting, 1)?
+        first.attempted = 1
+        first.sent = 1
+        assert reserve_upload(pool, policy, mut first, 1)?
+        set_job_share_limits(root, id, JobShareLimits { ratio_milli: 0 })?
+        let exhausted: Option<ShareTarget> = try share_target(root, hello, settings, schedule)
+        assert exhausted.is_none()
+        let stale_first: Option<bool> = try reserve_upload(pool, policy, mut first, 1)
+        let stale_second: Option<bool> = try reserve_upload(pool, policy, mut second, 1)
+        assert stale_first.is_none() && stale_second.is_none()
+        finish_upload(pool, path, second)
+        finish_upload(pool, path, first)
+        assert upload_counters(path)? == (1u64, 1u64)
+        let disabled: Option<ShareTarget> = try share_target(root, hello, Sharing {}, schedule)
+        assert disabled.is_none()
+        set_job_share_limits(root, id, JobShareLimits {})?
+        let restored = share_target(root, hello, settings, schedule)?
+        assert restored.maximum == 8 && restored.revision == target.revision
+        assert restored.share_generation != target.share_generation
+        let stale_waiting: Option<bool> = try reserve_upload(pool, policy, mut waiting, 1)
+        assert stale_waiting.is_none()
+        assert upload_counters(path)? == (1u64, 1u64)
+    }
+}
+
+priv layer LimitDuringPacing(root: str, id: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn sleep(delay: std.time.Duration) {
+        let changed: Option<()> = try set_job_share_limits(root, id, JobShareLimits { ratio_milli: 0 })
+        assert changed.is_some()
+        std.sys.Clock.sleep(delay)
+    }
+    ..
+}
+
+test "share limit changes interrupt a paced upload and release idle credit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("share-limit-pacing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+        let path = folder(root, id)?
+        let job = job_at(path)?
+        let policy = SharePolicy {
+            root: root.clone(), path: path.clone(), revision: job.revision,
+            share_generation: .Some(job.share_generation), maximum: 4, limit: 32768
+        }
+        let pool = std.sync.Mutex.new(UploadBudget { jobs: [UploadRate {}] })
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        let ticket = UploadTicket {}
+        assert reserve_upload(pool, policy, mut ticket, 1)?
+        provide { std.sys.Clock.Test } {
+            provide { OrdinaryUpload, LimitDuringPacing(root.clone(), id.clone()) } {
+                let stopped = try { pace_upload(pool, policy, 1)?; false } catch { Invalid {} => true, _ => ? }
+                assert stopped
+            }
+        }
+        assert job_at(path)?.share_generation != job.share_generation
+        assert pool.with({ state => state.pending.is_empty() })
+        finish_upload(pool, path, ticket)
+        assert upload_counters(path)? == (0u64, 0u64)
+    }
+}
+
+priv fn limit_test_target(job: Job, path: str) -> ShareTarget fails { Invalid } {
+    ShareTarget {
+        id: job.id.clone(), path: path.clone(), revision: job.revision,
+        share_generation: .Some(job.share_generation), torrent: one_piece_torrent(b"data")?,
+        maximum: 4, local: []
+    }
+}
+
+priv fn blocked_utp_send(fd: std.os.Fd, peer: std.sys.SocketAddr, endpoint: view std.sync.Mutex<UtpEndpoint>, fragment: bool) -> bool needs { std.sys.Host, UtpPathOptions, UploadAccess } {
+    provide { StandaloneUtpWait } {
+        provide { UtpSharePayload(endpoint) } {
+            if fragment {
+                let sent: Option<bool> = try UtpWait.path_send(fd, peer, b"data", true)
+                sent.is_none()
+            } else {
+                let sent: Option<u64> = try UtpWait.send(fd, peer, b"data")
+                sent.is_none()
+            }
+        }
+    }
+}
+
+priv fn lower_share_limit_under_endpoint(endpoint: std.sync.Mutex<UtpEndpoint>, held: std.sync.Channel<u64>, waiting: std.sync.Channel<u64>, root: str, id: str) -> bool needs { std.sys.Fs } {
+    endpoint.with { _shared =>
+        assert held.try_send(1).is_ok()
+        assert reservation_event(waiting) == 1
+        let changed: Option<()> = try set_job_share_limits(root, id, JobShareLimits { ratio_milli: 0 })
+        changed.is_some()
+    }
+}
+
+priv layer ShareLimitPathOptions: UtpPathOptions {
+    fn get(_fd: std.os.Fd, _level: i32, _option: i32) -> i32 { 0 }
+    fn set(_fd: std.os.Fd, _level: i32, _option: i32, _value: i32) {}
+}
+
+priv fn limit_test_source(root: str, path: str) -> PublicUploadSource needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    PublicUploadSource { root: root.clone(), image: .Some(UploadImage { stat: queue_payload_stamp(path)? }) }
+}
+
+test "public tracker retirement fences an admitted TCP and uTP identity before final totals" {
+    provide { std.sys.Host, ShareLimitPathOptions } {
+        let dir = std.r#test.TempDir.with_prefix("seed-retire")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+        let path = folder(root, id)?
+        std.sys.write_text(std.path.join(path, "payload"), "data")?
+        let job = job_at(path)?
+        let target = limit_test_target(job, path)?
+        let session = seed_session()
+        session.report.revision = job.revision
+        session.seed_generation = .Some(job.share_generation)
+        session.path = path.clone()
+        target.local = session.id.clone()
+        target.registered = true
+        let source = limit_test_source(root, path)?
+        let run = SeedRun {
+            session: move session, hash: target.torrent.hash, stamp: queue_payload_stamp(path)?,
+            stats: TrackerStats { left: 0 }, size: 4
+        }
+        let state = scheduler(1)
+        state.seeds.slots.push(SeedSlot { id: id.clone(), revision: job.revision, peer: target.local.clone() })
+        let schedule = std.sync.Mutex.new(move state)
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        let endpoint = std.sync.Mutex.new(UtpEndpoint { inboxes: [UtpInbox {}, UtpInbox {}] })
+        defer { let _ = std.sync.Mutex.into_inner(move endpoint) }
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        provide { PublicQueueUpload(schedule, target, source, pool) } {
+            assert UploadAccess.active()
+            let end = std.sys.Clock.now() + 2000000000
+            assert final_seed_deadline(mut run, schedule, id, false, pool, end) == end
+            assert !UploadAccess.active()
+            assert schedule.with({ s => registered_peer(s.seeds, id, job.revision).is_none() })
+            for fragment in [false, true] { assert blocked_utp_send(fd, peer, endpoint, fragment) }
+            schedule.with { mut s =>
+                s.seeds.slots[0].peer[0] ^= 1
+                s.seeds.slots[0].retiring = false
+            }
+            assert !UploadAccess.active()
+        }
+        target.registered = false
+        provide { PublicQueueUpload(schedule, target, source, pool) } {
+            assert UploadAccess.active()
+        }
+    }
+}
+
+test "share limit changes fence uTP sends and fragmentation while the endpoint is held" {
+    provide { std.sys.Host, ShareLimitPathOptions, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("share-limit-utp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+        let path = folder(root, id)?
+        let payload = std.path.join(path, "payload")
+        std.sys.write_text(payload, "data")?
+        let endpoint = std.sync.Mutex.new(UtpEndpoint { inboxes: [UtpInbox {}, UtpInbox {}] })
+        defer { let _ = std.sync.Mutex.into_inner(move endpoint) }
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let source = limit_test_source(root, path)?
+        for fragment in [false, true] {
+            set_job_share_limits(root, id, JobShareLimits { ratio_milli: 1000 })?
+            let target = limit_test_target(job_at(path)?, path)?
+            let held = std.sync.Channel.new<u64>(1)
+            defer std.sync.Channel.release(move held)
+            let waiting = std.sync.Channel.new<u64>(1)
+            defer std.sync.Channel.release(move waiting)
+            scope {
+                let owner = fork { lower_share_limit_under_endpoint(endpoint, held, waiting, root, id) }
+                assert reservation_event(held) == 1
+                assert waiting.try_send(1).is_ok()
+                let refused = provide { PublicQueueUpload(schedule, target, source, pool) } {
+                    blocked_utp_send(fd, peer, endpoint, fragment)
+                }
+                assert std.tasks.Task.join_ok(move owner) && refused
+            }
+            assert endpoint.with({ shared => !shared.closed })
+        }
+    }
+}
+
+priv layer LimitAfterDatagram(root: str, id: str): std.sys.Net needs { std.sys.Net, std.sys.Fs } {
+    fn send_to(fd: std.os.Fd, peer: std.sys.SocketAddr, data: [u8]) -> u64 fails { std.sys.IoError } {
+        let sent = std.sys.Net.send_to(fd, peer, data)?
+        let changed: Option<()> = try set_job_share_limits(root, id, JobShareLimits { ratio_milli: 0 })
+        assert changed.is_some()
+        sent
+    }
+    ..
+}
+
+priv fn revoked_utp_block(fd: std.os.Fd, peer: std.sys.SocketAddr, mut poll: std.sys.Poller, reply: std.bytes.Bytes, endpoint: view std.sync.Mutex<UtpEndpoint>, mut ticket: UploadTicket, accepted: view std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock, UtpPathOptions, UtpWait, UploadAccess } fails { std.sys.IoError } {
+    let state = UtpState { send_id: 1, recv_id: 2, next: 3, ack: 4, remote_ack: 2, remote_window: 65536 }
+    provide { UtpShareReceipt(accepted) } {
+        provide { UtpSharePayload(endpoint) } {
+            let stopped = try {
+                utp_write_block(fd, peer, mut poll, mut state, reply, 4, mut ticket, accepted)?
+                false
+            } catch { Invalid {} => true, _ => ? }
+            assert stopped
+        }
+    }
+}
+
+test "uTP share limit settlement charges only blocks with a socket receipt" {
+    provide { std.sys.Host, std.os.Libc, NativeUtpPathOptions } {
+        let dir = std.r#test.TempDir.with_prefix("share-limit-utp-receipt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"data")?, "51420")?
+        let path = folder(root, id)?
+        std.sys.write_text(std.path.join(path, "payload"), "data")?
+        let endpoint = std.sync.Mutex.new(UtpEndpoint { inboxes: [UtpInbox {}, UtpInbox {}] })
+        defer { let _ = std.sync.Mutex.into_inner(move endpoint) }
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        let reply = packet(7, 13)
+        reply.push_u32_be(0)
+        reply.push_u32_be(0)
+        reply.push_str("data")
+        let pool = std.sync.Mutex.new(UploadBudget {})
+        defer { let _ = std.sync.Mutex.into_inner(move pool) }
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let source = limit_test_source(root, path)?
+        provide { StandaloneUtpWait, LimitAfterDatagram(root.clone(), id.clone()) } {
+            for sent in [false, true] {
+                set_job_share_limits(root, id, JobShareLimits { ratio_milli: 1000 })?
+                let target = limit_test_target(job_at(path)?, path)?
+                let accepted = std.sync.Atomic.new(true)
+                let ticket = UploadTicket { reserved: 4 }
+                if !sent { set_job_share_limits(root, id, JobShareLimits { ratio_milli: 0 })? }
+                provide { PublicQueueUpload(schedule, target, source, pool) } {
+                    revoked_utp_block(fd, peer, mut poll, reply, endpoint, mut ticket, accepted)?
+                }
+                assert accepted.load(.Relaxed) == sent
+                let charged = if sent { 4u64 } else { 0u64 }
+                assert reconcile_upload(0, 4, ticket)? == (0u64, charged)
+            }
+        }
+    }
+}

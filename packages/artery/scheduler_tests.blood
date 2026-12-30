@@ -1,0 +1,103 @@
+namespace artery
+
+test "scheduler bounds concurrent jobs and bypasses backoff for new commands" {
+    let s = scheduler(2)
+    assert claim_job(mut s, "first")
+    assert !claim_job(mut s, "first")
+    assert claim_job(mut s, "second")
+    assert !claim_job(mut s, "third")
+    let _ = s.active.remove("first")
+    assert claim_job(mut s, "third")
+    let job = Job { id: "first", action: "resume", revision: 1, peers: "51378" }
+    let record = Status { id: "first", name: "file", phase: "retrying", revision: 1, bytes: 0, total: 1, verified: 0, pieces: 1 }
+    for delay in [2u64, 8u64, 32u64] {
+        assert failed_attempt(mut s, job, 123) == "retrying"
+        let due = 123 + delay * 1000000000
+        assert !ready_job(mut s, job, record, due - 1)
+        assert ready_job(mut s, job, record, due)
+    }
+    assert failed_attempt(mut s, job, 124) == "error"
+    assert failed_attempt(mut s, job, 125) == "retrying"
+    job.action = "pause"
+    job.revision += 1
+    assert ready_job(mut s, job, record, 126)
+    assert !s.retries.contains(job.id)
+}
+
+test "schedule retry preserves peer attempts and yields to a newer pause" {
+    let s = scheduler(1)
+    let job = Job { id: "first", action: "resume", revision: 1, peers: "51378" }
+    let record = Status { id: "first", name: "file", phase: "retrying", revision: 1, bytes: 0, total: 1, verified: 0, pieces: 1 }
+    assert failed_attempt(mut s, job, 0) == "retrying"
+    let now: u64 = 2000000000
+    for _ in 0..8u64 {
+        hold_for_schedule(mut s, job, now)
+        assert !ready_job(mut s, job, record, now + RATE_REFRESH - 1)
+        now += RATE_REFRESH
+        due_retries(mut s, now)
+        assert claim_ready(mut s) == .Some(job.id.clone())
+        assert ready_job(mut s, job, record, now)
+        release_job(mut s, job.id)
+    }
+    assert failed_attempt(mut s, job, now) == "retrying"
+    let .Some(retry) = s.retries.get_cloned(job.id) else { fail Invalid {} }
+    assert retry.attempt == 2 && !retry.waiting_for_schedule && retry.due == now + 8000000000
+    hold_for_schedule(mut s, job, now)
+    job.action = "pause"
+    job.revision += 1
+    assert ready_job(mut s, job, record, now) && !s.retries.contains(job.id)
+}
+
+test "queue rejects unbounded concurrency and cooperatively stops all lanes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("lanes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        for count in [0u64, 5u64] {
+            let invalid: Option<()> = try run_parallel(root, count)
+            assert invalid.is_none()
+        }
+        let stop = std.path.join(root, "stop")
+        std.sys.write_text(stop, "")?
+        run_parallel(root, 4)?
+        assert !std.sys.Fs.exists(stop)?
+        assert !running(root)?
+    }
+}
+
+test "queue pair policy waits preserve the peer budget and resume the same revision after repair" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, DisabledQueueTracker, DisabledQueueWeb, CompletionPlatform.Unavailable } {
+        let dir = std.r#test.TempDir.with_prefix("queue-pair-policy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let id = enqueue(root, one_piece_torrent(b"needs download")?, "51420")?
+        let path = folder(root, id)?
+        let job = job_at(path)?
+        let schedule = std.sync.Mutex.new(scheduler(1))
+        defer { let _ = std.sync.Mutex.into_inner(move schedule) }
+        let filter = parse_filter("127.0.0.0/8")?
+        provide { std.sys.Clock.Test } {
+            // Seed a real peer failure without using a socket.
+            process_job(root, id, schedule, filter)?
+            let initial = schedule.with { mut s => s.retries.get_cloned(id) }
+            assert initial is .Some(saved) && saved.attempt == 1
+            std.sys.Clock.Test.advance(std.time.millis(2000))
+            std.sys.write_text(queue_rates_path(root), "broken")?
+            for _ in 0..4u64 {
+                process_job(root, id, schedule, filter)?
+                let record = status_at(path, id)?
+                assert record.phase == "retrying" && record.revision == job.revision
+                let retry = schedule.with { mut s => s.retries.get_cloned(id) }
+                assert retry is .Some(saved) && saved.attempt == 1 && saved.waiting_for_schedule
+                std.sys.Clock.Test.advance(std.time.millis(500))
+            }
+            set_queue_rates(root, JobRates {}) {}?
+            process_job(root, id, schedule, filter)?
+            let retry = schedule.with { mut s => s.retries.get_cloned(id) }
+            assert retry is .Some(saved) && saved.attempt == 2 && !saved.waiting_for_schedule
+            assert status_at(path, id)?.revision == job.revision
+        }
+    }
+}

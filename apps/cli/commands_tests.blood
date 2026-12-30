@@ -1,0 +1,571 @@
+namespace bt
+
+test "upload diagnostics CLI emits null for an idle public job and refuses invalid, private and removed jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let temp = std.r#test.TempDir.with_prefix("cli-upload-diagnostics")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let source = temp.join("source")?
+        let torrent = temp.join("public.torrent")?
+        let restricted = temp.join("private.torrent")?
+        artery.queue_init(root)?
+        std.sys.write_text(source, "upload diagnostics fixture")?
+        artery.create(source, torrent)?
+        let id = artery.enqueue(root, artery.load(torrent)?, "53122")?
+        let tracker = "https://private.example/announce"
+        std.sys.write_text(restricted, "d8:announce${tracker.len()}:${tracker}4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:012345678901234567897:privatei1eee")?
+        let hidden = artery.enqueue_private(root, restricted, tracker)?
+        provide { std.sys.Stdio.Capture } {
+            assert operator_main(["upload-diagnostics", id.clone(), "--queue", root.clone(), "--json"]) == 0
+            queue(["queue", root.clone(), "upload-diagnostics", id.clone()])?
+            assert std.sys.Stdio.Capture.stdout_text()? == "null\nnull\n"
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert operator_main(["upload-diagnostics", "../bad", "--queue", root.clone()]) == 2
+            let malformed = try {
+                queue(["queue", root.clone(), "upload-diagnostics", "../bad"])?
+                false
+            } catch { Usage {} => true, _ => ? }
+            assert malformed
+            artery.control(root, id, "remove")?
+            for unavailable in [hidden.clone(), id.clone()] {
+                assert operator_main(["upload-diagnostics", unavailable.clone(), "--queue", root.clone(), "--json"]) == 3
+                let refused = try {
+                    queue(["queue", root.clone(), "upload-diagnostics", unavailable.clone()])?
+                    false
+                } catch { artery.Invalid {} => true, _ => ? }
+                assert refused
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+        assert completion_candidates("bt")?.contains("upload-diagnostics")
+        assert completion_candidates("queue")?.contains("upload-diagnostics")
+    }
+}
+
+test "upload diagnostics CLI renders measured counts and identifies sender transport" {
+    provide { std.sys.Stdio.Capture } {
+        let counts = artery.UploadDiagnostics { tcp: 1, utp: 0, waiting: 0, bytes_per_second: 512 }
+        print_upload_diagnostics(.Some(counts), false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "1 TCP, 0 uTP, 0 waiting, 512 B/s\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        print_upload_diagnostics(.Some(counts), true)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"tcp\":1,\"utp\":0,\"waiting\":0,\"bytes_per_second\":512}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let peer = artery.UploadPeer { id: "", revision: 1, slot: 1, ip: .None, sent: 512, bytes_per_second: 512, connected_ms: 0, v2: false, fast: false, transport: "utp" }
+        print_upload_peers([peer], false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "Slot 1  unknown  uTP  512 bytes sent  512 B/s\n"
+    }
+}
+
+priv layer PickerStdout(path: str): std.sys.Stdio needs { std.sys.Fs, std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let output = std.bytes.Bytes.new()
+        output.push_bytes(bytes)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move output))?
+    }
+    ..
+}
+
+test "queue share-limit reads and saves exact public ratios as JSON" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let temp = std.r#test.TempDir.with_prefix("cli-share-limit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let source = temp.join("source")?
+        let torrent = temp.join("public.torrent")?
+        let stdout = temp.join("stdout")?
+        artery.queue_init(root)?
+        std.sys.write_text(source, "share limit fixture")?
+        artery.create(source, torrent)?
+        let id = artery.enqueue(root, artery.load(torrent)?, "53122")?
+        let op = "share-limit"
+        provide { PickerStdout(stdout) } {
+            queue(["queue", root.clone(), op.clone(), id.clone()])?
+            assert std.sys.Fs.read_text(stdout)?.contains("\"ratio_milli\":-2")
+            let cases: Vec<(str, i64)> = [("1.001", 1001), ("0", 0), ("1000", 1000000), ("inherit", -2)]
+            for (value, milli) in cases {
+                queue(["queue", root.clone(), op.clone(), id.clone(), value.clone()])?
+                let saved = std.sys.Fs.read_text(stdout)?
+                let expected = std.json.encode(artery.JobShareLimits { ratio_milli: milli })
+                assert saved == "$expected\n"
+                queue(["queue", root.clone(), op.clone(), id.clone()])?
+                assert std.sys.Fs.read_text(stdout)? == saved
+                assert artery.job_share_limits(root, id)?.ratio_milli == milli
+            }
+        }
+        for invalid in ["", "-2", "-1", "1e0", "0.0001", "1000.001", " inherit"] {
+            let refused = try {
+                queue(["queue", root.clone(), op.clone(), id.clone(), invalid.clone()])?
+                false
+            } catch { artery.Invalid {} => true, _ => ? }
+            assert refused
+        }
+        assert artery.job_share_limits(root, id)?.ratio_milli == -2
+        let configured = artery.JobShareLimits { seeding_time: -1, inactive_time: -1, action: "Stop", mode: "MatchAll" }
+        artery.set_job_share_limits(root, id, configured)?
+        provide { PickerStdout(stdout) } {
+            queue(["queue", root.clone(), op.clone(), id.clone(), "0.125"])?
+            configured.ratio_milli = 125
+            assert artery.job_share_limits(root, id)? == configured
+            queue(["queue", root.clone(), op.clone(), id.clone(), "inherit"])?
+            configured.ratio_milli = -2
+            assert artery.job_share_limits(root, id)? == configured
+
+            queue(["queue", root.clone(), op.clone(), id.clone(), "0.125", "0", "525600"])?
+            let timed = artery.JobShareLimits { ratio_milli: 125, seeding_time: 0, inactive_time: 525600 }
+            let expected = std.json.encode(timed)
+            assert std.sys.Fs.read_text(stdout)? == "$expected\n"
+            queue(["queue", root.clone(), op.clone(), id.clone()])?
+            assert std.sys.Fs.read_text(stdout)? == "$expected\n"
+            assert artery.job_share_limits(root, id)? == timed
+
+            queue(["queue", root.clone(), op.clone(), id.clone(), "0.125", "0", "525600", "MatchAny"])?
+            queue(["queue", root.clone(), op.clone(), id.clone(), "0.250"])?
+            timed.ratio_milli = 250
+            timed.mode = "MatchAny"
+            assert artery.job_share_limits(root, id)? == timed
+
+            queue(["queue", root.clone(), op.clone(), id.clone(), "inherit", "-1", "0", "MatchAll"])?
+            let all = artery.JobShareLimits { seeding_time: -1, inactive_time: 0, mode: "MatchAll" }
+            assert artery.job_share_limits(root, id)? == all
+            let refused = try {
+                queue(["queue", root.clone(), op.clone(), id.clone(), "0.125"])?
+                false
+            } catch { artery.Invalid {} => true, _ => ? }
+            assert refused
+            for invalid in [
+                ["inherit", "525601", "0", "Default"],
+                ["inherit", "00", "-2", "MatchAny"],
+                ["inherit", "1", "+1", "Default"],
+                ["inherit", "1", "-3", "Default"],
+                ["inherit", "0", "-1", "1"],
+                ["0.125", "0", "-1", "MatchAll"]
+            ] {
+                let rejected = try {
+                    queue(["queue", root.clone(), op.clone(), id.clone(), invalid[0].clone(), invalid[1].clone(), invalid[2].clone(), invalid[3].clone()])?
+                    false
+                } catch { artery.Invalid {} => true, _ => ? }
+                assert rejected
+                assert artery.job_share_limits(root, id)? == all
+            }
+        }
+    }
+}
+
+test "queue share-limit refuses extra operands and private or removed jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let op = "share-limit"
+        assert completion_candidates("queue")?.contains(op)
+        let malformed: Vec<Vec<str>> = [
+            ["queue", "", op.clone()],
+            ["queue", "", op.clone(), "id", "inherit", "extra"],
+            ["queue", "", op.clone(), "id", "inherit", "0", "-1", "Default", "extra"],
+        ]
+        for request in malformed {
+            let usage = try { queue(request)?; false } catch { Usage {} => true, _ => ? }
+            assert usage
+        }
+
+        let temp = std.r#test.TempDir.with_prefix("cli-share-limit-refused")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let source = temp.join("source")?
+        let private_meta = temp.join("private.torrent")?
+        let public_meta = temp.join("public.torrent")?
+        let tracker = "http://127.0.0.1:54102/announce"
+        artery.queue_init(root)?
+        std.sys.write_text(source, "share limit fixture")?
+        artery.create_file(source, private_meta, artery.AuthorOptions { format: .Hybrid, restricted: true, trackers: [tracker.clone()] })?
+        let hidden = artery.enqueue_private(root, private_meta, tracker)?
+        artery.create(source, public_meta)?
+        let removed = artery.enqueue(root, artery.load(public_meta)?, "53122")?
+        artery.control(root, removed, "remove")?
+        for id in [hidden, removed] {
+            for write in [false, true] {
+                let request: Vec<str> = ["queue", root.clone(), op.clone(), id.clone()]
+                if write { request.push("0") }
+                let refused = try { queue(request)?; false } catch { artery.Invalid {} => true, _ => ? }
+                assert refused
+            }
+        }
+    }
+}
+
+test "operator CLI reads and writes public picker settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let temp = std.r#test.TempDir.with_prefix("operator-picker")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let source = temp.join("source")?
+        let torrent = temp.join("public.torrent")?
+        let restricted = temp.join("private.torrent")?
+        let stdout = temp.join("stdout")?
+        let tracker = "http://127.0.0.1:54102/announce"
+        artery.queue_init(root)?
+        std.sys.write_text(source, "operator picker fixture")?
+        artery.create(source, torrent)?
+        let id = artery.enqueue(root, artery.load(torrent)?, "53122")?
+        artery.create_file(source, restricted, artery.AuthorOptions { format: .Hybrid, restricted: true, trackers: [tracker.clone()] })?
+        let hidden = artery.enqueue_private(root, restricted, tracker)?
+        let edges = "first-last-piece-priority"
+        for command in [edges.clone(), "selection"] {
+            assert operator_requested([command.clone()])
+            assert completion_candidates("bt")?.contains(command)
+        }
+        provide { PickerStdout(stdout) } {
+            assert operator_main([edges.clone(), id.clone(), "--queue", root.clone()]) == 0
+            assert std.sys.Fs.read_text(stdout)? == "off\n"
+            for _ in 0..2 {
+                assert operator_main(["--queue", root.clone(), "--json", edges.clone(), id.clone(), "on"]) == 0
+                assert std.sys.Fs.read_text(stdout)? == "{\"id\":\"$id\",\"firstLastPiecePriority\":true}\n"
+            }
+            assert operator_main(["selection", id.clone(), "--queue", root.clone()]) == 0
+            assert std.sys.Fs.read_text(stdout)? == "rarest\n"
+            assert operator_main(["selection", id.clone(), "--json", "sequential", "--queue", root.clone()]) == 0
+            assert std.sys.Fs.read_text(stdout)? == "{\"id\":\"$id\",\"selection\":\"sequential\"}\n"
+            assert operator_main(["--queue", root.clone(), "selection", id.clone()]) == 0
+            assert std.sys.Fs.read_text(stdout)? == "sequential\n"
+            assert operator_main(["--queue", root.clone(), edges.clone(), id.clone(), "--json"]) == 0
+            let saved = "{\"id\":\"$id\",\"firstLastPiecePriority\":true}\n"
+            assert std.sys.Fs.read_text(stdout)? == saved
+            assert operator_main([edges.clone(), id.clone(), "toggle", "--queue", root.clone()]) == 2
+            assert operator_main(["selection", id.clone(), "random", "--queue", root.clone()]) == 2
+            assert operator_main([edges.clone(), id.clone(), "--json", "--json", "--queue", root.clone()]) == 2
+            assert operator_main(["selection", id.clone(), "--wait", "--queue", root.clone()]) == 2
+            assert operator_main([edges.clone(), id.clone(), "--queue", root.clone(), "--", "--json"]) == 2
+            assert operator_main(["selection", "../bad", "--queue", root.clone()]) == 2
+            for refused in [hidden.clone(), std.text.repeat("0", 40)] {
+                assert operator_main([edges.clone(), refused.clone(), "--queue", root.clone(), "--json"]) == 3
+                assert operator_main([edges.clone(), refused.clone(), "on", "--queue", root.clone()]) == 3
+                assert operator_main(["selection", refused.clone(), "--queue", root.clone()]) == 3
+                assert operator_main(["selection", refused.clone(), "sequential", "--queue", root.clone()]) == 3
+            }
+            artery.control(root, id, "remove")?
+            artery.control(root, hidden, "pause")?
+            for finished in [false, true] {
+                if finished {
+                    artery.queue_tick(root)?
+                    assert artery.status(root, id)?.phase == "removed"
+                }
+                assert operator_main([edges.clone(), id.clone(), "--queue", root.clone(), "--json"]) == 3
+                assert operator_main(["selection", id.clone(), "--queue", root.clone()]) == 3
+                assert operator_main([edges.clone(), id.clone(), "off", "--queue", root.clone()]) == 3
+                assert operator_main(["selection", id.clone(), "rarest", "--queue", root.clone()]) == 3
+                assert std.sys.Fs.read_text(stdout)? == saved
+            }
+            assert !artery.first_last_piece_priority(root, hidden)?
+            assert artery.selection(root, hidden)? == "rarest"
+        }
+    }
+}
+
+test "queue payload relocation exposes help and JSON forms with exact operand counts" {
+    for op in ["move-payload", "cancel-move"] {
+        assert completion_candidates("queue")?.contains(op)
+        let request: Vec<str> = ["queue", "/private/queue", op.clone(), "id"]
+        if op == "move-payload" { request.push("/private/payload") }
+        assert !operator_requested(request)
+        request.push("--json")
+        assert operator_requested(request)
+        assert operator_shape(parse_operator(request)?)
+        request.push("extra")
+        assert !operator_shape(parse_operator(request)?)
+        assert !operator_shape(parse_operator(["--json", "queue", "/private/queue", op.clone()])?)
+    }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("queue-move-help")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let stdout = temp.join("stdout")?
+        provide { PickerStdout(stdout) } {
+            print_operator_help("queue")?
+            let help = std.sys.Fs.read_text(stdout)?
+            assert help.contains("bt queue ROOT move-payload ID ABSOLUTE_FILE [--copy-across] [--json]")
+            assert help.contains("supported padding must contain only zero bytes")
+            assert help.contains("single-file or packed multi-file image to a different device")
+            assert help.contains("bt queue ROOT cancel-move ID [--json]")
+            assert help.contains("bt queue ROOT download-order [ID up|down|top|bottom]")
+        }
+    }
+}
+
+test "queue payload relocation parses explicit copy with JSON and rejects misplaced or repeated options" {
+    let request: Vec<str> = ["queue", "/private/queue", "move-payload", "id", "/private/payload", "--copy-across"]
+    assert !operator_requested(request)
+    request.push("--json")
+    assert operator_requested(request)
+    let options = parse_operator(request)?
+    assert operator_shape(options)
+    assert options.copy_across
+    assert options.json
+    assert options.words == ["queue", "/private/queue", "move-payload", "id", "/private/payload"]
+    for option in ["--copy-across", "--json", "--unexpected"] {
+        let invalid = request.clone()
+        invalid.push(option.clone())
+        let refused = try { let _ = parse_operator(invalid)?; false } catch { CommandError { code: 2, .. } => true, _ => ? }
+        assert refused
+    }
+    let misplaced: Vec<Vec<str>> = [
+        ["queue", "/private/queue", "move-payload", "id", "--copy-across", "/private/payload", "--json"],
+        ["queue", "/private/queue", "cancel-move", "id", "--copy-across", "--json"],
+    ]
+    for invalid in misplaced {
+        let refused = try { let _ = parse_operator(invalid)?; false } catch { CommandError { code: 2, .. } => true, _ => ? }
+        assert refused
+    }
+}
+
+test "queue completion suggestions include explicit export verification" {
+    assert completion_candidates("queue")?.contains("completion-verify")
+}
+
+test "replace-peers requires an explicit job and one peer list" {
+    let id = "0123456789abcdef0123456789abcdef01234567"
+    assert operator_requested(["replace-peers", id.clone(), "51701"])
+    assert operator_shape(parse_operator(["replace-peers", id.clone(), "51701,[::1]:51702", "--json"])?)
+    assert !operator_shape(parse_operator(["replace-peers", "abc", "51701"])?)
+    assert !operator_shape(parse_operator(["replace-peers", id.clone()])?)
+    assert !operator_shape(parse_operator(["replace-peers", id.clone(), "51701", "51702"])?)
+    assert completion_candidates("queue")?.contains("replace-peers")
+    assert completion_candidates("bt")?.contains("replace-peers")
+}
+
+test "add-utp accepts explicit peers and rejects mixed discovery arguments" {
+    assert operator_requested(["add-utp", "sample.torrent", "51701"])
+    assert operator_shape(parse_operator(["add-utp", "sample.torrent", "51701,51702", "--json"])?)
+    assert operator_shape(parse_operator(["add-utp", "magnet:?xt=value", "[::1]:51701"])?)
+    assert !operator_shape(parse_operator(["add-utp", "sample.torrent"])?)
+    assert !operator_shape(parse_operator(["add-utp", "sample.torrent", "51701", "51702"])?)
+    assert completion_candidates("queue")?.contains("add-utp")
+    assert completion_candidates("bt")?.contains("add-utp")
+}
+
+test "approved web commands require a public torrent path and an approval file" {
+    for op in ["add-mixed", "add-webseed"] {
+        assert operator_requested([op.clone()])
+        assert completion_candidates("queue")?.contains(op)
+        assert completion_candidates("bt")?.contains(op)
+        let args: Vec<str> = ["--json", op.clone(), "sample.torrent"]
+        if op == "add-mixed" { args.push("51701,51702") }
+        assert !operator_shape(parse_operator(args)?)
+        args.push("approvals.txt")
+        let options = parse_operator(args)?
+        assert operator_shape(options) && options.json
+        args[2] = "magnet:?xt=value"
+        assert !operator_shape(parse_operator(args)?)
+    }
+}
+
+test "add-dual requires a torrent file and two explicit peer lists" {
+    let args: Vec<str> = ["--queue", "/private/queue", "add-dual", "sample.torrent", "51701,51702", "[::1]:51703", "--json"]
+    assert operator_requested(args)
+    assert operator_requested(["add-dual", "sample.torrent", "51701", "51702"])
+    let options = parse_operator(args)?
+    assert operator_shape(options)
+    assert options.json && (options.root ?? "") == "/private/queue"
+    assert options.words == ["add-dual", "sample.torrent", "51701,51702", "[::1]:51703"]
+    assert !operator_shape(parse_operator(["add-dual", "sample.torrent", "51701"])?)
+    assert !operator_shape(parse_operator(["add-dual", "sample.torrent", "51701", "51702", "51703"])?)
+    assert !operator_shape(parse_operator(["add-dual", "magnet:?xt=value", "51701", "51702"])?)
+    assert !operator_requested(["queue", "/private/queue", "add-dual", "sample.torrent", "51701", "51702"])
+    assert completion_candidates("queue")?.contains("add-dual")
+    assert completion_candidates("bt")?.contains("add-dual")
+}
+
+test "add-dual uses the operator JSON and legacy job ID output formats" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let temp = std.r#test.TempDir.with_prefix("cli-add-dual")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        let legacy = temp.join("legacy")?
+        let source = temp.join("data")?
+        let torrent = temp.join("sample.torrent")?
+        artery.queue_init(root)?
+        artery.queue_init(legacy)?
+        std.sys.write_text(source, "dual transport fixture")?
+        artery.create(source, torrent)?
+        let meta = artery.load(torrent)?
+        let id = std.enc.hex_str(meta.hash)
+        provide { std.sys.Stdio.Capture } {
+            assert operator_main(["--queue", root.clone(), "add-dual", torrent.clone(), "51701", "51702", "--json"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "{\"id\":\"$id\",\"accepted\":true}\n"
+            std.sys.Stdio.Capture.clear_stdout()
+
+            let refused = try {
+                queue(["queue", legacy.clone(), "add-dual", "magnet:?xt=value", "51701", "51702"])?
+                false
+            } catch { Usage {} => true, _ => ? }
+            assert refused
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            queue(["queue", legacy.clone(), "add-dual", torrent.clone(), "51701", "51702"])?
+            assert std.sys.Stdio.Capture.stdout_text()? == "$id\n"
+        }
+    }
+}
+
+test "operator options preserve legacy forms and reject duplicate flags" {
+    assert !operator_requested(["resume", "meta", "new", "50000", "old"])
+    assert !operator_requested(["recheck", "meta", "image"])
+    assert !operator_requested(["daemon", "start", "session.json"])
+    assert !operator_requested(["queue", "jobs", "stats"])
+    assert !operator_requested(["rpc", "51922", "keyfile", "list"])
+    assert operator_requested(["recheck", "jobid", "--json"])
+    let command = parse_operator(["--json", "add", "--queue=/test/queue", "--", "-name.torrent", "50000"])?
+    assert command.json && (command.root ?? "") == "/test/queue"
+    assert command.words.len() == 3 && command.words[1] == "-name.torrent"
+    assert operator_shape(command)
+    assert operator_requested(["add-local", "meta.torrent", "127.0.0.1"])
+    assert operator_shape(parse_operator(["add-local", "meta", "::1%1", "--json"])?)
+    assert !operator_shape(parse_operator(["add-local", "meta"])?)
+    assert !operator_shape(parse_operator(["add-local", "meta", "127.0.0.1", "50001"])?)
+    assert completion_candidates("queue")?.contains("add-local")
+    assert completion_candidates("bt")?.contains("add-local")
+    assert operator_requested(["add-pex", "meta.torrent", "50001"])
+    assert operator_shape(parse_operator(["add-pex", "meta", "50001,50002", "--json"])?)
+    assert operator_shape(parse_operator(["add-pex", "magnet:?xt=value", "[::1]:50000"])?)
+    assert !operator_shape(parse_operator(["add-pex", "meta", "50000", "50001"])?)
+    assert !operator_shape(parse_operator(["add-pex", "meta"])?)
+    assert completion_candidates("queue")?.contains("add-pex")
+    assert completion_candidates("bt")?.contains("add-pex")
+    assert operator_requested(["add-dht", "meta.torrent", "50000"])
+    assert operator_shape(parse_operator(["add-dht", "meta", "50000", "--json"])?)
+    assert operator_shape(parse_operator(["add-dht", "magnet:?xt=value", "[::1]:50000"])?)
+    assert !operator_shape(parse_operator(["add-dht", "meta"])?)
+    assert !operator_shape(parse_operator(["add-dht", "meta", "50000", "50001"])?)
+    assert completion_candidates("queue")?.contains("add-dht")
+    assert completion_candidates("bt")?.contains("add-dht")
+    assert operator_shape(parse_operator(["add", "magnet:?xt=value", "--dht", "50000", "--json"])?)
+    assert !operator_shape(parse_operator(["add", "magnet:?xt=value", "--dht"])?)
+    let malformed: Vec<Vec<str>> = [["list", "--queue"], ["list", "--json", "--json"], ["--queue=", "list"], ["daemon", "start", "--slots", "5"]]
+    for arguments in malformed {
+        let parsed: Option<CommandOptions> = try parse_operator(arguments)
+        assert parsed.is_none()
+    }
+    assert !operator_shape(parse_operator(["list", "--wait"])?)
+}
+
+test "operator queue paths exclude current directory aliases and nonlocal Windows paths" {
+    assert local_queue_path("/home/test/Artery queue", false)
+    assert local_queue_path("C:\\Users\\test\\Artery queue", true)
+    assert local_queue_path("C:/Users/test/Artery queue", true)
+    for path in ["", ".", "/", "queue", "/private/../queue", "/private/queue/.", "/private/queue/", "/private//queue", "/private/queue\n"] {
+        assert !local_queue_path(path, false)
+    }
+    for path in ["C:queue", "C:\\", "\\queue", "C:\\private\\..\\queue", "C:\\private\\queue.", "\\\\server\\share\\queue", "\\\\?\\C:\\queue", "C:\\queue:alternate"] {
+        assert !local_queue_path(path, true)
+    }
+}
+
+test "Windows logon task selects one interactive account and preserves the quoted queue and interface" {
+    let sid = "S-1-5-21-1-2-3-1001"
+    let route = artery.network_binding("3", "::1")?
+    let task = windows_task("C:\\Program Files\\Artery & Tools\\bt.exe", "D:\\My Queues\\active", sid, .Some(route))?
+    assert task.contains("<LogonTrigger><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><UserId>S-1-5-21-1-2-3-1001</UserId>")
+    assert task.contains("<UserId>S-1-5-21-1-2-3-1001</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>")
+    assert task.contains("<Command>C:\\Program Files\\Artery &amp; Tools\\bt.exe</Command>")
+    assert task.contains("<Arguments>--interface 3 ::1 --queue &quot;D:\\My Queues\\active&quot; daemon supervise</Arguments>")
+    assert !task.contains("<RestartOnFailure>")
+    for id in ["", "S-1-5", "S-1-5-01", "S-1-5-4294967296", "S-1-5-21<"] {
+        assert (try windows_task("C:\\bt.exe", "C:\\queue", id)).is_err()
+    }
+    for path in ["bt.exe", "C:\\bin\\%TEMP%", "C:\\queue\\$$(Arg0)", "C:\\q\\..\\other", "\\\\server\\share", "C:\\quote\""] {
+        assert (try windows_task(path, "C:\\queue", sid)).is_err()
+        assert (try windows_task("C:\\bt.exe", path, sid)).is_err()
+    }
+    let dir = std.text.repeat("a", 250)
+    let _ = windows_task("C:\\$dir\\bt.EXE", "C:\\queue", sid)?
+    assert (try windows_task("C:\\$dir\\app.exe", "C:\\queue", sid)).is_err()
+    assert (try windows_task("C:\\bt.cmd", "C:\\queue", sid)).is_err()
+    let dirs = std.text.repeat("$dir\\", 131)
+    let large_queue = "C:\\${dirs}leaf"
+    assert local_queue_path(large_queue, true)
+    assert (try windows_task("C:\\bt.exe", large_queue, sid)).is_err()
+}
+
+test "operator service unit quotes spaces and refuses systemd interpolation or path aliases" {
+    let unit = systemd_unit("/opt/Artery CLI/bt", "/home/test/queue data")?
+    assert unit.contains("ExecStart=\"/opt/Artery CLI/bt\" --queue \"/home/test/queue data\" daemon start\n")
+    assert !unit.contains("ExecStop=")
+    assert unit.contains("StartLimitIntervalSec=60s\nStartLimitBurst=3\n")
+    assert unit.contains("UMask=0077\nRestart=on-failure\nRestartSec=5s\nRestartPreventExitStatus=2 3 5\n")
+    let route = artery.network_binding("1", "::1")?
+    let bound = systemd_unit("/opt/bt", "/home/test/q", .Some(route))?
+    assert bound.contains("ExecStart=\"/opt/bt\" --interface 1 ::1 --queue \"/home/test/q\" daemon start\n")
+    for path in ["./bt", "/app/%n", "/app/$$HOME", "/app/a\\b", "/app/a\"b", "/app/a\n[Install]", "/app/x;y", "/app/../bt"] {
+        let executable: Option<str> = try systemd_unit(path, "/home/test/queue")
+        let root: Option<str> = try systemd_unit("/bin/bt", path)
+        assert executable.is_none() && root.is_none()
+    }
+    assert !terminal_value("x\u{001b}\u{009b}\u{202e}").contains("\u{001b}")
+}
+
+test "operator CLI validates and repairs both queue limits together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let temp = std.r#test.TempDir.with_prefix("operator-rates")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("queue")?
+        artery.queue_init(root)?
+        assert completion_candidates("config")?.contains("rates")
+        assert operator_main(["config", "rates", "65536", "--queue", root.clone()]) == 2
+        assert operator_main(["config", "rates", "65536", "1", "--queue", root.clone()]) == 2
+        assert operator_main(["config", "rates", "-1", "32768", "--queue", root.clone()]) == 2
+        assert artery.download_limit(root)? == 0 && artery.upload_limit(root)? == 0
+        assert operator_main(["config", "rates", "65536", "32768", "--queue", root.clone(), "--json"]) == 0
+        assert artery.download_limit(root)? == 65536 && artery.upload_limit(root)? == 32768
+        std.sys.write_text(std.path.join(root, "normal-rates-v1"), "broken")?
+        assert operator_main(["config", "rates", "131072", "0", "--queue", root.clone()]) == 0
+        assert artery.download_limit(root)? == 131072 && artery.upload_limit(root)? == 0
+    }
+}
+
+test "operator CLI creates a private queue and publishes validated commands" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, artery.LocalMembership.Disabled, artery.CompletionPlatform.Unavailable } {
+        let temp = std.r#test.TempDir.with_prefix("operator-cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("private queue")?
+        let source = temp.join("data")?
+        let torrent = temp.join("sample.torrent")?
+        assert operator_main(["list", "--queue", root.clone()]) == 3
+        assert !std.sys.Fs.exists(root)?
+        assert operator_main(["config", "init", "--queue", root.clone(), "--json"]) == 0
+        assert operator_main(["config", "init", "--queue", root.clone()]) == 4
+        assert operator_main(["config", "limit", "32768", "--queue", root.clone()]) == 0
+        assert artery.download_limit(root)? == 32768
+        assert operator_main(["config", "limit", "1", "--queue", root.clone()]) == 2
+        assert artery.download_limit(root)? == 32768
+        assert completion_candidates("queue")?.contains("upload-limit")
+        assert completion_candidates("config")?.contains("upload-limit")
+        assert operator_main(["config", "upload-limit", "65536", "--queue", root.clone(), "--json"]) == 0
+        assert operator_main(["config", "upload-limit", "1", "--queue", root.clone()]) == 2
+        assert operator_main(["config", "upload-limit", "--queue", root.clone()]) == 0
+        assert artery.upload_limit(root)? == 65536 && artery.download_limit(root)? == 32768
+        assert operator_main(["config", "upload-limit", "0", "--queue", root.clone()]) == 0
+        assert artery.upload_limit(root)? == 0
+        std.sys.write_text(source, "operator fixture")?
+        artery.create(source, torrent)?
+        assert operator_main(["--queue", root.clone(), "add", torrent.clone(), "53122", "--json"]) == 0
+        let id = artery.identifier(artery.load(torrent)?)
+        assert operator_main(["status", id.clone(), "--queue", root.clone()]) == 0
+        assert operator_main(["uploads", id.clone(), "--queue", root.clone(), "--json"]) == 0
+        assert operator_main(["uploads", "../bad", "--queue", root.clone()]) == 2
+        assert completion_candidates("bt")?.contains("adaptive-uploads")
+        assert completion_candidates("queue")?.contains("adaptive-uploads")
+        assert operator_main(["adaptive-uploads", id.clone(), "--queue", root.clone(), "--json"]) == 0
+        assert operator_main(["adaptive-uploads", "../bad", "--queue", root.clone()]) == 2
+        let rejected = try {
+            queue(["queue", root.clone(), "adaptive-uploads", "../bad"])?
+            false
+        } catch {
+            Usage {} => true,
+            _ => ?
+        }
+        assert rejected
+        assert operator_main(["remove", "../escape", "--queue", root.clone()]) == 2
+        assert operator_main(["pause", id.clone(), "--queue", root.clone()]) == 0
+        artery.queue_tick(root)?
+        assert artery.status(root, id)?.phase == "paused"
+        assert operator_main(["daemon", "health", "--queue", root.clone(), "--json"]) == 5
+        assert operator_main(["daemon", "stop", "--queue", root.clone()]) == 0
+        assert !std.sys.Fs.exists(std.path.join(root, "stop"))?
+    }
+}

@@ -1,0 +1,451 @@
+namespace desktop
+
+priv struct JobOptions {
+    rates: Option<artery.JobRates> = .None
+    transport: str = ""
+    selection: str = ""
+    first_last_priority: Option<bool> = .None
+    announces: Option<artery.QueueTrackerStatus> = .None
+    share: Option<artery.JobShareSnapshot> = .None
+}
+
+priv fn job_options(root: str, id: str) -> JobOptions needs { std.sys.Fs } {
+    let rates: Option<artery.JobRates> = try artery.job_rates(root, id)
+    let transport: Option<str> = try artery.queue_transport(root, id)
+    let selection: Option<str> = try artery.selection(root, id)
+    let announces: Option<artery.QueueTrackerStatus> = try artery.queue_tracker_status(root, id)
+    let first_last_priority: Option<bool> = try artery.first_last_piece_priority(root, id)
+    let share: Option<artery.JobShareSnapshot> = try artery.observe_job_share(root, id)
+    JobOptions { rates, transport: transport ?? "", selection: selection ?? "", first_last_priority, announces: move announces, share: move share }
+}
+
+priv struct ShareDraft {
+    // Keep the CAS observation across refreshes. Only a refused save can rebase it.
+    base: artery.JobShareSnapshot
+    value: str
+    seeding: str
+    inactivity: str
+    mode: str
+    reviewing: bool = false
+    awaiting_share: bool = false
+}
+
+@derive(Copy)
+priv enum ShareTimer { Seeding, Inactivity }
+
+@derive(Copy, Eq)
+priv struct ShareView {
+    epoch: u64
+    generation: u64
+}
+
+priv fn share_view(s: State) -> ShareView {
+    ShareView { epoch: s.epoch, generation: s.share_view_generation }
+}
+
+priv fn can_edit_share(s: State, view: ShareView) -> bool {
+    view == share_view(s) && s.screen == .Transfers && !busy(s) && s.queue.read_error.is_empty() &&
+        s.queue.details.tab == .Options && s.queue.details.share_open && s.queue.details.options.share.is_some()
+}
+
+priv fn can_open_share(s: State) -> bool {
+    !busy(s) && s.queue.read_error.is_empty() && s.queue.details.options.share.is_some()
+}
+
+priv fn current_share_editor(s: State, editor: Option<u64>) -> bool {
+    editor == .Some(s.share_view_generation) && s.screen == .Transfers &&
+        s.queue.details.tab == .Options && s.queue.details.share_open
+}
+
+priv fn focus_share_completion(s: State, mut cmds: ui.Cmds<Msg>) {
+    let share = ui.key("app").child("details").child("options").child("share-ratio")
+    cmds.focus(if !can_edit_share(s, share_view(s)) { share.child("heading").child("back") }
+        else if s.queue.details.share_draft.is_some() { share.child("save") }
+        else { share.child("fields").child("ratio").child("value") })
+}
+
+priv fn change_share_view(mut s: State, view: ShareView, open: bool, mut cmds: ui.Cmds<Msg>) {
+    if view != share_view(s) || s.screen != .Transfers || s.queue.details.tab != .Options || busy(s) { return }
+    if open && !can_open_share(s) { return }
+    s.share_view_generation += 1
+    s.queue.details.share_open = open
+    s.queue.details.share_draft = .None
+    s.queue.details.share_note = ""
+    let options = ui.key("app").child("details").child("options")
+    cmds.focus(if open { options.child("share-ratio").child("fields").child("ratio").child("value") }
+        else if s.queue.details.options.share.is_some() { options.child("display-name").child("editor").child("share") }
+        else { detail_tab_key(.Options) })
+}
+
+priv fn share_feedback(mut s: State, note: str) {
+    s.queue.details.share_note = note.clone()
+    s.announcement = note.clone()
+}
+
+priv fn edit_share(mut s: State, view: ShareView, value: str) {
+    if !can_edit_share(s, view) { return }
+    let .Some(base) = s.queue.details.options.share else { return }
+    let draft = share_draft(s.queue.details, base)
+    draft.value = if value.len() <= 32 { value.clone() } else { "" }
+    s.queue.details.share_draft = .Some(move draft)
+    s.queue.details.share_note = ""
+    if value.len() > 32 { share_feedback(mut s, SHARE_RATIO_HELP) }
+}
+
+priv fn rebase_share_draft(move draft: ShareDraft, saved: artery.JobShareSnapshot) -> ShareDraft {
+    let ratio: Option<i64> = try parse_share_ratio(draft.value)
+    let seeding: Option<i64> = try parse_share_timer(draft.seeding)
+    let inactivity: Option<i64> = try parse_share_timer(draft.inactivity)
+    if ratio == .Some(draft.base.ratio_milli) { draft.value = share_ratio_text(saved.ratio_milli) }
+    if seeding == .Some(draft.base.limits.seeding_time) { draft.seeding = share_timer_text(saved.limits.seeding_time) }
+    if inactivity == .Some(draft.base.limits.inactive_time) { draft.inactivity = share_timer_text(saved.limits.inactive_time) }
+    if draft.mode == draft.base.limits.mode { draft.mode = saved.limits.mode.clone() }
+    draft.base = saved.clone()
+    draft.reviewing = true
+    draft.awaiting_share = false
+    move draft
+}
+
+priv fn share_draft(d: Details, base: artery.JobShareSnapshot) -> ShareDraft {
+    d.share_draft.clone() ?? ShareDraft { base: base.clone(), value: share_ratio_text(base.ratio_milli),
+        seeding: share_timer_text(base.limits.seeding_time), inactivity: share_timer_text(base.limits.inactive_time),
+        mode: base.limits.mode.clone() }
+}
+
+priv fn edit_share_timer(mut s: State, view: ShareView, timer: ShareTimer, value: str) {
+    if !can_edit_share(s, view) { return }
+    let .Some(base) = s.queue.details.options.share else { return }
+    let draft = share_draft(s.queue.details, base)
+    let bounded = if value.len() <= 32 { value.clone() } else { "" }
+    match timer {
+        .Seeding => {
+            draft.seeding = move bounded
+        }
+        .Inactivity => {
+            draft.inactivity = move bounded
+        }
+    }
+    s.queue.details.share_draft = .Some(move draft)
+    s.queue.details.share_note = ""
+    if value.len() > 32 { share_feedback(mut s, SHARE_TIMER_HELP) }
+}
+
+priv fn cycle_share_mode(mut s: State, view: ShareView) {
+    if !can_edit_share(s, view) { return }
+    let .Some(base) = s.queue.details.options.share else { return }
+    let draft = share_draft(s.queue.details, base)
+    draft.mode = match draft.mode { "Default" => "MatchAny", "MatchAny" => "MatchAll", _ => "Default" }
+    s.announcement = "Stop mode: ${share_mode_label(draft.mode)}."
+    s.queue.details.share_draft = .Some(move draft)
+    s.queue.details.share_note = ""
+}
+
+priv const SHARE_RATIO_HELP: str = "Enter inherit or a ratio from 0 to 1000 with up to three decimal places."
+priv const SHARE_TIMER_HELP: str = "For each timer, enter inherit, off, or 0 to 525600 whole minutes. Zero stops immediately when that condition applies."
+priv const SHARE_MODE_HELP: str = "To match all active timers, set the ratio to inherit."
+priv const SHARE_REVIEW: str = "The transfer or its share policy changed. Review the saved limits and your retained edits."
+
+priv fn parse_share_ratio(text: str) -> i64 fails { artery.Invalid } {
+    if text == "-2" { fail artery.Invalid {} }
+    artery.parse_share_ratio(if text == "inherit" { "-2" } else { text })?
+}
+
+priv fn parse_share_timer(text: str) -> i64 fails { artery.Invalid } {
+    match text {
+        "inherit" => -2,
+        "off" => -1,
+        "-2" | "-1" => fail artery.Invalid {},
+        _ => artery.parse_share_minutes(text)?,
+    }
+}
+
+priv fn save_share(mut s: State, view: ShareView, value: str, reviewed: bool) {
+    if !can_edit_share(s, view) { return }
+    let d = s.queue.details
+    let .Some(draft) = d.share_draft else { return }
+    if draft.awaiting_share || reviewed != draft.reviewing || value != draft.value { return }
+    let ratio = parse_share_ratio(value) catch {
+        artery.Invalid {} => { share_feedback(mut s, SHARE_RATIO_HELP); return }
+    }
+    let seeding_time = parse_share_timer(draft.seeding) catch {
+        artery.Invalid {} => { share_feedback(mut s, "Seeding time: $SHARE_TIMER_HELP"); return }
+    }
+    let inactive_time = parse_share_timer(draft.inactivity) catch {
+        artery.Invalid {} => { share_feedback(mut s, "Inactivity time: $SHARE_TIMER_HELP"); return }
+    }
+    let limits = artery.JobShareLimits { ratio_milli: ratio, seeding_time, inactive_time,
+        action: draft.base.limits.action.clone(), mode: draft.mode.clone() }
+    artery.check_share_limits(limits) catch {
+        artery.Invalid {} => { share_feedback(mut s, SHARE_MODE_HELP); return }
+    }
+    submit(mut s, Request { epoch: 0, kind: .ShareRatio, id: d.id.clone(), root: s.queue.root.clone(),
+        share_base: .Some(draft.base.clone()), share_editor: .Some(view.generation), share_limits: limits })
+}
+
+priv fn save_job_share(r: Request) -> Outcome needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let .Some(base) = r.share_base else { fail artery.Invalid {} }
+    let saved = artery.set_job_share_limits_if_current(r.root, r.id, r.share_limits, base)?
+    let share: Option<artery.JobShareSnapshot> = try artery.observe_job_share(r.root, r.id)
+    .ShareRatio(share, saved)
+}
+
+priv fn share_timer_text(minutes: i64) -> str {
+    match minutes { -2 => "inherit", -1 => "off", _ => "$minutes" }
+}
+
+priv fn share_mode_label(mode: str) -> str {
+    match mode { "MatchAny" => "Any enabled timer", "MatchAll" => "All enabled timers", _ => "Default" }
+}
+
+priv fn share_ratio_text(milli: i64) -> str {
+    if milli == -2 { return "inherit" }
+    let whole = milli / 1000
+    let fraction = milli % 1000
+    if fraction == 0 { return "$whole" }
+    if fraction % 100 == 0 { return "$whole.${fraction / 100}" }
+    if fraction % 10 == 0 { return "$whole.${fraction / 100}${fraction / 10 % 10}" }
+    "$whole.${fraction / 100}${fraction / 10 % 10}${fraction % 10}"
+}
+
+priv fn draw_share_ratio(s: State, mut v: ui.View<Msg>, ink: Ink, padding: f32, gap: f32) {
+    let d = s.queue.details
+    let view = share_view(s)
+    let enabled = can_edit_share(s, view)
+    let reviewing = d.share_draft is .Some(edits) && edits.reviewing
+    v.col("share-ratio", ui.Box { style: ink.panel, pad: ui.Insets.xy(16.0, padding), gap }) { mut v =>
+        v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("title", "Share limits", ink.body)
+            v.space()
+            v.button_styled("back", "Back to job options", if busy(s) { ink.disabled } else { ink.button }, .OpenShareRatio(view, false))
+            if busy(s) { v.describe(ui.DISABLED, "") }
+        }
+        if d.options.share is .Some(saved) {
+            let draft = share_draft(d, saved)
+            v.row("fields", ui.Box { gap: 8.0 }) { mut v =>
+                v.col("ratio", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("label", "Ratio", ink.label)
+                    v.field("value", "Upload share ratio", draft.value, ink.field) { move text => .EditShareRatio(view, move text) }
+                    if !enabled { v.describe(ui.DISABLED, "") }
+                }
+                v.col("seeding", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("label", "Seeding (min)", ink.label)
+                    v.field("value", "Seeding time in minutes", draft.seeding, ink.field) { move text => .EditShareTimer(view, .Seeding, move text) }
+                    if !enabled { v.describe(ui.DISABLED, "") }
+                }
+                v.col("inactivity", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("label", "Inactivity (min)", ink.label)
+                    v.field("value", "Inactivity time in minutes", draft.inactivity, ink.field) { move text => .EditShareTimer(view, .Inactivity, move text) }
+                    if !enabled { v.describe(ui.DISABLED, "") }
+                }
+            }
+            v.button_styled("mode", "Stop mode: ${share_mode_label(draft.mode)}", if enabled { ink.button } else { ink.disabled }, .CycleShareMode(view))
+            if !enabled { v.describe(ui.DISABLED, "") }
+            let can_save = enabled && d.share_draft.is_some()
+            let label = if draft.reviewing { "Save reviewed limits" } else { "Save share limits" }
+            let message: Msg = if draft.reviewing { .SaveReviewedShare(view, draft.value.clone()) }
+                else { .SaveShareRatio(view, draft.value.clone()) }
+            v.button_styled("save", label, if can_save { ink.accent } else { ink.disabled }, message)
+            if !can_save { v.describe(ui.DISABLED, "") }
+        }
+        let note = if s.active_work == .Some(.ShareRatio) { "Saving share limits." }
+            else if d.share_draft is .Some(edits) && edits.awaiting_share { d.share_note.clone() }
+            else if !s.queue.read_error.is_empty() || d.options.share.is_none() { "Share limits are unavailable. Refresh the queue before editing." }
+            else if reviewing && d.share_note.is_empty() { SHARE_REVIEW }
+            else { d.share_note.clone() }
+        if !note.is_empty() { v.text_box("feedback", note, .Fill, .Hug, ink.label) }
+        if d.options.share is .Some(saved) {
+            let limits = saved.limits
+            let action = if reviewing { " · Action ${limits.action}" } else { "" }
+            v.text_box("saved", "Saved · Ratio ${share_ratio_text(limits.ratio_milli)} · Seeding ${share_timer_text(limits.seeding_time)} · Inactivity ${share_timer_text(limits.inactive_time)} · ${share_mode_label(limits.mode)}$action", .Fill, .Hug, ink.body)
+            v.text_box("ratio-help", "$SHARE_RATIO_HELP Inherit uses the daemon ratio. A lower daemon cap still applies.", .Fill, .Hug, ink.label)
+            v.text_box("timer-help", SHARE_TIMER_HELP, .Fill, .Hug, ink.label)
+            v.text_box("mode-help", "Default stops on any enabled timer. Ratio caps always apply. $SHARE_MODE_HELP", .Fill, .Hug, ink.label)
+        }
+    }
+}
+
+priv fn can_toggle_first_last(s: State) -> bool {
+    let d = s.queue.details
+    s.screen == .Transfers && !busy(s) && s.queue.read_error.is_empty() &&
+        !d.id.is_empty() && d.tab == .Options && d.options.first_last_priority.is_some()
+}
+
+priv fn edit_job(mut s: State, kind: WorkKind, value: str) {
+    if busy(s) || s.queue.details.id.is_empty() || s.queue.details.tab != .Options { return }
+    let d = s.queue.details
+    if kind == .JobRates && d.down.is_none() && d.up.is_none() { return }
+    if kind == .Transport && d.options.transport == value { return }
+    if kind == .Selection && d.options.selection == value { return }
+    let request = Request {
+        epoch: 0, kind, id: d.id.clone(), root: s.queue.root.clone(), value: value.clone(),
+        down: d.down.clone(), up: d.up.clone()
+    }
+    submit(mut s, move request)
+}
+
+priv fn edited_limit(value: Option<str>) -> Option<u64> fails { artery.Invalid } {
+    let .Some(text) = value else { return .None }
+    if text.is_empty() || text.len() > 13 { fail artery.Invalid {} }
+    .Some(artery.rate_limit(text)?)
+}
+
+priv fn save_job_option(r: Request) -> Outcome needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    if !artery.public_queue_job(r.root, r.id) { fail artery.Invalid {} }
+    let note = match r.kind {
+        .JobRates => {
+            let _ = artery.update_job_rates(r.root, r.id, edited_limit(r.down)?, edited_limit(r.up)?)?
+            "Limits saved. They apply on the next start or resume."
+        }
+        .Transport => {
+            artery.set_queue_transport(r.root, r.id, r.value)?
+            "Transport saved. The daemon will pick up the change."
+        }
+        .Selection => {
+            artery.set_selection(r.root, r.id, r.value)?
+            "Piece order saved. It applies on the next start or resume."
+        }
+        .FirstLastPriority => {
+            artery.toggle_public_first_last_piece_priority(r.root, r.id)?
+            "First and last piece priority saved. It applies on the next start or resume."
+        }
+        _ => fail artery.Invalid {}
+    }
+    .Options(job_options(r.root, r.id), move note)
+}
+
+priv fn draw_first_last_priority(s: State, mut v: ui.View<Msg>, ink: Ink) {
+    let .Some(enabled) = s.queue.details.options.first_last_priority else {
+        v.text_box("edge-priority-error", "Could not read first and last piece priority. Refresh to try again.", .Fill, .Hug, ink.label)
+        return
+    }
+    let editable = can_toggle_first_last(s)
+    v.row("edge-priority", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text("label", if enabled { "First and last piece priority is on" } else { "First and last piece priority is off" }, ink.body)
+        v.space()
+        v.button_styled("toggle", "Toggle first and last piece priority", if editable { ink.button } else { ink.disabled }, .ToggleFirstLastPriority)
+        let flags = if !editable && s.active_work != .Some(.FirstLastPriority) { ui.DISABLED } else { 0 }
+        v.describe(flags, if enabled { "On" } else { "Off" })
+    }
+}
+
+priv fn displayed_limit(draft: Option<str>, current: u64) -> str {
+    if draft is .Some(value) { return value.clone() }
+    "$current"
+}
+
+priv fn can_edit_display_name(s: State, id: str, revision: u64) -> bool {
+    let d = s.queue.details
+    s.screen == .Transfers && !busy(s) && s.queue.read_error.is_empty() && !id.is_empty() &&
+        d.tab == .Options && d.id == id && d.revision == revision && d.name_version.is_some()
+}
+
+priv fn save_display_name(mut s: State, id: str, revision: u64) {
+    if !can_edit_display_name(s, id, revision) { return }
+    let d = s.queue.details
+    let .Some(name) = d.name_draft else { return }
+    if !artery.valid_display_name(name) {
+        let note = "Use 1–255 UTF-8 bytes without surrounding spaces, controls, or invisible formatting."
+        s.queue.details.name_note = note.clone()
+        s.announcement = move note
+        return
+    }
+    if name == d.display_name { return }
+    submit(mut s, Request { epoch: 0, kind: .Rename, id: id.clone(), name_version: d.name_version, root: s.queue.root.clone(),
+        previous_name: d.display_name.clone(), value: name.clone() })
+}
+
+priv fn draw_display_name(s: State, mut v: ui.View<Msg>, ink: Ink, compact: bool, padding: f32) {
+    let d = s.queue.details
+    let id = d.id.clone()
+    let revision = d.revision
+    let field_id = id.clone()
+    let value = if d.name_draft is .Some(text) { text.clone() } else { d.display_name.clone() }
+    let enabled = can_edit_display_name(s, id, revision)
+    v.col("display-name", ui.Box { style: ink.panel, pad: ui.Insets.xy(16.0, padding), gap: 6.0 }) { mut v =>
+        if !compact { v.text("title", "Display name", ink.body) }
+        v.text_box("current", display_label(d.display_name), .Fill, .Hug, ink.label)
+        v.row("editor", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.field("name", "New display name", value, ink.field) { move text => .DisplayName(field_id.clone(), revision, move text) }
+            v.button_styled("save", "Save display name", if enabled { ink.accent } else { ink.disabled }, .SaveDisplayName(id.clone(), revision))
+            // Keep the submit control focused while its own request is in flight.
+            if !enabled && s.active_work != .Some(.Rename) { v.describe(ui.DISABLED, "") }
+            if d.options.share.is_some() {
+                let available = can_open_share(s)
+                v.button_styled("share", "Edit share limits", if available { ink.button } else { ink.disabled }, .OpenShareRatio(share_view(s), true))
+                if !available { v.describe(ui.DISABLED, "") }
+            }
+        }
+        let note = if s.active_work == .Some(.Rename) { "Saving display name…" }
+            else if !s.queue.read_error.is_empty() { "The queue is unavailable. Refresh before editing the display name." }
+            else if d.name_version.is_none() { "The display name is unavailable for editing. Refresh the transfer details." }
+            else { d.name_note.clone() }
+        if !note.is_empty() { v.text_box("feedback", note, .Fill, .Hug, ink.label) }
+    }
+}
+
+priv fn draw_job_options(s: State, mut v: ui.View<Msg>, ink: Ink) {
+    let d = s.queue.details
+    let saved = d.options
+    // The pinned desktop host only tabs through controls inside the scroll clip.
+    let compact = v.height() <= 640.0
+    let padding = if compact { 6.0 } else { 16.0 }
+    let gap = if compact { 6.0 } else { 12.0 }
+    v.scroll("options", ui.Box { h: .Fill, gap }) { mut v =>
+        if d.share_open {
+            draw_share_ratio(s, mut v, ink, padding, gap)
+            return
+        }
+        draw_display_name(s, mut v, ink, compact, padding)
+        v.col("caps", ui.Box { style: ink.panel, pad: ui.Insets.xy(16.0, padding), gap }) { mut v =>
+            v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("title", "Transfer limits", ink.body)
+                if saved.rates.is_some() {
+                    v.text_box("units", "Bytes per second  ·  0 for unlimited  ·  Shared queue limits still apply", .Fill, .Hug, ink.label)
+                }
+            }
+            if saved.rates is .Some(rates) {
+                v.row("fields", ui.Box { gap: 12.0 }) { mut v =>
+                    v.col("receive", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("label", "Download", ink.label)
+                        v.field("down", "Download bytes per second", displayed_limit(d.down, rates.download), ink.field) { move text => .JobDown(move text) }
+                    }
+                    v.col("send", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("label", "Upload", ink.label)
+                        v.field("up", "Upload bytes per second", displayed_limit(d.up, rates.upload), ink.field) { move text => .JobUp(move text) }
+                    }
+                }
+                if d.down.is_some() || d.up.is_some() {
+                    v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        if !busy(s) {
+                            v.button_styled("apply", "Save limits", ink.accent, .SaveJobLimits)
+                            v.button_styled("reset", "Discard edits", ink.button, .ResetJobLimits)
+                        }
+                    }
+                }
+            } else { v.text("error", "Could not read saved limits.", ink.label) }
+        }
+        v.col("behavior", ui.Box { style: ink.panel, pad: ui.Insets.xy(16.0, padding), gap }) { mut v =>
+            v.row("order", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("label", "Piece order", ink.body)
+                v.space()
+                preference_choice(mut v, "rarest", "Rarest first", saved.selection == "rarest", ink, .JobSelection("rarest"))
+                preference_choice(mut v, "sequential", "Sequential", saved.selection == "sequential", ink, .JobSelection("sequential"))
+            }
+            draw_first_last_priority(s, mut v, ink)
+            v.row("protocol", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("label", "Download transport", ink.body)
+                v.space()
+                if saved.transport == "dual" {
+                    v.text("fixed", "TCP and uTP", ink.body)
+                } else if d.peers.is_empty() || d.peers.starts_with("local=") || d.peers.starts_with("pex=") || d.peers.starts_with("mixed=") || artery.is_proxy_route(d.peers) {
+                    v.text("fixed", "TCP only", ink.body)
+                } else {
+                    preference_choice(mut v, "tcp", "TCP", saved.transport == "tcp", ink, .JobTransport("tcp"))
+                    preference_choice(mut v, "utp", "uTP", saved.transport == "utp", ink, .JobTransport("utp"))
+                }
+            }
+            v.text("scope", if saved.transport == "dual" { "Each address keeps its assigned transport." } else { "uTP is available for direct peers and DHT discovery." }, ink.label)
+        }
+        v.text_box("feedback", if busy(s) { "Working…" } else { d.option_note.clone() }, .Fill, .Hug, ink.label)
+    }
+}

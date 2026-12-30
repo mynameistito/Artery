@@ -1,0 +1,114 @@
+namespace desktop
+
+@derive(Copy, Eq)
+priv struct QueueOrderIdentity {
+    root: std.sys.FileId
+    marker: std.sys.FileId
+}
+
+priv struct DownloadOrder {
+    identity: Option<QueueOrderIdentity> = .None
+    ranks: Option<std.BTreeMap<str, u64>> = .None
+}
+
+priv fn queue_order_identity(root: str) -> QueueOrderIdentity needs { std.sys.Fs } fails { artery.Invalid, std.sys.IoError } {
+    let directory = std.sys.Fs.lstat(root)?
+    let marker = std.sys.Fs.lstat(std.path.join(root, "artery.queue"))?
+    if !(directory.kind is .Dir) || !(marker.kind is .File) || marker.nlink != 1 { fail artery.Invalid {} }
+    let .Some(root_id) = directory.file_id() else { fail artery.Invalid {} }
+    let .Some(marker_id) = marker.file_id() else { fail artery.Invalid {} }
+    QueueOrderIdentity { root: root_id, marker: marker_id }
+}
+
+priv fn download_rank(order: DownloadOrder, id: str) -> Option<u64> {
+    let .Some(ranks) = order.ranks else { return .None }
+    ranks.get_cloned(id)
+}
+
+priv fn can_move_download(s: State, id: str, direction: artery.DownloadMove) -> bool {
+    let q = s.queue
+    if busy(s) || !q.opened || !q.read_error.is_empty() || q.order.identity.is_none() ||
+        s.screen != .Transfers || !q.details.id.is_empty() || !q.editing.is_empty() ||
+        !q.confirm.is_empty() || q.label_picker.kind.is_some() || q.selecting || q.row_actions != id ||
+        !visible_job(q, id) { return false }
+    let .Some(ranks) = q.order.ranks else { return false }
+    let .Some(rank) = ranks.get_cloned(id) else { return false }
+    match direction {
+        .Top | .Up => rank > 1
+        .Down | .Bottom => rank < ranks.len()
+    }
+}
+
+priv fn move_download_order(r: Request, epoch: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { artery.Invalid, std.sys.IoError, Superseded } {
+    let keys: Vec<str> = if r.id.is_empty() { r.ids.clone() } else { [r.id.clone()] }
+    if keys.is_empty() || keys.len() > artery.DOWNLOAD_GROUP_LIMIT { fail artery.Invalid {} }
+    current(epoch, r.epoch)?
+    artery.check_root(r.root)?
+    if r.order_identity != .Some(queue_order_identity(r.root)?) { fail artery.Invalid {} }
+    // Check the canonical key before passing it to the alias-aware admin API.
+    let catalog = artery.public_catalog(r.root)?
+    for id in keys {
+        if catalog.resolve(id) != .Some(id.clone()) { fail artery.Invalid {} }
+    }
+    current(epoch, r.epoch)?
+    if r.order_identity != .Some(queue_order_identity(r.root)?) { fail artery.Invalid {} }
+    if !r.id.is_empty() {
+        admin.move_download(r.root, r.id, r.order_move)?
+    } else {
+        // Use the shared audited group command in-process.
+        let local = admin.Server { root: r.root.clone(), listener: true, api: true, control: true }
+        admin.move_downloads_from_listener(local, keys, r.order_move)?
+    }
+}
+
+priv fn move_selected_downloads(mut s: State, direction: artery.DownloadMove) {
+    if s.screen != .Transfers || !s.queue.selecting || busy(s) || !s.queue.details.id.is_empty() ||
+        !s.queue.row_actions.is_empty() || !s.queue.editing.is_empty() || !s.queue.confirm.is_empty() ||
+        s.queue.label_picker.kind.is_some() { return }
+    let ids = target_ids(s.queue)
+    let note = selected_order_error(s.queue, ids)
+    if !note.is_empty() {
+        s.queue.note = note.clone()
+        s.announcement = move note
+        return
+    }
+    submit(mut s, Request {
+        epoch: 0, kind: .DownloadOrder, root: s.queue.root.clone(), ids: move ids,
+        order_identity: s.queue.order.identity, order_move: direction
+    })
+}
+
+priv fn selected_order_error(q: QueueView, ids: Vec<str>) -> str {
+    if ids.len() != q.selected.len() { return "Clear the selection and select the current transfers again." }
+    if ids.is_empty() { return "Select at least one incomplete public download to move." }
+    if ids.len() > artery.DOWNLOAD_GROUP_LIMIT { return "Select at most ${artery.DOWNLOAD_GROUP_LIMIT} downloads to move." }
+    if !q.opened || !q.read_error.is_empty() || q.order.identity.is_none() || q.order.ranks.is_none() {
+        return "Refresh the queue before moving selected downloads."
+    }
+    for id in ids {
+        if download_rank(q.order, id).is_none() { return "Select only incomplete public downloads to move." }
+    }
+    ""
+}
+
+priv fn process_download_move(r: Request, epoch: std.sync.Atomic<u64>) -> Completion needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let outcome = try {
+        move_download_order(r, epoch)?
+        read_moved_order(r, epoch)
+    } catch {
+        Superseded {} => .Cancelled
+        artery.Invalid {} => .Error(if r.id.is_empty() {
+            "Could not move selected downloads. Refresh, check the selection, and verify that the queue can be written."
+        } else { "Could not move this transfer. Refresh and check that it is still in the download queue." })
+        std.sys.IoError { kind, .. } => .Error("Could not save download priority. ${kind.message()}")
+    }
+    Completion { epoch: r.epoch, kind: .DownloadOrder, outcome: move outcome }
+}
+
+priv fn read_moved_order(r: Request, epoch: std.sync.Atomic<u64>) -> Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let refreshed: Option<Snapshot> = try read_queue(r, epoch)
+    if refreshed is .Some(snapshot) && snapshot.order.identity == r.order_identity {
+        return .Queue(move snapshot, "Download priority saved.")
+    }
+    .Error("Download priority was saved. Refresh to read the current queue.")
+}

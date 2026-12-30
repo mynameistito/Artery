@@ -1,0 +1,118 @@
+namespace interop
+
+priv const AUTO_WEB_PIECE: u64 = 16384
+priv const AUTO_WEB_LENGTH: u64 = 2 * AUTO_WEB_PIECE + 17
+priv const AUTO_WEB_WAIT: u64 = 5000000000
+
+priv fn auto_web_url(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/data"
+}
+
+priv fn auto_web_metainfo(payload: std.bytes.Bytes, urls: [str]) -> std.bytes.Bytes {
+    let meta = std.bytes.Bytes.new()
+    meta.push_str("d4:infod6:lengthi${AUTO_WEB_LENGTH}e4:name11:payload.bin12:piece lengthi${AUTO_WEB_PIECE}e6:pieces60:")
+    for index in 0..3u64 {
+        let start = index * AUTO_WEB_PIECE
+        let end = std.num.min(start + AUTO_WEB_PIECE, AUTO_WEB_LENGTH)
+        meta.push_bytes(std.crypto.sha1(payload.view_range(start, end)))
+    }
+    meta.push_str("e8:url-listl")
+    for url in urls { meta.push_str("${url.len()}:$url") }
+    meta.push_str("ee")
+    meta
+}
+
+@derive(Copy)
+priv enum AutoWebReply { Good, WrongRange, WrongHash }
+
+priv fn auto_web_reply(listener: std.os.Fd, payload: std.bytes.Bytes, index: u64, reply: AutoWebReply) needs { std.sys.Net, std.sys.Poll } fails { artery.Invalid, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(AUTO_WEB_WAIT))? == 0 {
+        fail std.sys.io(.TimedOut, "webseed-auto piece $index")
+    }
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let start = index * AUTO_WEB_PIECE
+    let end = std.num.min(start + AUTO_WEB_PIECE, AUTO_WEB_LENGTH)
+    let last = end - 1
+    let size = end - start
+    let request = std.text.ascii_lower_str(read_request(fd)?)
+    if !request.starts_with("get /data http/1.1\r\n") || !request.contains("\r\nrange: bytes=$start-$last\r\n") {
+        fail artery.Invalid {}
+    }
+    let total = if reply is .WrongRange { AUTO_WEB_LENGTH + 1 } else { AUTO_WEB_LENGTH }
+    let response = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes $start-$last/$total\r\nContent-Length: $size\r\nConnection: close\r\n\r\n")
+    if reply is .WrongHash {
+        response.push_byte(payload.view_of()[start] ^ 1)
+        response.push_bytes(payload.view_range(start + 1, end))
+    } else {
+        response.push_bytes(payload.view_range(start, end))
+    }
+    std.sys.Net.send(fd, response)?
+}
+
+priv fn web_seed_auto_fixture(bt: str, dir: str) needs { std.sys.Host } fails { artery.Invalid, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let addr = std.sys.SocketAddr.localhost(0)
+    let options = std.sys.ListenOptions { backlog: 4 }
+    let unapproved = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move unapproved)
+    let absent = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move absent)
+    let healthy = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move healthy)
+    let bad_range = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move bad_range)
+    let bad_hash = std.sys.Net.listen(addr, options)?
+    defer std.sys.Net.close_quiet(move bad_hash)
+    let healthy_url = auto_web_url(healthy)?
+    let range_url = auto_web_url(bad_range)?
+    let hash_url = auto_web_url(bad_hash)?
+    let absent_url = auto_web_url(absent)?
+    let unapproved_url = auto_web_url(unapproved)?
+    let payload = std.bytes.Bytes.with_capacity(AUTO_WEB_LENGTH)
+    for i in 0..AUTO_WEB_LENGTH { payload.push_byte((1 + i % 251).to_u8()) }
+    let torrent = std.path.join(dir, "auto-web.torrent")
+    // The healthy mirror comes first among the listed approvals, but last in operator order.
+    std.sys.Fs.write_atomic(torrent, auto_web_metainfo(payload, [unapproved_url, healthy_url.clone(), hash_url.clone(), range_url.clone()]))?
+
+    for trial in ["failover", "exhausted", "unmatched"] {
+        let base = std.path.join(dir, "auto-web-$trial")
+        let output = "$base.image"
+        let approval = "$base.approval"
+        let failover = trial == "failover"
+        let matched = trial != "unmatched"
+        let urls = if failover { "$absent_url\n$range_url\n$hash_url\n$healthy_url\n" }
+            else if matched { "$range_url\n$hash_url\n" }
+            else { "$absent_url\n" }
+        if std.sys.Fs.exists(output)? { fail artery.Invalid {} }
+        std.sys.Fs.write_atomic(approval, urls)?
+        let child = storage_child(bt, ["webseed-auto", torrent.clone(), output.clone(), approval], "$base.log")?
+        defer std.sys.IoChild.abort(move child)
+        if matched {
+            auto_web_reply(bad_range, payload, 0, .WrongRange)?
+            auto_web_reply(bad_hash, payload, 0, .WrongHash)?
+        }
+        if failover {
+            for index in 0..3u64 { auto_web_reply(healthy, payload, index, .Good)? }
+        }
+        let .Some(.Code { code }) = child.wait_within(AUTO_WEB_WAIT)? else { fail artery.Invalid {} }
+        require_quiet(bad_range)?
+        require_quiet(bad_hash)?
+        require_quiet(healthy)?
+        require_quiet(unapproved)?
+        require_quiet(absent)?
+        if failover {
+            if code != 0 || !payload.view_of().eq(std.sys.Fs.read(output)?) { fail artery.Invalid {} }
+        } else {
+            if code == 0 { fail artery.Invalid {} }
+            if std.sys.Fs.exists(output)? && !std.sys.Fs.read(output)?.is_empty() { fail artery.Invalid {} }
+        }
+    }
+    std.sys.Stdio.write_out("Verified BEP19 operator order, range and hash failover, quiet unapproved mirrors, and failed runs without payload.\n")?
+    filtered_web_fixture(bt, dir, torrent, payload, healthy, bad_range)?
+}

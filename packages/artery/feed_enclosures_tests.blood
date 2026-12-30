@@ -1,0 +1,115 @@
+namespace artery
+
+test "feed enclosure replacement preserves receipts by exact URL and canonical topic set" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-enclosure-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let sub = test_subscription()
+        let url = "https://publisher.example/release.torrent?channel=stable"
+        let new_url = "https://publisher.example/release.torrent?channel=preview"
+        let v1 = "urn:btih:${std.text.repeat("0", 40)}"
+        let v2 = "urn:btmh:1220${std.text.repeat("1", 64)}"
+        let magnet = "magnet:?xt=$v1&xt=$v2"
+        let alias = "magnet:?xt=$v2&dn=release&xt=urn:btih:${std.text.repeat("A", 32)}"
+        let single = "magnet:?xt=$v1"
+        sub.enclosures = [url.clone(), magnet.clone(), single.clone()]
+        sub.title_excludes = "preview"
+        sub.start_paused = true
+        sub.episodes = "S01E02"
+        sub.size_bounds = FeedSizeBounds { min_bytes: .Some(100), max_bytes: .Some(200) }
+        add_feed(root, sub)?
+        let other = test_subscription()
+        other.name = "other"
+        add_feed(root, other)?
+        let keys = [std.text.repeat("a", 64), std.text.repeat("b", 64), std.text.repeat("c", 64)]
+        {
+            let poll = begin_feed_poll(root)?
+            defer FeedPoll.close(move poll)
+            for i in 0..keys.len() { poll.record(0, FeedMatch { enclosure: i, key: keys[i].clone() })? }
+        }
+        set_feed_paused(root, sub.name, true)?
+        set_feed_defaults(root, sub.name, FeedJobDefaults { sequential: true, first_last: true, download: 32768, upload: 0 })?
+        let expected = list_feeds_with_defaults(root)?
+        let before = feed_overview(root)?
+        replace_feed_enclosures(root, sub.name, [alias.clone(), new_url.clone(), url.clone()])?
+        expected[0].subscription.enclosures = [magnet.clone(), new_url.clone(), url.clone()]
+        expected[0].receipts = [keys[1].clone(), "", keys[0].clone()]
+        assert std.json.encode(list_feeds_with_defaults(root)?) == std.json.encode(expected)
+        let after = feed_overview(root)?
+        assert after[0].revision == "5" && after[1].revision == before[1].revision
+        assert apply_feed_control(root, before[0], .PollingPaused(false))?.is_none()
+
+        let path = std.path.join(root, "feeds.json")
+        let marked = " ${std.sys.Fs.read_text(path)?}"
+        std.sys.Fs.write_atomic(path, marked)?
+        replace_feed_enclosures(root, sub.name, [alias, new_url, url])?
+        assert std.sys.Fs.read_text(path)? == marked
+        assert feed_overview(root)?[0].revision == after[0].revision
+
+        replace_feed_enclosures(root, sub.name, [single, magnet])?
+        assert list_feeds(root)?[0].receipts == ["", keys[1].clone()]
+    }
+}
+
+test "feed enclosure replacement rejects invalid approvals without saving" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-enclosure-rejection")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let sub = test_subscription()
+        add_feed(root, sub)?
+        let url = sub.enclosures[0]
+        let magnet = "magnet:?xt=urn:btih:${std.text.repeat("0", 40)}"
+        let alias = "magnet:?xt=urn:btih:${std.text.repeat("A", 32)}"
+        let path = std.path.join(root, "feeds.json")
+        let before = std.sys.Fs.read_text(path)?
+        let invalid: Vec<Vec<str>> = [
+            [], [url.clone(), url.clone(), url.clone(), url.clone(), url.clone()],
+            [url.clone(), url.clone()], [magnet, alias], [sub.source.clone()],
+            ["https://publisher.example/release.torrent#fragment"],
+            ["https://publisher.example/${std.text.repeat("x", 2048)}"],
+            ["magnet:?xt=urn:btih:short"]
+        ]
+        for enclosures in invalid {
+            replace_feed_enclosures(root, sub.name, enclosures) catch {
+                Invalid {} => {
+                    assert std.sys.Fs.read_text(path)? == before
+                    continue
+                }
+                _ => ?
+            }
+            assert false
+        }
+        let unknown: Option<()> = try replace_feed_enclosures(root, "missing", [url.clone()])
+        assert unknown.is_none() && std.sys.Fs.read_text(path)? == before
+    }
+}
+
+test "feed enclosure replacement cannot race a poll holding an approval snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("feed-enclosure-race")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("queue")?
+        queue_init(root)?
+        let sub = test_subscription()
+        add_feed(root, sub)?
+        let reordered: Vec<str> = [sub.enclosures[1].clone(), sub.enclosures[0].clone()]
+        let key = std.text.repeat("d", 64)
+        {
+            let poll = begin_feed_poll(root)?
+            defer FeedPoll.close(move poll)
+            let busy: Option<()> = try replace_feed_enclosures(root, sub.name, reordered)
+            assert busy.is_none()
+            assert poll.entry(0)?.subscription.enclosures == sub.enclosures
+            poll.record(0, FeedMatch { enclosure: 0, key: key.clone() })?
+        }
+        replace_feed_enclosures(root, sub.name, reordered)?
+        let poll = begin_feed_poll(root)?
+        defer FeedPoll.close(move poll)
+        let entry = poll.entry(0)?
+        assert entry.subscription.enclosures == reordered && entry.receipts == ["", key]
+    }
+}
